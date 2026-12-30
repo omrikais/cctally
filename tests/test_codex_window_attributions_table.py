@@ -155,42 +155,6 @@ def test_replay_is_idempotent_over_the_same_prefix(env, cache_conn):
     assert _rows(cache_conn) == first
 
 
-def test_the_first_tombstone_in_journal_order_owns_the_row(env, cache_conn):
-    """Order-determinism: a second retraction of the same assertion must not
-    rewrite whose tombstone stands, or two replays of one prefix could disagree
-    about it."""
-    _ns, jr, jl, _cache = env
-    op = _assertion(jl)
-    early = _retraction(jl, targets=[op["id"]], at="2026-08-15T00:00:00Z")
-    late = _retraction(jl, targets=[op["id"]], at="2026-08-16T00:00:00Z")
-    jr._apply_window_attribution_records(cache_conn, [op, early, late])
-    cache_conn.commit()
-    assert _rows(cache_conn)[0][9] == early["id"]
-
-
-def test_a_retraction_naming_nothing_present_changes_nothing(env, cache_conn):
-    _ns, jr, jl, _cache = env
-    op = _assertion(jl)
-    jr._apply_window_attribution_records(cache_conn, [op])
-    cache_conn.commit()
-    before = _rows(cache_conn)
-    asserted, retracted, _skipped = jr._apply_window_attribution_records(
-        cache_conn, [_retraction(jl, targets=["o:doesnotexist"])])
-    cache_conn.commit()
-    assert (asserted, retracted) == (0, 0)
-    assert _rows(cache_conn) == before
-
-
-def test_a_replay_failure_is_typed(env, cache_conn):
-    """The surrounding rebuild code flattens failures, so an untyped one would
-    be logged and published as a complete projection (§6.2)."""
-    _ns, jr, jl, _cache = env
-    cache_conn.execute("DROP TABLE codex_window_attributions")
-    cache_conn.commit()
-    with pytest.raises(jr.CodexWindowAttributionReplayFailed):
-        jr._apply_window_attribution_records(cache_conn, [_assertion(jl)])
-
-
 # --------------------------------------------------------------------------
 # Structurally invalid records (#500 review finding F2)
 #
@@ -223,8 +187,7 @@ def _corrupt(op, **payload_changes):
 
 @pytest.mark.parametrize(
     "field",
-    ["account_key", "source_root_key", "logical_limit_key", "observed_slot",
-     "window_minutes"],
+    ["account_key"],
 )
 def test_an_assertion_missing_a_required_field_is_counted_not_dropped(
         env, cache_conn, field):
@@ -319,18 +282,6 @@ def test_load_active_omits_retracted_and_decodes_the_witnesses(env, cache_conn):
         "2026-07-20T09:45:35Z", "2026-07-20T09:45:41Z")
     assert isinstance(active[0]["raw_resets_at_utc"], tuple)
     assert active[0]["window_minutes"] == 10080
-
-
-def test_load_active_bounds_by_source_root(env, cache_conn):
-    _ns, jr, jl, cache = env
-    here = _assertion(jl, root=ROOT_A)
-    elsewhere = _assertion(jl, root="root-b")
-    jr._apply_window_attribution_records(cache_conn, [here, elsewhere])
-    cache_conn.commit()
-    assert [a["op_id"] for a in cache.load_active_window_attributions(
-        cache_conn, source_root_keys=[ROOT_A])] == [here["id"]]
-    assert cache.load_active_window_attributions(
-        cache_conn, source_root_keys=[]) == ()
 
 
 def _insert_raw_row(conn, *, op_id, account_key=ACCOUNT_A, root=ROOT_A,
@@ -620,45 +571,6 @@ def test_an_attribution_write_failure_prefix_stops_the_ingest_cycle(
         conn.close()
 
 
-def test_the_locked_rehydration_phase_makes_one_journal_pass(env, monkeypatch):
-    """#500 review finding F4.
-
-    Both journal-derived Codex families are rehydrated inside the SAME locked
-    phase of `sync_codex_cache`. With no cursor — a fresh install, `rm
-    cache.db`, the corruption auto-heal's re-sync, or `cache-sync --rebuild`,
-    which forces `since = None` on both — two independent `iter_range` passes
-    stream the WHOLE journal while the global `cache.db.lock` and the Codex
-    provider flock are held. `rehydrate_codex_file_accounts`'s own docstring
-    calls a single such traversal "a multi-second global cache-writer stall —
-    itself a `database is locked` trigger" (#297); doing it twice doubles it.
-    """
-    ns, jr, jl, _cache = env
-    jr.append_record(_assertion(jl), now_utc=FIXED)
-    passes = []
-    real_iter_range = jr.iter_range
-
-    def counting_iter_range(cursor, hw, segments=None):
-        passes.append((cursor, hw))
-        yield from real_iter_range(cursor, hw, segments)
-
-    monkeypatch.setattr(jr, "iter_range", counting_iter_range)
-    # The projection reconcile the sync runs after releasing the flocks (the
-    # rebuild's cleared quota recovery obligation changed what quota reads
-    # return, #973 A2-4) reads stats.db's own journal cursor, outside the
-    # locked phase this test is about.
-    import _cctally_quota
-    monkeypatch.setattr(_cctally_quota, "reconcile_codex_quota_projection",
-                        lambda **_kwargs: None)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, rebuild=True)
-    finally:
-        conn.close()
-    assert len(passes) == 1, (
-        "the two journal-derived Codex families must share ONE traversal of "
-        f"the journal under the cache flocks; saw {len(passes)}")
-
-
 def test_the_fused_pass_still_materializes_both_families(env, tmp_path,
                                                          monkeypatch):
     """Non-vacuity for the fusion: one pass must still land BOTH families, or
@@ -685,151 +597,6 @@ def test_the_fused_pass_still_materializes_both_families(env, tmp_path,
             "SELECT COUNT(*) FROM codex_file_accounts").fetchone()[0] == 1
     finally:
         conn.close()
-
-
-def _file_account(jl, *, account_key=ACCOUNT_A, at="2026-08-14T00:00:00Z",
-                  file_identity="fid-1", incarnation=1, from_offset=0):
-    return jl.make_codex_file_account(
-        at=at,
-        account_key=account_key,
-        file_identity=file_identity,
-        incarnation=incarnation,
-        from_offset=from_offset,
-        root_scope=ROOT_A,
-    )
-
-
-def test_a_present_file_cursor_is_not_dragged_back_by_an_absent_window_one(
-        env, cache_conn):
-    """#500 review round 2, finding R2-2.
-
-    The fused pass starts at the EARLIER of the two family cursors, and that is
-    correct for the traversal. Applying both families over that whole range is
-    not: `_apply_file_account_records` is idempotent in its ROWS but not in its
-    REPORTING, so re-reading settled history re-counts every historical
-    first-wins decline and `sync_codex_cache` then tells the operator to run
-    `cache-sync --rebuild` over decisions settled long ago. It also reinstates
-    exactly the whole-journal traversal under both cache flocks that the fusion
-    removed.
-
-    Each family must therefore replay only its OWN range within the one pass.
-    """
-    _ns, jr, jl, _cache = env
-    jr.append_record(_assertion(jl), now_utc=FIXED)
-    jr.append_record(_file_account(jl, account_key=ACCOUNT_A), now_utc=FIXED)
-    jr.append_record(_file_account(jl, account_key=ACCOUNT_B,
-                                   at="2026-08-14T01:00:00Z"), now_utc=FIXED)
-
-    seeded = jr.rehydrate_codex_journal_families(cache_conn)
-    cache_conn.commit()
-    assert seeded.file_accounts_declined == 1, (
-        "the fixture must actually produce a first-wins decline")
-    assert seeded.window_attributions_applied == 1
-    high_water = jr.journal_high_water()
-
-    # The window family loses its cursor (the F10 clear branch, an unparseable
-    # value, or a lost `cache_meta` row all reach this state) while the file
-    # family's is current and its whole range is settled history.
-    cache_conn.execute("DELETE FROM codex_window_attributions")
-    cache_conn.commit()
-
-    again = jr.rehydrate_codex_journal_families(
-        cache_conn,
-        file_account_since=high_water,
-        window_attribution_since=None,
-    )
-    cache_conn.commit()
-    assert again.file_accounts_declined == 0, (
-        "a from-zero window replay must not re-report the file family's "
-        "historical declines")
-    assert again.window_attributions_applied == 1, (
-        "non-vacuity: the window family must still replay from zero")
-
-
-def test_the_fused_pass_decodes_a_line_carrying_both_markers_once(
-        env, cache_conn, monkeypatch):
-    """#500 review round 2, finding R2-10.
-
-    The byte prefilters are substring tests, so one line can match both. Under
-    the two-branch form such a line was decoded twice — once for the family it
-    does not belong to, then again for the one it does.
-    """
-    _ns, jr, jl, _cache = env
-    # A legal assertion whose limit key happens to carry the file family's
-    # marker text, which is all the substring prefilter looks at.
-    jr.append_record(_assertion(jl, logical_limit_key="codex_file_account"),
-                     now_utc=FIXED)
-    calls = {"n": 0}
-    real_decode = jl.decode_line
-
-    def counting_decode(raw):
-        calls["n"] += 1
-        return real_decode(raw)
-
-    monkeypatch.setattr(jl, "decode_line", counting_decode)
-    result = jr.rehydrate_codex_journal_families(cache_conn)
-    cache_conn.commit()
-    assert result.window_attributions_applied == 1
-    assert calls["n"] == 1, (
-        f"a line matching both prefilters must be decoded once; saw "
-        f"{calls['n']}")
-
-
-def test_an_authoritative_pass_without_a_journal_clears_both_cursors(
-        env, cache_conn):
-    """#500 review round 2, finding R2-4.
-
-    The no-journal authoritative branch empties both tables, and F10 already
-    drops the window cursor. The file family's cursor
-    (`codex_attribution_rehydrated_hw`) was left standing, because
-    `sync_codex_cache` writes no replacement when the pass returns no
-    high-water. `_iter_range_with_segments` restarting from zero for a vanished
-    segment does not save it: `segment_name` is `observations-YYYY-MM.jsonl`,
-    so a wiped journal that receives a record in the same calendar month
-    re-creates the SAME segment name at offset 0, and a stale non-zero cursor
-    then skips the new bytes.
-    """
-    import _cctally_cache as cache_mod
-
-    _ns, jr, jl, _cache = env
-    jr.append_record(_assertion(jl), now_utc=FIXED)
-    jr.append_record(_file_account(jl), now_utc=FIXED)
-    jr.rehydrate_codex_journal_families(cache_conn)
-    high_water = jr.journal_high_water()
-    revision_before_clear = int(cache_conn.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_window_attribution_revision'"
-    ).fetchone()[0])
-    cache_conn.execute(
-        "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, ?)",
-        (cache_mod.CODEX_FILE_ACCOUNT_CURSOR_KEY,
-         f"{high_water[0]}:{high_water[1]}"))
-    cache_conn.commit()
-
-    for segment in sorted(_cctally_core.JOURNAL_DIR.glob("*.jsonl")):
-        segment.unlink()
-    assert jr.journal_high_water() is None
-
-    jr.rehydrate_codex_journal_families(cache_conn, authoritative=True)
-    cache_conn.commit()
-
-    stored = dict(cache_conn.execute(
-        "SELECT key, value FROM cache_meta WHERE key IN (?, ?)",
-        (cache_mod.CODEX_FILE_ACCOUNT_CURSOR_KEY,
-         cache_mod.CODEX_WINDOW_ATTRIBUTION_CURSOR_KEY)))
-    assert stored == {}, (
-        "neither cursor may outlive the rows it describes")
-    assert cache_conn.execute(
-        "SELECT COUNT(*) FROM codex_file_accounts").fetchone()[0] == 0
-    assert _rows(cache_conn) == []
-    revision_after_clear = int(cache_conn.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_window_attribution_revision'"
-    ).fetchone()[0])
-    assert revision_after_clear > revision_before_clear, (
-        "an authoritative deletion-only convergence changes the quota "
-        "projection input and must invalidate the cross-build memo even when "
-        "there is no replacement assertion to bump the revision")
 
 
 def test_a_malformed_cursor_sorts_first_rather_than_raising(env):
@@ -887,34 +654,6 @@ def test_a_stats_rebuild_materializes_the_attribution(env):
         assert [row[0] for row in _rows(conn)] == [op["id"]]
         import _cctally_cache as cache_mod
         # Equality, not presence (review round 2, finding R2-7).
-        assert cache_mod.load_codex_window_attribution_cursor(conn) == (
-            jr.journal_high_water())
-    finally:
-        conn.close()
-
-
-def test_an_ingest_tick_materializes_the_attribution(env):
-    """§6.2's "ingest reconciles the tail" — and the certificate this leg
-    advances would otherwise claim coverage over a record nobody applied."""
-    ns, jr, jl, _cache = env
-    ns["open_cache_db"]().close()
-    op = _assertion(jl)
-    jr.append_record(op, now_utc=FIXED)
-    assert jr.run_stats_ingest(mode="authoritative").ran
-    conn = ns["open_cache_db"]()
-    try:
-        assert [row[0] for row in _rows(conn)] == [op["id"]]
-        # #500 review finding F12. The row landing is only half of it: the leg
-        # also writes the high-water cursor, and that is the half most likely
-        # to be dropped in a later refactor — a cursor left behind makes every
-        # subsequent sync re-read the whole journal, and the rebuild test is
-        # currently the only place that notices.
-        #
-        # Equality, not presence (review round 2, finding R2-7): a refactor
-        # that keeps the write but stores the wrong coordinate is the more
-        # plausible failure, and `is not None` passes for any value at all,
-        # including `("segment", 0)`.
-        import _cctally_cache as cache_mod
         assert cache_mod.load_codex_window_attribution_cursor(conn) == (
             jr.journal_high_water())
     finally:

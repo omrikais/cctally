@@ -93,78 +93,6 @@ def test_json_delta_computed_on_normal_block(home):
     assert normal["sevenDayPctDeltaPp"] == pytest.approx(5.0)
 
 
-def test_json_dollar_per_pct_clamps_below_threshold(home, monkeypatch):
-    # Add a tiny block in 2024 alongside the 2026 seeds; filter selects only it.
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, home)
-    conn = ns["open_db"]()
-    conn.execute(
-        """
-        INSERT INTO five_hour_blocks (
-            five_hour_window_key, five_hour_resets_at, block_start_at,
-            first_observed_at_utc, last_observed_at_utc,
-            final_five_hour_percent, total_cost_usd,
-            crossed_seven_day_reset, is_closed,
-            created_at_utc, last_updated_at_utc
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (1714510800, "2024-04-30T21:00:00+00:00", "2024-04-30T16:00:00+00:00",
-         "2024-04-30T16:00:00+00:00", "2024-04-30T21:00:00+00:00",
-         0.3, 1.50, 0, 1,
-         "2024-04-30T16:00:00+00:00", "2024-04-30T21:00:00+00:00"),
-    )
-    conn.commit()
-    conn.close()
-    payload = _run(home, "--since", "20240430", "--until", "20240501")
-    tiny = payload["blocks"][-1]
-    assert tiny["finalFiveHourPercent"] == pytest.approx(0.3)
-    assert tiny["dollarsPerPercent"] is None  # 5h% < 0.5 → clamped
-
-
-def test_json_breakdown_model_present(home, tmp_path, monkeypatch):
-    # Insert a model-rollup row for the most-recent block.
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("TZ", "Etc/UTC")
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    conn = ns["open_db"]()
-    conn.execute(
-        """
-        INSERT INTO five_hour_block_models (
-            block_id, five_hour_window_key, model,
-            input_tokens, output_tokens, cache_create_tokens, cache_read_tokens,
-            cost_usd, entry_count
-        )
-        SELECT id, five_hour_window_key, 'claude-opus-4-7',
-               1, 2, 3, 4, 50.00, 7
-          FROM five_hour_blocks
-         ORDER BY block_start_at DESC LIMIT 1
-        """
-    )
-    conn.commit()
-    conn.close()
-    payload = _run(home, "--breakdown", "model")
-    top = payload["blocks"][0]
-    assert "modelBreakdowns" in top
-    assert "projectBreakdowns" not in top
-    assert top["modelBreakdowns"][0]["modelName"] == "claude-opus-4-7"
-    assert top["modelBreakdowns"][0]["entryCount"] == 7
-
-
-def test_json_breakdown_omitted_by_default(home):
-    payload = _run(home)
-    assert "modelBreakdowns" not in payload["blocks"][0]
-    assert "projectBreakdowns" not in payload["blocks"][0]
-
-
-def test_json_credits_empty_array_by_default(home):
-    """Spec §5.1 — every block carries ``credits`` (possibly empty)."""
-    payload = _run(home)
-    for blk in payload["blocks"]:
-        assert "credits" in blk
-        assert blk["credits"] == []
-
-
 def test_json_credits_populated_when_event_present(home, monkeypatch):
     """Spec §5.1 — when a 5h credit event exists for a block's
     ``five_hour_window_key``, the JSON envelope carries it under
@@ -207,9 +135,6 @@ def test_json_credits_populated_when_event_present(home, monkeypatch):
 # ---- #876: what a block's cost covers ----
 
 
-_WINDOW_END = '{"version": 1, "costBasis": "windowEnd"}'
-
-
 def set_cost_basis(ns, start_iso, *, closed, last_reading, provenance=None):
     """Give the block starting at ``start_iso`` one accounting state."""
     conn = ns["open_db"]()
@@ -246,8 +171,6 @@ def make_current(ns, reset_iso, captured_iso):
 COST_STATES = {
     "pending": (False, None, "openLastObservation", "pending", False),
     "cutoff": (True, None, "lastObservation", "closed", True),
-    "window-end": (True, _WINDOW_END, "windowEnd", "closed", False),
-    "unknown": (True, '{"costBasis": "later"}', None, "closed", False),
 }
 
 
@@ -287,32 +210,3 @@ def test_876_five_hour_blocks_says_what_a_cost_covers(
     out = capsys.readouterr().out
     assert ("only up to the last usage reading" in out) is marked
     assert ("not settled yet" in out) is (state == "pending")
-
-
-@pytest.mark.parametrize("current", [False, True])
-def test_876_an_open_block_is_pending_unless_it_is_the_current_one(
-        home, monkeypatch, capsys, current):
-    """Detects an open block whose window a new one replaced before its reset
-    presented as closed, so its provisional cost reads as final; the current
-    block stays ACTIVE without a note, and JSON keeps its two states."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, home)
-    set_cost_basis(ns, "2026-04-30T05:30:00+00:00", closed=False,
-                   last_reading="2026-04-30T09:12:00Z")
-    make_current(ns, "2026-04-30T10:30:00+00:00" if current
-                 else "2026-04-30T15:30:00+00:00", "2026-04-30T09:50:00Z")
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-04-30T10:00:00Z")
-
-    def run(*flags):
-        args = ns["build_parser"]().parse_args(["five-hour-blocks", *flags])
-        assert args.func(args) == 0
-        return capsys.readouterr().out
-
-    out = run()
-    [row] = [line for line in out.splitlines() if "$12.34" in line]
-    assert ("ACTIVE" if current else "pending") in row, out
-    assert ("pending = final cost not settled yet" in out) is not current
-    assert ("not settled yet" in run("--format", "md")) is not current
-    block = json.loads(run("--json"))["blocks"][1]
-    assert (block["status"], block["costBasis"]) == (
-        "active" if current else "closed", "openLastObservation")

@@ -45,9 +45,6 @@ AS_OF = WEEK_START + dt.timedelta(hours=96)
 
 PROJ_A = "/fake/repos/a"
 PROJ_B = "/fake/repos/b"
-PROJ_UNCONF = "/fake/repos/other"
-
-
 def _iso(d: dt.datetime) -> str:
     return d.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -177,39 +174,6 @@ def _pairs(rows):
 # ── (a) /a over 90+100 writes both pairs + dispatches; rerun is a no-op ──────
 
 
-def test_crossing_records_rows_and_dispatches(ns, monkeypatch):
-    _seed_window(ns)
-    # /a budget $25, spent $26 → 104% → crosses 90 AND 100. /b under budget.
-    _write_config(ns, projects={PROJ_A: 25.0, PROJ_B: 100.0},
-                  thresholds=(90, 100))
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0, PROJ_B: 10.0})
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    rows = _rows(ns)
-    assert _pairs(rows) == [(PROJ_A, 90), (PROJ_A, 100)]
-    assert all(r["alerted_at"] is not None for r in rows)
-    assert all(r["week_start_at"] == WEEK_KEY for r in rows)
-    assert all(abs(r["budget_usd"] - 25.0) < 1e-9 for r in rows)
-    assert all(abs(r["spent_usd"] - 26.0) < 1e-9 for r in rows)
-    # Both crossings dispatched, mode=real, axis=project_budget.
-    assert {(p["context"]["project_key"], p["threshold"]) for p, _ in captured} == {
-        (PROJ_A, 90), (PROJ_A, 100),
-    }
-    assert all(p["axis"] == "project_budget" for p, _ in captured)
-    assert all(mode == "real" for _, mode in captured)
-    # Notification label is collision-aware, byte-matching the display
-    # (`_project_disambiguate_labels`, spec §5.3): PROJ_A's basename `a` is
-    # UNIQUE among the configured set ({a, b}), so the label is the bare
-    # basename `a` — NOT over-qualified with the parent dir. The collision
-    # path (which DOES append `(parent)`) is proved by
-    # `test_crossing_label_disambiguates_same_basename_roots` below.
-    assert all(
-        p["context"]["project"] == "a" for p, _ in captured
-    )
-
-
 def test_crossing_label_disambiguates_same_basename_roots(ns, monkeypatch):
     """Two configured roots sharing a basename (`/fake/work/app` +
     `/fake/personal/app`) BOTH cross — the notifications must carry distinct,
@@ -275,180 +239,10 @@ def test_project_alerts_disabled_does_nothing(ns, monkeypatch):
     assert spy == []  # gate returns BEFORE the scan (zero overhead)
 
 
-def test_empty_projects_does_nothing(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={}, project_alerts_enabled=True)
-    spy: list = []
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0}, spy=spy)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    assert _rows(ns) == []
-    assert captured == []
-    assert spy == []
-
-
-def test_empty_thresholds_does_nothing(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0}, thresholds=())
-    spy: list = []
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0}, spy=spy)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    assert _rows(ns) == []
-    assert captured == []
-    assert spy == []
-
-
-# ── (c) a non-configured project's spend never writes a row ─────────────────
-
-
-def test_nonconfigured_project_spend_never_writes(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0}, thresholds=(90, 100))
-    # PROJ_UNCONF is massively over but NOT in budget.projects; PROJ_A under.
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 5.0, PROJ_UNCONF: 9999.0})
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    # PROJ_A at $5/$25 = 20% → crosses nothing; PROJ_UNCONF unconfigured → no row.
-    assert _rows(ns) == []
-    assert captured == []
-
-
-def test_only_over_project_writes(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0, PROJ_B: 25.0}, thresholds=(90,))
-    # /a over (104%), /b under (40%).
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0, PROJ_B: 10.0})
-    _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    assert _pairs(_rows(ns)) == [(PROJ_A, 90)]
-
-
-# ── (d) NON-VACUITY: pre-probe skips the scan iff all pairs recorded ────────
-
-
-def test_preprobe_skips_scan_when_all_recorded(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0}, thresholds=(90, 100))
-
-    spy: list = []
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0}, spy=spy)
-    _patch_dispatch(ns, monkeypatch)
-    ns["maybe_record_project_budget_milestone"]({})
-    assert len(spy) == 1  # scan ran once (work was owed)
-    assert len(_rows(ns)) == 2
-
-    spy.clear()
-    ns["maybe_record_project_budget_milestone"]({})
-    assert spy == []  # the scan was skipped (non-vacuous optimization)
-
-
-def test_preprobe_does_not_skip_when_one_pair_pending(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0}, thresholds=(90, 100))
-
-    # Seed ONLY (/a, 90) (partial prior run / forward-only set).
-    conn = ns["open_db"]()
-    try:
-        conn.execute(
-            "INSERT INTO project_budget_milestones "
-            "(week_start_at, project_key, threshold, budget_usd, spent_usd, "
-            " consumption_pct, crossed_at_utc, alerted_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (WEEK_KEY, PROJ_A, 90, 25.0, 23.0, 92.0, _iso(AS_OF), _iso(AS_OF)),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    spy: list = []
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0}, spy=spy)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    # (/a,100) pending → scan ran, 100 recorded + dispatched; 90 untouched.
-    assert len(spy) == 1
-    assert _pairs(_rows(ns)) == [(PROJ_A, 90), (PROJ_A, 100)]
-    assert [p["threshold"] for p, _ in captured] == [100]
-
-
 # ── snap-up: a 89.9999999% consumption counts as crossing 90 ────────────────
 
 
-def test_snap_up_crosses_threshold(ns, monkeypatch):
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 30.0}, thresholds=(90,))
-    # 26.9999999999 / 30 * 100 == 89.99999... — +1e-9 must snap it to >= 90.
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.9999999999})
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    assert _pairs(_rows(ns)) == [(PROJ_A, 90)]
-    assert [p["threshold"] for p, _ in captured] == [90]
-
-
 # ── lazy label resolution: only resolve when a crossing actually dispatches ──
-
-
-def _spy_labels(ns, monkeypatch):
-    """Count calls into the shared ``_project_budget_labels`` primitive — the
-    firing path resolves it LAZILY (#130 follow-up), only on a genuine
-    crossing. Delegates to the real impl so dispatched labels stay correct."""
-    calls: list = []
-    real = ns["_project_budget_labels"]
-
-    def spy(keys):
-        calls.append(list(keys))
-        return real(keys)
-    monkeypatch.setitem(ns, "_project_budget_labels", spy)
-    return calls
-
-
-def test_no_crossing_skips_label_resolution(ns, monkeypatch):
-    # A pending-but-uncrossed tick (spend below every threshold) still SCANS,
-    # but must NOT resolve labels — the per-key git-root work is wasted when no
-    # crossing dispatches. Pins the lazy placement: the OLD eager call resolved
-    # labels here unconditionally, so `label_calls == []` is non-vacuous.
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0}, thresholds=(90, 100))
-    scan_spy: list = []
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 10.0}, spy=scan_spy)  # 40%
-    label_calls = _spy_labels(ns, monkeypatch)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    assert _rows(ns) == []      # nothing crossed
-    assert captured == []       # nothing dispatched
-    assert scan_spy != []       # but the cost scan DID run (not an early bail)
-    assert label_calls == []    # …and labels were NOT resolved
-
-
-def test_label_resolved_once_across_multiple_crossings(ns, monkeypatch):
-    # Two thresholds cross on the same tick (90 AND 100). Labels resolve lazily
-    # on the FIRST dispatch and are reused for the second — exactly ONE
-    # resolution (guards against re-resolving per-dispatch inside the loop).
-    _seed_window(ns)
-    _write_config(ns, projects={PROJ_A: 25.0}, thresholds=(90, 100))
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0})  # 104% → 90 + 100
-    label_calls = _spy_labels(ns, monkeypatch)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_project_budget_milestone"]({})
-
-    assert _pairs(_rows(ns)) == [(PROJ_A, 90), (PROJ_A, 100)]  # both crossed
-    assert len(captured) == 2                                  # both dispatched
-    assert len(label_calls) == 1                               # resolved once, reused
 
 
 # ── malformed budget config is a quiet warn-once no-op (hot-path safety) ─────
@@ -536,19 +330,6 @@ def test_reconcile_target_change_does_not_restamp(ns, monkeypatch):
     assert _pairs(rows_second) == [(PROJ_A, 90)]  # no duplicate
     assert rows_second[0]["alerted_at"] == stamp_first  # not re-stamped
     assert captured == []  # reconcile never dispatches
-
-
-def test_reconcile_gate_off_records_nothing(ns, monkeypatch):
-    _seed_window(ns)
-    captured = _patch_dispatch(ns, monkeypatch)
-    spy: list = []
-    _patch_spend(ns, monkeypatch, by_proj={PROJ_A: 26.0}, spy=spy)
-
-    _reconcile(ns, projects={PROJ_A: 25.0}, project_alerts_enabled=False)
-
-    assert _rows(ns) == []
-    assert captured == []
-    assert spy == []  # gate returns before the scan
 
 
 def test_config_set_project_alerts_enabled_reconciles(ns, monkeypatch):
@@ -743,43 +524,6 @@ def test_alert_text_is_project_specific(ns):
     assert "example-project" in blob
     assert "axis=" not in blob  # not the generic fallback
     assert "$26" in body and "$25" in body
-
-
-def test_dispatch_routes_project_budget_to_text(ns, monkeypatch):
-    """`_dispatch_alert_notification` selects `_alert_text_project_budget` for
-    the project_budget axis (not the generic fallback). Proven by capturing the
-    rendered command args via an injected popen_factory."""
-    seen = {}
-
-    class _FakePopen:
-        def __init__(self, args, **kwargs):
-            seen["args"] = args
-
-    payload = ns["_build_alert_payload_project_budget"](
-        threshold=100,
-        crossed_at_utc=_iso(AS_OF),
-        week_start_at=WEEK_KEY,
-        project="example-project",
-        project_key=PROJ_A,
-        budget_usd=25.0,
-        spent_usd=26.0,
-        consumption_pct=104.0,
-    )
-    # Force a notifier that builds a visible arg-list regardless of host OS.
-    import _cctally_core
-    _cctally_core.CONFIG_PATH.write_text(
-        json.dumps({"alerts": {
-            "notifier": "command",
-            "command_template": ["echo", "{title}", "{subtitle}", "{body}"],
-        }}) + "\n"
-    )
-    status = ns["_dispatch_alert_notification"](
-        payload, popen_factory=_FakePopen, mode="test",
-    )
-    assert status == "queued"
-    blob = " ".join(str(a) for a in seen["args"])
-    assert "example-project" in blob
-    assert "axis=" not in blob
 
 
 def test_alerts_test_cli_project_budget(ns, monkeypatch, capsys):

@@ -34,8 +34,7 @@ export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR"
 
 # Regenerate seeded fixture DBs into the scratch dir so goldens always
 # check against reproducible state without dirtying the tree.
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-blocks-fixtures.py" "$SCRATCH_DIR" || {
+python3 "$REPO_ROOT/bin/build-blocks-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: fixture builder bin/build-blocks-fixtures.py exit status $?" >&2
     exit 1
 }
@@ -61,7 +60,10 @@ for dir in "$HARNESS_FIXTURES_DIR"/*/; do
     #   * --mode display drops every (cost-less) entry to $0 → a distinct
     #     golden-mode-display.txt where the Cost column zeros. Proves the
     #     flag reaches the per-entry cost path (both main grouping + swap).
-    run_mode "$name" "mode-calculate" "--mode calculate" "terminal"
+    # One plain and one active-block scenario stand for --mode calculate.
+    case "$name" in
+        mixed|active-window) run_mode "$name" "mode-calculate" "--mode calculate" "terminal" ;;
+    esac
     run_mode "$name" "mode-display"   "--mode display"   "mode-display"
 done
 

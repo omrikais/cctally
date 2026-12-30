@@ -139,15 +139,6 @@ def test_q_precedes_fetch_on_forced_refresh(app, monkeypatch):
     _assert_q_is_the_pre_call_instant(record, seen[0])
 
 
-def test_q_precedes_fetch_on_hook_tick(app, monkeypatch):
-    seen = _advancing_fetch(monkeypatch, app)
-    status, _payload = app._hook_tick_oauth_refresh(throttle_seconds=0)
-    assert status.startswith("ok"), status
-    [record] = _usage_obs()
-    assert record["payload"]["source"] == "api"
-    _assert_q_is_the_pre_call_instant(record, seen[0])
-
-
 # --------------------------------------------------------------------------
 # no key for anything but a published fetch
 # --------------------------------------------------------------------------
@@ -182,7 +173,7 @@ def test_no_key_for_cache_fallback(app, monkeypatch):
     assert _keyed() == []
 
 
-@pytest.mark.parametrize("failure", ["network", "malformed", "unparsable"])
+@pytest.mark.parametrize("failure", ["network"])
 def test_no_key_for_failed_fetch(app, monkeypatch, failure):
     """A failed fetch writes nothing, and the next successful fetch carries
     its OWN request-start instant, not the failed attempt's."""

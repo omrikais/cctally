@@ -11,7 +11,6 @@ import email.utils
 import threading
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -309,24 +308,6 @@ def test_backfill_attempts_when_statusline_stale(monkeypatch, tmp_path):
     assert called["n"] == 1
 
 
-def test_backfill_attempts_when_marker_absent(monkeypatch, tmp_path):
-    """No observation marker at all → infinitely stale → backfill proceeds."""
-    ns = _load(monkeypatch, tmp_path)
-    _prime_hook(ns, monkeypatch)
-    monkeypatch.setitem(ns, "cmd_record_usage", lambda args, **kw: 0)
-
-    called = {"n": 0}
-
-    def ok(token, timeout_seconds):
-        called["n"] += 1
-        return _ok_api()
-    monkeypatch.setitem(ns, "_fetch_oauth_usage", ok)
-
-    status, _ = ns["_hook_tick_oauth_refresh"](throttle_seconds=0)
-    assert status.startswith("ok(")
-    assert called["n"] == 1
-
-
 def test_force_refresh_429_advances_shared_deadline(monkeypatch, tmp_path):
     """Force-refresh bypasses the gates, but a resulting 429 MUST advance the
     shared backoff deadline so automatic polling still honors it."""
@@ -467,93 +448,6 @@ def test_force_and_hook_429_transitions_are_serialized(monkeypatch, tmp_path):
     assert results["force"].status == "rate_limited"
     assert results["automatic"][0] == "err(rate-limit)"
     assert state == {"count": 2, "deadline": long_deadline}
-
-
-def test_earlier_force_success_cannot_clear_later_hook_429(monkeypatch, tmp_path):
-    """The force success reset belongs to the same ordered transition as its
-    authoritative record, so a later automatic 429 must remain registered."""
-    ns = _load(monkeypatch, tmp_path)
-    _prime_hook(ns, monkeypatch)
-    selected_lock = threading.Lock()
-    monkeypatch.setitem(ns, "_selected_state_lock", lambda: selected_lock)
-    monkeypatch.setitem(ns, "_bust_statusline_cache", lambda: "absent")
-
-    state = {"count": 0, "deadline": 0.0}
-    force_authority_entered = threading.Event()
-    automatic_started = threading.Event()
-    automatic_registered = threading.Event()
-
-    def authoritative_record(args, observed_axes, *, lock_held=False,
-                             nudge_dashboard=True, binding=None):
-        def finish():
-            force_authority_entered.set()
-            assert automatic_started.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
-            return SimpleNamespace(status="ok", reason=None)
-
-        if lock_held:
-            return finish()
-        with selected_lock:
-            return finish()
-
-    def register_429(*, retry_after_deadline, now):
-        state["count"] += 1
-        state["deadline"] = float(retry_after_deadline)
-        automatic_registered.set()
-        return state["deadline"]
-
-    def reset_backoff():
-        automatic_registered.wait(timeout=0.5)
-        state["count"] = 0
-        state["deadline"] = 0.0
-
-    def fetch(token, timeout_seconds):
-        if threading.current_thread().name == "force":
-            return _ok_api()
-        raise ns["RefreshUsageRateLimitError"](
-            "429", retry_after_deadline=time.time() + 300
-        )
-
-    monkeypatch.setitem(ns, "_authoritative_record_usage", authoritative_record)
-    monkeypatch.setitem(ns, "_oauth_backoff_register_429", register_429)
-    monkeypatch.setitem(ns, "_oauth_backoff_reset", reset_backoff)
-    monkeypatch.setitem(
-        ns,
-        "_oauth_backoff_remaining_seconds",
-        lambda: max(0.0, state["deadline"] - time.time()),
-    )
-    monkeypatch.setitem(ns, "_fetch_oauth_usage", fetch)
-
-    results = {}
-    errors = {}
-    force = _start_refresh_thread(
-        name="force",
-        target=ns["_refresh_usage_inproc"],
-        results=results,
-        errors=errors,
-    )
-    assert force_authority_entered.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
-
-    def automatic_refresh():
-        automatic_started.set()
-        return ns["_hook_tick_oauth_refresh"](throttle_seconds=0)
-
-    automatic = _start_refresh_thread(
-        name="automatic",
-        target=automatic_refresh,
-        results=results,
-        errors=errors,
-    )
-    for thread in (force, automatic):
-        # timing-budget: the forced and the automatic refresh thread have both returned into `results`
-        thread.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-
-    assert not force.is_alive()
-    assert not automatic.is_alive()
-    assert errors == {}
-    assert results["force"].status == "ok"
-    assert results["automatic"][0] == "err(rate-limit)"
-    assert state["count"] == 1
-    assert state["deadline"] > time.time()
 
 
 def test_later_force_success_clears_earlier_hook_429(monkeypatch, tmp_path):

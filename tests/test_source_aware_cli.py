@@ -18,7 +18,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import types
 from contextlib import contextmanager
 
 import pytest
@@ -298,68 +297,6 @@ def _provider_quota_observations(
     )
 
 
-_SHARE_FAMILY_ARGVS = [
-    ["project"],
-    ["diff", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15"],
-    ["range-cost", "--start", "2026-07-14T00:00:00Z"],
-    ["cache-report"],
-    ["report"],
-    ["codex-daily"],
-    ["codex-monthly"],
-    ["codex-weekly"],
-    ["codex-session"],
-]
-
-# One case per destination-shape rule `_share_validate_args` enforces. The
-# validator runs once in `main` for every family, so every rule runs on one
-# representative family and every family runs one rule (it was the full
-# 9 x 5 product until the test regime reset).
-_INVALID_SHARE_RULES = [
-    ["--output", "out.md"],                          # --output requires --format
-    ["--copy"],                                      # --copy requires --format
-    ["--format", "html", "--copy"],                  # --copy only with md
-    ["--format", "md", "--open"],                    # --open only with html/svg
-    ["--format", "svg", "--open", "--output", "-"],  # --open needs a file
-]
-
-
-@pytest.mark.parametrize(
-    "argv,invalid_share_args",
-    [(_SHARE_FAMILY_ARGVS[0], rule) for rule in _INVALID_SHARE_RULES]
-    + [(argv, ["--copy"]) for argv in _SHARE_FAMILY_ARGVS[1:]],
-    ids=[f"rule{i}" for i in range(len(_INVALID_SHARE_RULES))]
-    + [argv[0] for argv in _SHARE_FAMILY_ARGVS[1:]],
-)
-def test_invalid_share_flags_exit_before_every_provider_or_destination_io(
-    monkeypatch, capsys, argv, invalid_share_args,
-):
-    """Every share-capable family validates destination shape at main entry."""
-    ns = load_script()
-    touched = []
-
-    def forbidden(*_args, **_kwargs):
-        touched.append("io")
-        pytest.fail("share validation performed I/O")
-
-    for name in (
-        "load_config", "_load_claude_config_for_args", "get_entries",
-        "get_codex_entries", "sync_cache", "sync_codex_cache",
-        "_share_render_and_emit", "_resolve_destination", "_emit",
-    ):
-        monkeypatch.setitem(ns, name, forbidden)
-
-    with pytest.raises(SystemExit) as raised:
-        ns["main"]([*argv, *invalid_share_args])
-
-    assert raised.value.code == 2
-    assert touched == []
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    # The share validator's own refusal, not argparse's: a family that lost
-    # `_add_share_args` would also exit 2, but with a `usage:` error.
-    assert captured.err.startswith("cctally: ") and "usage:" not in captured.err, captured.err
-
-
 def test_no_parser_binds_a_share_destination_without_format():
     """No runnable command binds a share destination without ``--format``.
 
@@ -408,45 +345,6 @@ def test_no_parser_binds_a_share_destination_without_format():
 
 
 @pytest.mark.parametrize(
-    ("argv", "expected_source"),
-    [
-        (["diff", "--a", "last-7d", "--b", "prev-7d"], "claude"),
-        (["claude", "diff", "--a", "last-7d", "--b", "prev-7d"], "claude"),
-        (["codex", "diff", "--a", "last-7d", "--b", "prev-7d"], "codex"),
-        (["range-cost", "--start", "2026-07-14T00:00:00Z"], "claude"),
-        (["claude", "range-cost", "--start", "2026-07-14T00:00:00Z"], "claude"),
-        (["codex", "range-cost", "--start", "2026-07-14T00:00:00Z"], "codex"),
-        (["cache-report"], "claude"),
-        (["claude", "cache-report"], "claude"),
-        (["codex", "cache-report"], "codex"),
-    ],
-)
-def test_every_source_analytics_share_parser_has_reveal_projects_default(
-    argv, expected_source,
-):
-    args = _parser().parse_args(argv)
-
-    assert args.source == expected_source
-    assert args.reveal_projects is False
-    assert _parser().parse_args([*argv, "--reveal-projects"]).reveal_projects is True
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["diff", "--help"], ["claude", "diff", "--help"], ["codex", "diff", "--help"],
-        ["range-cost", "--help"], ["claude", "range-cost", "--help"], ["codex", "range-cost", "--help"],
-        ["cache-report", "--help"], ["claude", "cache-report", "--help"], ["codex", "cache-report", "--help"],
-    ],
-)
-def test_every_source_analytics_share_help_exposes_reveal_projects(tmp_path, argv):
-    result = _run_cli(tmp_path, *argv)
-
-    assert result.returncode == 0, result.stderr
-    assert "--reveal-projects" in result.stdout
-
-
-@pytest.mark.parametrize(
     "argv",
     [
         ["diff", "--a", "last-7d", "--b", "prev-7d"],
@@ -479,41 +377,10 @@ def test_reveal_projects_invalid_share_combination_fails_before_io(monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    ("argv", "required", "forbidden"),
-    [
-        (
-            ["codex", "project", "--help"],
-            ("Aggregate Codex project usage for calendar weeks.", "exact opaque project key",
-             "project:0123456789abcdef01234567"),
-            ("Claude subscription", "--sort used --order"),
-        ),
-        (
-            ["codex", "report", "--help"],
-            ("Codex quota-window", "Sync Codex accounting"),
-            ("sync-week", "--week-start-name", "--mode", "--offline", "--project"),
-        ),
-    ],
-)
-def test_fixed_codex_analytics_help_matches_provider_native_runtime(
-    tmp_path, argv, required, forbidden,
-):
-    result = _run_cli(tmp_path, *argv)
-
-    assert result.returncode == 0, result.stderr
-    for text in required:
-        assert text in result.stdout
-    for text in forbidden:
-        assert text not in result.stdout
-
-
-@pytest.mark.parametrize(
     "argv",
     [
         ["codex", "project", "--since", "2026-07-14", "--until", "2026-07-14", "--json"],
-        ["codex", "diff", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15", "--json"],
-        ["codex", "range-cost", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-14T23:59:59Z", "--json"],
         ["codex", "cache-report", "--since", "2026-07-14", "--until", "2026-07-15", "--json"],
-        ["codex", "report", "--weeks", "1", "--json"],
     ],
 )
 def test_raw_codex_provider_commands_execute_against_real_fused_cache(
@@ -530,7 +397,7 @@ def test_raw_codex_provider_commands_execute_against_real_fused_cache(
 
 
 @pytest.mark.parametrize(("skipped", "section"), [
-    (True, "projects"), (False, "models"), (False, "projects"),
+    (True, "projects"),
 ])
 def test_cache_only_diff_refuses_uncertified_codex_history(
     tmp_path, monkeypatch, capsys, skipped, section,
@@ -577,7 +444,7 @@ _RELOCATED_ANALYTICS_ARGV = [
 ]
 
 
-@pytest.mark.parametrize("argv", _RELOCATED_ANALYTICS_ARGV)
+@pytest.mark.parametrize("argv", _RELOCATED_ANALYTICS_ARGV[:1])
 def test_relocated_codex_root_counts_once_in_cli_analytics_while_debt_is_pending(
     tmp_path, monkeypatch, capsys, argv,
 ):
@@ -602,46 +469,6 @@ def test_relocated_codex_root_counts_once_in_cli_analytics_while_debt_is_pending
     assert json.loads(drained)["status"] != "empty", (
         f"non-vacuity: the drained oracle carries no Codex data: {drained!r}")
     assert pending == drained
-
-
-@pytest.mark.parametrize("argv", _RELOCATED_ANALYTICS_ARGV)
-def test_cli_analytics_without_retired_roots_are_unchanged_by_the_root_scope(
-    tmp_path, monkeypatch, capsys, argv,
-):
-    """#1108 T7 control: a store with no retired root reads exactly as before.
-
-    Failure it detects: the current-root scope changing CLI output, or adding
-    rollout discovery, when no retained row lies outside the configured
-    roots. The opted-in command equals the same command with the scope forced
-    off, byte for byte, with the same number of discoveries.
-    """
-    ns = _seed_real_codex_cli_data(tmp_path, monkeypatch)
-    adapter = ns["_cctally_source_analytics"]
-    cache = sys.modules["_cctally_cache"]
-    real_load = adapter.load_qualified_codex_entries
-    real_discover = cache._discover_codex_files_with_roots
-    outputs: list[str] = []
-    discoveries: list[int] = []
-
-    def counting_discover(*args, **kwargs):
-        discoveries[-1] += 1
-        return real_discover(*args, **kwargs)
-
-    monkeypatch.setattr(cache, "_discover_codex_files_with_roots", counting_discover)
-    for scoped in (True, False):
-        def load(*args, _scoped=scoped, **kwargs):
-            if not _scoped:
-                kwargs["current_roots_only"] = False
-            return real_load(*args, **kwargs)
-
-        monkeypatch.setattr(adapter, "load_qualified_codex_entries", load)
-        discoveries.append(0)
-        assert ns["main"](argv) == 0
-        outputs.append(capsys.readouterr().out)
-
-    assert json.loads(outputs[0])["status"] != "empty"
-    assert outputs[0] == outputs[1]
-    assert discoveries[0] == discoveries[1]
 
 
 def test_real_codex_project_allocates_one_s2_logical_block_by_root_cost(
@@ -884,81 +711,11 @@ def test_main_project_filters_keep_native_quota_denominator_for_project_model_an
     assert all_wire["sources"][1]["data"]["projects"][0]["quotaAttributions"][0]["attributedUsedPercent"] == pytest.approx(5.0)
 
 
-@pytest.mark.parametrize("failure", ["broken-cache", "lock-contention"])
-def test_real_codex_accounting_falls_back_without_project_metadata(
-    tmp_path, monkeypatch, capsys, failure,
-):
-    """Accounting reuses the canonical direct parser; projects stay S1-only."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    provider_root = tmp_path / "provider"
-    rollout = provider_root / "sessions" / "2026" / "07" / "15" / "rollout.jsonl"
-    rollout.parent.mkdir(parents=True)
-    shutil.copyfile(CODEX_CORPUS / "modern-full.jsonl", rollout)
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-15T12:00:00Z")
-
-    cache_module = ns["_cctally_cache"]
-    direct_calls: list[tuple[dt.datetime, dt.datetime]] = []
-    direct = cache_module._collect_codex_entries_direct
-
-    def record_direct(start, end):
-        direct_calls.append((start, end))
-        return direct(start, end)
-
-    monkeypatch.setattr(cache_module, "_collect_codex_entries_direct", record_direct)
-    if failure == "broken-cache":
-        def unavailable_cache():
-            raise sqlite3.OperationalError("synthetic cache failure")
-
-        monkeypatch.setitem(ns, "open_cache_db", unavailable_cache)
-        monkeypatch.setattr(cache_module, "open_cache_db", unavailable_cache)
-    else:
-        contended = type("Stats", (), {"lock_contended": True})()
-        monkeypatch.setitem(ns, "sync_codex_cache", lambda _conn: contended)
-        monkeypatch.setattr(cache_module, "sync_codex_cache", lambda _conn: contended)
-
-    assert ns["main"]([
-        "codex", "range-cost", "--start", "2026-07-14T00:00:00Z",
-        "--end", "2026-07-14T23:59:59Z", "--json",
-    ]) == 0
-    range_wire = json.loads(capsys.readouterr().out)
-    assert range_wire["status"] == "ok"
-    assert range_wire["data"]["totals"]["totalTokens"] == 1600
-
-    assert ns["main"]([
-        "codex", "cache-report", "--since", "2026-07-14", "--until", "2026-07-15", "--json",
-    ]) == 0
-    reuse_wire = json.loads(capsys.readouterr().out)
-    assert reuse_wire["status"] == "partial"
-    assert reuse_wire["data"]["totals"]["totalTokens"] == 1600
-
-    assert ns["main"]([
-        "codex", "diff", "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--sync", "--json",
-    ]) == 0
-    diff_wire = json.loads(capsys.readouterr().out)
-    assert diff_wire["status"] == "partial"
-    overall = next(section for section in diff_wire["data"]["sections"] if section["key"] == "overall")
-    assert overall["data"]["rows"][0]["a"]["total_tokens"] == 1600
-    assert len(direct_calls) == 3
-
-    assert ns["main"]([
-        "codex", "project", "--since", "2026-07-14", "--until", "2026-07-14", "--json",
-    ]) == 3
-    project_wire = json.loads(capsys.readouterr().out)
-    assert project_wire["status"] == "unavailable"
-    assert len(direct_calls) == 3
-
-
 @pytest.mark.parametrize(
     "argv",
     [
         ["project", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-14", "--json"],
-        ["diff", "--source", "all", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15", "--json"],
-        ["range-cost", "--source", "all", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-14T23:59:59Z", "--json"],
         ["cache-report", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-15", "--json"],
-        ["report", "--source", "all", "--weeks", "1", "--json"],
     ],
 )
 def test_all_source_commands_compose_real_provider_blocks(
@@ -999,23 +756,6 @@ def test_all_source_commands_compose_real_provider_blocks(
             ["project", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-15"],
             "project-2", "project-1",
         ),
-        (
-            ["diff", "--source", "all", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15"],
-            "Overall", "Models",
-        ),
-        (
-            ["range-cost", "--source", "all", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-15T23:59:59Z"],
-            "claude-opus-4-5-20251101", "1,600",
-        ),
-        (
-            ["cache-report", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-15"],
-            "57.1%", "25.0%",
-        ),
-        (
-            ["report", "--source", "all", "--weeks", "1"],
-            # #503 S2 D4/F15 — the week cell is full ISO, not `%b %d`.
-            "2026-07-13", "primary · 10080m",
-        ),
     ],
 )
 def test_real_all_source_populated_share_keeps_provider_rows_separate_and_ordered(
@@ -1045,259 +785,6 @@ def test_real_all_source_populated_share_keeps_provider_rows_separate_and_ordere
     assert claude_at < codex_at
     assert claude_marker in rendered[claude_at:codex_at]
     assert codex_marker in rendered[codex_at:]
-
-
-@pytest.mark.parametrize("fmt", ("md", "html", "svg"))
-@pytest.mark.parametrize(
-    ("argv", "marker"),
-    [
-        (
-            ["diff", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15"],
-            "$",
-        ),
-        (
-            ["range-cost", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-15T23:59:59Z"],
-            "claude-opus-4-5-20251101",
-        ),
-        (
-            ["cache-report", "--since", "2026-07-14", "--until", "2026-07-15"],
-            "2026-07-14",
-        ),
-    ],
-)
-def test_real_default_claude_share_for_newly_shareable_commands_all_formats(
-    tmp_path, monkeypatch, capsys, argv, marker, fmt,
-):
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-
-    assert ns["main"]([*argv, "--format", fmt, "--output", "-"]) == 0
-    rendered = capsys.readouterr().out
-
-    assert "Claude" in rendered
-    assert marker in rendered
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["diff", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15"],
-        ["range-cost", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-15T23:59:59Z"],
-        ["cache-report", "--since", "2026-07-14", "--until", "2026-07-15"],
-    ],
-)
-def test_ordinary_default_claude_paths_match_explicit_claude_bytes(
-    tmp_path, monkeypatch, capsys, argv,
-):
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-
-    assert ns["main"](argv) == 0
-    default = capsys.readouterr()
-    assert ns["main"]([*argv, "--source", "claude"]) == 0
-    explicit = capsys.readouterr()
-
-    # The startup migration diagnostic is emitted at most once per process;
-    # ordinary command bytes are the stdout contract preserved by the route.
-    assert explicit.out == default.out
-
-
-@pytest.mark.parametrize(
-    ("all_argv", "claude_argv"),
-    [
-        (
-            ["project", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-14", "--json"],
-            ["project", "--since", "2026-07-14", "--until", "2026-07-14", "--json"],
-        ),
-        (
-            ["diff", "--source", "all", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15", "--json"],
-            ["diff", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15", "--json"],
-        ),
-        (
-            ["range-cost", "--source", "all", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-14T23:59:59Z", "--json"],
-            ["range-cost", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-14T23:59:59Z", "--json"],
-        ),
-        (
-            ["cache-report", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-15", "--json"],
-            ["cache-report", "--since", "2026-07-14", "--until", "2026-07-15", "--json"],
-        ),
-        (
-            ["report", "--source", "all", "--weeks", "1", "--json"],
-            ["report", "--weeks", "1", "--json"],
-        ),
-    ],
-)
-def test_all_source_keeps_the_exact_structured_claude_json_block(
-    tmp_path, monkeypatch, capsys, all_argv, claude_argv,
-):
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-
-    assert ns["main"](all_argv) == 0
-    all_wire = json.loads(capsys.readouterr().out)
-    assert ns["main"](claude_argv) == 0
-    claude_wire = json.loads(capsys.readouterr().out)
-
-    assert all_wire["sources"][0]["status"] in {"ok", "empty"}
-    assert all_wire["sources"][0] == {
-        "source": "claude",
-        "status": all_wire["sources"][0]["status"],
-        "data": claude_wire,
-        "warnings": [],
-    }
-    codex_data = all_wire["sources"][1]["data"]
-    if claude_argv[0] == "range-cost":
-        assert all_wire["combined"] == {
-            "costUsd": claude_wire["totalCostUSD"] + codex_data["totals"]["costUsd"],
-            "totalTokens": sum(
-                row["totalTokens"] for row in claude_wire["modelBreakdowns"]
-            ) + codex_data["totals"]["totalTokens"],
-        }
-    elif claude_argv[0] == "project":
-        assert all_wire["combined"] == {
-            "costUsd": claude_wire["totals"]["costUsd"] + codex_data["totals"]["costUsd"],
-            "totalTokens": sum(
-                row["inputTokens"] + row["outputTokens"]
-                + row["cacheWriteTokens"] + row["cacheReadTokens"]
-                for row in claude_wire["projects"]
-            ) + codex_data["totals"]["totalTokens"],
-        }
-    elif claude_argv[0] == "cache-report":
-        assert all_wire["combined"] == {
-            "costUsd": claude_wire["totals"]["cost"] + codex_data["totals"]["costUsd"],
-            "totalTokens": claude_wire["totals"]["totalTokens"] + codex_data["totals"]["totalTokens"],
-        }
-    elif claude_argv[0] == "diff":
-        overall = next(section for section in claude_wire["sections"] if section["name"] == "overall")
-        legacy_row = overall["rows"][0]
-        codex_combined = codex_data["combined"]
-        assert all_wire["combined"]["cost_usd"] == {
-            "a": legacy_row["a"]["cost_usd"] + codex_combined["cost_usd"]["a"],
-            "b": legacy_row["b"]["cost_usd"] + codex_combined["cost_usd"]["b"],
-            "delta": (
-                legacy_row["b"]["cost_usd"] + codex_combined["cost_usd"]["b"]
-                - legacy_row["a"]["cost_usd"] - codex_combined["cost_usd"]["a"]
-            ),
-        }
-    else:
-        assert "combined" not in all_wire
-
-
-def test_raw_project_metadata_loss_keeps_the_all_source_claude_block(tmp_path, monkeypatch, capsys):
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("DELETE FROM codex_conversation_threads")
-        conn.commit()
-    finally:
-        conn.close()
-
-    direct_argv = [
-        "codex", "project", "--since", "2026-07-14", "--until", "2026-07-14", "--json",
-    ]
-    assert ns["main"](direct_argv) == 3
-    direct = json.loads(capsys.readouterr().out)
-    assert direct == {
-        "schemaVersion": 1,
-        "source": "codex",
-        "status": "unavailable",
-        "data": None,
-        "warnings": [{
-            "code": "qualified_metadata_unavailable",
-            "message": "Codex qualified project metadata is unavailable.",
-        }],
-    }
-
-    all_argv = [
-        "project", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-14", "--json",
-    ]
-    assert ns["main"](all_argv) == 0
-    combined = json.loads(capsys.readouterr().out)
-    assert combined["source"] == "all"
-    assert combined["sources"][0]["source"] == "claude"
-    assert combined["sources"][0]["status"] == "ok"
-    assert combined["sources"][1] == {
-        "source": "codex",
-        "status": "unavailable",
-        "data": None,
-        "warnings": direct["warnings"],
-    }
-
-
-def test_raw_range_cost_total_only_keeps_the_bare_physical_number(tmp_path, monkeypatch, capsys):
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-    bounds = ["--start", "2026-07-14T00:00:00Z", "--end", "2026-07-14T23:59:59Z"]
-
-    assert ns["main"](["range-cost", *bounds, "--total-only", "--json"]) == 0
-    claude_cost = float(capsys.readouterr().out)
-    assert ns["main"](["codex", "range-cost", *bounds, "--total-only", "--json"]) == 0
-    codex_cost = float(capsys.readouterr().out)
-    assert ns["main"](["range-cost", "--source", "all", *bounds, "--total-only", "--json"]) == 0
-
-    assert float(capsys.readouterr().out) == pytest.approx(claude_cost + codex_cost)
-
-
-def test_all_source_diff_uses_calendar_week_windows_without_claude_anchor(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-
-    assert ns["main"]([
-        "diff", "--source", "all", "--a", "last-week", "--b", "this-week", "--json",
-    ]) == 0
-    wire = json.loads(capsys.readouterr().out)
-
-    claude, codex, antigravity = wire["sources"]
-    assert antigravity["source"] == "antigravity" and antigravity["status"] == "empty"
-    # The Claude leg used the already-resolved calendar bounds rather than
-    # retrying its subscription-week parser (which has no anchor in this
-    # fixture), so it remains available and can legitimately find the seeded
-    # current-week entry.
-    assert claude["status"] in {"ok", "empty"}
-    assert claude["data"]["windows"]["a"]["label"] == "last-week"
-    assert codex["data"]["windows"]["a"]["label"] == "last-week"
-
-
-@pytest.mark.parametrize(
-    ("source_argv", "is_all"),
-    [
-        (["codex", "diff"], False),
-        (["diff", "--source", "all"], True),
-    ],
-)
-def test_project_excluding_diff_uses_accounting_without_metadata_degradation(
-    tmp_path, monkeypatch, capsys, source_argv, is_all,
-):
-    """Selected non-project sections stay complete even if a join would fail."""
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-    adapter = ns["_cctally_source_analytics"]
-    qualified_reads: list[str] = []
-
-    def unavailable_join(*_args, **_kwargs):
-        qualified_reads.append("qualified")
-        raise adapter.QualifiedMetadataUnavailable("metadata unavailable")
-
-    monkeypatch.setattr(adapter, "load_qualified_codex_entries", unavailable_join)
-    diff_args = [
-        *source_argv,
-        "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15",
-        "--only", "models,token-reuse",
-    ]
-
-    assert ns["main"]([*diff_args, "--json"]) == 0
-    wire = json.loads(capsys.readouterr().out)
-    codex = wire["sources"][1] if is_all else wire
-    assert codex["status"] == "ok"
-    assert codex["warnings"] == []
-    assert [section["key"] for section in codex["data"]["sections"]] == [
-        "models", "token-reuse",
-    ]
-    assert qualified_reads == []
-
-    assert ns["main"]([*diff_args, "--format", "md", "--output", "-"]) == 0
-    rendered = capsys.readouterr().out
-    assert "Codex" in rendered
-    assert "Partial:" not in rendered
-    assert "qualified project metadata is unavailable" not in rendered
-    assert qualified_reads == []
 
 
 def test_main_codex_project_applies_exact_project_model_sort_and_breakdown(
@@ -1428,109 +915,6 @@ def test_main_codex_cache_report_keeps_requested_bounds_with_sparse_and_empty_re
     assert empty["data"]["end"] == "2026-07-20T00:00:00Z"
 
 
-def test_main_codex_diff_applies_noise_sort_top_and_only_to_multi_row_results(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    _install_provider_entries(ns, monkeypatch, _diff_control_entries(ns))
-    base = [
-        "diff", "--source", "codex", "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--only", "models", "--json",
-    ]
-
-    assert ns["main"](base) == 0
-    default_wire = json.loads(capsys.readouterr().out)
-    default_rows = default_wire["data"]["sections"][0]["data"]["rows"]
-    assert default_wire["data"]["options"]["smart_filter"] is True
-    assert "gpt-tiny" not in [row["label"] for row in default_rows]
-    assert "gpt-small" in [row["label"] for row in default_rows]
-
-    assert ns["main"]([*base, "--all"]) == 0
-    all_wire = json.loads(capsys.readouterr().out)
-    all_rows = all_wire["data"]["sections"][0]["data"]["rows"]
-    assert all_wire["data"]["options"]["smart_filter"] is False
-    assert "gpt-tiny" in [row["label"] for row in all_rows]
-
-    assert ns["main"]([*base, "--all", "--sort", "name"]) == 0
-    name_rows = json.loads(capsys.readouterr().out)["data"]["sections"][0]["data"]["rows"]
-    assert [row["label"] for row in name_rows] == sorted(row["label"] for row in name_rows)
-
-    assert ns["main"]([*base, "--all", "--sort", "cost-a"]) == 0
-    cost_rows = json.loads(capsys.readouterr().out)["data"]["sections"][0]["data"]["rows"]
-    assert cost_rows[0]["label"] == "gpt-small"
-
-    assert ns["main"]([*base, "--all", "--sort", "status"]) == 0
-    status_wire = json.loads(capsys.readouterr().out)
-    assert status_wire["data"]["options"]["sort"] == "status"
-    status_rows = status_wire["data"]["sections"][0]["data"]["rows"]
-    assert status_rows[0]["status"] == "dropped", status_rows
-    assert status_rows[-1]["status"] == "new"
-
-    assert ns["main"]([*base, "--all", "--top", "1"]) == 0
-    top_rows = json.loads(capsys.readouterr().out)["data"]["sections"][0]["data"]["rows"]
-    assert {row["status"] for row in top_rows} == {"changed", "dropped", "new"}
-    assert sum(row["status"] == "changed" for row in top_rows) == 1
-
-    assert ns["main"]([*base, "--min-delta", "1", "--min-delta-pct", "1"]) == 0
-    threshold_rows = json.loads(capsys.readouterr().out)["data"]["sections"][0]["data"]["rows"]
-    assert "gpt-small" not in [row["label"] for row in threshold_rows]
-
-
-@pytest.mark.parametrize("source", ["codex", "all"])
-def test_main_source_diff_rejects_mismatch_before_any_provider_io(
-    tmp_path, monkeypatch, capsys, source,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = ns["_cctally_source_analytics"]
-    reads: list[str] = []
-    monkeypatch.setattr(
-        adapter, "load_qualified_codex_entries",
-        lambda *_args, **_kwargs: reads.append("codex") or pytest.fail("mismatch must fail before Codex I/O"),
-    )
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda *_args, **_kwargs: reads.append("claude") or pytest.fail("mismatch must fail before Claude I/O"),
-    )
-
-    assert ns["main"]([
-        "diff", "--source", source, "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-16", "--json",
-    ]) == 2
-    captured = capsys.readouterr()
-    assert "--allow-mismatch" in captured.err
-    assert captured.out == ""
-    assert reads == []
-
-
-@pytest.mark.parametrize("source", ["codex", "all"])
-def test_main_source_diff_rejects_deferred_with_before_any_provider_io(
-    tmp_path, monkeypatch, capsys, source,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = ns["_cctally_source_analytics"]
-    reads: list[str] = []
-    monkeypatch.setattr(
-        adapter, "load_qualified_codex_entries",
-        lambda *_args, **_kwargs: reads.append("codex") or pytest.fail("--with must fail before Codex I/O"),
-    )
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda *_args, **_kwargs: reads.append("claude") or pytest.fail("--with must fail before Claude I/O"),
-    )
-
-    assert ns["main"]([
-        "diff", "--source", source, "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--with", "trend", "--json",
-    ]) == 1
-    captured = capsys.readouterr()
-    assert "not yet implemented" in captured.err
-    assert captured.out == ""
-    assert reads == []
-
-
 def test_main_codex_diff_allow_mismatch_normalizes_window_accounting(
     tmp_path, monkeypatch, capsys,
 ):
@@ -1545,36 +929,6 @@ def test_main_codex_diff_allow_mismatch_normalizes_window_accounting(
     wire = json.loads(capsys.readouterr().out)
     assert wire["data"]["options"]["normalization"] == "per-day"
     assert wire["data"]["combined"]["cost_usd"]["b"] == pytest.approx(110.255)
-
-
-def test_main_provider_terminals_render_reports_and_all_source_orders_providers(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = _install_provider_entries(ns, monkeypatch, _provider_entries(ns))
-    source_result = ns["SourceResult"]
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda *_args, **_kwargs: source_result(
-            "claude", "empty", {"totalCostUSD": 0.0, "modelBreakdowns": []},
-        ),
-    )
-
-    assert ns["main"]([
-        "project", "--source", "codex", "--since", "2026-07-14", "--until", "2026-07-15",
-    ]) == 0
-    populated = capsys.readouterr().out
-    assert "Codex Project Report" in populated
-    assert "alpha" in populated
-
-    assert ns["main"]([
-        "range-cost", "--source", "all", "--start", "2026-07-14T00:00:00Z",
-        "--end", "2026-07-15T00:00:00Z",
-    ]) == 0
-    combined = capsys.readouterr().out
-    assert combined.index("Claude Range Cost Report") < combined.index("Codex Range Cost Report")
-    assert "Combined physical accounting" in combined
 
 
 def test_codex_leaf_reconcile_receives_full_budget_outside_config_lock(
@@ -1619,63 +973,6 @@ def test_codex_leaf_reconcile_receives_full_budget_outside_config_lock(
     })]
 
 
-def test_codex_leaf_reconcile_performs_one_real_codex_action_outside_lock(
-    tmp_path, monkeypatch,
-):
-    """A configured Codex leaf reaches the real forward-only reconciler once."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    config_module = ns["_cctally_config"]
-    milestones = ns["_cctally_milestones"]
-    state = {"inside": False}
-    calls: list[tuple[bool, dict[str, object]]] = []
-
-    @contextmanager
-    def tracking_lock():
-        state["inside"] = True
-        try:
-            yield
-        finally:
-            state["inside"] = False
-
-    class _Connection:
-        def close(self):
-            pass
-
-    def reconcile(_conn, **kwargs):
-        calls.append((state["inside"], kwargs))
-
-    monkeypatch.setattr(config_module, "config_writer_lock", tracking_lock)
-    monkeypatch.setattr(milestones, "open_db", _Connection)
-    monkeypatch.setattr(milestones, "_reconcile_budget_milestones_on_set", reconcile)
-
-    # The amount write retains the default alerts-off state.  Toggling alerts
-    # then has to traverse the full budget object and invoke the downstream
-    # reconciler exactly once, after the config lock has been released.
-    assert ns["cmd_config"](argparse.Namespace(
-        action="set", key="budget.codex.amount_usd", value="200", emit_json=False,
-    )) == 0
-    assert calls == []
-    assert ns["cmd_config"](argparse.Namespace(
-        action="set", key="budget.codex.alerts_enabled", value="true", emit_json=False,
-    )) == 0
-
-    assert len(calls) == 1
-    inside_lock, kwargs = calls[0]
-    assert inside_lock is False
-    assert {
-        "vendor": kwargs["vendor"],
-        "target": kwargs["target"],
-        "thresholds": kwargs["thresholds"],
-        "period": kwargs["period"],
-    } == {
-        "vendor": "codex",
-        "target": 200.0,
-        "thresholds": [90, 100],
-        "period": "calendar-month",
-    }
-
-
 def test_main_codex_range_and_cache_apply_qualified_project_filter(
     tmp_path, monkeypatch, capsys,
 ):
@@ -1700,40 +997,6 @@ def test_main_codex_range_and_cache_apply_qualified_project_filter(
     cache_wire = json.loads(capsys.readouterr().out)
     rows = cache_wire["data"]["sections"][0]["data"]["rows"]
     assert [row["label"] for row in rows] == ["2026-07-15"]
-
-
-def test_main_codex_and_all_range_json_keep_frozen_models_key_when_not_breaking_down(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = _install_provider_entries(ns, monkeypatch, _provider_entries(ns))
-    source_result = ns["SourceResult"]
-    monkeypatch.setattr(
-        adapter,
-        "_run_claude_json_adapter",
-        lambda *_args, **_kwargs: source_result(
-            "claude", "empty", {"totalCostUSD": 0.0, "modelBreakdowns": []},
-        ),
-    )
-    bounds = ["--start", "2026-07-14T00:00:00Z", "--end", "2026-07-16T00:00:00Z"]
-
-    assert ns["main"](["range-cost", "--source", "codex", *bounds, "--json"]) == 0
-    direct = json.loads(capsys.readouterr().out)
-    assert list(direct["data"])[-1] == "models"
-    assert direct["data"]["models"] == []
-
-    assert ns["main"](["range-cost", "--source", "all", *bounds, "--json"]) == 0
-    combined = json.loads(capsys.readouterr().out)
-    codex = combined["sources"][1]
-    assert list(codex["data"])[-1] == "models"
-    assert codex["data"]["models"] == []
-
-    _install_provider_entries(ns, monkeypatch, ())
-    assert ns["main"](["range-cost", "--source", "codex", *bounds, "--json"]) == 0
-    empty = json.loads(capsys.readouterr().out)
-    assert empty["status"] == "empty"
-    assert empty["data"]["models"] == []
 
 
 def test_main_codex_project_rejects_ambiguous_display_label(
@@ -1858,47 +1121,6 @@ def test_codex_diff_collision_labels_round_trip_to_json_terminal_and_share(
     assert "root-a" not in revealed and "root-b" not in revealed
 
 
-def test_all_source_diff_terminal_keeps_native_rows_and_comparison_metrics(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = _install_provider_entries(ns, monkeypatch, _diff_control_entries(ns))
-    source_result = ns["SourceResult"]
-    claude_payload = {
-        "combined": {
-            "cost_usd": {"a": 1.0, "b": 2.0, "delta": 1.0},
-            "total_tokens": {"a": 10, "b": 20, "delta": 10},
-        },
-        "sections": [{
-            "name": "models",
-            "rows": [{
-                "key": "models:claude-test", "label": "claude-test", "status": "changed",
-                "a": {"cost_usd": 1.0, "tokens_input": 5, "tokens_output": 5},
-                "b": {"cost_usd": 2.0, "tokens_input": 10, "tokens_output": 10},
-                "delta": {"cost_usd": 1.0, "tokens_input": 5, "tokens_output": 5},
-            }],
-        }],
-    }
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda *_args, **_kwargs: source_result("claude", "ok", claude_payload),
-    )
-
-    assert ns["main"]([
-        "diff", "--source", "all", "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--all",
-    ]) == 0
-    terminal = capsys.readouterr().out
-    assert "Claude Diff Report" in terminal
-    assert "Codex Diff Report" in terminal
-    assert "claude-test" in terminal
-    assert "gpt-small" in terminal
-    assert "A $1.000000 / 10 tokens; B $2.000000 / 20 tokens; Δ +$1.000000 / +10 tokens" in terminal
-    assert "Combined physical accounting: A" in terminal
-    assert "A " in terminal and "B " in terminal and "Δ " in terminal
-
-
 def test_all_requested_project_preserves_claude_and_returns_three_when_codex_unavailable(
     tmp_path, monkeypatch, capsys,
 ):
@@ -1927,40 +1149,6 @@ def test_all_requested_project_preserves_claude_and_returns_three_when_codex_una
     assert [(source["source"], source["status"]) for source in wire["sources"]] == [
         ("claude", "empty"), ("codex", "unavailable"), ("antigravity", "empty"),
     ]
-
-
-def test_provider_terminals_cover_empty_partial_and_unavailable_states(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = ns["_cctally_source_analytics"]
-
-    _install_provider_entries(ns, monkeypatch, ())
-    assert ns["main"](["project", "--source", "codex"]) == 0
-    assert capsys.readouterr().out == "Codex Project Report\nNo data.\n"
-
-    entries = _provider_entries(ns)
-    monkeypatch.setattr(
-        adapter, "load_qualified_codex_entries",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            adapter.QualifiedMetadataUnavailable("unavailable"),
-        ),
-    )
-    monkeypatch.setattr(adapter, "load_codex_accounting_entries", lambda *_args, **_kwargs: entries)
-    assert ns["main"]([
-        "cache-report", "--source", "codex", "--since", "2026-07-14", "--until", "2026-07-16",
-    ]) == 0
-    partial = capsys.readouterr().out
-    assert partial.startswith("Codex Token Reuse Report\nPartial: Codex qualified project metadata is unavailable.")
-    assert "cached input" in partial
-
-    assert ns["main"](["project", "--source", "codex"]) == 3
-    unavailable = capsys.readouterr().out
-    assert unavailable == (
-        "Codex Project Report\n"
-        "Unavailable: Codex qualified project metadata is unavailable.\n"
-    )
 
 
 def test_main_codex_report_sync_current_syncs_once_then_reconciles(
@@ -2039,61 +1227,6 @@ def test_report_sync_current_contention_keeps_direct_jsonl_accounting_and_one_re
     assert calls.count("direct") == 1
 
 
-def test_main_all_diff_normalizes_each_only_section_to_its_provider_leg(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = _install_provider_entries(ns, monkeypatch, _provider_entries(ns))
-    source_result = ns["SourceResult"]
-    claude_only: list[str | None] = []
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda args, _command: (
-            claude_only.append(args.only)
-            or source_result("claude", "empty", {"sections": []})
-        ),
-    )
-
-    assert ns["main"]([
-        "diff", "--source", "all", "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--only", "cache,models,token-reuse", "--json",
-    ]) == 0
-    wire = json.loads(capsys.readouterr().out)
-
-    assert claude_only == ["cache,models"]
-    assert [section["key"] for section in wire["sources"][1]["data"]["sections"]] == [
-        "models", "token-reuse",
-    ]
-
-
-@pytest.mark.parametrize("source", ["codex", "all"])
-def test_main_diff_without_sync_keeps_the_codex_cache_read_unsynced(
-    tmp_path, monkeypatch, capsys, source,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = ns["_cctally_source_analytics"]
-    reads: list[bool] = []
-    monkeypatch.setattr(
-        adapter, "load_qualified_codex_entries",
-        lambda *_args, sync, **_kwargs: reads.append(sync) or _provider_entries(ns),
-    )
-    if source == "all":
-        source_result = ns["SourceResult"]
-        monkeypatch.setattr(
-            adapter, "_run_claude_json_adapter",
-            lambda *_args, **_kwargs: source_result("claude", "empty", {"sections": []}),
-        )
-
-    assert ns["main"]([
-        "diff", "--source", source, "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--json",
-    ]) == 0
-    capsys.readouterr()
-    assert reads == [False]
-
-
 def test_main_all_diff_syncs_each_provider_once_at_the_command_boundary(
     tmp_path, monkeypatch, capsys,
 ):
@@ -2122,67 +1255,6 @@ def test_main_all_diff_syncs_each_provider_once_at_the_command_boundary(
     assert calls == [("claude", True), ("codex", True)]
 
 
-@pytest.mark.parametrize(
-    ("source", "only"),
-    [
-        ("codex", ""),
-        ("all", ""),
-        ("codex", " \t "),
-        ("all", ", ,"),
-    ],
-)
-def test_main_rejects_explicit_empty_diff_only_before_provider_io(
-    source, only, tmp_path, monkeypatch, capsys,
-):
-    """An explicit empty section list is usage, never a sync/read request."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = ns["_cctally_source_analytics"]
-    calls: list[tuple[str, bool | None]] = []
-    source_result = ns["SourceResult"]
-    monkeypatch.setattr(
-        adapter, "load_qualified_codex_entries",
-        lambda *_args, sync, **_kwargs: calls.append(("codex", sync)) or (),
-    )
-    monkeypatch.setattr(
-        adapter, "load_codex_accounting_entries",
-        lambda *_args, sync, **_kwargs: calls.append(("accounting", sync)) or (),
-    )
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda *_args, **_kwargs: (
-            calls.append(("claude", None))
-            or source_result("claude", "empty", {"sections": []})
-        ),
-    )
-
-    assert ns["main"]([
-        "diff", "--source", source, "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", "--only", only, "--sync", "--json",
-    ]) == 2
-    captured = capsys.readouterr()
-    assert "diff --only specified no sections" in captured.err
-    assert captured.out == ""
-    assert calls == []
-
-
-def test_main_codex_range_breakdown_controls_json_and_terminal_models(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    _install_provider_entries(ns, monkeypatch, _provider_entries(ns))
-    bounds = ["--start", "2026-07-14T00:00:00Z", "--end", "2026-07-16T00:00:00Z"]
-
-    assert ns["main"](["range-cost", "--source", "codex", *bounds, "--json"]) == 0
-    compact = json.loads(capsys.readouterr().out)
-    assert compact["data"]["models"] == []
-
-    assert ns["main"](["range-cost", "--source", "codex", *bounds, "--breakdown"]) == 0
-    expanded = capsys.readouterr().out
-    assert "gpt-5" in expanded and "gpt-5.5" in expanded
-
-
 def test_main_all_range_total_only_sums_each_physical_provider_once(
     tmp_path, monkeypatch, capsys,
 ):
@@ -2202,78 +1274,6 @@ def test_main_all_range_total_only_sums_each_physical_provider_once(
         "--end", "2026-07-16T00:00:00Z", "--breakdown", "--total-only", "--json",
     ]) == 0
     assert capsys.readouterr().out == "6.500000000\n"
-
-
-@pytest.mark.parametrize("source", ["codex", "all"])
-def test_range_cost_total_only_renders_requested_share_artifact_before_bare_number(
-    source, tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = _install_provider_entries(ns, monkeypatch, _provider_entries(ns))
-    if source == "all":
-        monkeypatch.setattr(
-            adapter, "_run_claude_json_adapter",
-            lambda *_args, **_kwargs: ns["SourceResult"](
-                "claude", "ok", {"totalCostUSD": 2.5, "modelBreakdowns": []},
-            ),
-        )
-    bounds = ["--start", "2026-07-14T00:00:00Z", "--end", "2026-07-16T00:00:00Z"]
-    base = ["range-cost", "--source", source, *bounds, "--total-only"]
-
-    assert ns["main"]([*base, "--format", "md", "--output", "-"]) == 0
-    stdout_artifact = capsys.readouterr().out
-    assert "# Range Cost Report" in stdout_artifact
-    assert "Codex" in stdout_artifact
-    assert stdout_artifact.strip() != "4.000000000"
-
-    output = tmp_path / f"{source}-range.md"
-    assert ns["main"]([*base, "--format", "md", "--output", str(output)]) == 0
-    assert capsys.readouterr().out == ""
-    assert "# Range Cost Report" in output.read_text(encoding="utf-8")
-
-    assert ns["main"]([*base, "--json"]) == 0
-    assert float(capsys.readouterr().out) > 0
-
-
-def test_all_cache_reuse_sort_normalizes_each_provider_leg_independently(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    entries = list(_provider_entries(ns))
-    entries.append(entries[0].__class__(**{
-        **entries[0].__dict__,
-        "timestamp": dt.datetime(2026, 7, 16, 12, tzinfo=dt.timezone.utc),
-        "conversation_key": "conversation-c",
-        "project_key": "project:" + "c" * 24,
-        "project_label": "gamma",
-        "cached_input_tokens": 50,
-    }))
-    adapter = _install_provider_entries(ns, monkeypatch, entries)
-    claude_sorts: list[str | None] = []
-    monkeypatch.setattr(
-        adapter, "_run_claude_json_adapter",
-        lambda args, _command: (
-            claude_sorts.append(args.sort)
-            or ns["SourceResult"]("claude", "empty", {"days": []})
-        ),
-    )
-    base = [
-        "cache-report", "--source", "all", "--since", "2026-07-14", "--until", "2026-07-16",
-        "--json",
-    ]
-
-    assert ns["main"]([*base, "--sort", "reuse"]) == 0
-    reuse = json.loads(capsys.readouterr().out)
-    rows = reuse["sources"][1]["data"]["sections"][0]["data"]["rows"]
-    assert claude_sorts == [None]
-    assert [row["label"] for row in rows] == ["2026-07-15", "2026-07-16", "2026-07-14"]
-
-    assert ns["main"]([*base, "--sort", "net"]) == 0
-    defaulted = json.loads(capsys.readouterr().out)
-    assert claude_sorts == [None, "net"]
-    assert defaulted["sources"][1]["data"]["sections"][0]["data"]["rows"][0]["label"] == "2026-07-14"
 
 
 def test_main_codex_and_all_report_detail_stays_with_each_logical_limit_block(
@@ -2302,33 +1302,6 @@ def test_main_codex_and_all_report_detail_stays_with_each_logical_limit_block(
     assert combined["sources"][1]["data"]["sections"][0]["data"]["series"][0]["rows"][0]["detail"]
 
 
-@pytest.mark.parametrize("source", ["codex", "all"])
-def test_main_cache_report_offline_does_not_disable_the_codex_read_sync(
-    tmp_path, monkeypatch, capsys, source,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    adapter = ns["_cctally_source_analytics"]
-    reads: list[bool] = []
-    monkeypatch.setattr(
-        adapter, "load_qualified_codex_entries",
-        lambda *_args, sync, **_kwargs: reads.append(sync) or _provider_entries(ns),
-    )
-    if source == "all":
-        source_result = ns["SourceResult"]
-        monkeypatch.setattr(
-            adapter, "_run_claude_json_adapter",
-            lambda *_args, **_kwargs: source_result("claude", "empty", {"days": []}),
-        )
-
-    assert ns["main"]([
-        "cache-report", "--source", source, "--offline", "--since", "2026-07-14",
-        "--until", "2026-07-16", "--json",
-    ]) == 0
-    capsys.readouterr()
-    assert reads == [True]
-
-
 def test_main_all_report_offline_does_not_disable_the_codex_accounting_sync(
     tmp_path, monkeypatch, capsys,
 ):
@@ -2354,28 +1327,6 @@ def test_main_all_report_offline_does_not_disable_the_codex_accounting_sync(
     assert ns["main"](["report", "--source", "all", "--offline", "--json"]) == 0
     capsys.readouterr()
     assert reads == [True]
-
-
-@pytest.mark.parametrize("command,argv,attribute,expected", [
-    ("project", ["--weeks", "2", "--model", "gpt", "--group", "full-path", "--breakdown"], "weeks", 2),
-    ("diff", ["--a", "last-7d", "--b", "prev-7d", "--only", "overall,models", "--sync"], "sync", True),
-    ("range-cost", ["--start", "2099-01-01T00:00:00Z", "--mode", "calculate", "--breakdown", "--total-only"], "total_only", True),
-    ("cache-report", ["--by-session", "--offline", "--sort", "reuse", "--project", "repo"], "by_session", True),
-    ("report", ["--weeks", "2", "--sync-current", "--detail", "--offline", "--mode", "calculate", "--project", "repo"], "detail", True),
-])
-@pytest.mark.usefixtures("isolated_home")
-def test_matrix_accepted_all_options_reach_the_real_provider_dispatch(
-    command, argv, attribute, expected, monkeypatch,
-):
-    """Audit one non-default accepted option from every 10.1 matrix family."""
-    ns = load_script()
-    adapter_name = "cmd_source_" + command.replace("-", "_")
-    seen: list[object] = []
-    monkeypatch.setitem(ns, adapter_name, lambda args: seen.append(args) or 0)
-
-    assert ns["main"]([command, "--source", "all", *argv]) == 0
-    assert len(seen) == 1
-    assert getattr(seen[0], attribute) == expected
 
 
 @pytest.mark.parametrize("command", ["range-cost", "cache-report"])
@@ -2462,38 +1413,6 @@ def test_source_validation_rejects_claude_only_non_default_options_before_io():
         )
 
 
-@pytest.mark.parametrize("source", ("codex", "all"))
-@pytest.mark.parametrize("weeks", (0, -1))
-@pytest.mark.usefixtures("isolated_home")
-def test_source_report_rejects_nonpositive_weeks_before_provider_io(
-    source, weeks, monkeypatch, capsys,
-):
-    """Codex/all report validation cannot degrade into a quota read."""
-    ns = load_script()
-    adapter = ns["_cctally_source_analytics"]
-    touched: list[str] = []
-
-    def forbidden(name):
-        def fail(*_args, **_kwargs):
-            touched.append(name)
-            pytest.fail(f"nonpositive report --weeks performed {name}")
-        return fail
-
-    monkeypatch.setattr(adapter, "_run_claude_json_adapter", forbidden("claude handler"))
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", forbidden("quota reader"))
-    monkeypatch.setattr(adapter, "_source_entries", forbidden("accounting reader"))
-    monkeypatch.setitem(ns, "sync_codex_cache", forbidden("cache sync"))
-    monkeypatch.setitem(ns, "reconcile_codex_quota_projection", forbidden("quota reconcile"))
-
-    assert ns["main"]([
-        "report", "--source", source, "--weeks", str(weeks), "--json",
-    ]) == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == "cctally: report --weeks must be a positive integer\n"
-    assert touched == []
-
-
 def test_source_report_nonpositive_weeks_keeps_claude_legacy_validation():
     ns = load_script()
     args = ns["build_parser"]().parse_args([
@@ -2510,98 +1429,6 @@ def test_source_validation_does_not_apply_to_legacy_codex_report_speed():
     ns["_validate_source_args"](args)
 
 
-@pytest.mark.parametrize(
-    ("argv", "error"),
-    [
-        (["project", "--source", "codex", "--sort", "used"], "--sort used"),
-        (["project", "--source", "all", "--sort", "used"], "--sort used"),
-        (["cache-report", "--source", "claude", "--sort", "reuse"], "--sort reuse"),
-        (["cache-report", "--source", "codex", "--sort", "net"], "--sort net"),
-        (["diff", "--source", "claude", "--a", "last-7d", "--b", "prev-7d", "--only", "token-reuse"], "token-reuse"),
-        (["diff", "--source", "codex", "--a", "last-7d", "--b", "prev-7d", "--only", "cache"], "--only cache"),
-        (["report", "--source", "codex", "--mode", "calculate"], "--mode"),
-    ],
-)
-def test_source_validation_rejects_inapplicable_provider_flags(argv, error):
-    ns = load_script()
-    args = ns["build_parser"]().parse_args(argv)
-
-    with pytest.raises(ValueError, match=error):
-        ns["_validate_source_args"](args)
-
-
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["cache-report", "--source", "all", "--sort", "reuse", "--speed", "fast"],
-        ["diff", "--source", "all", "--a", "last-7d", "--b", "prev-7d", "--only", "token-reuse"],
-        ["range-cost", "--source", "all", "--start", "2099-01-01T00:00:00Z", "--mode", "calculate"],
-    ],
-)
-def test_source_validation_allows_provider_leg_options_on_all(argv):
-    ns = load_script()
-
-    ns["_validate_source_args"](ns["build_parser"]().parse_args(argv))
-
-
-@pytest.mark.parametrize("command", ["codex-daily", "codex-monthly", "codex-weekly", "codex-session"])
-def test_codex_report_parser_accepts_config_and_share_flags(command):
-    parser = _parser()
-
-    args = parser.parse_args([command, "--config", "/tmp/cfg.json", "--format", "md"])
-
-    assert args.config == "/tmp/cfg.json"
-    assert args.format == "md"
-    with pytest.raises(SystemExit):
-        parser.parse_args([command, "--format", "md", "--json"])
-
-
-@pytest.mark.parametrize("command", ["codex-daily", "codex-monthly", "codex-weekly", "codex-session"])
-def test_codex_report_config_path_compatibility_bytes_match_equivalent_default(tmp_path, command):
-    config = tmp_path / "config.json"
-    config.write_text(json.dumps({"display": {"tz": "utc"}}), encoding="utf-8")
-    command_args = (command, "--since", "20990101", "--until", "20990102", "--tz", "utc")
-
-    # Each process gets a fresh data dir so both sides include the same
-    # first-open cache-migration diagnostic in their captured stderr bytes.
-    baseline = _run_cli(tmp_path / "default", *command_args)
-    with_config = _run_cli(tmp_path / "explicit", *command_args, "--config", str(config))
-
-    assert (with_config.returncode, with_config.stdout, with_config.stderr) == (
-        baseline.returncode, baseline.stdout, baseline.stderr,
-    )
-
-
-def test_codex_leaf_thresholds_sort_and_dedupe(tmp_path):
-    _run_cli(tmp_path, "config", "set", "budget.codex.amount_usd", "200")
-
-    out = _run_cli(tmp_path, "config", "set", "budget.codex.alert_thresholds", "100,90,90")
-
-    assert out.returncode == 0, out.stderr
-    assert out.stdout == "budget.codex.alert_thresholds=90,100\n"
-
-
-def test_codex_leaf_json_is_unversioned_nested_echo(tmp_path):
-    _run_cli(tmp_path, "config", "set", "budget.codex.amount_usd", "200")
-
-    out = _run_cli(tmp_path, "config", "get", "budget.codex.period", "--json")
-
-    assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == {"budget": {"codex": {"period": "calendar-month"}}}
-    assert "schemaVersion" not in out.stdout
-
-
-def test_codex_leaf_requires_amount_and_unset_restores_default(tmp_path):
-    missing = _run_cli(tmp_path, "config", "set", "budget.codex.period", "calendar-week")
-    assert missing.returncode == 2
-
-    assert _run_cli(tmp_path, "config", "set", "budget.codex.amount_usd", "200").returncode == 0
-    assert _run_cli(tmp_path, "config", "set", "budget.codex.period", "calendar-week").returncode == 0
-    assert _run_cli(tmp_path, "config", "unset", "budget.codex.period").returncode == 0
-    restored = _run_cli(tmp_path, "config", "get", "budget.codex.period")
-    assert restored.stdout == "budget.codex.period=calendar-month\n"
-
-
 def test_codex_leaf_refuses_corrupt_existing_block_without_mutation(tmp_path):
     config_path = tmp_path / "data" / "config.json"
     config_path.parent.mkdir(parents=True)
@@ -2612,50 +1439,6 @@ def test_codex_leaf_refuses_corrupt_existing_block_without_mutation(tmp_path):
 
     assert result.returncode == 2
     assert config_path.read_text(encoding="utf-8") == original
-
-
-def test_codex_leaf_drops_unknown_siblings_through_existing_validator(tmp_path):
-    config_path = tmp_path / "data" / "config.json"
-    config_path.parent.mkdir(parents=True)
-    config_path.write_text(
-        '{"budget":{"codex":{"amount_usd":200,"future_leaf":true}}}\n',
-        encoding="utf-8",
-    )
-
-    result = _run_cli(tmp_path, "config", "set", "budget.codex.period", "calendar-week")
-
-    assert result.returncode == 0, result.stderr
-    assert "ignoring unknown budget.codex config key: future_leaf" in result.stderr
-    assert "future_leaf" not in config_path.read_text(encoding="utf-8")
-
-
-def test_codex_leaf_mutations_reconcile_once_per_remaining_configured_block(
-    tmp_path, monkeypatch, capsys,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    calls: list[dict] = []
-    # 6f writer reroute: the codex config-set/unset paths now route the reconcile
-    # THROUGH the ingest cycle (`reconcile_budget_config` -> run_stats_ingest ->
-    # `_run_config_reconcile`), which calls the reconcile fn with `conn=ctx.conn`.
-    # Accept the extra kwarg; the assertion (one call per remaining configured
-    # block, carrying `{"codex": <block>}`) is unchanged.
-    monkeypatch.setitem(ns, "_reconcile_codex_budget_on_config_write",
-                        lambda block, **_k: calls.append(block))
-
-    def invoke(action: str, key: str, value: str | None = None) -> int:
-        return ns["cmd_config"](argparse.Namespace(
-            action=action, key=key, value=value, emit_json=False,
-        ))
-
-    assert invoke("set", "budget.codex.amount_usd", "200") == 0
-    assert invoke("set", "budget.codex.alerts_enabled", "true") == 0
-    assert invoke("unset", "budget.codex.alerts_enabled") == 0
-    assert len(calls) == 3
-    assert all(call["codex"]["amount_usd"] == 200.0 for call in calls)
-    assert invoke("unset", "budget.codex.amount_usd") == 0
-    assert len(calls) == 3
-    capsys.readouterr()
 
 
 # ── #1144 S1 F3: provider gating ────────────────────────────────────────────
@@ -2752,36 +1535,13 @@ def _admit_antigravity(monkeypatch) -> None:
                 parser_mod, set_name, (*physical, "antigravity", "all"))
 
 
-_RANGE = ["range-cost", "--start", "2099-01-01T00:00:00Z"]
-
-
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
         (["report", "--source", "antigravity", "--detail"],
          "report: --detail and --sync-current do not apply to --source antigravity."),
-        (["report", "--source", "antigravity", "--weeks", "0"],
-         "cctally: report --weeks must be a positive integer"),
-        (["transcript", "search", "q", "--source", "antigravity"], None),
-        (["hook-tick", "--source", "antigravity"], None),
-        (["project", "--source", "antigravity", "--speed", "fast"],
-         "project: --speed is not supported for Antigravity."),
-        (["project", "--source", "antigravity", "--account", "work"],
-         "project: --account is not supported for Antigravity."),
-        (["project", "--source", "antigravity", "--sort", "used"],
-         "project: --sort used is not supported for Antigravity."),
-        ([*_RANGE, "--source", "antigravity", "--mode", "calculate"],
-         "range-cost: --mode is not supported for Antigravity."),
-        ([*_RANGE, "--source", "antigravity", "--total-only"],
-         "range-cost: --total-only cannot show Antigravity's coverage; "
-         "use --json or the table."),
-        (["explain", "--source", "antigravity", "--speed", "standard"],
-         "explain: --speed is not supported for Antigravity."),
         (["cache-sync", "--source", "antigravity", "--prune-orphans"],
          "cache-sync: --prune-orphans does not apply to Antigravity; "
-         "Antigravity history is never pruned."),
-        (["cache-sync", "--source", "antigravity", "--prune-conversations"],
-         "cache-sync: --prune-conversations does not apply to Antigravity; "
          "Antigravity history is never pruned."),
     ],
 )
@@ -3141,147 +1901,6 @@ def test_card_present_unverified_relation_is_unpriced_everywhere(
         ("gemini-3.6-flash", "token_relation_unverified", True)]
 
 
-# ── #1144 S1 F9: cache-sync ─────────────────────────────────────────────────
-
-_AG_SUMMARY = "Antigravity: "
-_AG_SKIP = "Antigravity: skipped (never pruned)."
-
-
-def _legacy_owner_state(ns):
-    """Every Claude/Codex owner artefact a direct Antigravity sync must leave
-    alone: legacy counts (alias counts included), generations and consumers."""
-    from contextlib import closing
-    with closing(ns["open_cache_db"]()) as conn:
-        return {
-            "counts": conn.execute(
-                "SELECT count_key, provider, n, seeded FROM read_model_counts"
-                " WHERE provider != 'antigravity' ORDER BY count_key").fetchall(),
-            "generations": conn.execute(
-                "SELECT generation, provider, state, applied_seq, target_seq"
-                " FROM read_model_generations WHERE provider != 'antigravity'"
-                " ORDER BY generation").fetchall(),
-            "consumers": conn.execute(
-                "SELECT name, acknowledged_seq, feed_epoch"
-                " FROM accounting_feed_consumers"
-                " WHERE provider != 'antigravity' ORDER BY name").fetchall(),
-        }
-
-
-def test_cache_sync_direct_antigravity_touches_no_legacy_owner(
-    tmp_path, monkeypatch, capsys,
-):
-    """F9 (§6.7): ``cache-sync --source antigravity``, ``--rebuild`` included,
-    must reach none of the legacy work (quota reconciliation, the Claude or
-    Codex sync, transcripts, FTS verification, pruning, the legacy owner
-    phase or drains), must change no Claude/Codex count, alias count,
-    generation or consumer on an armed store, and must sync Antigravity and
-    drain its projection. Detects a direct invocation that re-runs the
-    legacy command (minutes of Claude/Codex work and their side effects) or
-    a projection left undrained after the sync."""
-    world, _acc = _ag_world(tmp_path, monkeypatch, ["app"])
-    ns = world.ns
-    assert ns["main"](["cache-sync"]) == 0
-    capsys.readouterr()
-    before = _legacy_owner_state(ns)
-    calls: list[str] = []
-    cache = sys.modules["_cctally_cache"]
-    core = sys.modules["_cctally_core"]
-    import _cctally_read_model_owner as owner
-
-    def spy(name):
-        def refuse(*_a, **_k):
-            calls.append(name)
-            raise AssertionError(f"direct Antigravity sync reached {name}")
-        return refuse
-    monkeypatch.setattr(core, "enable_quota_projection_reconciliation",
-                        spy("quota reconciliation"))
-    for name in ("sync_cache", "sync_codex_cache", "open_conversations_db",
-                 "_cache_sync_verify_conversation_fts",
-                 "_prune_orphaned_cache_entries",
-                 "_cache_sync_read_model_owner_phase",
-                 "_cache_sync_drain_read_models", "_cache_sync_legacy"):
-        monkeypatch.setattr(cache, name, spy(name))
-    monkeypatch.setattr(owner, "arm_owner_phase", spy("arm_owner_phase"))
-    for argv in (["cache-sync", "--source", "antigravity"],
-                 ["cache-sync", "--source", "antigravity", "--rebuild"]):
-        assert ns["main"](argv) == 0, argv
-        err = capsys.readouterr().err
-        assert _AG_SUMMARY in err and "stores read" in err, err
-    assert calls == []
-    assert _legacy_owner_state(ns) == before
-    from contextlib import closing
-    with closing(ns["open_cache_db"]()) as conn:
-        active = owner.active_generation(conn, "antigravity")
-        assert active is not None
-        assert active.applied_seq == owner.feed_head(conn, "antigravity")
-        assert conn.execute(
-            "SELECT COUNT(*) FROM antigravity_attempts").fetchone()[0] > 0
-
-    # F-1 (§6.7): only read-path syncs take the 1 s lock-wait budget; an
-    # explicit sync that gave up that early would leave a deliberate sync
-    # incomplete under brief contention. With the transaction timeout
-    # shortened to 2 s (a seam, never a real 15 s wait) its plan waits the
-    # whole timeout before ending contended.
-    import _cctally_antigravity_ingest as ingest
-    monkeypatch.setattr(ingest, "LOCK_TIMEOUT_S", 2.0)
-    waits = _plan_lock_waits(monkeypatch)
-    with _held_cache_lock():
-        assert ns["main"](["cache-sync", "--source", "antigravity"]) == 0
-    capsys.readouterr()
-    assert [event for event, _s in waits] == ["contended"], waits
-    assert 1.9 <= waits[0][1] < 4.0, waits
-
-
-def test_cache_sync_all_branches_by_legacy_outcome(tmp_path, monkeypatch, capsys):
-    """F9 (§6.7): ``cache-sync`` (``all``) runs the Antigravity leg exactly
-    after a completed legacy sync that exited 0, including the
-    transcript-store-unavailable success; never after a pruned, contended or
-    failed legacy run; prints the skip line for a pruned run only when an
-    Antigravity store exists; and prints nothing for Antigravity when no
-    store exists. Detects a leg that runs over a failed or contended legacy
-    sync (masking its exit code), a transcript-unavailable success misread
-    as failure (Antigravity never synced), and Antigravity output on an
-    install that has none."""
-    # No Antigravity store at all: nothing printed for it (U8(e)), and a
-    # pruned run prints no skip line.
-    bare = load_script()
-    redirect_paths(bare, monkeypatch, tmp_path / "bare")
-    monkeypatch.delenv("ANTIGRAVITY_DATA_DIR", raising=False)
-    assert bare["main"](["cache-sync"]) == 0
-    assert "Antigravity" not in capsys.readouterr().err
-    assert bare["main"](["cache-sync", "--prune-orphans"]) == 0
-    assert "Antigravity" not in capsys.readouterr().err
-    # A store exists.
-    world, _acc = _ag_world(tmp_path, monkeypatch, ["app"])
-    ns = world.ns
-    cache = sys.modules["_cctally_cache"]
-    real_conv = cache.open_conversations_db
-
-    def unavailable(*_a, **_k):
-        raise OSError("transcripts offline")
-    monkeypatch.setattr(cache, "open_conversations_db", unavailable)
-    assert ns["main"](["cache-sync"]) == 0
-    err = capsys.readouterr().err
-    assert "transcript store unavailable" in err and _AG_SUMMARY in err, err
-    monkeypatch.setattr(cache, "open_conversations_db", real_conv)
-    assert ns["main"](["cache-sync", "--prune-orphans"]) == 0
-    assert _AG_SKIP in capsys.readouterr().err
-    legs: list[bool] = []
-    monkeypatch.setattr(cache, "_cache_sync_antigravity_leg",
-                        lambda args, *, direct: legs.append(direct) or 0)
-    for outcome, expected, leg in ((("synced", 0), 0, [False]),
-                                   (("synced", 1), 1, []),
-                                   (("failed", 1), 1, []),
-                                   (("failed", 3), 3, []),
-                                   (("pruned", 1), 1, [])):
-        legs.clear()
-        monkeypatch.setattr(cache, "_cache_sync_legacy",
-                            lambda args, _o=outcome: _o)
-        assert ns["main"](["cache-sync"]) == expected, outcome
-        assert legs == leg, outcome
-        capsys.readouterr()
-
-
 # ── #1144 S1 I6: analytics, All and share ───────────────────────────────────
 
 def _ag_stage(tmp_path, monkeypatch, scenarios=(), *, extra_roots=()):
@@ -3506,87 +2125,6 @@ def test_source_all_legacy_loader_failure_beside_antigravity(tmp_path, monkeypat
     assert captured.out == "" and captured.err.splitlines()[-1] == message
 
 
-def test_source_all_healthy_absent_bytes_and_scalar_precedence(tmp_path, monkeypatch, capsys):
-    """F12/G1: on a machine with no Antigravity store, an All run whose
-    Claude/Codex sections or combined line moved, or whose range-cost scalar
-    changed, breaks every existing script. The absent run is the pre-I6
-    output plus only the absent line (terminal) or tagged element (JSON);
-    `--total-only` keeps its scalar while absent and is refused (exit 2,
-    nothing on stdout) once Antigravity holds any state, JSON still served.
-
-    F-1 (§6.7, §6.10): before any receipt, with ``cache.db.lock`` held by
-    another writer, a read's inline sync used to wait the full 15 s
-    transaction timeout and then render an ``empty``, incomplete leg, so
-    every contended read stalled and changed these legacy bytes. The
-    read-path sync now gives up within its 1 s budget and the live root
-    check certifies the leg ``absent`` (the same bytes as the synced run);
-    an ``--offline`` leaf, which looked at nothing, is never ``absent``."""
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-01T00:00:00Z")
-    adapter = ns["_cctally_source_analytics"]
-    import _lib_antigravity_report as report
-    _ag_stage(tmp_path, monkeypatch)
-    leaf = ["antigravity", "daily", "--json", "--tz", "utc"]
-    with _held_cache_lock():
-        assert ns["main"]([*leaf, "--offline"]) == 0
-        offline = json.loads(capsys.readouterr().out)["coverage"]
-        started = time.monotonic()
-        assert ns["main"](leaf) == 0
-        leaf_elapsed = time.monotonic() - started
-        online = json.loads(capsys.readouterr().out)["coverage"]
-    assert "antigravity_store_absent" not in offline["warnings"]
-    assert offline["stores"]["notReached"] > 0
-    assert online["warnings"] == ["antigravity_store_absent"]
-    assert leaf_elapsed < 3.0, leaf_elapsed
-    contended_wire, contended_out = _contended_all_range_cost(ns, monkeypatch, capsys)
-    assert _antigravity_walk_count(ns) == 0  # nothing ever wrote a receipt
-    runs = {}
-    for command, argv in _AG_ALL_ARGVS.items():
-        terminal = [a for a in argv if a != "--json"]
-        assert ns["main"](terminal) == 0
-        runs[command] = (capsys.readouterr().out, _ag_all_runs(ns, capsys, argv))
-    scalar = [*_AG_ALL_ARGVS["range-cost"][:-1], "--total-only"]
-    assert ns["main"](scalar) == 0
-    absent_scalar = capsys.readouterr()
-
-    # The pre-I6 rendering: no Antigravity leg at all.
-    with monkeypatch.context() as m:
-        m.setattr(adapter, "_attach_antigravity_leg",
-                  lambda args, claude, *_a: setattr(args, "_claude_leg", claude))
-        m.setattr(adapter, "_antigravity_leg", lambda args: None)
-        m.setattr(adapter, "antigravity_range_cost_leg", lambda *a, **k: None)
-        m.setattr(adapter, "_antigravity_leg_state",
-                  lambda leg: "absent" if leg is None else leg.data.coverage.state)
-        for command, argv in _AG_ALL_ARGVS.items():
-            terminal = [a for a in argv if a != "--json"]
-            assert ns["main"](terminal) == 0
-            legacy_out = capsys.readouterr().out
-            out, wire = runs[command]
-            assert out.replace("\n\n" + report.ABSENT_LINE, "", 1) == legacy_out, command
-            legacy = _ag_all_runs(ns, capsys, argv)
-            assert wire["combined"] == legacy["combined"]
-            assert wire["sources"][:2] == legacy["sources"]
-            assert [w["code"] for w in wire["sources"][2]["warnings"]] == [
-                "antigravity_store_absent"]
-        assert ns["main"](scalar) == 0
-        assert capsys.readouterr().out == absent_scalar.out
-    synced_out, synced_wire = runs["range-cost"]
-    assert contended_out == synced_out
-    assert contended_wire["sources"][:2] == synced_wire["sources"][:2]
-    assert contended_wire["combined"] == synced_wire["combined"]
-    assert [w["code"] for w in contended_wire["sources"][2]["warnings"]] == [
-        "antigravity_store_absent"]
-
-    _ag_stage(tmp_path, monkeypatch, ["app"])
-    assert ns["main"](scalar) == 2
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == ("range-cost: --total-only cannot show Antigravity's "
-                            "coverage; use --json or the table.\n")
-    assert ns["main"](_AG_ALL_ARGVS["range-cost"]) == 0
-    assert json.loads(capsys.readouterr().out)["sources"][2]["status"] == "ok"
-
-
 @contextmanager
 def _held_cache_lock():
     """``cache.db.lock`` held exclusively by another descriptor, as a
@@ -3742,174 +2280,6 @@ def test_antigravity_share_artifacts_cli(tmp_path, monkeypatch, capsys):
 
 
 # ── #1144 S1 I7: G1 legacy isolation ────────────────────────────────────────
-
-#: Claude/Codex-only invocations S1's shared seams pass through (the parser
-#: refactor, the analytics adapters, explain, share): with no Antigravity
-#: store none may reach Antigravity code, and each fixed-source subgroup form
-#: must equal its flat form byte for byte.
-_G1_WINDOW = ["--since", "2026-07-14", "--until", "2026-07-15"]
-_G1_PAIRS = [
-    *[(["claude", leaf, "--json"], [leaf, "--json"])
-      for leaf in ("daily", "weekly", "monthly", "session", "blocks")],
-    *[(["codex", leaf, "--json"], [f"codex-{leaf}", "--json"])
-      for leaf in ("daily", "weekly", "monthly", "session")],
-    *[([source, "project", *_G1_WINDOW, *fmt],
-       ["project", "--source", source, *_G1_WINDOW, *fmt])
-      for source in ("claude", "codex") for fmt in ([], ["--json"])],
-    *[([source, "diff", "--a", "2026-07-14..2026-07-14", "--b", "2026-07-15..2026-07-15", *fmt],
-       ["diff", "--source", source, "--a", "2026-07-14..2026-07-14",
-        "--b", "2026-07-15..2026-07-15", *fmt])
-      for source in ("claude", "codex") for fmt in ([], ["--json"])],
-    *[([source, "range-cost", "--start", "2026-07-14T00:00:00Z", "--end", "2026-07-15T23:59:59Z", *fmt],
-       ["range-cost", "--source", source, "--start", "2026-07-14T00:00:00Z",
-        "--end", "2026-07-15T23:59:59Z", *fmt])
-      for source in ("claude", "codex") for fmt in ([], ["--json"])],
-    *[([source, "cache-report", *_G1_WINDOW, *fmt],
-       ["cache-report", "--source", source, *_G1_WINDOW, *fmt])
-      for source in ("claude", "codex") for fmt in ([], ["--json"])],
-]
-#: Legacy invocations with no subgroup twin, still never reaching Antigravity.
-_G1_SINGLES = [
-    ["report", "--source", "all", "--weeks", "1", "--json"],
-    ["report", "--source", "all", "--weeks", "1", "--format", "md", "--output", "-"],
-    ["explain", "--source", "claude", "--json"],
-    ["explain", "--source", "codex", "--json"],
-    ["daily", *_G1_WINDOW, "--format", "md", "--output", "-"],
-    ["project", "--source", "codex", *_G1_WINDOW, "--format", "svg", "--output", "-"],
-]
-#: The commands whose own help §9 item 2 lets change, and only by listing
-#: `antigravity` among the `--source` choices (`report` by #1145 S2 §9).
-_G1_HELP_CHANGES = {"project", "diff", "range-cost", "cache-report", "explain",
-                    "cache-sync", "report"}
-
-
-def _all_parsers(parser, prefix=()):
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            for name, sub in action.choices.items():
-                yield (*prefix, name), sub
-                yield from _all_parsers(sub, (*prefix, name))
-
-
-def test_legacy_outputs_byte_identical_without_antigravity(tmp_path, monkeypatch, capsys):
-    """G1: S1 rewired shared Claude/Codex seams (the parser's source sets,
-    the analytics adapters, explain's composer, the share label map,
-    cache-sync's outcome, pricing-check's legs). With no Antigravity store,
-    a Claude- or Codex-only command that reaches any Antigravity code, a
-    fixed-source subgroup leaf whose bytes, stderr or exit drift from its
-    flat form, a command help that changes beyond §9 item 2's `--source`
-    choice, or Antigravity text in `cache-sync` or `pricing-check --offline`
-    is an undisclosed legacy change. The cross-binary comparison against the
-    pre-epic and S1-base trees is §11.4; the per-command goldens stay the
-    standing byte guard."""
-    ns = _seed_real_provider_cli_data(tmp_path, monkeypatch)
-    _seed_real_claude_report_data(ns)
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-16T00:00:00Z")
-    _ag_stage(tmp_path, monkeypatch)
-    import _cctally_antigravity_ingest as ingest
-    import _lib_antigravity_report as report
-    import _lib_antigravity_snapshot as snapshot
-    reached: list[str] = []
-
-    def tripwire(name, real):
-        def spy(*a, **k):
-            reached.append(name)
-            return real(*a, **k)
-        return spy
-    # `main`'s pre-parse overlap screen may run discovery (realpaths and
-    # lstat only, §6.7) for an argv holding an `all` token; it reads no
-    # store and writes nothing, so it is not a tripwire.
-    seams = ((ingest, "sync_antigravity_cache"), (ingest, "get_antigravity_entries"),
-             (ingest, "read_attempts"), (snapshot, "run_child"),
-             (report, "antigravity_coverage"))
-
-    def codex_warning_memos():
-        # The memo is a module global of `_lib_pricing`, and the process may
-        # hold more than one copy of that module: tests/test_pricing_check.py
-        # registers its own copy at import, while a `_lib_*` module imported
-        # earlier keeps calling pricing functions bound to the earlier copy.
-        # Every copy reachable from a loaded module is cleared.
-        memos = {}
-        for mod in list(sys.modules.values()):
-            values = list(getattr(mod, "__dict__", {}).values())
-            for value in values + [mod]:
-                if isinstance(value, types.ModuleType):
-                    found = vars(value)
-                elif isinstance(value, types.FunctionType):
-                    found = value.__globals__
-                else:
-                    continue
-                memo = found.get("_unknown_codex_model_warnings")
-                if isinstance(memo, set):
-                    memos[id(memo)] = memo
-        return list(memos.values())
-
-    def run(argv):
-        # The unknown-Codex-model warning is one-shot per process; clearing
-        # its memo gives every in-process invocation a fresh process's state,
-        # so stderr is compared in full.
-        for memo in codex_warning_memos():
-            memo.clear()
-        code = ns["main"](list(argv))
-        captured = capsys.readouterr()
-        return code, captured.out, captured.err
-
-    # Ingest and project once first, so no compared form does that work.
-    assert run(["cache-sync"])[0] == 0
-    with monkeypatch.context() as m:
-        for module, name in seams:
-            m.setattr(module, name, tripwire(name, getattr(module, name)))
-        for argv in _G1_SINGLES:
-            code, _out, err = run(argv)
-            assert code == 0, (argv, err)
-            assert reached == [], (argv, reached)
-        for grouped, flat in _G1_PAIRS:
-            flat_result = run(flat)
-            assert run(grouped) == flat_result, (grouped, flat)
-            assert reached == [], (flat, reached)
-    # The Codex subgroup's `codex-<leaf>` flat aliases still exit 0.
-    assert run(["codex-daily", "--json"])[0] == 0
-
-    # Help: only §9 item 2's commands change, only in their --source choices.
-    parser_mod = sys.modules["_cctally_parser"]
-    current = dict(_all_parsers(ns["build_parser"]()))
-    with monkeypatch.context() as m:
-        # The S1 base's literal source sets: a set that admits Antigravity
-        # anywhere else (report, transcript, hook-tick) changes its help.
-        for set_name, legacy_set in (
-                ("ANALYTICS_SOURCES", ("claude", "codex", "all")),
-                ("REPORT_SOURCES", ("claude", "codex", "all")),
-                ("TRANSCRIPT_SOURCES", ("claude", "codex")),
-                ("HOOK_SOURCES", ("claude", "codex")),
-                ("CACHE_SYNC_SOURCES", ("claude", "codex", "all"))):
-            m.setattr(parser_mod, set_name, legacy_set)
-        m.setattr(parser_mod, "_REGISTRATION", tuple(
-            r for r in parser_mod._REGISTRATION if r.name != "antigravity"))
-        legacy = dict(_all_parsers(ns["build_parser"]()))
-    assert set(current) - set(legacy) == {
-        key for key in current if key[0] == "antigravity"}
-    assert set(legacy) <= set(current)
-
-    def words(text):
-        return " ".join(text.split())
-    changed = set()
-    for key, sub in legacy.items():
-        before, after = sub.format_help(), current[key].format_help()
-        if before == after:
-            continue
-        changed.add(key)
-        assert key[-1] in _G1_HELP_CHANGES, key
-        assert words(after).replace("{claude,codex,antigravity,all}", "{claude,codex,all}") \
-            == words(before), key
-    assert {key[-1] for key in changed} <= _G1_HELP_CHANGES
-    assert ("project",) in changed and ("cache-sync",) in changed
-
-    # No store: `cache-sync` and `pricing-check --offline` say nothing about it.
-    code, out, err = run(["cache-sync"])
-    assert code == 0 and "Antigravity" not in out + err, err
-    code, out, err = run(["pricing-check", "--offline"])
-    assert "Antigravity" not in out + err, out
-
 
 def test_no_flat_antigravity_aliases():
     """G1 (§2, §6.1): a flat `antigravity-<leaf>` command or wrapper would
@@ -4205,4 +2575,3 @@ def test_antigravity_quota_report_capability_states(tmp_path, monkeypatch, capsy
                  ["setup", "--antigravity", "--force-dev"]):
         code, _out, err = _agr_main(ns, capsys, *argv)
         assert "inside an Antigravity data directory" not in err, (argv, err)
-

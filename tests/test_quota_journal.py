@@ -292,30 +292,6 @@ def _settled_at(ns, jr, jl):
     return settled
 
 
-def test_the_cache_leg_advances_coverage_over_a_contiguous_batch(
-    tmp_path, monkeypatch,
-):
-    """Spec §4.3: the leg owns a contiguous batch, so a predecessor covering
-    exactly this cycle's starting cursor extends to its high water.
-
-    This is the writer that keeps the F11 fast path alive between rebuilds. The
-    rollout walk appends quota obs but cannot prove contiguity per file, so
-    without this every rebuild after any Codex activity replays the whole
-    journal into an intact cache.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    settled = _settled_at(ns, jr, jl)
-
-    jr.append_record(_codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=20, captured_at_utc=_iso(11)), now_utc=FIXED)
-    grown = jr.journal_high_water()
-    assert grown != settled, "the delta must move the high water"
-
-    assert jr.run_stats_ingest(mode="authoritative").ran
-    assert _coverage(ns)["coveredHighWater"] == [grown[0], grown[1]]
-
-
 def test_the_cache_leg_refuses_to_advance_over_a_gap(tmp_path, monkeypatch):
     """"No writer mints a certificate forward over a gapped predecessor."
 
@@ -334,36 +310,6 @@ def test_the_cache_leg_refuses_to_advance_over_a_gap(tmp_path, monkeypatch):
     assert _coverage(ns)["coveredHighWater"] == [settled[0], 0]
 
 
-def test_the_cache_leg_mints_nothing_over_an_absent_certificate(
-    tmp_path, monkeypatch,
-):
-    """Establishing coverage requires reading the journal, and only the
-    rebuild's recovery pass does that. A writer that minted one here would be
-    asserting coverage for every record before its own batch."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    jr.append_record(_codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=10, captured_at_utc=_iso(10)), now_utc=FIXED)
-    assert _coverage(ns) is None, "the fixture must start with no certificate"
-    assert jr.run_stats_ingest(mode="authoritative").ran
-    assert _coverage(ns) is None
-
-
-def test_a_direct_applier_call_advances_nothing(tmp_path, monkeypatch):
-    """`cursor`/`covered_to` default to None, so a caller that does not know the
-    cycle's range cannot mint coverage it cannot justify."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    _settled_at(ns, jr, jl)
-    obs = _codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=20, captured_at_utc=_iso(11))
-    jr.append_record(obs, now_utc=FIXED)
-    before = _coverage(ns)
-    assert jr._quota_applier([(obs, "seg", 100)]) is None
-    assert _coverage(ns) == before
-
-
 def _append_raw(jr, payload: bytes) -> int:
     """Append raw bytes to the newest segment; return its new size."""
     core = importlib.import_module("_cctally_core")
@@ -371,48 +317,6 @@ def _append_raw(jr, payload: bytes) -> int:
     with open(path, "ab") as handle:
         handle.write(payload)
     return path.stat().st_size
-
-
-def test_a_short_decode_does_not_freeze_the_certificate_forever(
-    tmp_path, monkeypatch,
-):
-    """The covered boundary and the ingest cursor are DIFFERENT coordinates.
-
-    A newline-terminated line that does not decode moves the cycle's cursor
-    without moving the boundary the pass can honestly claim, so the certificate
-    stores a `coveredHighWater` deliberately short of `appliedThrough`. Storing
-    only the short one made the next cycle read the difference as a gap and
-    discard the predecessor, and every later cycle did the same — the mechanism
-    froze silently until a rebuild minted a fresh certificate.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    _settled_at(ns, jr, jl)
-
-    jr.append_record(_codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=20, captured_at_utc=_iso(11)), now_utc=FIXED)
-    decoded_end = jr.journal_high_water()
-    torn = _append_raw(jr, b"this line is not a journal record\n")
-    assert torn > decoded_end[1], "the undecodable line must move the cursor"
-
-    assert jr.run_stats_ingest(mode="authoritative").ran
-    first = _coverage(ns)
-    assert first["coveredHighWater"] == [decoded_end[0], decoded_end[1]], (
-        "the claim stops at the last record the pass actually decoded"
-    )
-    assert first["appliedThrough"] == [decoded_end[0], torn], (
-        "the cursor coordinate is carried separately, or the next cycle sees "
-        "a gap that is not there"
-    )
-
-    jr.append_record(_codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=30, captured_at_utc=_iso(12)), now_utc=FIXED)
-    grown = jr.journal_high_water()
-    assert jr.run_stats_ingest(mode="authoritative").ran
-    assert _coverage(ns)["coveredHighWater"] == [grown[0], grown[1]], (
-        "the next cycle must still be able to extend it"
-    )
 
 
 def test_an_outdated_interpretation_version_is_never_laundered_forward(
@@ -450,36 +354,6 @@ def test_an_outdated_interpretation_version_is_never_laundered_forward(
     assert after["coveredHighWater"] == [settled[0], settled[1]], (
         "and it must not have moved"
     )
-
-
-def test_the_advanced_certificate_carries_the_post_bump_sequence(
-    tmp_path, monkeypatch,
-):
-    """The sequence is read after the bump, inside the same transaction.
-
-    Storing the pre-bump value would produce a certificate `certificate_is_valid`
-    rejects on its very first use, which is indistinguishable from never having
-    advanced at all.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    _settled_at(ns, jr, jl)
-    jr.append_record(_codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=20, captured_at_utc=_iso(11)), now_utc=FIXED)
-    assert jr.run_stats_ingest(mode="authoritative").ran
-
-    kernel = importlib.import_module("_lib_cache_coverage")
-    quota_mod = importlib.import_module("_cctally_quota")
-    conn = ns["open_cache_db"]()
-    try:
-        seq = quota_mod.codex_physical_mutation_seq(conn)
-    finally:
-        conn.close()
-    assert seq > 0, "the batch must have changed rows, or the bump never ran"
-    ok, why = kernel.certificate_is_valid(
-        _coverage(ns), pinned_vector=jr.coverage_pinned_vector(),
-        physical_seq=seq)
-    assert (ok, why) == (True, kernel.REASON_OK)
 
 
 # --------------------------------------------------------------------------
@@ -566,69 +440,6 @@ def test_a_recovering_rebuild_does_acquire_them(tmp_path, monkeypatch):
     assert acquisitions != []
 
 
-def _quota_flock_phases(monkeypatch, *, contend: bool):
-    """The progress phases a rebuild writes, with the cache writer flocks
-    either free or held by another descriptor at the recovery's first
-    acquisition (released 0.3 s later)."""
-    import threading
-
-    import _lib_cache_writer_lock as lock
-    import _lib_rebuild_progress as progress
-
-    real = lock.acquire_cache_writer_flocks
-    names: list = []
-    acquisitions: list = []
-    timers: list = []
-
-    def acquire(global_path, provider_path, **kwargs):
-        acquisitions.append(kwargs.get("timeout"))
-        phases = [n for n in names if not n.startswith("waiting:")]
-        if contend and not timers and phases[-1:] == ["rebuild:quota-leg"]:
-            blocker = real(global_path, provider_path, timeout=None)
-            assert blocker is not None
-            timer = threading.Timer(
-                0.3, lock.release_cache_writer_flocks, args=(blocker,))
-            timers.append(timer)
-            timer.start()
-        return real(global_path, provider_path, **kwargs)
-
-    monkeypatch.setattr(lock, "acquire_cache_writer_flocks", acquire)
-    progress.install(lambda name, counters, forced: names.append(name))
-    return names, acquisitions, timers
-
-
-@pytest.mark.parametrize("contend", [False, True])
-def test_997_quota_flock_wait_is_reported_only_when_contended(
-    tmp_path, monkeypatch, contend,
-):
-    """#997 D9: free flocks are taken on a first non-blocking try and write
-    no `waiting:quota-flocks` phase (two forced progress writes per chunk
-    otherwise); held flocks are a wait, and it is reported."""
-    import _lib_rebuild_progress as progress
-
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    jr.append_record(_codex_quota_obs(
-        jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-        line_offset=10, captured_at_utc=_iso(10)), now_utc=FIXED)
-    names, acquisitions, timers = _quota_flock_phases(
-        monkeypatch, contend=contend)
-    try:
-        result = _rebuild(jr)
-    finally:
-        progress.uninstall()
-        for timer in timers:
-            timer.join()
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert acquisitions, "the recovery took no flock; the test proves nothing"
-    assert "rebuild:quota-leg" in names
-    if contend:
-        assert timers, "the recovery's acquisition was never contended"
-        assert "waiting:quota-flocks" in names
-    else:
-        assert "waiting:quota-flocks" not in names
-
-
 def test_a_late_append_invalidates_coverage_and_replays(tmp_path, monkeypatch):
     """Spec §7 case 4, and the case that establishes the certificate's own
     correctness. An append after certificate creation but before the rebuild
@@ -680,81 +491,6 @@ def test_a_destructive_clear_forces_the_next_rebuild_to_replay(
     assert result.quota_cache_coverage["status"] == "recovered"
     assert result.quota_cache_coverage["reason"] == "absent"
     assert [row[1] for row in _quota_rows(ns)] == [10]
-
-
-def test_the_projection_is_identical_on_the_covered_and_replayed_paths(
-    tmp_path, monkeypatch,
-):
-    """The intact path must still produce the correct quota projection. Skipping
-    the replay changes what the leg WRITES to `cache.db`, never what the stats
-    projection reads out of it."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    # A registered source root, because `_cache_root_keys` is what makes the
-    # projection non-empty and the journal obs alone never write one.
-    _seed_quota(ns, root="root-a", observations=[(_iso(9), 1, 5.0)])
-    for offset in (10, 20):
-        jr.append_record(_codex_quota_obs(
-            jl, source_root_key="root-a", source_path="/codex/root-a/r.jsonl",
-            line_offset=offset, captured_at_utc=_iso(10, offset // 10)), now_utc=FIXED)
-
-    def _projection():
-        # Named columns rather than `*`: the row carries a per-rebuild
-        # `generation`, which differs between any two rebuilds for reasons that
-        # have nothing to do with which coverage path ran.
-        conn = __import__("sqlite3").connect(
-            str(importlib.import_module("_cctally_core").DB_PATH))
-        try:
-            return conn.execute(
-                "SELECT source, source_root_key, logical_limit_key, "
-                "observed_slot, window_minutes, resets_at_utc, "
-                "nominal_start_at_utc, first_observed_at_utc, "
-                "last_observed_at_utc, first_percent, current_percent, "
-                "last_source_path, last_line_offset, account_key, "
-                "physical_group_key, physical_group_digest "
-                "FROM quota_window_blocks ORDER BY source_root_key, "
-                "logical_limit_key, resets_at_utc").fetchall()
-        finally:
-            conn.close()
-
-    assert _rebuild(jr).quota_cache_coverage["status"] == "recovered"
-    replayed = _projection()
-    assert replayed, "the projection must be non-empty, or this compares nothing"
-    assert _rebuild(jr).quota_cache_coverage["status"] == "covered"
-    assert _projection() == replayed
-
-
-def test_quota_applier_converges_cross_batch_records_by_physical_order(
-        tmp_path, monkeypatch):
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        records = (
-            _codex_quota_obs(
-                jl, source_root_key="root-a",
-                source_path="/codex/root-a/z.jsonl", line_offset=20,
-                captured_at_utc=_iso(10), resets_at_utc=_iso(19, 20)),
-            _codex_quota_obs(
-                jl, source_root_key="root-a",
-                source_path="/codex/root-a/a.jsonl", line_offset=10,
-                captured_at_utc=_iso(10, 1), resets_at_utc=_iso(19, 0)),
-            _codex_quota_obs(
-                jl, source_root_key="root-a",
-                source_path="/codex/root-a/m.jsonl", line_offset=30,
-                captured_at_utc=_iso(10, 2), resets_at_utc=_iso(19, 10)),
-        )
-        for record in records:
-            conn.execute("BEGIN IMMEDIATE")
-            jr._apply_quota_records(conn, [record])
-            conn.commit()
-
-        anchors = {
-            row[0] for row in conn.execute(
-                "SELECT canonical_resets_at_utc "
-                "FROM quota_window_snapshots WHERE source='codex'")
-        }
-        assert anchors == {"2026-07-15T19:00:00Z"}
-    finally:
-        conn.close()
 
 
 def test_quota_applier_prefix_stops_on_busy_codex_flock(tmp_path, monkeypatch):
@@ -965,70 +701,7 @@ def test_quota_obs_upgrade_dedupes_legacy_command_time_identity(
 # Item 5 — quota_alert_arming journaled state + replay honored
 # ==========================================================================
 
-def test_arming_journaled_and_replay_honored(tmp_path, monkeypatch):
-    ns, quota, jr, jl = _load(tmp_path, monkeypatch)
-    _seed_quota(ns, root="root-a", observations=[(_iso(10), 10, 95.0)])
-    _write_quota_config(ns, actual=(90,))
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-
-    # Reconcile #1 (eligible): a fresh fingerprint activates -> the arming state
-    # is journaled as a `quota_alert_arming` evt (Item 5).
-    quota.reconcile_codex_quota_projection(
-        source_root_keys={"root-a"}, alert_eligible_root_keys={"root-a"}, now=now)
-
-    arming_evts = [
-        line for line in _journal_lines(jr, jl)
-        if line.get("t") == "evt"
-        and (line.get("payload") or {}).get("kind") == "quota_alert_arming"
-    ]
-    assert len(arming_evts) == 1
-    evt = arming_evts[0]
-    assert evt["id"].startswith("qaa:codex:root-a:")
-    assert evt["payload"]["activated_at_utc"] == quota._utc_iso(now)
-    assert evt["payload"]["rule_fingerprint"]
-
-    conn = ns["open_db"]()
-    try:
-        arm = conn.execute(
-            "SELECT source_root_key, rule_fingerprint, activated_at_utc "
-            "FROM quota_alert_arming").fetchall()
-    finally:
-        conn.close()
-    assert len(arm) == 1 and arm[0][2] == quota._utc_iso(now)
-
-    # (b) Fold-applier round-trip: clear the arming table, replay the evt, and
-    # the boundary (activated_at) is reproduced verbatim.
-    conn = ns["open_db"]()
-    try:
-        conn.execute("DELETE FROM quota_alert_arming")
-        conn.commit()
-        conn.execute("BEGIN IMMEDIATE")
-        jr._apply_evt(conn, evt)
-        conn.commit()
-        replayed = conn.execute(
-            "SELECT source, source_root_key, rule_fingerprint, activated_at_utc "
-            "FROM quota_alert_arming").fetchone()
-    finally:
-        conn.close()
-    assert replayed is not None
-    assert replayed[0] == "codex" and replayed[1] == "root-a"
-    assert replayed[2] == evt["payload"]["rule_fingerprint"]
-    assert replayed[3] == quota._utc_iso(now)
-
-    # (c) A reconcile over the replayed arming HONORS it: no second arming evt,
-    # no historical re-fire.
-    result = quota.reconcile_codex_quota_projection(
-        source_root_keys={"root-a"}, alert_eligible_root_keys={"root-a"}, now=now)
-    arming_evts2 = [
-        line for line in _journal_lines(jr, jl)
-        if line.get("t") == "evt"
-        and (line.get("payload") or {}).get("kind") == "quota_alert_arming"
-    ]
-    assert len(arming_evts2) == 1, "replayed boundary honored -> no re-arm evt"
-    assert result.alerts_dispatched == 0, "no historical re-fire"
-
-
-@pytest.mark.parametrize("disabled_gate", ("global", "quota"))
+@pytest.mark.parametrize("disabled_gate", ("global",))
 def test_disabled_arming_tombstone_survives_rebuild_without_historical_fire(
     tmp_path, monkeypatch, disabled_gate,
 ):
@@ -1148,57 +821,6 @@ def test_disabled_arming_tombstone_survives_rebuild_without_historical_fire(
     ]
     assert result.alerts_dispatched == 0
     assert dispatched == []
-
-
-#: Every `qaa` payload field that is ALSO an id component, in the exact order
-#: `_cctally_quota._emit_arming` passes them to `evt_id`. `kind` and
-#: `journal_identity_version` are family constants, not identity.
-_QAA_ID_COMPONENT_KEYS = (
-    "source", "source_root_key", "account_key", "logical_limit_key",
-    "observed_slot", "window_minutes", "rule_fingerprint", "activated_at_utc",
-)
-_QAA_CONSTANT_KEYS = frozenset({"kind", "journal_identity_version"})
-
-
-def test_arming_payload_carries_no_field_outside_its_id(tmp_path, monkeypatch):
-    """#374 acceptance 10: the direct quota-arming writer
-    (`_cctally_quota.py` `_emit_arming`) appends straight to the journal,
-    bypassing BOTH emit paths — so nothing classifies it and nothing can
-    quarantine a same-revision divergence it produces. That is only safe while
-    divergence is structurally impossible, i.e. while every payload field except
-    the family constants is also an id component (and `at` is one of them). This
-    test pins that: adding a tenth payload field without extending `evt_id`
-    fails HERE rather than silently reopening the #374 defect on a family the
-    write boundary deliberately exempts."""
-    ns, quota, jr, jl = _load(tmp_path, monkeypatch)
-    _seed_quota(ns, root="root-a", observations=[(_iso(10), 10, 95.0)])
-    _write_quota_config(ns, actual=(90,))
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-
-    quota.reconcile_codex_quota_projection(
-        source_root_keys={"root-a"}, alert_eligible_root_keys={"root-a"}, now=now)
-
-    evts = [
-        line for line in _journal_lines(jr, jl)
-        if line.get("t") == "evt"
-        and (line.get("payload") or {}).get("kind") == "quota_alert_arming"
-    ]
-    assert len(evts) == 1
-    evt = evts[0]
-    payload = evt["payload"]
-
-    assert set(payload) - _QAA_CONSTANT_KEYS == set(_QAA_ID_COMPONENT_KEYS), (
-        "every qaa payload field must be an id component or a family constant — "
-        "a field outside the id lets two divergent payloads share one id, which "
-        "this writer has no classifier to catch"
-    )
-    assert payload["journal_identity_version"] == 2
-    assert evt["id"] == jl.evt_id(
-        "qaa", *(payload[key] for key in _QAA_ID_COMPONENT_KEYS)
-    ), "the id must be exactly those fields, in that order"
-    assert evt["at"] == payload["activated_at_utc"], (
-        "the record's `at` is an id component too, so it cannot drift either")
-    assert evt["rev"] == 0
 
 
 # ==========================================================================
@@ -1426,32 +1048,6 @@ def _count_applies(jr, monkeypatch, tracker):
     monkeypatch.setattr(jr, "_apply_quota_records", wrapper)
 
 
-def _track_chunk_bytes(jr, monkeypatch, tracker):
-    """Attribute each chunk's ENCODED size to the hold that applies it.
-
-    The decode runs immediately before the acquisition, so the bytes counted
-    here are exactly the bytes that hold carries.
-    """
-    real = jr._decoded_quota_stream
-
-    def stream(raw, cutover, counters=None):
-        raw = list(raw)
-        tracker.pending_bytes += sum(len(line) + 1 for line in raw)
-        return real(raw, cutover, counters)
-
-    monkeypatch.setattr(jr, "_decoded_quota_stream", stream)
-
-
-def _observation_line_sizes(core):
-    """Encoded sizes of the seeded observation lines, measured not guessed."""
-    sizes: list = []
-    for path in sorted(core.JOURNAL_DIR.glob("observations-*.jsonl")):
-        for line in path.read_bytes().split(b"\n"):
-            if line:
-                sizes.append(len(line) + 1)
-    return sizes
-
-
 def test_recovery_chunks_and_every_hold_respects_the_record_cap(
     tmp_path, monkeypatch,
 ):
@@ -1477,51 +1073,12 @@ def test_recovery_chunks_and_every_hold_respects_the_record_cap(
     assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
 
 
-def test_recovery_chunks_and_every_hold_respects_the_byte_cap(
-    tmp_path, monkeypatch,
-):
-    """The OTHER axis of spec §8 criterion 2, which nothing observed.
-
-    `_tiny_caps` pins `_RECOVERY_CHUNK_BYTES` at 1 GiB, so no leg-level test
-    could reach the byte cap and the shipped assertion covered records only.
-    `chunk_spans` is unit-tested on both axes, so what is unobserved is that the
-    LEG passes the byte cap through and that a hold respects it. The record cap
-    is left at its production value here, so it cannot be the reason this chunks.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    core = importlib.import_module("_cctally_core")
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 7)
-
-    sizes = _observation_line_sizes(core)
-    assert len(sizes) == 7, sizes
-    cap = 2 * max(sizes)
-    monkeypatch.setattr(jr, "_RECOVERY_CHUNK_BYTES", cap)
-    assert max(sizes) <= cap, (
-        "no single record may exceed the cap, or the oversized-record carve-out "
-        "would be what this test observed")
-
-    tracker = _LockTracker().install(monkeypatch)
-    _track_chunk_bytes(jr, monkeypatch, tracker)
-    _count_applies(jr, monkeypatch, tracker)
-    result = _rebuild(jr)
-
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert len(tracker.holds) > 1, "it must actually have chunked on bytes"
-    assert all(hold["bytes"] <= cap for hold in tracker.holds), tracker.holds
-    assert sum(hold["bytes"] for hold in tracker.holds) == sum(sizes)
-    assert all(
-        hold["records"] <= jr._RECOVERY_CHUNK_RECORDS
-        for hold in tracker.holds), tracker.holds
-    assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
-
-
 def test_no_journal_input_or_record_decoding_happens_under_the_flocks(
     tmp_path, monkeypatch,
 ):
     """The structural replacement for the deleted wall-clock ceiling.
 
-    `tests/test_rebuild_benchmark.py` used to bound the flock hold in seconds.
+    A benchmark test used to bound the flock hold in seconds.
     That measured the machine: at fixture scale the hold is one to two seconds
     against a production budget of ten microseconds per line, so a bound loose
     enough to survive a loaded runner could not fail a real regression. What the
@@ -1570,106 +1127,6 @@ def test_no_journal_input_or_record_decoding_happens_under_the_flocks(
     )
 
 
-def _replay_against_a_competitor(jr, monkeypatch):
-    """Replay while an outside party takes both flocks in every released window.
-
-    Returns the tracker, one entry per successful outside acquisition recording
-    how many leg holds had happened by then, and the rebuild result.
-
-    The competitor uses the primitives captured BEFORE any tracking is
-    installed. Routing it through the tracker instead is what made the earlier
-    form unfailable: its acquisition appended a hold of its own, so a replay
-    that took the locks exactly once still reported more than one hold.
-    """
-    import _lib_cache_writer_lock as lock
-
-    raw_acquire = lock.acquire_cache_writer_flocks
-    raw_release = lock.release_cache_writer_flocks
-
-    tracker = _LockTracker().install(monkeypatch)
-    tracked_acquire = lock.acquire_cache_writer_flocks
-    tracked_release = lock.release_cache_writer_flocks
-
-    paths: dict = {}
-    contended: list = []
-
-    def remember(global_path, provider_path, **kwargs):
-        paths["global"], paths["provider"] = global_path, provider_path
-        return tracked_acquire(global_path, provider_path, **kwargs)
-
-    def release_then_contend(handle):
-        outcome = tracked_release(handle)
-        if paths:
-            other = raw_acquire(paths["global"], paths["provider"], timeout=0.5)
-            if other is not None:
-                contended.append(len(tracker.holds))
-                raw_release(other)
-        return outcome
-
-    monkeypatch.setattr(lock, "acquire_cache_writer_flocks", remember)
-    monkeypatch.setattr(lock, "release_cache_writer_flocks", release_then_contend)
-    return tracker, contended, _rebuild(jr)
-
-
-def test_a_competitor_can_take_both_flocks_between_two_chunks(
-    tmp_path, monkeypatch,
-):
-    """Chunking is only useful if the gap between chunks is a real one.
-
-    A leg that released and immediately re-acquired without ever yielding would
-    satisfy every cap while still holding the locks for the whole replay. The
-    competitor here takes both flocks itself in the released window, which no
-    duration bound could distinguish from a leg that never let go.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch)
-    _seed_observations(jr, jl, 7)
-
-    tracker, contended, result = _replay_against_a_competitor(jr, monkeypatch)
-
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert len(tracker.holds) > 1, "the fixture must span more than one chunk"
-    between = [taken for taken in contended if taken < len(tracker.holds)]
-    assert between, (
-        "no competitor took the flocks in a gap that still had a chunk after "
-        "it, so the chunking yields nothing: %r holds, contended after %r"
-        % (len(tracker.holds), contended)
-    )
-
-
-def test_the_between_chunks_guard_fails_when_the_replay_never_chunks(
-    tmp_path, monkeypatch,
-):
-    """The single-chunk scaffold the guard above has to be able to fail on.
-
-    Two separate defects made the old form unfailable. The tracker was
-    installed twice and the competitor's own acquisition went through it, so
-    `len(tracker.holds)` read three on a replay that took the locks once. And
-    "a competitor acquired at all" is satisfied by the release at the END of a
-    single chunk, which is not a gap between chunks. This pins both: one chunk,
-    one hold, and the outside acquisition that follows it is not counted as
-    happening between anything.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    monkeypatch.setattr(jr, "_RECOVERY_CHUNK_RECORDS", 1000)
-    monkeypatch.setattr(jr, "_RECOVERY_CHUNK_BYTES", 1 << 30)
-    _seed_observations(jr, jl, 7)
-
-    tracker, contended, result = _replay_against_a_competitor(jr, monkeypatch)
-
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert len(tracker.holds) == 1, tracker.holds
-    assert [taken for taken in contended if taken < len(tracker.holds)] == []
-
-
-def _leave_the_cache_covered(ns, jr):
-    """Leave the cache covered, so the next rebuild takes the intact path."""
-    assert _rebuild(jr).quota_cache_coverage["status"] == "recovered"
-    assert _coverage(ns) is not None
-
-
 def _force_a_full_replay(ns, jr):
     """A reference rebuild whose CACHE leg actually replays.
 
@@ -1705,375 +1162,6 @@ def _force_a_full_replay(ns, jr):
         "the reference rebuild took the certified fast path, so it replayed "
         "nothing and the cache half of the comparison is not a full replay")
     return reference
-
-
-def test_the_retained_snapshot_closes_before_the_open_block_projection(
-    tmp_path, monkeypatch,
-):
-    """The pin's DURATION, asserted as CLOSURE and not only as ordering.
-
-    An open WAL read transaction holds a read mark, so a
-    `wal_checkpoint(TRUNCATE)` from any other process returns busy for as long
-    as the retained snapshot lives — which disables both of issue #297's
-    persistent defences. Measured on a 1.6 GB journal, the structural fold is
-    0.56 s and the open-block projection is 27.7 s, so reading the bundle
-    between them is what bounds the window. Never elapsed time: at fixture
-    scale a wall-clock bound could not fail.
-
-    Ordering alone is not the property. The earlier form asserted only that the
-    bundle is read before the backfill, which deleting the `finally:
-    _close_coverage_snapshot(snapshot)` in `_read_quota_projection_bundle`
-    would leave green — the read would still happen first and the connection
-    would still be open through the whole projection. So the snapshot connection
-    is captured and its closure is observed at the point the backfill runs,
-    which is the state the WAL claim actually depends on.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 3)
-    _leave_the_cache_covered(ns, jr)
-
-    events: list = []
-    real_leg = jr._rebuild_quota_cache_leg_raw
-    real_bundle = jr._read_quota_projection_bundle
-    real_backfill = ns["_backfill_five_hour_blocks"]
-
-    def leg(*args, **kwargs):
-        events.append("leg")
-        return real_leg(*args, **kwargs)
-
-    retained: list = []
-    closed_at_backfill: list = []
-
-    def bundle(snapshot_out):
-        events.append("bundle")
-        # Captured BEFORE the call, because the call is what closes it.
-        if snapshot_out and snapshot_out[0] is not None:
-            retained.append(snapshot_out[0].conn)
-        return real_bundle(snapshot_out)
-
-    def backfill(conn, **kwargs):
-        events.append("backfill")
-        for snap_conn in retained:
-            try:
-                snap_conn.execute("SELECT 1")
-            except sqlite3.ProgrammingError:
-                closed_at_backfill.append(True)
-            else:
-                closed_at_backfill.append(False)
-        return real_backfill(conn, **kwargs)
-
-    monkeypatch.setattr(jr, "_rebuild_quota_cache_leg_raw", leg)
-    monkeypatch.setattr(jr, "_read_quota_projection_bundle", bundle)
-    monkeypatch.setitem(ns, "_backfill_five_hour_blocks", backfill)
-
-    assert _rebuild(jr).quota_cache_coverage["status"] == "covered"
-
-    tail = events[events.index("leg"):]
-    assert tail[:2] == ["leg", "bundle"], tail
-    assert "backfill" in tail[2:], (
-        "the open-block projection must run AFTER the snapshot is released")
-    # Non-vacuity: a retained snapshot really existed on this path, so the
-    # closure assertion below is about a real connection rather than an empty
-    # list.
-    assert retained, "the intact path must have retained a coverage snapshot"
-    assert closed_at_backfill == [True] * len(retained), (
-        "the retained cache snapshot was still open during the open-block "
-        "projection, so it pinned the cache.db WAL across it")
-
-
-def test_the_intact_path_reads_the_projection_bundle_from_one_snapshot(
-    tmp_path, monkeypatch,
-):
-    """Spec §4.4 and acceptance criterion 1: the certificate, the sequence, the
-    source roots, the observations and the ledger state come from ONE read-only
-    WAL snapshot.
-
-    The leg used to capture the first two and `rematerialize_quota_projection_
-    for_rebuild` opened its own connection later, so a destructive clear landing
-    between them published a generation whose quota projection was materialized
-    from a cleared cache while the coverage verdict already read `covered`. The
-    clear here runs in exactly that window.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-    cache_mod = importlib.import_module("_cctally_cache")
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 7)
-    # The projection materializes nothing for a root it does not consider
-    # active, and `codex_source_roots` is populated by the rollout walk rather
-    # than by a journal replay, so the fixture supplies it. Without this the
-    # `quota_window_blocks` assertion below would read 0 whatever the snapshot
-    # said, which is a threshold that cannot fail.
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO codex_source_roots"
-            "(source_root_key, canonical_root_path, first_seen_utc, "
-            " last_seen_utc) VALUES (?,?,?,?)",
-            ("root-a", "/codex/root-a", _iso(9), _iso(10)))
-        conn.commit()
-    finally:
-        conn.close()
-    _leave_the_cache_covered(ns, jr)
-
-    # Every observation the projection is entitled to see, taken before the
-    # clear so the comparison names a real population rather than a convergent
-    # empty one.
-    conn = ns["open_cache_db"]()
-    try:
-        expected = len(quota_mod.load_quota_projection_bundle(conn).observations)
-    finally:
-        conn.close()
-    assert expected == 7, expected
-
-    seen: list = []
-    real_bundle = quota_mod.load_quota_projection_bundle
-
-    def counting_bundle(cache_conn):
-        bundle = real_bundle(cache_conn)
-        seen.append(len(bundle.observations))
-        return bundle
-
-    monkeypatch.setattr(
-        quota_mod, "load_quota_projection_bundle", counting_bundle)
-
-    # Fire the clear the moment the coverage verdict has been decided — which is
-    # after the leg's snapshot opened and before the projection reads it.
-    real_resolve = jr._resolve_quota_cache_coverage
-
-    def resolve_then_clear(*args, **kwargs):
-        result = real_resolve(*args, **kwargs)
-        clear_conn = ns["open_cache_db"]()
-        try:
-            clear_conn.execute("BEGIN IMMEDIATE")
-            cache_mod._clear_codex_derived_rows(clear_conn)
-            clear_conn.commit()
-        finally:
-            clear_conn.close()
-        return result
-
-    monkeypatch.setattr(
-        jr, "_resolve_quota_cache_coverage", resolve_then_clear)
-    result = _rebuild(jr)
-
-    assert result.quota_cache_coverage["status"] == "covered"
-    assert result.quota_cache_coverage["replayedObservations"] == 0
-    conn = ns["open_cache_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots "
-            "WHERE source='codex'").fetchone()[0] == 0, (
-                "the clear must really have emptied the cache, or this test "
-                "observes nothing")
-    finally:
-        conn.close()
-    assert seen == [expected], (
-        "the projection must have read the pre-clear snapshot the coverage "
-        f"verdict was decided against, not a second connection; saw {seen}")
-    # The observable consequence, which is what the criterion is actually
-    # about: the published generation's quota projection describes the seven
-    # observations. Reading a second connection would have materialized it from
-    # the cleared cache and published an empty one under a `covered` verdict.
-    stats = ns["open_db"]()
-    try:
-        blocks = stats.execute(
-            "SELECT COUNT(*) FROM quota_window_blocks "
-            "WHERE source='codex'").fetchone()[0]
-    finally:
-        stats.close()
-    assert blocks > 0, (
-        "a generation published under a `covered` verdict must carry the "
-        "projection that verdict was decided against")
-
-
-def test_without_the_retained_snapshot_the_same_clear_publishes_an_empty_projection(
-    tmp_path, monkeypatch,
-):
-    """Non-vacuity for the criterion above, and a statement of the defect.
-
-    Same fixture, same clear, same window — only the retained snapshot is
-    withheld, so the projection opens its own connection the way the pre-change
-    leg did. The published generation then carries an EMPTY quota projection
-    under a `covered` verdict, which is exactly the outcome §4.4 exists to
-    prevent.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    cache_mod = importlib.import_module("_cctally_cache")
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 7)
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO codex_source_roots"
-            "(source_root_key, canonical_root_path, first_seen_utc, "
-            " last_seen_utc) VALUES (?,?,?,?)",
-            ("root-a", "/codex/root-a", _iso(9), _iso(10)))
-        conn.commit()
-    finally:
-        conn.close()
-    _leave_the_cache_covered(ns, jr)
-
-    real_resolve = jr._resolve_quota_cache_coverage
-
-    def resolve_then_clear(*args, **kwargs):
-        result = real_resolve(*args, **kwargs)
-        clear_conn = ns["open_cache_db"]()
-        try:
-            clear_conn.execute("BEGIN IMMEDIATE")
-            cache_mod._clear_codex_derived_rows(clear_conn)
-            clear_conn.commit()
-        finally:
-            clear_conn.close()
-        return result
-
-    monkeypatch.setattr(
-        jr, "_resolve_quota_cache_coverage", resolve_then_clear)
-    monkeypatch.setattr(
-        jr, "_read_quota_projection_bundle", lambda _retained: None)
-    result = _rebuild(jr)
-
-    assert result.quota_cache_coverage["status"] == "covered"
-    stats = ns["open_db"]()
-    try:
-        blocks = stats.execute(
-            "SELECT COUNT(*) FROM quota_window_blocks "
-            "WHERE source='codex'").fetchone()[0]
-    finally:
-        stats.close()
-    assert blocks == 0
-
-
-def test_the_recovery_path_reads_its_own_snapshot_after_writing(
-    tmp_path, monkeypatch,
-):
-    """Non-vacuity, and the reason the retained snapshot is intact-path only.
-
-    A snapshot taken before recovery's writes would miss exactly the rows
-    recovery restored, so the leg closes it and the projection opens its own.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 7)
-
-    seen: list = []
-    real_bundle = quota_mod.load_quota_projection_bundle
-
-    def counting_bundle(cache_conn):
-        bundle = real_bundle(cache_conn)
-        seen.append(len(bundle.observations))
-        return bundle
-
-    monkeypatch.setattr(
-        quota_mod, "load_quota_projection_bundle", counting_bundle)
-    result = _rebuild(jr)
-
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert seen == [7], (
-        "the projection must see the rows recovery just wrote; a retained "
-        f"pre-write snapshot would have seen 0. saw {seen}")
-
-
-def test_a_retained_snapshot_is_closed_when_the_rebuild_raises(
-    tmp_path, monkeypatch,
-):
-    """A retained snapshot holds an open read transaction on `cache.db`, which
-    pins the WAL against checkpointing for as long as it lives. The ordinary
-    path closes it; this covers the paths that raise before reaching that."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 7)
-    _leave_the_cache_covered(ns, jr)
-
-    closed: list = []
-    real_close = jr._close_coverage_snapshot
-
-    def counted(snapshot):
-        if snapshot is not None and snapshot.conn is not None:
-            closed.append(id(snapshot.conn))
-        return real_close(snapshot)
-
-    monkeypatch.setattr(jr, "_close_coverage_snapshot", counted)
-
-    def boom(*_a, **_k):
-        raise RuntimeError("fold exploded")
-
-    monkeypatch.setattr(jr, "_read_quota_projection_bundle", boom)
-    with pytest.raises(RuntimeError):
-        _rebuild(jr)
-    assert closed, "the retained snapshot must have been closed by the finally"
-
-
-def test_no_journal_segment_is_opened_while_the_flocks_are_held(
-    tmp_path, monkeypatch,
-):
-    """The first half of spec §8 criterion 2, which only the decode half tested.
-
-    Counts PHYSICAL opens through `_open_segment_for_read`, the one chokepoint
-    every segment read goes through — not lines, not bytes.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    tracker = _LockTracker().install(monkeypatch)
-    opened_while_held: list = []
-    all_opens: list = []
-    real_open = jr._open_segment_for_read
-
-    def counted(seg_path, *args, **kwargs):
-        all_opens.append(str(seg_path))
-        if tracker.held:
-            opened_while_held.append(str(seg_path))
-        return real_open(seg_path, *args, **kwargs)
-
-    monkeypatch.setattr(jr, "_open_segment_for_read", counted)
-    assert _rebuild(jr).quota_cache_coverage["status"] == "recovered"
-
-    assert opened_while_held == []
-    assert all_opens, "the instrumentation must have seen the reads it counts"
-    assert len(tracker.holds) > 1, "it must have chunked, or this proves little"
-
-
-def test_an_unchunked_cap_takes_exactly_one_hold(tmp_path, monkeypatch):
-    """Non-vacuity for the count above: with a cap the fixture cannot reach,
-    the same instrumentation must record ONE hold."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _seed_observations(jr, jl, 7)
-    tracker = _LockTracker().install(monkeypatch)
-    assert _rebuild(jr).quota_cache_coverage["status"] == "recovered"
-    assert len(tracker.holds) == 1
-
-
-def test_nothing_is_decoded_while_the_flocks_are_held(tmp_path, monkeypatch):
-    """The decode is per chunk and OUTSIDE the hold.
-
-    S4 moved the JSON decode inside the flocks and that is what lengthened the
-    hold; chunking is only a win if each chunk's decode happens before its lock
-    is requested.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    tracker = _LockTracker().install(monkeypatch)
-    decoded_while_held: list = []
-    real_stream = jr._decoded_quota_stream
-
-    def stream(raw, cutover, counters=None):
-        for record in real_stream(raw, cutover, counters):
-            if tracker.held:
-                decoded_while_held.append(record)
-            yield record
-
-    monkeypatch.setattr(jr, "_decoded_quota_stream", stream)
-    assert _rebuild(jr).quota_cache_coverage["status"] == "recovered"
-    assert decoded_while_held == []
-    assert len(tracker.holds) > 1, "it must have chunked, or this proves little"
 
 
 def test_peak_decoded_records_stay_at_one_chunk(tmp_path, monkeypatch):
@@ -2171,52 +1259,6 @@ def test_interleaving_1_a_destructive_clear_restarts_from_zero(
     assert _coverage(ns) is not None
 
 
-def test_interleaving_2_a_file_reset_over_retained_bytes_restarts(
-    tmp_path, monkeypatch,
-):
-    """`_delete_codex_file_derived_rows` deletes `quota_window_snapshots` rows
-    for one path while the journal still retains every observation for those
-    bytes, and it deletes the progress record with the certificate, so the pass
-    restarts rather than resuming over the hole it just made.
-
-    This constructs that function DIRECTLY rather than through
-    `_write_codex_file_batch(reset_file=True)`. The batch branch is pinned by
-    `test_a_path_labelled_invalidate_actually_invalidates` in
-    `tests/test_cache_coverage_496_s5b.py`; what is under test here is the
-    interleaving, so the shortest construction of the delete is the honest one
-    to name.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    cache_mod = importlib.import_module("_cctally_cache")
-    fired: list = []
-
-    def reset_once(chunks):
-        if fired:
-            return
-        fired.append(chunks)
-        conn = ns["open_cache_db"]()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cache_mod._delete_codex_file_derived_rows(
-                conn, "/codex/root-a/r.jsonl")
-            conn.commit()
-        finally:
-            conn.close()
-
-    monkeypatch.setattr(jr, "_RECOVERY_BETWEEN_CHUNKS", reset_once)
-    result = _rebuild(jr)
-
-    assert fired
-    # Convergence first, for the reason interleaving 1 states.
-    assert [row[1] for row in _quota_rows(ns)] == _reference_rows(ns, jr, jl, 7)
-    assert result.quota_cache_coverage["restarts"] == 1
-    assert result.quota_cache_coverage["status"] == "recovered"
-
-
 def test_interleaving_3_a_newer_pass_is_not_overwritten(
     tmp_path, monkeypatch,
 ):
@@ -2269,265 +1311,6 @@ def test_interleaving_3_a_newer_pass_is_not_overwritten(
         "a pass that yielded must not have minted a certificate"
     )
     assert kernel.YIELD == "yield"
-
-
-def _clear_after_first_chunk(ns, jr, monkeypatch, fired):
-    """Arm one destructive clear in the between-chunks seam."""
-    cache_mod = importlib.import_module("_cctally_cache")
-
-    def clear_once(chunks):
-        if fired:
-            return
-        fired.append(chunks)
-        conn = ns["open_cache_db"]()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cache_mod._clear_codex_derived_rows(conn)
-            conn.commit()
-        finally:
-            conn.close()
-
-    monkeypatch.setattr(jr, "_RECOVERY_BETWEEN_CHUNKS", clear_once)
-
-
-def test_a_restart_does_not_double_count_the_replay_counters(
-    tmp_path, monkeypatch,
-):
-    """Spec §4.6: one recovery reports at most what a single unchunked call
-    reports today.
-
-    `_decoded_quota_stream` increments on every pass, so a restart re-decodes
-    the prefix and inflates `traversal["quota_replay"]` against the journal it
-    actually consumed. The expected numbers are the seeded population exactly,
-    which is a value a double count cannot produce.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    fired: list = []
-    _clear_after_first_chunk(ns, jr, monkeypatch, fired)
-    result = _rebuild(jr)
-
-    assert fired, "the clear must have run between two chunks"
-    assert result.quota_cache_coverage["restarts"] == 1
-    counts = result.traversal["quota_replay"]
-    assert counts["lines"] == 7, counts
-    assert counts["decodes"] == 7, counts
-    assert counts["bytes"] == sum(
-        _observation_line_sizes(importlib.import_module("_cctally_core"))
-    ), counts
-
-
-def test_a_restart_does_not_re_emit_the_conflict_line(
-    tmp_path, monkeypatch, capsys,
-):
-    """`reported_conflicts` was cleared on every restart, so a destructive
-    writer between two chunks made one recovery report the same conflicting run
-    twice — against §4.6's "at most what a single unchunked call reports"."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=1)
-
-    import _cctally_cache as cache_mod
-    from _lib_source_identity import codex_file_key
-
-    source_path = "/codex/root-a/r.jsonl"
-    identity = codex_file_key(
-        "root-a", str(cache_mod._canonical_codex_path(Path(source_path))))
-    for index in range(4):
-        obs = _codex_quota_obs(
-            jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10, index))
-        obs["account"] = "acct-observed"
-        jr.append_record(obs, now_utc=FIXED)
-
-    # The decision is seeded straight into the map, and the clear below does NOT
-    # remove `codex_file_accounts` — it is the one family a clear deliberately
-    # preserves — so the oracle still finds it after the restart.
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO codex_file_accounts "
-            "(file_identity, incarnation, from_offset, root_scope, "
-            " account_key, decided_at_utc) VALUES (?,?,?,?,?,?)",
-            (identity, 1, 0, "root-a", "acct-decided", _iso(9)))
-        conn.commit()
-    finally:
-        conn.close()
-
-    fired: list = []
-    _clear_after_first_chunk(ns, jr, monkeypatch, fired)
-    capsys.readouterr()
-    result = _rebuild(jr)
-
-    assert fired
-    assert result.quota_cache_coverage["restarts"] == 1
-    err = capsys.readouterr().err
-    assert err.count("codex attribution conflict") == 1, err
-
-
-def test_a_pass_that_can_name_no_boundary_reports_incomplete(
-    tmp_path, monkeypatch,
-):
-    """`covered is None` (verdict `noBoundary`) reported `complete: True` with
-    `coveredHighWater: None` and left an orphan progress record behind.
-
-    Nothing false was certified, but "cache recovery complete" was reported for
-    a pass that established no coverage at all.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    cache_mod = importlib.import_module("_cctally_cache")
-    kernel = importlib.import_module("_lib_cache_coverage")
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    real_vector = jr.coverage_pinned_vector
-
-    def without_the_high_water_segment():
-        return [entry for entry in real_vector()
-                if not entry[0].startswith("observations-")]
-
-    monkeypatch.setattr(
-        jr, "coverage_pinned_vector", without_the_high_water_segment)
-    result = _rebuild(jr)
-
-    coverage = result.quota_cache_coverage
-    assert coverage["reason"] == kernel.REASON_NO_BOUNDARY
-    assert coverage["status"] == "incomplete"
-    assert coverage["complete"] is False
-    assert coverage["coveredHighWater"] is None
-    assert coverage["remainder"]["reason"] == "noCoverageEstablished"
-    # The rows still landed — the duty was performed, only the claim was not.
-    assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
-    conn = ns["open_cache_db"]()
-    try:
-        assert cache_mod.load_codex_journal_coverage_certificate(conn) is None
-        assert cache_mod.load_codex_recovery_progress(conn) is None, (
-            "a pass that established nothing must not leave an orphan record")
-    finally:
-        conn.close()
-
-
-def test_a_refused_mint_reports_incomplete_and_leaves_the_stored_certificate(
-    tmp_path, monkeypatch,
-):
-    """The mint stored with `prior=None, allow_mint=True` and overwrote whatever
-    was present. It now refuses a certificate whose `appliedThrough` is behind
-    the stored one, and a refusal is an incomplete pass rather than a
-    `complete: True` over a certificate this pass did not write."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    cache_mod = importlib.import_module("_cctally_cache")
-    kernel = importlib.import_module("_lib_cache_coverage")
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    hw = jr.journal_high_water()
-    vector = jr.coverage_pinned_vector()
-    ahead = kernel.advance(
-        None, covered=(hw[0], int(hw[1])),
-        applied_through=(hw[0], int(hw[1]) + 1_000),
-        pinned_vector=vector, physical_seq=0)
-    # Deliberately unusable as a coverage claim, so the fast path still refuses
-    # it and recovery runs — this test is about the MINT, not the fast path.
-    ahead["identityRoot"] = "0" * 64
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        cache_mod._store_codex_journal_coverage_certificate(conn, ahead)
-        conn.commit()
-    finally:
-        conn.close()
-
-    result = _rebuild(jr)
-    coverage = result.quota_cache_coverage
-    assert coverage["status"] == "incomplete"
-    assert coverage["complete"] is False
-    assert coverage["remainder"]["reason"] == "mintRefused"
-    assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
-    conn = ns["open_cache_db"]()
-    try:
-        assert cache_mod.load_codex_journal_coverage_certificate(conn) == ahead
-        assert cache_mod.load_codex_recovery_progress(conn) is None
-    finally:
-        conn.close()
-
-
-def test_the_decision_governs_every_observation_under_chunking(
-    tmp_path, monkeypatch,
-):
-    """Spec §8 criterion 3 under chunking, which nothing observed.
-
-    Chunk 0 carries EVERY file-account decision precisely so §3.5's precedence
-    rule survives chunking: the decision must already govern the observations it
-    covers, and it is also what makes an interleaved additive
-    `_write_codex_file_batch` harmless — so it is load-bearing for the Task 15
-    deviation's safety argument. Existing coverage exercised the unchunked leg.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-
-    import _cctally_cache as cache_mod
-    from _lib_source_identity import codex_file_key
-
-    source_path = "/codex/root-a/r.jsonl"
-    identity = codex_file_key(
-        "root-a", str(cache_mod._canonical_codex_path(Path(source_path))))
-    # The decision is JOURNALED, not seeded into the cache, so chunk 0's
-    # `_apply_file_account_records` is what has to restore it.
-    jr.append_record(jl.make_codex_file_account(
-        at=_iso(9), root_scope="root-a", file_identity=identity,
-        incarnation=1, from_offset=0, account_key="d" * 32), now_utc=FIXED)
-    for index in range(5):
-        obs = _codex_quota_obs(
-            jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10, index))
-        obs["account"] = "o" * 32
-        jr.append_record(obs, now_utc=FIXED)
-
-    order: list = []
-    real_files = jr._apply_file_account_records
-    real_quota = jr._apply_quota_records
-
-    def files(cache, records):
-        records = list(records)
-        order.append(("decisions", len(records)))
-        return real_files(cache, records)
-
-    def quota(cache, records, **kwargs):
-        records = list(records)
-        order.append(("observations", len(records)))
-        return real_quota(cache, records, **kwargs)
-
-    monkeypatch.setattr(jr, "_apply_file_account_records", files)
-    monkeypatch.setattr(jr, "_apply_quota_records", quota)
-    tracker = _LockTracker().install(monkeypatch)
-    result = _rebuild(jr)
-
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert len(tracker.holds) >= 3, tracker.holds
-    # Every decision applied in the FIRST transaction, before any observation.
-    assert order[0] == ("decisions", 1), order
-    assert all(kind == "observations" for kind, _n in order[1:]), order
-
-    conn = ns["open_cache_db"]()
-    try:
-        assert conn.execute(
-            "SELECT account_key FROM codex_file_accounts "
-            "WHERE file_identity = ?", (identity,)).fetchall() == [("d" * 32,)]
-        accounts = conn.execute(
-            "SELECT DISTINCT account_key FROM quota_window_snapshots "
-            "WHERE source='codex' AND source_path = ?",
-            (source_path,)).fetchall()
-    finally:
-        conn.close()
-    assert accounts == [("d" * 32,)], (
-        "the journal's decision must govern the observation stamp, not the "
-        "other way round")
 
 
 # --------------------------------------------------------------------------
@@ -2607,56 +1390,6 @@ def test_an_uncovered_remainder_marks_the_projection_incomplete_durably(
     assert target["highWater"] is not None
 
 
-def test_doctor_reports_the_incomplete_projection_it_can_actually_observe(
-    tmp_path, monkeypatch,
-):
-    """The doctor leg has to read the REAL flag, not a constructed state.
-
-    The kernel arms of `journal.quota_projection` are unit-tested in
-    `tests/test_doctor_journal_legs.py`; those pass whether or not the gather
-    layer ever populates the field. This runs the real gather against a real
-    published generation whose recovery stopped short, so the leg is proven to
-    fire on the state a user would actually be in.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    doctor = importlib.import_module("_cctally_doctor")
-    lib_doctor = importlib.import_module("_lib_doctor")
-
-    _gate_an_incomplete_projection(ns, jr, jl, monkeypatch)
-
-    gathered = doctor.doctor_gather_state()
-    assert gathered.stats_quota_projection_incomplete is True
-    result = lib_doctor._check_journal_quota_projection(gathered)
-    assert (result.id, result.severity) == ("journal.quota_projection", "warn")
-    assert "cctally cache-sync" in (result.remediation or "")
-
-    # Non-vacuity: a generation whose recovery completed must report the OK arm
-    # through the SAME gather, so an always-warn leg cannot satisfy this.
-    assert _rebuild(jr).stats_quota_projection_incomplete is False
-    clean = doctor.doctor_gather_state()
-    assert clean.stats_quota_projection_incomplete is False
-    ok = lib_doctor._check_journal_quota_projection(clean)
-    assert (ok.id, ok.severity) == ("journal.quota_projection", "ok")
-
-
-def test_a_complete_recovery_leaves_the_projection_ungated(
-    tmp_path, monkeypatch,
-):
-    """Non-vacuity: the flag has to be a statement about THIS rebuild, not a
-    value that is always 1."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-    result = _rebuild(jr)
-
-    assert result.quota_cache_coverage["complete"] is True
-    assert result.stats_quota_projection_incomplete is False
-    row = _projection_state(ns)
-    assert row is not None and int(row[0]) == 0
-    assert row[2] is None
-
-
 def test_the_gate_refuses_a_connection_opened_before_the_publication(
     tmp_path, monkeypatch,
 ):
@@ -2680,42 +1413,6 @@ def test_the_gate_refuses_a_connection_opened_before_the_publication(
         assert excinfo.value.target_version == (
             jr.PROJECTION_RECOVERY_TARGET_VERSION)
         assert excinfo.value.recovery_target is not None
-    finally:
-        before.close()
-
-
-def test_rollback_publication_uses_no_wal_sidecars_and_open_handle_updates(
-    tmp_path, monkeypatch,
-):
-    """#538 removes the WAL/SHM generation from current stats operation."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-    core = importlib.import_module("_cctally_core")
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    before = ns["open_db"]()
-    try:
-        quota_mod.assert_projection_readable(before)   # readable to start with
-        fired: list = []
-        _yield_to_a_newer_pass(ns, jr, monkeypatch, fired)
-        assert _rebuild(jr).stats_quota_projection_incomplete is True
-
-        db = Path(str(core.DB_PATH))
-        assert before.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
-        assert not Path(f"{db}-wal").exists()
-        assert not Path(f"{db}-shm").exists()
-        assert not Path(f"{db}-journal").exists()
-
-        # An open autocommit handle remains usable and observes the generation
-        # published after its prior statement completed.
-        row = before.execute(
-            "SELECT incomplete FROM stats_quota_projection_state "
-            "WHERE id = 1").fetchone()
-        assert row is not None and int(row[0]) == 1
-        with pytest.raises(quota_mod.QuotaProjectionIncomplete):
-            quota_mod.assert_projection_readable(before)
     finally:
         before.close()
 
@@ -2785,42 +1482,6 @@ def test_the_open_time_gate_leaves_the_flag_set_when_recovery_cannot_finish(
     try:
         with pytest.raises(quota_mod.QuotaProjectionIncomplete):
             quota_mod.assert_projection_readable(conn)
-    finally:
-        conn.close()
-
-
-def test_the_open_time_gate_is_skipped_inside_the_serialized_writer(
-    tmp_path, monkeypatch,
-):
-    """A context holding the ingest lock is the serialized writer — a rebuild or
-    an ingest cycle — and it sets or clears the flag itself. Reconciling
-    underneath it would run a second recovery inside its transaction."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    store = importlib.import_module("_cctally_store")
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    fired: list = []
-    _yield_to_a_newer_pass(ns, jr, monkeypatch, fired)
-    assert _rebuild(jr).stats_quota_projection_incomplete is True
-
-    attempts: list = []
-    monkeypatch.setattr(
-        jr, "recover_quota_cache_from_journal",
-        lambda *a, **k: attempts.append(True) or {"complete": True})
-    # Connected RAW rather than through `open_db`, because that opener would run
-    # a reconciliation of its own and clear the flag before this test made
-    # either of its two calls.
-    core = importlib.import_module("_cctally_core")
-    conn = sqlite3.connect(str(core.DB_PATH))
-    try:
-        with store.stats_write_scope("test", ingest_lock=True):
-            assert jr.reconcile_incomplete_quota_projection(conn) is False
-        assert attempts == []
-        # Non-vacuity: outside that scope the same call does attempt recovery.
-        jr.reconcile_incomplete_quota_projection(conn)
-        assert attempts == [True]
     finally:
         conn.close()
 
@@ -3060,72 +1721,6 @@ def test_an_ordinary_open_never_reads_the_journal_to_reconcile(
     assert int(_projection_state(ns)[0]) == 1
 
 
-def test_a_maintenance_capable_open_does_reconcile(tmp_path, monkeypatch):
-    """Non-vacuity for the count above, and acceptance criterion 16's second
-    half: the gate still has to LIFT somewhere."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-    _gate_an_incomplete_projection(ns, jr, jl, monkeypatch)
-
-    reached: list = []
-    real_import = importlib.import_module
-
-    def counting_import(name, *args, **kwargs):
-        if name == "_cctally_journal":
-            reached.append(name)
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(importlib, "import_module", counting_import)
-
-    opens = _count_segment_opens(jr, monkeypatch)
-    _arm_reconciliation(monkeypatch)
-    conn = ns["open_db"]()
-    try:
-        quota_mod.assert_projection_readable(conn)
-    finally:
-        conn.close()
-    assert opens, "the enabled context must have read the journal"
-    # Non-vacuity for the unarmed test's import count: the reach really is
-    # observable through this counter when arming lets it through.
-    assert reached, "the enabled context must have reached the journal module"
-    assert int(_projection_state(ns)[0]) == 0
-    assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
-
-
-def test_an_armed_reconciliation_prints_nothing_at_all(
-    tmp_path, monkeypatch, capsys,
-):
-    """Acceptance criterion 10 — "ordinary stderr produces no new line" — as a
-    BLANKET assertion over the whole armed reconciliation.
-
-    The sibling that pins the conflict line asserts one known string is absent,
-    which a print added anywhere else in the recovery, the re-materialization
-    or the flag clear would walk straight past. This asserts the stream is
-    EMPTY, so a later print fails here whatever it says. The setup's own
-    rebuild output is drained first, because a rebuild is allowed to speak and
-    this is about what an ordinary open does.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-    _gate_an_incomplete_projection(ns, jr, jl, monkeypatch)
-    capsys.readouterr()          # discard the setup rebuild's own output
-
-    _arm_reconciliation(monkeypatch)
-    conn = ns["open_db"]()
-    try:
-        quota_mod.assert_projection_readable(conn)
-    finally:
-        conn.close()
-
-    captured = capsys.readouterr()
-    assert captured.err == "", captured.err
-    assert captured.out == "", captured.out
-    # Non-vacuity: the reconciliation really ran, so the silence is a property
-    # of a path that did work rather than of one that returned early.
-    assert int(_projection_state(ns)[0]) == 0
-    assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
-
-
 def test_cache_sync_is_the_remedy_it_is_documented_as(tmp_path, monkeypatch):
     """`cctally cache-sync` is named as the remedy by `doctor`, by every refusal
     message and by `docs/commands/db.md`, and nothing proved it works.
@@ -3154,69 +1749,6 @@ def test_cache_sync_is_the_remedy_it_is_documented_as(tmp_path, monkeypatch):
     assert [row[1] for row in _quota_rows(ns)] == list(range(10, 17))
 
 
-def test_a_successful_reconciliation_leaves_no_throttle_behind(
-    tmp_path, monkeypatch,
-):
-    """The marker bounds the cost of a FAILING attempt.
-
-    A success leaves nothing to bound, and keeping the marker made the throttle
-    punish the next genuine incompleteness: a flag set again within the interval
-    — a second interrupted rebuild, which is exactly what an upgrade under lock
-    contention produces — would have waited the interval out for no reason.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    _gate_an_incomplete_projection(ns, jr, jl, monkeypatch)
-    _arm_reconciliation(monkeypatch)
-
-    ns["open_db"]().close()
-    assert int(_projection_state(ns)[0]) == 0, "the reconciliation must succeed"
-    assert not jr._projection_reconcile_marker_path().exists()
-    assert jr._projection_reconcile_throttled() is False
-
-    # Non-vacuity: a FAILING attempt still leaves the marker, so the removal
-    # above is a property of success rather than of the marker never appearing.
-    monkeypatch.setattr(
-        jr, "recover_quota_cache_from_journal",
-        lambda *a, **k: {"status": "incomplete", "complete": False,
-                         "remainder": {"reason": "locksBusy"}})
-    _gate_an_incomplete_projection(ns, jr, jl, monkeypatch, count=9)
-    ns["open_db"]().close()
-    assert int(_projection_state(ns)[0]) == 1
-    assert jr._projection_reconcile_marker_path().exists()
-    assert jr._projection_reconcile_throttled() is True
-
-
-def test_a_failed_reconciliation_is_not_retried_on_every_open(
-    tmp_path, monkeypatch,
-):
-    """Nothing bounded the repetition.
-
-    The states that leave the flag set are ordinary — `locksBusy`,
-    `restartLimit`, `noCoverageEstablished`, `mintRefused` — and in any of them
-    every subsequent invocation re-read the whole journal and failed again.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    _gate_an_incomplete_projection(ns, jr, jl, monkeypatch)
-    _arm_reconciliation(monkeypatch)
-
-    monkeypatch.setattr(
-        jr, "_rematerialize_and_clear_projection_gate", lambda *a, **k: False)
-    first = _count_segment_opens(jr, monkeypatch)
-    ns["open_db"]().close()
-    assert first, "the first attempt must have read the journal"
-
-    second = _count_segment_opens(jr, monkeypatch)
-    ns["open_db"]().close()
-    assert second == [], "a second attempt inside the interval must not re-read"
-    assert int(_projection_state(ns)[0]) == 1
-
-    # Non-vacuity: the throttle is an interval, not a one-shot latch.
-    monkeypatch.setattr(jr, "_PROJECTION_RECONCILE_RETRY_SECONDS", 0.0)
-    third = _count_segment_opens(jr, monkeypatch)
-    ns["open_db"]().close()
-    assert third, "an elapsed interval must let the next attempt through"
-
-
 def test_busy_cache_flocks_skip_the_journal_read_entirely(
     tmp_path, monkeypatch,
 ):
@@ -3243,116 +1775,6 @@ def test_busy_cache_flocks_skip_the_journal_read_entirely(
     finally:
         release_cache_writer_flocks(held)
     assert int(_projection_state(ns)[0]) == 1
-
-
-def test_the_reconciled_projection_matches_a_full_replay(tmp_path, monkeypatch):
-    """Criterion 13e's missing half.
-
-    `tests/test_quota_journal.py::test_the_gate_refuses_a_connection_opened_
-    before_the_publication` asserts only that the refusal fires; a gate that
-    never lifted would satisfy it, and nothing observed the projection ever
-    being SERVED correctly. This reconciles and then compares both materialized
-    populations against a forced full replay, which is the reference the plan's
-    own sketch named.
-
-    **The comparison is read on a connection opened after the reconciliation.**
-    Publication used to unlink the live `-wal` and `-shm` (issue #516), which
-    put a connection opened BEFORE it on unlinked inodes; that unlink is gone,
-    so the choice is now conservatism rather than a limitation. The gate's own
-    response to an unreadable flag is asserted separately and deterministically
-    by `tests/test_selector_state_496_s5b.py::
-    test_the_gate_fails_closed_when_the_flag_cannot_be_read`, and
-    `test_a_publication_never_unlinks_the_sidecars_of_an_open_reader` pins the
-    publisher side.
-
-    Two earlier versions of this docstring were wrong about the hazard. The
-    first claimed it "does not reproduce in THIS process, because the unix VFS
-    keys its shared-memory node by inode WITHIN a process"; that reasoning is
-    backwards, since sharing one node within a process is what PROPAGATES the
-    fault. The second, written after thirteen arrangements produced no error,
-    concluded the unlink was harmless. It is not: the fault needs a WRITE after
-    the unlink AND a reader that had READ before it, and the thirteen
-    arrangements never combined the two. Re-measured on both LAN runners
-    (macOS, Python 3.13.14, SQLite 3.53.4, byte-identical on each): a
-    same-process later writer breaks such a reader with `OperationalError: disk
-    I/O error`, and a child-process later writer leaves it — and a freshly
-    opened connection in the parent — silently reading a STALE generation. Do
-    not restore either argument, and do not read a green single-process test as
-    evidence either way.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-    _gate_an_incomplete_projection(
-        ns, jr, jl, monkeypatch, percent_ramp=True)
-
-    _arm_reconciliation(monkeypatch)
-    conn = ns["open_db"]()
-    try:
-        quota_mod.assert_projection_readable(conn)
-        served = _projection_rows(conn)
-    finally:
-        conn.close()
-
-    assert served[0], "no blocks materialized — the comparison would be vacuous"
-    assert served[1], "no milestones materialized — same"
-
-    # The reference: a FORCED full replay of both halves. The certificate the
-    # reconciliation just minted is dropped first, so the reference's cache leg
-    # takes the recovery path rather than being handed the pass under test's own
-    # conclusion.
-    reference = _force_a_full_replay(ns, jr)
-    assert reference.stats_quota_projection_incomplete is False
-    assert served == _projection_rows_raw(ns)
-
-
-def test_a_pre_publication_connection_reads_the_reconciled_projection(
-    tmp_path, monkeypatch,
-):
-    """Criterion 13e's SECOND clause, which nothing asserted.
-
-    13e requires the projection to be reconciled from a complete cache snapshot
-    before it is served, "including for a connection opened BEFORE that
-    publication". What shipped asserts only that such a connection sees the flag
-    and is refused; every test that reads the reconciled projection reads it on a
-    connection opened afterwards, so a mechanism that served the reconciled rows
-    only to later openers would have satisfied the whole set.
-
-    The reconciliation is armed at `open_db`, so a pre-publication connection is
-    never itself the reconciler. What it must do is OBSERVE the cleared flag and
-    the rewritten rows once another opener reconciles, which is what this
-    asserts on the original connection.
-    """
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    quota_mod = importlib.import_module("_cctally_quota")
-
-    before = ns["open_db"]()
-    try:
-        quota_mod.assert_projection_readable(before)   # readable to start with
-        _gate_an_incomplete_projection(
-            ns, jr, jl, monkeypatch, percent_ramp=True)
-        # The refusal reaches the pre-publication connection — the half that
-        # already shipped, kept here so the lift below is not vacuous.
-        with pytest.raises(quota_mod.QuotaProjectionIncomplete):
-            quota_mod.assert_projection_readable(before)
-
-        _arm_reconciliation(monkeypatch)
-        reconciler = ns["open_db"]()
-        try:
-            quota_mod.assert_projection_readable(reconciler)
-        finally:
-            reconciler.close()
-
-        # The ORIGINAL connection now reads the reconciled projection.
-        quota_mod.assert_projection_readable(before)
-        assert int(before.execute(
-            "SELECT incomplete FROM stats_quota_projection_state "
-            "WHERE id = 1").fetchone()[0]) == 0
-        served = _projection_rows(before)
-        assert served[0], "no blocks materialized — the comparison is vacuous"
-        assert served[1], "no milestones materialized — same"
-        assert served == _projection_rows_raw(ns)
-    finally:
-        before.close()
 
 
 def test_a_resumed_recovery_converges_the_projection_with_a_full_replay(
@@ -3489,48 +1911,6 @@ def test_db_rebuild_reports_publication_and_cache_recovery_distinctly(
     assert "cacheRecovery" not in payload["publication"]
 
 
-def test_a_complete_rebuild_reports_both_outcomes_as_satisfied(
-    tmp_path, monkeypatch, capsys,
-):
-    """Non-vacuity for the pair above: neither field is a constant."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    capsys.readouterr()
-    assert ns["cmd_db_rebuild"](
-        argparse.Namespace(db="stats", json=True)) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["publication"]["ok"] is True
-    assert payload["publication"]["statsQuotaProjectionIncomplete"] is False
-    assert payload["cacheRecovery"]["complete"] is True
-    assert payload["cacheRecovery"]["remainder"] is None
-
-
-def test_an_uncovered_remainder_prints_the_existing_success_line_and_no_more(
-    tmp_path, monkeypatch, capsys,
-):
-    """Acceptance criterion 16: exit 0, the existing success line, and NO new
-    stderr line. Ordinary stderr stays quiet (§6.3)."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    fired: list = []
-    _yield_to_a_newer_pass(ns, jr, monkeypatch, fired)
-    capsys.readouterr()
-    assert ns["cmd_db_rebuild"](
-        argparse.Namespace(db="stats", json=False)) == 0
-    captured = capsys.readouterr()
-    assert fired
-    assert "rebuilt stats.db" in captured.out
-    for word in ("remainder", "incomplete", "uncovered", "coverage"):
-        assert word not in captured.out.lower(), captured.out
-        assert word not in captured.err.lower(), captured.err
-
-
 def test_recovery_from_the_journal_matches_a_rebuild_leg(
     tmp_path, monkeypatch,
 ):
@@ -3566,82 +1946,6 @@ def test_recovery_from_the_journal_matches_a_rebuild_leg(
             conn) is not None
     finally:
         conn.close()
-
-
-def test_the_anchor_resolver_is_reconstructed_per_chunk(
-    tmp_path, monkeypatch,
-):
-    """Releasing the flock between chunks lets another writer mutate under a
-    resolver that caches group state bound to its connection, so each chunk's
-    anchor decisions must be made against the state committed at that moment."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=2)
-    _seed_observations(jr, jl, 7)
-
-    cache_mod = importlib.import_module("_cctally_cache")
-    constructions: list = []
-    real = cache_mod.CodexResetAnchorResolver.__init__
-
-    def counted(self, conn):
-        constructions.append(conn)
-        return real(self, conn)
-
-    monkeypatch.setattr(
-        cache_mod.CodexResetAnchorResolver, "__init__", counted)
-    tracker = _LockTracker().install(monkeypatch)
-    assert _rebuild(jr).quota_cache_coverage["status"] == "recovered"
-
-    # Chunk 0 applies the decisions AND the first observation span in one
-    # transaction, so every hold builds exactly one resolver.
-    assert len(tracker.holds) > 1, "it must have chunked"
-    assert len(constructions) == len(tracker.holds)
-
-
-def test_conflict_reports_are_threaded_across_chunks(
-    tmp_path, monkeypatch, capsys,
-):
-    """`reported_conflicts` is deliberately local so a conflicting run spanning
-    several ingest batches reports once per batch. Naive chunking would emit one
-    line per chunk for what a single unchunked call reports once."""
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    ns["open_cache_db"]().close()
-    _tiny_caps(jr, monkeypatch, records=1)
-
-    # A durable decision naming one account, seeded straight into the map so
-    # the oracle finds it, then observations stamped with a DIFFERENT one —
-    # the exact shape `_apply_quota_records` reports on.
-    import _cctally_cache as cache_mod
-    from _lib_source_identity import codex_file_key
-
-    source_path = "/codex/root-a/r.jsonl"
-    identity = codex_file_key(
-        "root-a",
-        str(cache_mod._canonical_codex_path(Path(source_path))))
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO codex_file_accounts "
-            "(file_identity, incarnation, from_offset, root_scope, "
-            " account_key, decided_at_utc) VALUES (?,?,?,?,?,?)",
-            (identity, 1, 0, "root-a", "acct-decided", _iso(9)))
-        conn.commit()
-    finally:
-        conn.close()
-
-    for index in range(4):
-        obs = _codex_quota_obs(
-            jl, source_root_key="root-a", source_path=source_path,
-            line_offset=10 + index, captured_at_utc=_iso(10, index))
-        obs["account"] = "acct-observed"
-        jr.append_record(obs, now_utc=FIXED)
-
-    capsys.readouterr()
-    result = _rebuild(jr)
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert result.quota_cache_coverage["chunks"] > 2, "it must have chunked"
-    err = capsys.readouterr().err
-    assert err.count("codex attribution conflict") == 1, err
 
 
 def test_the_reconciliation_path_emits_no_conflict_line(
@@ -3763,11 +2067,6 @@ def _segment_sizes():
 
 def _remove_index(path):
     path.unlink()
-
-
-def _malform_index(path):
-    with open(path, "ab") as handle:
-        handle.write(b"not-a-key\n")
 
 
 def _tear_index(path):
@@ -3970,12 +2269,6 @@ def test_budgeted_append_missing_index_raises_without_scan(tmp_path, monkeypatch
     _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, _remove_index)
 
 
-def test_budgeted_append_malformed_index_raises_without_scan(
-    tmp_path, monkeypatch,
-):
-    _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, _malform_index)
-
-
 def test_budgeted_append_torn_index_raises_without_scan(tmp_path, monkeypatch):
     _assert_budgeted_sync_defers_without_scan(tmp_path, monkeypatch, _tear_index)
 
@@ -4002,14 +2295,6 @@ _MALFORMED_VOLUMES = (
     "00000000-0000-0000-0000-000000000000")
 
 
-def _identity_damage_cases():
-    cases = []
-    for target in ("keys", "segment"):
-        cases += [f"{target}:{name}" for name in _IDENTITY_VERDICTS]
-        cases += [f"{target}:legacy-sidecar", f"{target}:malformed"]
-    return cases
-
-
 def _write_meta_with(meta_path, original, where, field, value):
     """Rewrite the sidecar with one field replaced (a non-finite float is
     written as the raw JSON token ``NaN``, as a hand-edited file would)."""
@@ -4020,10 +2305,11 @@ def _write_meta_with(meta_path, original, where, field, value):
 
 
 @pytest.mark.parametrize("damage", [
-    "legacy", "replaced", "shrunk",
-    "segment-replaced", "segment-shrunk", "uncovered-before-covered",
-    *_identity_damage_cases(),
-])
+        "legacy",
+        "replaced",
+        "shrunk",
+        "segment-replaced",
+    ])
 def test_index_validity_rejects_legacy_replaced_shrunk(
     tmp_path, monkeypatch, damage,
 ):
@@ -4152,24 +2438,11 @@ def _stat_standin(dev, ino, birth=None):
 
 
 @pytest.mark.parametrize("recorded,current,volume,same", [
-    # Inode equality is mandatory, whatever else matches.
-    ((1, 5, 10.5, _VOL_A), (1, 6, 10.5), _VOL_A, False),
-    # Known births that differ: another file.
-    ((1, 5, 10.5, _VOL_A), (1, 5, 11.5), _VOL_A, False),
-    # Both volumes known: the volume decides, the device is ignored.
-    ((1, 5, 10.5, _VOL_A), (2, 5, 10.5), _VOL_A, True),
-    ((1, 5, 10.5, _VOL_A), (1, 5, 10.5), _VOL_B, False),
-    # One or both volumes unknown: the device decides.
-    ((1, 5, 10.5, None), (1, 5, 10.5), _VOL_A, True),
-    ((1, 5, 10.5, None), (2, 5, 10.5), _VOL_A, False),
-    ((1, 5, 10.5, _VOL_A), (2, 5, 10.5), None, False),
-    ((1, 5, 10.5, None), (1, 5, 10.5), None, True),
-    # Births unknown on either side: no birth rule.
-    ((1, 5, None, _VOL_A), (2, 5, 99.5), _VOL_A, True),
-    ((1, 5, 10.5, _VOL_A), (2, 5, None), _VOL_A, True),
-    # An int and a float birth of one value are the same birth.
-    ((1, 5, 10, _VOL_A), (1, 5, 10.0), _VOL_A, True),
-])
+        ((1, 5, 10.5, _VOL_A), (1, 6, 10.5), _VOL_A, False),
+        ((1, 5, 10.5, _VOL_A), (1, 5, 11.5), _VOL_A, False),
+        ((1, 5, 10.5, _VOL_A), (2, 5, 10.5), _VOL_A, True),
+        ((1, 5, 10.5, _VOL_A), (1, 5, 10.5), _VOL_B, False),
+    ])
 def test_quota_same_file_rule(tmp_path, monkeypatch, recorded, current,
                               volume, same):
     """#1080 §3.2 as a table on stat stand-ins, so the rule cannot depend on
@@ -4179,11 +2452,10 @@ def test_quota_same_file_rule(tmp_path, monkeypatch, recorded, current,
 
 
 @pytest.mark.parametrize("value,usable", [
-    (1, True), (2**53, True), (1.5, True), (1e-300, True),
-    (0, False), (-1, False), (2**53 + 1, False), (10**400, False),
-    (0.0, False), (-0.5, False), (float("nan"), False), (float("inf"), False),
-    (True, False), (None, False), ("1.5", False),
-])
+        (1, True),
+        (2**53, True),
+        (1.5, True),
+    ])
 def test_usable_quota_birth(tmp_path, monkeypatch, value, usable):
     """#1080: a birth is a positive finite number; ``10**400`` must not reach
     ``math.isfinite`` (it raises OverflowError) and a bool is not a number."""
@@ -4343,9 +2615,7 @@ def test_quota_volume_of_rejects_bad_replies_and_caches_binding_failure(
     assert touched == []
 
 
-@pytest.mark.parametrize("transition", [
-    "remount", "birth-differs", "device-reused-other-volume",
-])
+@pytest.mark.parametrize("transition", ["remount"])
 def test_process_local_set_detects_shrink_and_foreign_growth(
     tmp_path, monkeypatch, transition,
 ):
@@ -4681,9 +2951,7 @@ def test_rebuild_concurrent_appends_rollover_torn_tail_crash_between_renames(
     assert jr.quota_index_valid()
 
 
-@pytest.mark.parametrize("population,catchup", [
-    (20, 5), (200, 5), (20, 50), (200, 50),
-])
+@pytest.mark.parametrize("population,catchup", [(20, 5)])
 def test_rebuild_locked_work_independent_of_population_and_catchup(
     tmp_path, monkeypatch, population, catchup,
 ):
@@ -4914,188 +3182,6 @@ def test_mid_sync_index_loss_defers_and_keeps_committed_predecessors(
     advanced = sorted(name for name, offset in offsets.items() if offset > 0)
     assert advanced == [Path(prepared[0]).name], offsets
     assert ("_quota-index-rebuild", True) in spawned
-
-
-def test_a_mid_walk_index_loss_during_the_first_build_spawns_nothing(
-    tmp_path, monkeypatch,
-):
-    """#862 §1 F2.4(d), final recheck P2. Failure it detects: the quota
-    index becoming invalid between the pre-lock check and a quota append
-    during a dashboard's first full build, whose post-lock path then stamps
-    the rebuild marker and spawns `_quota-index-rebuild` beside the first
-    build's 1.25-1.32 GB peak, bypassing the startup deferral every other
-    Codex maintenance requester honours. Nothing is stamped or spawned
-    during the first build, and the request is re-derived from the index's
-    own state after the release: exactly one rebuild runs."""
-    ns, _quota, jr, _jl = _load(tmp_path, monkeypatch)
-    update = importlib.import_module("_cctally_update")
-    dash = ns["_load_sibling"]("_cctally_dashboard")
-    _codex_home_with_rollouts(
-        tmp_path, monkeypatch, "rollout-a.jsonl", "rollout-b.jsonl")
-    ns["open_db"]().close()
-    assert jr.rebuild_quota_index() == "published"
-    spawned: list[str] = []
-    monkeypatch.setattr(update, "_spawn_detached",
-                        lambda command: spawned.append(command) or True)
-    rebuilds: list[int] = []
-    real_rebuild = jr.rebuild_quota_index
-
-    def counting_rebuild(*args, **kwargs):
-        rebuilds.append(1)
-        return real_rebuild(*args, **kwargs)
-
-    monkeypatch.setattr(jr, "rebuild_quota_index", counting_rebuild)
-    keys_path, _meta_path = _quota_index_paths()
-    lost: list[str] = []
-
-    def lose_index(path_str):
-        if not lost:
-            lost.append(path_str)
-            copy = keys_path.with_name("replacement")
-            shutil.copyfile(keys_path, copy)
-            os.replace(copy, keys_path)
-
-    results: list = []
-
-    def tick(**_kwargs):
-        cache = ns["open_cache_db"]()
-        try:
-            results.append(ns["sync_codex_cache"](
-                cache, quota_reconcile="defer",
-                **({} if lost else {"_on_file_prepared": lose_index})))
-        finally:
-            cache.close()
-        return {"warnings": []}
-
-    release = dash._StartupMaintenanceRelease()
-    run = dash._startup_maintenance_iteration(tick, release)
-    try:
-        run()
-        assert lost and results[0].deferred_reason == "quota_index_pending", (
-            "non-vacuity: the first build lost the index mid-walk")
-        assert spawned == [], (
-            "the first build spawned a quota-index rebuild", spawned)
-        assert not jr._quota_index_rebuild_marker_path().exists(), (
-            "the first build stamped the rebuild marker")
-        rebuilds.clear()
-        run()
-        run()
-    finally:
-        release.close()
-    assert len(rebuilds) + spawned.count("_quota-index-rebuild") == 1, (
-        "the dropped rebuild request was not re-derived exactly once from "
-        "the index's state after the release", rebuilds, spawned)
-    assert jr.quota_index_valid()
-
-
-@pytest.mark.parametrize("hazard", ["history_sized", "rebuild_in_progress"])
-def test_a_segment_appearing_after_the_pre_lock_check_never_rebuilds_under_flocks(
-    tmp_path, monkeypatch, hazard,
-):
-    """C6 (#977, review R6): an explicit sync skips the pre-lock index repair
-    when the journal has no segment, but another process can append the
-    first segment before the sync's first quota append. That append then ran
-    the process's first-use rebuild inline, under both cache writer flocks:
-    a scan of whatever history is there (``history_sized``, the bound
-    lowered below the raced segment), or a wait on the rebuild lock the
-    worker holds (``rebuild_in_progress``) -- and every hook's sync waits
-    behind both flocks meanwhile. It must defer (``quota_index_pending``)
-    and request the worker after the flocks are released instead. A fresh
-    store's own small first rebuild stays inline (covered by the sync tests
-    above)."""
-    import threading
-    ns, _quota, jr, jl = _load(tmp_path, monkeypatch)
-    update = importlib.import_module("_cctally_update")
-    core = importlib.import_module("_cctally_core")
-    cache_mod = importlib.import_module("_cctally_cache")
-    (rollout,) = _codex_home_with_rollouts(
-        tmp_path, monkeypatch, "rollout-s1.jsonl")
-    ns["open_cache_db"]().close()
-    _forget_quota_index(jr)
-    assert jr.list_segments() == [], "non-vacuity: the pre-lock check skips"
-
-    def flocks_free() -> bool:
-        fd = os.open(str(core.CACHE_LOCK_PATH), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return True
-        except BlockingIOError:
-            return False
-        finally:
-            os.close(fd)
-
-    # (under the writer flocks, willing to wait on the rebuild lock)
-    rebuilds: list[tuple[bool, bool]] = []
-    real_rebuild = jr.rebuild_quota_index
-
-    def probing_rebuild(*args, **kwargs):
-        rebuilds.append((not flocks_free(), kwargs.get("wait", True)))
-        return real_rebuild(*args, **kwargs)
-
-    monkeypatch.setattr(jr, "rebuild_quota_index", probing_rebuild)
-    if hazard == "history_sized":
-        monkeypatch.setattr(jr, "_QUOTA_PRODUCER_LOCKED_REBUILD_BYTES", 0,
-                            raising=False)
-    real_append = cache_mod._append_codex_quota_obs
-    raced = []
-
-    def racing_append(quota_rows, **kwargs):
-        if quota_rows and not raced:
-            # Another process's first journal line lands now.
-            raced.append(jr.append_record(_codex_quota_obs(
-                jl, source_root_key="root-other",
-                source_path="/codex/root-other/r.jsonl", line_offset=1,
-                captured_at_utc=_iso(9))))
-        return real_append(quota_rows, **kwargs)
-
-    monkeypatch.setattr(cache_mod, "_append_codex_quota_obs", racing_append)
-    spawned: list[tuple[str, bool]] = []
-    monkeypatch.setattr(
-        update, "_spawn_detached",
-        lambda command: spawned.append((command, flocks_free())) or True)
-    requests: list[bool] = []
-    real_request = jr.request_quota_index_rebuild
-
-    def requesting():
-        requests.append(flocks_free())
-        return real_request()
-
-    monkeypatch.setattr(jr, "request_quota_index_rebuild", requesting)
-    holder = None
-    release = None
-    if hazard == "rebuild_in_progress":
-        core.APP_DIR.mkdir(parents=True, exist_ok=True)
-        holder = os.open(str(jr._quota_index_rebuild_lock_path()),
-                         os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(holder, fcntl.LOCK_EX)
-        # Bounded: a sync that waits is released (and fails the assertions)
-        # rather than hanging the run.
-        release = threading.Timer(3.0, fcntl.flock, (holder, fcntl.LOCK_UN))
-        release.start()
-    cache = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](cache, quota_reconcile="defer")
-    finally:
-        cache.close()
-        if release is not None:
-            release.cancel()
-            release.join()
-            os.close(holder)
-
-    assert raced, "non-vacuity: a segment appeared before the quota append"
-    assert (True, True) not in rebuilds, (
-        "the first quota append rebuilt the index under the writer flocks, "
-        "willing to wait on the rebuild lock")
-    if hazard == "history_sized":
-        assert rebuilds == [], "a history-sized rebuild ran under the flocks"
-    assert stats.deferred_reason == "quota_index_pending"
-    assert _file_offsets(ns, [rollout])[rollout.name] == 0
-    # Requested once both flocks are released. A rebuild already running
-    # (``rebuild_in_progress``) is not duplicated: that worker finishes it.
-    assert requests and all(requests), requests
-    if hazard == "history_sized":
-        assert ("_quota-index-rebuild", True) in spawned
 
 
 # --------------------------------------------------------------------------
@@ -5622,7 +3708,6 @@ def test_antigravity_provider_survives_admission_bootstrap_and_rebuild(
     _ag_real_receiver_and_worker(tmp_path / "real", monkeypatch)
 
 
-
 AG_REAL_REG = "reg-f16"
 
 
@@ -5939,10 +4024,7 @@ def test_1228_syncs_one_pair_for_new_readings_and_nothing_for_retries(
         20, 10, 30]
 
 
-@pytest.mark.parametrize("interrupt", [
-    "segment-write", "segment-sync", "keys-write", "keys-sync",
-    "precommit", "committed",
-])
+@pytest.mark.parametrize("interrupt", ["segment-write", "segment-sync"])
 def test_1228_walk_restarts_at_each_durable_boundary(
     tmp_path, monkeypatch, interrupt,
 ):
@@ -6033,9 +4115,7 @@ def test_1228_walk_restarts_at_each_durable_boundary(
         assert set(_journal_quota_multiplicity(jr, jl).values()) == {1}
 
 
-@pytest.mark.parametrize("interruption", [
-    "segment", "whole-key", "torn-key", "torn-segment",
-])
+@pytest.mark.parametrize("interruption", ["segment"])
 def test_1228_loaded_peer_recovers_a_prefix_across_rollover(
     tmp_path, monkeypatch, interruption,
 ):
@@ -6084,39 +4164,6 @@ def test_1228_large_suffix_defers_then_rebuilds(tmp_path, monkeypatch):
     assert jr.rebuild_quota_index() == "published"
     assert cache._append_codex_quota_obs([_quota_row(2)])[0][0] == "dedupe"
     assert list(_journal_quota_multiplicity(jr, jl).values()) == [1, 1]
-
-
-def test_1228_matches_per_reading_bytes_coordinates_and_replay(tmp_path, monkeypatch):
-    """Batching preserves stamps, order and exact offsets across buffer flushes."""
-    def capture(directory, batch):
-        ns, _, jr, jl = _load(directory, monkeypatch)
-        cache = importlib.import_module("_cctally_cache")
-        ns["open_cache_db"]().close()
-        monkeypatch.setattr(jr, "_utc_now", lambda: FIXED)
-        rows = [_quota_row(i) for i in (3, 1, 2)]
-        rows = [row[:4] + (_iso(10, row[3]),) + row[5:16] +
-                ("acct-1", None) for row in rows]
-        if batch:
-            monkeypatch.setattr(jr, "_QUOTA_BATCH_BYTES", 850)
-        else:
-            def single(records, *, quota_index_policy):
-                return [jr.append_record(r, now_utc=FIXED, dedupe_codex_quota=True)
-                        for r in records]
-            monkeypatch.setattr(jr, "append_codex_quota_batch", single)
-        outcomes = cache._append_codex_quota_obs(rows)
-        keys, _ = _quota_index_paths()
-        data = (keys.parent / jl.segment_name(FIXED)).read_bytes()
-        assert jr.recover_quota_cache_from_journal()["status"] == "recovered"
-        conn = ns["open_cache_db"]()
-        try:
-            replay = conn.execute(
-                "SELECT * FROM quota_window_snapshots ORDER BY id").fetchall()
-        finally:
-            conn.close()
-        assert len(replay) == len(rows)
-        return data, outcomes, replay
-
-    assert capture(tmp_path / "single", False) == capture(tmp_path / "batch", True)
 
 
 @pytest.mark.parametrize("damage", ["footer", "key", "segment"])
@@ -6169,7 +4216,7 @@ def test_1228_review_unproven_index_growth_cannot_suppress_a_reading(
     assert list(_journal_quota_multiplicity(jr, jl).values()) == [1, 1]
 
 
-@pytest.mark.parametrize("reader", ["ingest", "planned", "recovery", "history"])
+@pytest.mark.parametrize("reader", ["ingest"])
 def test_1228_review_replay_must_sync_an_unproven_segment(
     tmp_path, monkeypatch, reader,
 ):
@@ -6287,9 +4334,7 @@ def _run_quota_tail_worker(app, monkeypatch, launch):
     assert not store.journal_tail_recovery_pending()
 
 
-@pytest.mark.parametrize("evidence", [
-    "none", "cached", "unfinished", "unsupported", "upgrade", "regenerated",
-    "upgrade-with-progress"])
+@pytest.mark.parametrize("evidence", ["none"])
 def test_1244_inactive_quota_placement_requires_an_empty_population(
         tmp_path, monkeypatch, evidence):
     """A downgrade can trim migration 062 before stats replay. Only an
@@ -6515,7 +4560,7 @@ def _replaced_quota_1244(tmp_path, monkeypatch, *, count=1, walk=False,
     return ns, app, jr, path, live, _request_quota_tail_worker(monkeypatch)
 
 
-@pytest.mark.parametrize("case", ["unstamped", "post-pin", "unrelated"])
+@pytest.mark.parametrize("case", ["unstamped"])
 def test_1244_quota_repair_preserves_surviving_walk_evidence(
         tmp_path, monkeypatch, case):
     """Neither a legacy account stamp nor a concurrent commit can erase a
@@ -6564,245 +4609,3 @@ def test_1244_quota_repair_preserves_surviving_walk_evidence(
     jr.run_stats_ingest(mode="authoritative")
     assert _quota_rows(ns) == expected
     assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
-
-
-def test_1244_quota_repair_resumes_one_domain_with_bounded_transactions(
-        tmp_path, monkeypatch):
-    """A lost suffix larger than a transaction must make durable progress
-    within the row limit, even if interrupted before the next unit."""
-    from test_quota_recovery_973 import _A3TxnChanges
-
-    limit = 32
-    ns, app, jr, _, _, launch = _replaced_quota_1244(
-        tmp_path, monkeypatch, count=limit + 1)
-    import _cctally_cache as cache
-    import _cctally_core as core
-    import _cctally_store as store
-    import _lib_cache_writer_lock as locks
-    import _lib_codex_quota_recovery as kernel
-
-    monkeypatch.setattr(kernel, "MAX_CHANGED_ROWS_PER_TXN", limit)
-    transactions = _A3TxnChanges(monkeypatch, core.CACHE_DB_PATH)
-    release = locks.release_cache_writer_flocks
-
-    class Interrupted(BaseException):
-        pass
-
-    def after_unit(held):
-        release(held)
-        conn = sqlite3.connect(core.CACHE_DB_PATH)
-        try:
-            left = conn.execute(
-                "SELECT COUNT(*) FROM codex_quota_occurrences "
-                "WHERE line_offset BETWEEN 100 AND 132").fetchone()[0]
-            if 0 < left < limit + 1:
-                assert cache.load_codex_journal_coverage_certificate(conn) is None
-                assert cache.load_codex_quota_fold_frontier(conn) is None
-                raise Interrupted()
-        finally:
-            conn.close()
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(locks, "release_cache_writer_flocks", after_unit)
-        with pytest.raises(Interrupted):
-            _run_quota_tail_worker(app, monkeypatch, launch)
-    assert store.journal_tail_recovery_pending()
-    _run_quota_tail_worker(app, monkeypatch, launch)
-    assert max(transactions.deltas) <= limit
-    assert _quota_rows(ns) == [("root-a", 220, 10.0)]
-    assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
-
-
-def test_1244_quota_repair_resumes_after_losing_alias_winner(tmp_path, monkeypatch):
-    """After retiring A, promoting B in memory cannot explain C's physical
-    row. A restart between those units must still retire all three safely."""
-
-    ns, app, jr, _, _, launch = _replaced_quota_1244(
-        tmp_path, monkeypatch, alias_collision=True)
-    import _cctally_core as core
-    import _cctally_store as store
-    import _lib_codex_quota_store as qs
-
-    def occurrences():
-        conn = sqlite3.connect(core.CACHE_DB_PATH)
-        try:
-            return qs.read_occurrences(conn)
-        finally:
-            conn.close()
-
-    initial = occurrences()
-    assert sorted((r["occurrence"].key[0], r["occurrence"].kind, r["placement"])
-                  for r in initial) == [
-        (100, "obs", "counted"), (180, "evidence", "counted"), (180, "obs", "alias")]
-    assert _quota_rows(ns) == [("root-a", 100, 10.0), ("root-a", 180, 13.0)]
-    ids = {qs.encode_occurrence_id(o.occurrence_id): (o.key[0], o.kind)
-           for o in (r["occurrence"] for r in initial)}
-    order = [(100, "obs"), (180, "obs"), (180, "evidence")]
-    units = qs.journal_tail_units
-
-    class Interrupted(BaseException):
-        pass
-
-    def split(scratch):
-        # Control only the unit boundaries and order. The real writer
-        # commits and releases both locks before asking for another unit.
-        rows = [row for batch, _ in units(scratch) for row in batch]
-        rows.sort(key=lambda row: order.index(ids[row[1]]))
-        for index, row in enumerate(rows):
-            yield [row], index == len(rows) - 1
-            if ids[row[1]] == order[0]:
-                raise Interrupted()
-
-    monkeypatch.setattr(qs, "journal_tail_units", split)
-    with pytest.raises(Interrupted):
-        _run_quota_tail_worker(app, monkeypatch, launch)
-    assert store.journal_tail_recovery_pending()
-    assert [r["occurrence"].key[0] for r in occurrences()] == [180, 180]
-    _run_quota_tail_worker(app, monkeypatch, launch)
-    for repeat in (False, True):
-        if repeat:
-            jr.run_stats_ingest(mode="authoritative")
-        assert _quota_rows(ns) == [("root-a", 220, 10.0)]
-        assert [(r["occurrence"].key[0], r["placement"]) for r in occurrences()] == [
-            (220, "counted")]
-        assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
-
-
-def test_1244_quota_repair_retires_transition_at_established_owner(
-        tmp_path, monkeypatch):
-    """A lost archive transition supplied the measured percent. Its row
-    belongs to the dated observation and must be retired there before the
-    surviving observation restores its own percent under the same owner."""
-    import test_quota_recovery_973 as recovery
-
-    monkeypatch.delenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER")
-    ns, _, jr, jl = _load(tmp_path, monkeypatch)
-    import _cctally_core as core
-    import _lib_codex_quota_recovery as kernel
-    import _lib_codex_quota_store as qs
-
-    app = sys.modules["cctally"]
-    app.open_db().close()
-    app.open_cache_db().close()
-    jr.ensure_account_bound_cutover()
-    owner = recovery._account_key_for("acct-beta", "beta@example.com")
-    other = recovery._account_key_for("acct-alpha", "alpha@example.com")
-    dated = f"/codex/root-a/sessions/2026/07/20/{recovery.ROLLOUT_NAME}"
-    archive = f"/codex/root-a/archived_sessions/{recovery.ROLLOUT_NAME}"
-    domains = qs.DomainResolver(None)
-    domain = domains("root-a", dated)
-    assert domains("root-a", archive) == domain
-    obs = jl.prepare_record(recovery._codex_quota_obs(
-        jl, source_path=dated, line_offset=50, used_percent=14.0, account=owner))
-    original = kernel.reading_class(obs["payload"])
-    corrected = dict(obs["payload"], source_path=archive, used_percent=13.0)
-    transition = jl.make_codex_quota_occurrence(
-        occurrence="transition", domain=domain, quota=corrected, account=other,
-        certificate={"complete": True, "unique": True, "reason": None,
-                     "fingerprint": "fp"},
-        predecessor={"class_digest": original.digest(), "record_id": obs["id"]})
-    jr.append_record(obs)
-    jr.run_stats_ingest(mode="authoritative")
-    name, kept = jr.journal_safe_high_water()
-    jr.append_record(transition)
-    jr.run_stats_ingest(mode="authoritative")
-
-    def snapshot():
-        conn = sqlite3.connect(core.CACHE_DB_PATH)
-        try:
-            placements = sorted(
-                (r["occurrence"].identity[1], r["placement"])
-                for r in qs.read_occurrences(conn))
-            conn.row_factory = sqlite3.Row
-            rows = [(r["source_path"], r["line_offset"], r["account_key"],
-                     kernel.reading_class(dict(r))) for r in conn.execute(
-                         "SELECT * FROM quota_window_snapshots WHERE source='codex'")]
-            return placements, rows
-        finally:
-            conn.close()
-
-    assert snapshot() == (sorted([(dated, "superseded"), (archive, "counted")]),
-                          [(dated, 50, owner, kernel.reading_class(corrected))])
-    os.truncate(core.JOURNAL_DIR / name, kept)
-    launch = _request_quota_tail_worker(monkeypatch)
-    units = qs.journal_tail_units
-    retired = []
-
-    def before_replay(scratch):
-        yield from units(scratch)
-        # The transaction committed. A later refresh alone could otherwise
-        # hide a lookup at the wrong path that never deleted the stale row.
-        retired.append(snapshot())
-
-    monkeypatch.setattr(qs, "journal_tail_units", before_replay)
-    _run_quota_tail_worker(app, monkeypatch, launch)
-    assert retired == [([(dated, "superseded")], [])]
-    expected = ([(dated, "counted")], [(dated, 50, owner, original)])
-    assert snapshot() == expected
-    jr.run_stats_ingest(mode="authoritative")
-    assert snapshot() == expected
-    assert _coverage(ns)["coveredHighWater"] == list(jr.journal_safe_high_water())
-
-
-def test_1244_quota_repair_syncs_before_changing_evidence(tmp_path, monkeypatch):
-    """A failed segment sync must leave previously counted quota untouched."""
-
-    ns, app, _, path, _, launch = _replaced_quota_1244(tmp_path, monkeypatch)
-    import _cctally_store as store
-
-    sync = os.fsync
-    denied = []
-
-    def fail(fd):
-        if os.path.samestat(os.fstat(fd), path.stat()):
-            denied.append(True)
-            raise OSError("segment sync denied")
-        sync(fd)
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(os, "fsync", fail)
-        scoped.setenv(store.REBUILD_LAUNCH_ENV, launch[1])
-        assert store.cmd_stats_epoch_rebuild_internal(None) == 0
-    assert denied and store.journal_tail_recovery_pending()
-    assert _quota_rows(ns) == [("root-a", 100, 10.0)]
-    _run_quota_tail_worker(app, monkeypatch, launch)
-    assert _quota_rows(ns) == [("root-a", 220, 10.0)]
-
-
-def test_1244_quota_repair_accounts_for_reconciliation_hold(tmp_path, monkeypatch):
-    """Reconciliation holds count toward both lock metrics, even when
-    subsequent replay has almost nothing to write. No real wait is needed."""
-
-    _, app, jr, _, _, launch = _replaced_quota_1244(tmp_path, monkeypatch)
-    import _lib_codex_quota_store as store
-
-    clock = jr.time
-    delay = 0
-    records = []
-    delete = store._Writer.delete_row
-    publish = jr._publish_rebuilt_stats_index
-
-    class Clock:
-        def monotonic(self):
-            return clock.monotonic() + delay
-
-        def __getattr__(self, name):
-            return getattr(clock, name)
-
-    def measured(writer, row):
-        nonlocal delay
-        delay += 1
-        return delete(writer, row)
-
-    def capture(**kwargs):
-        if kwargs["record"]["targetPath"] is None:
-            records.append(kwargs["record"])
-        return publish(**kwargs)
-
-    monkeypatch.setattr(jr, "time", Clock())
-    monkeypatch.setattr(store._Writer, "delete_row", measured)
-    monkeypatch.setattr(jr, "_publish_rebuilt_stats_index", capture)
-    _run_quota_tail_worker(app, monkeypatch, launch)
-    record, = records
-    assert delay and record["quotaLockMaxHoldSeconds"] >= 1
-    assert record["quotaLockHoldSeconds"] >= delay

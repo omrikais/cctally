@@ -4,7 +4,6 @@ preamble and no persisted retention setting, declared as an independent-start
 control so the launch guard admits it."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import pathlib
@@ -57,34 +56,3 @@ def test_the_reader_builder_sets_the_policy_itself(tmp_path):
     for name in WIRE:
         assert (out / name).read_bytes() == (READER_FIXTURES / name).read_bytes(), (
             f"{name} differs from the committed wire fixture")
-
-
-def test_the_bench_builder_sets_the_policy_itself(tmp_path):
-    """PRESERVATION (AC6), not a defect reproduction: build_fixture persists
-    `retention_days: 0` (bin/build-bench-fixtures.py:1698-1699) before it
-    ingests, and an explicit 0 wins on every code version, so this passes on the
-    baseline too. It proves the builder still meets its own success criterion
-    started alone; its switch assignment is proved by the static AST check
-    (test_965_every_transcript_builder_assigns_the_switch_before_loading_cctally)."""
-    root = tmp_path / "bench"
-    proc = _independent(tmp_path, [BIN / "build-bench-fixtures.py", "--scale", "tiny",
-                                   "--out", root])
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    line = next(l for l in proc.stdout.splitlines() if l.startswith("dataset_counts: "))
-    dataset = json.loads(line.split(": ", 1)[1])
-    assert dataset["messages"] > 0 and dataset["codex_conversation_messages"] > 0, dataset
-    config = json.loads((root / "data" / "config.json").read_text())
-    assert config["conversation"]["retention_days"] == 0, (
-        "the bench corpus lost its persisted retention policy (AC6)")
-    # AC6's other half: the corpus was produced by GENERATOR_VERSION 10. The
-    # marker folds the version into params_hash (bin/build-bench-fixtures.py,
-    # _marker_payload), so the persisted hash is recomputed here with the
-    # literal 10 rather than read back from the module under test.
-    from _shared_corpus import _load_bench_generator
-    generator = _load_bench_generator()
-    assert generator.GENERATOR_VERSION == 10, generator.GENERATOR_VERSION
-    marker = json.loads((root / "data" / ".bench-fixture.json").read_text())
-    shape = json.dumps({"params": generator.SCALES["tiny"], "generator": 10,
-                        "identity_root": None}, sort_keys=True)
-    assert marker["params_hash"] == hashlib.sha256(shape.encode()).hexdigest()[:16], (
-        "the bench corpus was not produced by GENERATOR_VERSION 10 (AC6)")

@@ -94,6 +94,30 @@ def test_a_held_startup_keeps_the_warming_phrase_and_publishes_the_hold():
     assert rows[0] == "Disk writes  no samples yet (needs 5 minutes)"
 
 
+def test_a_frozen_dashboard_reports_no_rate_however_often_it_is_refreshed():
+    """#938. Under `--no-sync`, refreshes by hand still publish, so the row
+    moved on from "no samples yet" to a rate, and could WARN, although this
+    mode takes no regular samples."""
+    import _cctally_dashboard_perf as perf
+
+    scenario()                      # 59 publications, five sampled minutes
+    assert wio.write_io_payload()["bytesPerMinute"] is not None
+    wio.set_sync_disabled(True)
+    payload = wio.write_io_payload()
+    assert payload["status"] == "ok"
+    assert (payload["bytesPerMinute"], payload["meanBytesPerTick"],
+            payload["tickCount"]) == (None, None, None)
+    assert (payload["budget"]["verdict"], payload["budget"]["reasons"]) == (
+        "insufficient", ["sync_disabled"])
+    rows = perf.render_write_io_rows(payload, None,
+                                     display_tz=ZoneInfo("Etc/UTC"))
+    assert rows[:2] == [
+        "Disk writes  not measured in --no-sync mode",
+        "Per publication  not measured in --no-sync mode"]
+    wio.set_sync_disabled(False)
+    assert wio.write_io_payload()["bytesPerMinute"] is not None
+
+
 def test_a_reclaim_refusal_is_published_in_memory_and_cleared():
     """#901 Q9: a refused reclaim attempt writes nothing durable; its
     in-memory pass record is `writeIo.reclaimRefusal` until a chunk runs."""
@@ -201,6 +225,8 @@ def test_an_unavailable_counter_and_a_short_window_say_so():
      "Disk writes  a counter reading in the last 5 minutes failed"),
     ("unavailable", "counter_reset",
      "Disk writes  the write counter went backwards; measuring again"),
+    ("insufficient", "sync_disabled",
+     "Disk writes  not measured in --no-sync mode"),
 ])
 def test_a_window_without_a_rate_names_its_reason(verdict, reason, row):
     """PR-8: only a warming dashboard reads "no samples yet"."""

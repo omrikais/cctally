@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #583 S3 §8 — the hidden tab.
 //
 // A connected client costs the server a full projection and the browser a full

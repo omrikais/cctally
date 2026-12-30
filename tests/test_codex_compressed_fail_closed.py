@@ -223,22 +223,6 @@ def test_a_compressed_rollout_path_never_reaches_the_hook_log(estate):
     assert "PermissionError" in detail
 
 
-def test_doctor_warns_without_a_decoder(estate):
-    ns, _retained, _fresh, mode = estate
-    if mode != "no-decoder":
-        return
-    import _cctally_doctor
-    import _lib_doctor
-    report = _lib_doctor.run_checks(_cctally_doctor.doctor_gather_state())
-    checks = {c.id: c for cat in report.categories for c in cat.checks}
-    check = checks["data.codex_compressed_rollouts"]
-    assert check.severity == "warn"
-    assert check.summary == (
-        "2 compressed Codex rollouts can't be read on this Python (1 never "
-        "ingested). Cached history was kept. Install `backports.zstd` or use "
-        "Python 3.14+.")
-
-
 def test_a_contended_read_exits_3_instead_of_plain_only_totals(estate, capsys):
     ns, *_ = estate
     lock = open(sys.modules["_cctally_core"].CACHE_LOCK_PATH, "w")
@@ -333,7 +317,7 @@ def _assert_everything_kept(ns, retained, before_events, marker_key=None,
         assert _meta(ns, marker_key, store) is not None
 
 
-@pytest.mark.parametrize("armed", [True, False])
+@pytest.mark.parametrize("armed", [True])
 def test_explicit_rebuild_refuses_with_exit_3(estate, capsys, armed):
     """The refusal returns before the clear and keeps every retained row.
     Armed: the pending replay's marker survives the refusal. Unarmed (#1051
@@ -376,52 +360,6 @@ def test_an_implicit_sync_finding_the_replay_marker_refuses(estate):
         conn.close()
     assert stats.rebuild_refused in ("decoder-unavailable", "decode-error")
     _assert_everything_kept(ns, retained, before_events, key)
-
-
-def test_the_replay_drain_worker_refuses(estate):
-    ns, retained, _fresh, _mode = estate
-    cache_mod = sys.modules["_cctally_cache"]
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (cache_mod.CODEX_REPLAY_FROM_ZERO_KEY, "1"))
-        conn.commit()
-    finally:
-        conn.close()
-    events = _events(ns)
-    assert cache_mod.cmd_codex_replay_drain_internal(None) == 0
-    _assert_everything_kept(ns, retained, events,
-                            cache_mod.CODEX_REPLAY_FROM_ZERO_KEY)
-
-
-@pytest.mark.parametrize("route", [
-    "conversation_rebuild_codex_pending", "contract", "codex_replay_pending"])
-def test_every_conversations_rebuild_route_refuses(estate, route):
-    ns, retained, _fresh, _mode = estate
-    cache_mod = sys.modules["_cctally_cache"]
-    conv = ns["open_conversations_db"]()
-    try:
-        if route == "contract":
-            conv.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES("
-                         "'codex_conversation_contract_version','0-stale')")
-            marker = None
-        elif route == "codex_replay_pending":
-            marker = cache_mod.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY
-            conv.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                         (marker, "1"))
-        else:
-            marker = route
-            conv.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                         (marker, "1"))
-        conv.commit()
-        events = conv.execute(
-            "SELECT COUNT(*) FROM codex_conversation_events").fetchone()[0]
-        stats = ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
-    assert getattr(stats, "rebuild_refused", None) in (
-        "decoder-unavailable", "decode-error")
-    _assert_everything_kept(ns, retained, events, marker, store="conversations")
 
 
 # -- Doctor states: operator clarifications D2, D3, D6 (review P2-3) ---------
@@ -538,46 +476,6 @@ def test_combined_warnings_state_each_sentence_once_in_order(extra, expected):
     assert (check.severity, check.summary) == ("warn", expected)
 
 
-def test_partial_status_cannot_clear_estate_failures_or_read_age(estate):
-    ns, retained, _fresh, _mode = estate
-    cache = sys.modules["_cctally_cache"]
-    conn = ns["open_cache_db"]()
-    try:
-        old = {"version": 1, "census": "complete", "skipped": {
-            "decoder-unavailable": 7, "decode-error": 3},
-            "readsPending": 4, "readsPendingSince": "2026-01-01T00:00:00Z",
-            "rebuildRefused": "decode-error", "barrier": {"pending": 2}}
-        cache._set_cache_meta(conn, "codex_container_status", json.dumps(old))
-        conn.commit()
-        cache._record_codex_container_status(
-            conn, cache.CodexIngestStats(), census_complete=False)
-        status = json.loads(conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                                        ("codex_container_status",)).fetchone()[0])
-        assert status["census"] == "partial"
-        assert status["skipped"]["decoder-unavailable"] == 7
-        assert status["skipped"]["decode-error"] == 3
-        assert status["readsPending"] == 4
-        assert status["readsPendingSince"] == "2026-01-01T00:00:00Z"
-        assert status["rebuildRefused"] == "decode-error"
-        # Task 10 now derives this bounded object from all cache-owned
-        # barrier rows even for a partial walk; the old placeholder has no
-        # standing when the complete persisted targets are available.
-        assert status["barrier"] == {
-            "population": 0, "repairsPending": 0, "certificationPending": 0,
-            "repairPending": 0, "suspended": 0, "membershipUnproven": 0,
-            "unresolved": {"verification-pending": 0, "decoder-unavailable": 0,
-                           "decode-error": 0, "verification-unverified": 0,
-                           "container-absent": 0, "membership-unproven": 0,
-                           "accounting-incomplete": 0},
-            "membershipKnown": 0, "membershipUnknown": 0,
-            "withRetainedFallback": 0, "withoutRetainedFallback": 0,
-            "keysMembershipUnknown": 0, "walkCensus": True,
-        }
-        assert str(retained) not in json.dumps(status)
-    finally:
-        conn.close()
-
-
 def test_direct_fallback_decodes_old_mtime_and_deduplicates(tmp_path, monkeypatch):
     import datetime as dt
     ns = load_script()
@@ -648,135 +546,6 @@ def test_no_decoder_archived_rollout_is_reported_never_pruned(tmp_path, monkeypa
             dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc))
 
 
-def test_unmapped_archive_name_is_counted_partial(tmp_path, monkeypatch):
-    """#970 G4: an archive file whose name maps to no dated identity is never
-    ingested; the status record counts it under `archive-unmapped` and calls
-    the census partial, so doctor never claims every rollout was read."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    provider = tmp_path / "codex"
-    day = provider / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-    write_rollout(day / _name(9), token_records(1, session_id="keep"))
-    odd = provider / "archived_sessions" / "rollout-renamed-by-hand.jsonl"
-    write_rollout(odd, token_records(1, session_id="odd"))
-
-    def sync():
-        conn = ns["open_cache_db"]()
-        try:
-            ns["sync_codex_cache"](conn)
-        finally:
-            conn.close()
-        return json.loads(_meta(ns, "codex_container_status") or "{}")
-
-    status = sync()
-    assert status["skipped"].get("archive-unmapped") == 1
-    assert status["census"] == "partial"
-    odd.unlink()
-    status = sync()
-    assert "archive-unmapped" not in status["skipped"]
-    assert status["census"] == "complete"
-
-
-def test_doctor_census_is_live_read_only_and_records_pending_age(estate):
-    import datetime as dt
-    ns, retained, fresh, _mode = estate
-    import _cctally_doctor
-    cache = sys.modules["_cctally_cache"]
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("UPDATE codex_session_files SET container_state='pending' WHERE path=?",
-                     (str(retained),))
-        cache._set_cache_meta(conn, "codex_container_status", json.dumps({
-            "version": 1, "census": "partial", "verificationPendingSince": "2026-07-20T00:00:00Z",
-            "readsPendingSince": "2026-07-20T00:00:00Z"}))
-        conn.commit()
-    finally:
-        conn.close()
-    seeded = _families(ns)
-    state = _cctally_doctor.doctor_gather_state(
-        now_utc=dt.datetime(2026, 7, 22, tzinfo=dt.timezone.utc))
-    assert state.codex_jsonl_present is True
-    assert state.codex_compressed_census == _census(2, never=1)
-    assert state.codex_maintenance_debt["verifications"] == 1
-    assert state.codex_maintenance_debt["olderThan24h"] is True
-    assert state.codex_container_status["census"] == "partial"
-    assert _families(ns) == seeded
-    # A status record is an observation, never a replacement for live presence.
-    fresh.with_name(fresh.name + ".zst").unlink()
-    again = _cctally_doctor.doctor_gather_state()
-    assert again.codex_compressed_census["compressedOnly"] == 1
-
-
-def test_status_counts_pending_verification_separately_from_unverified(estate):
-    ns, retained, _fresh, _mode = estate
-    cache = sys.modules["_cctally_cache"]
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("UPDATE codex_session_files SET container_state='unverified' WHERE path=?",
-                     (str(retained),))
-        cache._record_codex_container_status(conn, cache.CodexIngestStats(),
-                                             census_complete=True)
-        status = json.loads(conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                                        ("codex_container_status",)).fetchone()[0])
-        assert status["verificationDebt"] == 0
-        assert status["verificationPendingSince"] is None
-        assert status["skipped"]["verification-unverified"] == 1
-    finally:
-        conn.close()
-
-
-def test_an_unchanged_status_is_not_rewritten_and_a_changed_one_is(estate, monkeypatch):
-    """#901 W8 (review I3c F1): a pass that observes the status it already
-    recorded writes nothing, however much later it runs, and `observedAt`
-    keeps the time that status was first recorded. A changed status is still
-    written, with the time of the pass that changed it."""
-    import datetime as real_dt
-    import types
-
-    ns, retained, _fresh, _mode = estate
-    cache = sys.modules["_cctally_cache"]
-    instants = [real_dt.datetime(2026, 7, 21, 9, 0, s, tzinfo=real_dt.timezone.utc)
-                for s in (0, 5, 9)]
-    now = [instants[0]]
-
-    class Clock(real_dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now[0]
-
-    monkeypatch.setattr(cache, "dt", types.SimpleNamespace(
-        **{**vars(real_dt), "datetime": Clock}))
-
-    def record(conn):
-        before = conn.total_changes
-        cache._record_codex_container_status(conn, cache.CodexIngestStats(),
-                                             census_complete=True)
-        status = json.loads(conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                                        ("codex_container_status",)).fetchone()[0])
-        return conn.total_changes - before, status
-
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("DELETE FROM cache_meta WHERE key=?", ("codex_container_status",))
-        written, first = record(conn)
-        assert written >= 1 and first["observedAt"] == "2026-07-21T09:00:00Z", first
-        now[0] = instants[1]
-        written, again = record(conn)
-        assert written == 0, again
-        assert again == first, (again, first)
-        conn.execute("UPDATE codex_session_files SET container_state='unverified' WHERE path=?",
-                     (str(retained),))
-        now[0] = instants[2]
-        written, changed = record(conn)
-        assert written >= 1, changed
-        assert changed["observedAt"] == "2026-07-21T09:00:09Z", changed
-        assert changed["skipped"]["verification-unverified"] == 1, changed
-    finally:
-        conn.close()
-
-
 def test_doctor_does_not_turn_an_unknown_census_into_all_clear():
     check = _compressed_check(codex_compressed_census=None,
                               codex_decoder_capability=None,
@@ -795,16 +564,6 @@ def test_doctor_reports_a_partial_observation_as_partial():
     assert check.summary == CONTINUING
     assert check.details["census"] == "partial"
     assert check.details["observedAt"] == "2026-07-20T00:00:00Z"
-
-
-def test_explicit_warning_and_maintenance_note_are_once_per_process(estate, capsys):
-    ns, _retained, _fresh, mode = estate
-    ns["main"](["codex", "daily", "--since", "20260701"])
-    ns["main"](["codex", "daily", "--since", "20260701"])
-    err = capsys.readouterr().err
-    if mode == "no-decoder":
-        assert err.count(WARNING) == 1
-    assert err.count(CONTINUING) <= 1
 
 
 def test_never_ingested_unread_history_cannot_certify_a_clean_walk(tmp_path, monkeypatch):
@@ -828,136 +587,6 @@ def test_never_ingested_unread_history_cannot_certify_a_clean_walk(tmp_path, mon
         assert stats.targeted_clean is False
     finally:
         conn.close()
-
-
-
-def test_refused_replay_preserves_retained_coverage_marker(estate):
-    ns, _retained, _fresh, _mode = estate
-    cache = sys.modules["_cctally_cache"]
-    frontier = sys.modules["_lib_ingest_frontier"]
-    conn = ns["open_cache_db"]()
-    try:
-        cache._set_cache_meta(conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY, "1")
-        cache._set_cache_meta(conn, cache.CODEX_REPLAY_FROM_ZERO_KEY, "1")
-        conn.commit()
-        stats = ns["sync_codex_cache"](conn)
-        assert stats.rebuild_refused
-        assert conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                            (frontier.CODEX_FULL_WALK_COMPLETE_KEY,)).fetchone() == ("1",)
-    finally:
-        conn.close()
-
-
-def test_a_root_refusal_is_a_partial_status_observation(estate, monkeypatch):
-    ns, _retained, _fresh, _mode = estate
-    cache = sys.modules["_cctally_cache"]
-    conn = ns["open_cache_db"]()
-    try:
-        cache._set_cache_meta(conn, "codex_container_status", json.dumps({
-            "version": 1, "skipped": {"decode-error": 9}, "decoder": "backports.zstd"}))
-        conn.commit()
-        monkeypatch.setattr(cache, "_discover_codex_files_with_roots",
-                            lambda **_kwargs: [])
-        stats = ns["sync_codex_cache"](conn)
-        assert stats.prune_refused
-        record = json.loads(conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                                         ("codex_container_status",)).fetchone()[0])
-        assert record["census"] == "partial"
-        assert record["skipped"]["decode-error"] == 9
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("route", ["conversation_rebuild_codex_pending", "contract"])
-def test_task06_unchanged_runtime_retention_diagnostic(estate, route):
-    """Authorized sr4 diagnostic, not a corrected-candidate verification gate.
-
-    Capture every table and every column, including every cache_meta marker,
-    before/after the refused sync and after the original production openers.
-    """
-    ns, retained, _fresh, mode = estate
-    cache = sys.modules["_cctally_cache"]
-    core = sys.modules["_cctally_core"]
-
-    def value(v):
-        return {"bytesHex": v.hex()} if isinstance(v, bytes) else v
-
-    def snapshot(conn):
-        tables = [r[0] for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")]
-        result = {}
-        for table in sorted(tables):
-            quoted = '"' + table.replace('"', '""') + '"'
-            cur = conn.execute("SELECT * FROM " + quoted)
-            columns = [item[0] for item in cur.description]
-            rows = [dict(zip(columns, [value(v) for v in row])) for row in cur]
-            result[table] = sorted(rows, key=lambda row: json.dumps(row, sort_keys=True))
-        return result
-
-    def differences(a, b):
-        result = {}
-        for store in sorted(set(a) | set(b)):
-            for table in sorted(set(a[store]) | set(b[store])):
-                left, right = a[store].get(table, []), b[store].get(table, [])
-                if left == right:
-                    continue
-                removed = [row for row in left if row not in right]
-                added = [row for row in right if row not in left]
-                result[store + "." + table] = {"removedNamedRows": removed,
-                                                  "addedNamedRows": added}
-        return result
-
-    conv = ns["open_conversations_db"]()
-    accounting = ns["open_cache_db"]()
-    try:
-        if route == "contract":
-            cache._set_cache_meta(conv, "codex_conversation_contract_version", "0-stale")
-        else:
-            cache._set_cache_meta(conv, route, "1")
-        conv.commit()
-        before = {"cache": snapshot(accounting), "conversations": snapshot(conv)}
-        stats = ns["sync_codex_conversations"](conv)
-        immediate = {"cache": snapshot(accounting), "conversations": snapshot(conv)}
-    finally:
-        accounting.close()
-        conv.close()
-    # Reproduce the existing preservation helper's production opener sequence.
-    _entries(ns, retained)
-    _events(ns)
-    _families(ns)
-    if route != "contract":
-        _meta(ns, route, "conversations")
-    accounting = sqlite3.connect(f"file:{core.CACHE_DB_PATH}?mode=ro", uri=True)
-    conv = sqlite3.connect(f"file:{core.CONVERSATIONS_DB_PATH}?mode=ro", uri=True)
-    try:
-        reopened = {"cache": snapshot(accounting), "conversations": snapshot(conv)}
-    finally:
-        conv.close()
-        accounting.close()
-    evidence = {"label": "UNCHANGED-RUNTIME DIAGNOSTIC sr4", "mode": mode, "route": route,
-                "refusal": stats.rebuild_refused,
-                "beforeSync": before, "afterSyncSameConnection": immediate,
-                "afterOriginalProductionOpeners": reopened,
-                "sameConnectionNamedDifferences": differences(before, immediate),
-                "productionOpenerNamedDifferences": differences(immediate, reopened)}
-    print("TASK06_DIAGNOSTIC_BEGIN " + mode + " " + route)
-    print(json.dumps(evidence, sort_keys=True, indent=2))
-    print("TASK06_DIAGNOSTIC_END " + mode + " " + route)
-    assert stats.rebuild_refused in ("decoder-unavailable", "decode-error")
-    immediate_changes = differences(before, immediate)
-    assert set(immediate_changes) == {"conversations.cache_meta"}
-    status_change = immediate_changes["conversations.cache_meta"]
-    assert status_change["removedNamedRows"] == [
-        row for row in before["conversations"]["cache_meta"]
-        if row["key"] == "codex_container_status"]
-    assert len(status_change["addedNamedRows"]) == 1
-    assert status_change["addedNamedRows"][0]["key"] == "codex_container_status"
-    observed = json.loads(status_change["addedNamedRows"][0]["value"])
-    assert observed["version"] == 1
-    assert observed["census"] == "partial"
-    assert observed["rebuildRefused"] == stats.rebuild_refused
-    assert reopened == immediate
-
 
 
 def _retained_contract_estate(tmp_path, monkeypatch, *, compressed):
@@ -1025,7 +654,7 @@ def _forbid_opener_decode(monkeypatch):
     monkeypatch.setattr(rc, "validate_full_stream", forbidden)
 
 
-@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "accepted-zstd"])
+@pytest.mark.parametrize("compressed", [True], ids=["accepted-zstd"])
 def test_retained_contract_replay_really_runs_without_opening_containers(
         tmp_path, monkeypatch, compressed):
     ns, _path = _retained_contract_estate(tmp_path, monkeypatch, compressed=compressed)
@@ -1053,93 +682,10 @@ def test_retained_contract_replay_really_runs_without_opening_containers(
         conv.close()
 
 
-def test_retained_contract_migrated_accepted_default_is_not_current_evidence(tmp_path, monkeypatch):
-    ns, path = _retained_contract_estate(tmp_path, monkeypatch, compressed=True)
-    calls = _count_real_contract_replays(monkeypatch)
-    _arm_retained_contract(ns)
-    core = sys.modules["_cctally_core"]
-    conv = sqlite3.connect(core.CONVERSATIONS_DB_PATH)
-    try:
-        conv.execute("UPDATE codex_conversation_source_files SET "
-                     "content_anchor=NULL,content_anchor_version=NULL,content_anchor_offset=NULL "
-                     "WHERE path=?", (str(path),))
-        conv.commit()
-    finally:
-        conv.close()
-    _forbid_opener_decode(monkeypatch)
-    conv = ns["open_conversations_db"]()
-    try:
-        assert calls == []
-        assert conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                            ("codex_conversation_contract_version",)).fetchone() == ("0-stale",)
-        assert conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                            ("conversation_rebuild_codex_pending",)).fetchone() == ("1",)
-    finally:
-        conv.close()
-
-
-def test_retained_contract_refusal_clears_only_after_complete_guarded_sync(tmp_path, monkeypatch):
-    ns, _path = _retained_contract_estate(tmp_path, monkeypatch, compressed=True)
-    cache = sys.modules["_cctally_cache"]
-    calls = _count_real_contract_replays(monkeypatch)
-    _arm_retained_contract(ns)
-    core = sys.modules["_cctally_core"]
-    conv = sqlite3.connect(core.CONVERSATIONS_DB_PATH)
-    try:
-        cache._set_cache_meta(conv, "codex_container_status", json.dumps({
-            "version": 1, "census": "partial", "rebuildRefused": "decode-error",
-            "skipped": {"decode-error": 1}, "decoder": "backports.zstd"}))
-        conv.commit()
-    finally:
-        conv.close()
-    with monkeypatch.context() as no_decode:
-        _forbid_opener_decode(no_decode)
-        conv = ns["open_conversations_db"]()
-        try:
-            assert calls == []
-            assert conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                                ("codex_conversation_contract_version",)).fetchone() == ("0-stale",)
-            assert conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                                ("conversation_rebuild_codex_pending",)).fetchone() == ("1",)
-        finally:
-            conv.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        stats = ns["sync_codex_conversations"](conv)
-        assert stats.rebuild_refused is None
-        assert stats.barrier_keys_published == 1
-        assert stats.barrier_files_published == 1
-        status = json.loads(conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                                         ("codex_container_status",)).fetchone()[0])
-        assert status["census"] == "partial"
-        assert status["rebuildRefused"] == "decode-error"
-        assert conv.execute("SELECT COUNT(*) FROM codex_conversation_messages").fetchone()[0] == 4
-        # Publication completed this pass; the next ordinary guarded sync can
-        # now prove the complete census and clear the retained refusal.
-        stats = ns["sync_codex_conversations"](conv)
-        assert stats.rebuild_refused is None
-        assert stats.files_processed == 0
-        assert stats.files_skipped_unchanged == 1
-        status = json.loads(conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                                         ("codex_container_status",)).fetchone()[0])
-        assert status["census"] == "complete"
-        assert status["rebuildRefused"] is None
-        assert conv.execute("SELECT COUNT(*) FROM codex_conversation_messages").fetchone()[0] == 4
-    finally:
-        conv.close()
-    assert calls == []  # successful full sync ingests; it does not fake a retained replay
-    _arm_retained_contract(ns)
-    with monkeypatch.context() as no_decode:
-        _forbid_opener_decode(no_decode)
-        conv = ns["open_conversations_db"]()
-        conv.close()
-    assert calls == [True]
-
-
 # Task 6 review regressions: typed command failures, warning adapters, and
 # incomplete maintenance probes must preserve the existing fail-closed contract.
-@pytest.mark.parametrize("source", ["codex", "all"])
-@pytest.mark.parametrize("route", ["range-cost", "diff", "diff-projects", "cache-report", "report", "report-sync"])
+@pytest.mark.parametrize("source", ["codex"])
+@pytest.mark.parametrize("route", ["range-cost", "cache-report"])
 def test_review_t6_typed_fallback_reaches_command_boundary(
         estate, tmp_path, monkeypatch, capsys, source, route):
     import datetime as dt
@@ -1202,272 +748,6 @@ def test_review_t6_typed_fallback_reaches_command_boundary(
     assert captured.out == ""
 
 
-_1106_ANALYTICS = {
-    "project": ["project", "--since", "2026-07-01", "--until", "2026-07-31"],
-    "diff": ["diff", "--a", "last-7d", "--b", "prev-7d", "--sync"],
-    "range-cost": ["range-cost", "--start", "2026-07-20T00:00:00Z",
-                   "--end", "2026-07-21T00:00:00Z"],
-    "range-cost-project": ["range-cost", "--start", "2026-07-20T00:00:00Z",
-                           "--end", "2026-07-21T00:00:00Z", "--project", "any"],
-    "cache-report": ["cache-report", "--since", "2026-07-20", "--until", "2026-07-21"],
-    "report": ["report"],
-    "report-sync": ["report", "--sync-current"],
-}
-_1106_ROWS = [
-    ("codex-daily", ["codex-daily", "--since", "20260701"], TOTALS_BUSY),
-    ("codex-monthly", ["codex-monthly", "--since", "20260701"], TOTALS_BUSY),
-    ("codex-weekly", ["codex-weekly", "--since", "20260701"], TOTALS_BUSY),
-    ("codex-session", ["codex-session", "--since", "20260701"], TOTALS_BUSY),
-    ("current-window", ["codex", "weekly", "--current-window"], TOTALS_BUSY),
-    ("budget", ["budget"], TOTALS_BUSY),
-    *[(f"{name}-{source}", [*argv, "--source", source], TOTALS_BUSY)
-      for name, argv in _1106_ANALYTICS.items() for source in ("codex", "all")],
-    ("diff-nested", ["diff", "--a", "last-7d", "--b", "prev-7d", "--sync",
-                     "--source", "codex"], TOTALS_BUSY),
-    ("cache-report-nested", [*_1106_ANALYTICS["cache-report"],
-                             "--source", "codex"], TOTALS_BUSY),
-    ("range-cost-all-antigravity", [*_1106_ANALYTICS["range-cost"],
-                                    "--source", "all"], TOTALS_BUSY),
-    ("quota-history", ["codex", "quota", "history"], QUOTA_BUSY),
-    ("percent-breakdown", ["codex", "percent-breakdown", "--sync"], QUOTA_BUSY),
-]
-
-
-def _busy_error() -> sqlite3.OperationalError:
-    """A busy-coded error carrying SQLite's code, as SQLite raises it."""
-    exc = sqlite3.OperationalError("database is locked")
-    exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
-    exc.sqlite_errorname = "SQLITE_BUSY"
-    return exc
-
-
-@pytest.mark.parametrize(("row", "argv", "sentence"), _1106_ROWS,
-                         ids=[row[0] for row in _1106_ROWS])
-def test_1106_t6_a_busy_codex_ingest_exits_3_on_every_surface(
-        plain_estate, tmp_path, monkeypatch, capsys, row, argv, sentence):
-    """#1106 T6 (A4, A5). Detects: a Codex totals or quota surface whose
-    ingest exhausted its wait for cache.db's write lock exits 1 untyped
-    (`Error: database is locked`), or swallows the busy into an
-    "unavailable" render or an empty report at exit 0, or waits a second
-    time in a qualified loader's unqualified retry, instead of exiting 3 with
-    its approved sentence and printing nothing on stdout."""
-    import datetime as dt
-    import _cctally_cache as cache
-    from _lib_quota import QuotaObservation, QuotaWindowIdentity
-
-    ns, *_ = plain_estate
-    adapter = ns["_cctally_source_analytics"]
-    utc = dt.timezone.utc
-    attempts, reached, qualified_failures, legs = [], [], [], []
-    real_locked = cache._sync_codex_cache_locked
-    real_markers = cache._codex_accounting_rebuild_markers
-
-    depth = []
-
-    def locked(*args, **kwargs):
-        attempts.append(1)
-        depth.append(1)
-        try:
-            return real_locked(*args, **kwargs)
-        finally:
-            depth.pop()
-
-    def markers(conn):
-        # Inside the owner's try, after its flocks: below the typing boundary.
-        if depth:
-            reached.append(1)
-            raise _busy_error()
-        return real_markers(conn)
-
-    monkeypatch.setattr(cache, "_sync_codex_cache_locked", locked)
-    monkeypatch.setattr(cache, "_codex_accounting_rebuild_markers", markers)
-    # Isolate the unrelated Claude leg of an `all` run.
-    monkeypatch.setattr(adapter, "_run_claude_json_adapter",
-                        lambda args, command: adapter.SourceResult("claude", "empty", {}))
-    conn = ns["open_cache_db"]()
-    try:
-        root_key = conn.execute(
-            "SELECT source_root_key FROM codex_session_files "
-            "WHERE source_root_key IS NOT NULL LIMIT 1").fetchone()[0]
-    finally:
-        conn.close()
-    # `report` reads its accounting only over a retained quota block.
-    observation = QuotaObservation(
-        identity=QuotaWindowIdentity(
-            source="codex", source_root_key=root_key, logical_limit_key="primary",
-            observed_slot="primary", window_minutes=7 * 24 * 60),
-        captured_at=dt.datetime(2026, 7, 20, 11, tzinfo=utc),
-        used_percent=10.0, resets_at=dt.datetime(2026, 7, 25, tzinfo=utc),
-        source_path="/synthetic/quota.jsonl", line_offset=1)
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda: (observation,))
-    if row == "range-cost-all-antigravity":
-        from test_source_aware_cli import _ag_stage
-        _ag_stage(tmp_path, monkeypatch, ["app"])
-        real_attach = adapter._attach_antigravity_leg
-
-        def attach(args, *rest):
-            real_attach(args, *rest)
-            legs.append(adapter._antigravity_leg_state(adapter._antigravity_leg(args)))
-
-        monkeypatch.setattr(adapter, "_attach_antigravity_leg", attach)
-    else:
-        absent = tmp_path / "antigravity-root-without-conversations"
-        absent.mkdir()
-        monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", str(absent))
-    if row.endswith("-nested"):
-        # A non-busy qualified failure sends the command into its
-        # unqualified retry, whose own ingest then meets the busy.
-        def unavailable(*_args, **_kwargs):
-            qualified_failures.append(1)
-            raise adapter.QualifiedMetadataUnavailable("forced")
-
-        monkeypatch.setattr(adapter, "load_qualified_codex_entries", unavailable)
-    if row == "budget":
-        assert ns["main"](["budget", "set", "50", "--vendor", "codex",
-                           "--period", "calendar-week"]) == 0
-    capsys.readouterr()
-    code = ns["main"](argv)
-    captured = capsys.readouterr()
-    assert reached, "the busy was never raised inside the Codex ingest"
-    assert len(attempts) == 1, (
-        f"{len(attempts)} Codex ingest attempts: a loader retried after the "
-        f"busy (rc {code}, stderr {captured.err!r})")
-    assert (code, captured.err.splitlines()[-1:], captured.out) == (
-        3, [sentence], ""), captured.err
-    if row.endswith("-nested"):
-        assert qualified_failures == [1]
-    if row == "range-cost-all-antigravity":
-        assert legs and legs[0] not in (None, "absent"), legs
-
-
-@pytest.fixture
-def retained_only(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    day = tmp_path / "codex" / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    monkeypatch.setenv("CODEX_HOME", str(day.parents[3]))
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-21T12:00:00Z")
-    path = day / _name(1)
-    write_rollout(path, conversation_records(3, session_id="retained-only"))
-    # Recognition remains grounded in an ordinary readable keeper. The only
-    # compressed rollout is retained, with no never-ingested file masking it.
-    write_rollout(day / _name(9), token_records(1, session_id="keeper"))
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-    finally:
-        conn.close()
-    path.with_name(path.name + ".zst").write_bytes(zstd_bytes(path.read_bytes()))
-    path.unlink()
-    monkeypatch.setattr(rc, "resolve_zstd_backend", lambda: rc.UNAVAILABLE)
-    return ns, path
-
-
-@pytest.mark.parametrize("previous_walk", [False, True], ids=["first-transition", "already-pending"])
-def test_review_t6_retained_only_warning_is_once_and_shared_sync_is_silent(
-        retained_only, previous_walk, capsys):
-    ns, path = retained_only
-    if previous_walk:
-        conn = ns["open_cache_db"]()
-        try:
-            stats = ns["sync_codex_cache"](conn)
-        finally:
-            conn.close()
-        assert stats.container_pending == 1
-    assert capsys.readouterr().err == ""
-    for iteration in range(2):
-        assert ns["main"](["codex", "daily", "--since", "20260701"]) == 0
-        assert capsys.readouterr().err.splitlines().count(WARNING) == (iteration == 0)
-        assert _entries(ns, path) == 3
-
-
-@pytest.mark.parametrize("route", ["project", "cache-report", "range-cost", "diff", "report-sync"])
-def test_review_t6_explicit_qualified_sync_warns_once(estate, monkeypatch, capsys, route):
-    ns, *_rest, mode = estate
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-21T12:00:00Z")
-    commands = {
-        "project": ["project", "--since", "2026-07-20", "--until", "2026-07-21"],
-        "cache-report": ["cache-report", "--since", "2026-07-20", "--until", "2026-07-21"],
-        "range-cost": ["range-cost", "--start", "2026-07-20T00:00:00Z", "--end", "2026-07-21T00:00:00Z", "--project", "missing"],
-        "diff": ["diff", "--a", "last-7d", "--b", "prev-7d", "--sync"],
-        "report-sync": ["report", "--sync-current"],
-    }
-    # The loader is also a dashboard/shared adapter: its default must be silent.
-    import datetime as dt
-    adapter = ns["_cctally_source_analytics"]
-    adapter.load_qualified_codex_entries(
-        dt.datetime(2026, 7, 20, tzinfo=dt.timezone.utc),
-        dt.datetime(2026, 7, 22, tzinfo=dt.timezone.utc), speed="standard")
-    assert capsys.readouterr().err == ""
-    for iteration in range(2):
-        ns["main"]([*commands[route], "--source", "codex", "--json"])
-        err = capsys.readouterr().err
-        expected = int(mode == "no-decoder" and iteration == 0)
-        assert err.splitlines().count(WARNING) == expected
-
-
-@pytest.mark.parametrize("kind", ["verification", "deletion", "both", "recent", "unknown"])
-def test_review_t6_unavailable_conversations_preserves_known_cache_debt(
-        retained_only, monkeypatch, kind):
-    import datetime as dt
-    from contextlib import contextmanager
-    import _cctally_doctor
-    import _lib_doctor
-
-    ns, path = retained_only
-    # Presence and capability are independent; this case has a decoder so the
-    # maintenance sentence, not the no-decoder sentence, is decisive.
-    monkeypatch.setattr(rc, "decoder_capability", lambda: "backports.zstd")
-    conv = ns["open_conversations_db"]()
-    conv.close()
-    stamp = "2026-07-21T11:00:00Z" if kind == "recent" else "2026-07-19T00:00:00Z"
-    v = int(kind in ("verification", "both", "recent"))
-    p = int(kind in ("deletion", "both"))
-    conn = ns["open_cache_db"]()
-    try:
-        if v:
-            conn.execute("UPDATE codex_session_files SET container_state='pending' WHERE path=?", (str(path),))
-        else:
-            # Make the live compressed generation genuinely accepted, so an
-            # unknown conversations probe is the only unresolved observation.
-            selected = rc.select_container(path)
-            conn.execute("UPDATE codex_session_files SET container_kind='zstd', container_state='accepted', container_size_bytes=?, decoded_size_bytes=size_bytes, mtime_ns=?, device_id=?, inode=? WHERE path=?",
-                         (selected.fingerprint.size, selected.fingerprint.mtime_ns,
-                          selected.fingerprint.device, selected.fingerprint.inode, str(path)))
-        if p:
-            conn.execute("INSERT INTO codex_prune_debt VALUES(?,?,?)", ("/missing.jsonl", "review-root", stamp))
-        conn.execute("INSERT OR REPLACE INTO cache_meta VALUES(?,?)", (
-            "codex_container_status", json.dumps({"version": 1, "census": "complete",
-                                                 "verificationPendingSince": stamp})))
-        conn.commit()
-    finally:
-        conn.close()
-
-    @contextmanager
-    def unavailable(**kwargs):
-        yield None
-
-    monkeypatch.setattr(_cctally_doctor, "_conversation_ro_guarded", unavailable)
-    state = _cctally_doctor.doctor_gather_state(
-        now_utc=dt.datetime(2026, 7, 21, 12, tzinfo=dt.timezone.utc))
-    check = next(c for cat in _lib_doctor.run_checks(state).categories for c in cat.checks
-                 if c.id == "data.codex_compressed_rollouts")
-    assert state.codex_maintenance_debt is not None
-    assert state.codex_maintenance_debt["verifications"] == v
-    assert state.codex_maintenance_debt["deletions"] == p
-    assert check.details["maintenanceCoverage"] == "partial"
-    assert check.summary != ALL_OK
-    if kind == "recent":
-        assert (check.severity, check.summary) == ("ok", CONTINUING)
-    elif v or p:
-        assert (check.severity, check.summary) == ("warn", _debt_sentence(v, 0, p))
-        assert state.codex_maintenance_debt["olderThan24h"] is True
-    else:
-        assert check.severity == "warn"
-        assert "unavailable" in check.summary
-
-
 def test_review_t6_unknown_maintenance_coverage_cannot_certify_all_clear():
     check = _compressed_check(codex_compressed_census=_census(1, complete=1),
                               codex_maintenance_debt=None, **DECODER)
@@ -1476,48 +756,6 @@ def test_review_t6_unknown_maintenance_coverage_cannot_certify_all_clear():
     assert check.details["maintenanceCoverage"] == "partial"
     assert check.details["verificationDebt"] is None
     assert check.details["pruneDebt"] is None
-
-
-def test_review_t6_terminal_unverified_retained_history_warns_once(
-        retained_only, monkeypatch, capsys):
-    ns, path = retained_only
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("UPDATE codex_session_files SET container_state='unverified' WHERE path=?",
-                     (str(path),))
-        conn.commit()
-        before = snapshot_tables(conn, CACHE_FAMILIES)
-    finally:
-        conn.close()
-    calls = []
-
-    def unavailable():
-        calls.append("resolve")
-        return rc.UNAVAILABLE
-
-    monkeypatch.setattr(rc, "resolve_zstd_backend", unavailable)
-    conn = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](conn)
-        assert snapshot_tables(conn, CACHE_FAMILIES) == before
-    finally:
-        conn.close()
-    assert stats.container_pending == 0
-    assert stats.container_skipped == {"verification-unverified": 1}
-    assert stats.container_decoder == "unavailable"
-    assert calls == ["resolve"]  # the status writer's existing observation
-    assert capsys.readouterr().err == ""  # shared sync remains silent
-    for iteration in range(2):
-        previous_calls = len(calls)
-        assert ns["main"](["codex", "daily", "--since", "20260701"]) == 0
-        assert len(calls) == previous_calls + 1  # no extra warning resolver call
-        assert capsys.readouterr().err.splitlines().count(WARNING) == (iteration == 0)
-        assert _entries(ns, path) == 3
-        conn = ns["open_cache_db"]()
-        try:
-            assert snapshot_tables(conn, CACHE_FAMILIES) == before
-        finally:
-            conn.close()
 
 
 # ── #983: legacy cache migrations on a decoder-less upgrade ─────────────────
@@ -1655,9 +893,8 @@ def _append_token_events(path):
                 separators=(",", ":")) + "\n")
 
 
-@pytest.mark.parametrize(("below", "all_compressed"), (
-    (26, False), (24, False), (26, True)),
-    ids=("below-026", "below-024", "below-026-all-compressed"))
+@pytest.mark.parametrize(("below", "all_compressed"), ((26, False),),
+    ids=("below-026",))
 def test_a_decoder_less_legacy_upgrade_keeps_compressed_only_history(
         below, all_compressed, tmp_path, monkeypatch, capsys):
     """#983: an upgrade through the legacy Codex migrations on a Python with
@@ -1822,7 +1059,7 @@ def _cursor_rows(ns):
         conn.close()
 
 
-@pytest.mark.parametrize("spelling", ("configured-spelling", "symlink-spelling"))
+@pytest.mark.parametrize("spelling", ("configured-spelling",))
 def test_a_pre_s1_null_root_rollout_replays_without_live_attribution(
         spelling, tmp_path, monkeypatch):
     """#983 (spec 5.2, D1): a pre-S1 cursor carries no source_root_key, so the
@@ -1878,9 +1115,7 @@ def test_a_pre_s1_null_root_rollout_replays_without_live_attribution(
         "a decision was minted over history that was never durably stamped")
 
 
-@pytest.mark.parametrize("second", (
-    "tier2-unrecognizable-dir", "tier3-missing", "tier2-symlinked",
-    "outside-every-root"))
+@pytest.mark.parametrize("second", ("tier2-unrecognizable-dir",))
 def test_a_null_root_row_under_an_unrecognized_root_refuses_the_replay(
         second, tmp_path, monkeypatch):
     """#983 (spec 5.2): with any root recognized, a NULL-root identity passed

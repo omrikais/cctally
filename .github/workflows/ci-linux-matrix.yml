@@ -1,13 +1,16 @@
-name: CI (Linux multi-version)
+name: CI (Linux)
 on:
   push:
     # The tag push run at the public commit P is the promotion gate (test regime
-    # reset, spec 4.5): `cctally-release promote` requires all three legs to have
-    # succeeded at P. The weekly cron is retired with it: promotion reads the run
+    # reset, spec 4.5): `cctally-release promote` requires the job
+    # `test-linux (3.11)`, which it reads by name, to have succeeded at P. The weekly cron is retired with it: promotion reads the run
     # at P, and a scheduled run of another commit is evidence for nothing.
     tags: ['v*']
 jobs:
   test-linux:
+    # Python 3.11 only: the oldest supported version. The LAN runners test
+    # 3.13.
+    name: test-linux (3.11)
     # #630 S5 retired the private hosted lane. It was workflow_dispatch-only and
     # billable, and three consecutive dispatches timed out at 60 minutes with
     # zero usable verdicts. The public mirror's minutes are free, so that lane
@@ -16,23 +19,9 @@ jobs:
     # `runs-on`, so they consume no minutes.
     if: github.repository == 'omrikais/cctally'
     runs-on: ubuntu-latest
-    # Bounds a hung test well below GitHub's default 6h (#279 S7 W4). The
-    # basis is a hosted measurement, not a projection from macOS: private
-    # scratch run 39803552296 ran one leg (ubuntu-latest, Python 3.11) over the
-    # public projection of 666aa118c. Its shell pool took 1610 s, and its
-    # pytest phase at 4 workers was 86% through about 67 minutes later, when
-    # the scratch job's own 100-minute limit cancelled it. That projects about
-    # 78 minutes of pytest and about 105 minutes for the whole leg. 150 leaves
-    # about 45 minutes (roughly 40%) of headroom; the public repository's
-    # hosted minutes are free. At v1.125.0 (run 47611935828, 2026-12-06) the
-    # legs took 104 and 129 minutes, and the 3.12 leg reached its serial
-    # pytest leg at 147 minutes and hit the 150-minute limit inside it, so
-    # the limit is now 240 (hosted jobs allow 360).
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false                                 # see all three results
-      matrix:
-        python-version: ['3.11', '3.12', '3.13']
+    # Bounds a hung test well below GitHub's default of 6 hours. No hosted run of
+    # the shortened suite has been measured yet.
+    timeout-minutes: 90
     env:
       # This lane's green is meant to be believed, so a missing hard capability
       # (pytest, fts5, pytest-timeout, PyYAML, rich, ShellCheck, node/npm) is a refusal to start
@@ -43,7 +32,7 @@ jobs:
       CCTALLY_AUTHORITATIVE_RUN: "1"
       # Outer pool ONLY. The combined CCTALLY_TEST_JOBS knob set all three roles
       # at once, so pinning the pool to 2 also collapsed the later, otherwise-solo
-      # pytest phase to 2 workers across all three matrix legs (#529 S5 §2.4).
+      # pytest phase to 2 workers (#529 S5 §2.4).
       # Inner still derives to min(4,2)=2 and release stays auto-capped via the
       # runner (#292); pytest now auto-tunes to the hosted runner's core count.
       # The fleet-constant budget that governs the two LAN runners does not bind
@@ -51,19 +40,8 @@ jobs:
       # decision substitutes one hosted lane for another, so CPU discovery here
       # costs no determinism. `test-pr` in ci.yml carries the same corrected form.
       CCTALLY_OUTER_JOBS: "2"
-      # #529 S2. The three legs share a run id and an artifact name unless the
-      # matrix identity is part of both, so the Python version is spelled into
-      # each.
-      # Defence in depth, and inert while the line below it stands:
-      # `resolve_run_id` consults CCTALLY_TEST_MATRIX_ID only on its
-      # GITHUB_ACTIONS fallback, which the explicit CCTALLY_TEST_RUN_ID always
-      # pre-empts. It is kept so that dropping the explicit identity degrades
-      # to a still-distinct per-leg directory instead of collapsing all three
-      # legs onto one, which is the failure it was added for.
-      CCTALLY_TEST_MATRIX_ID: ${{ matrix.python-version }}
-      CCTALLY_TEST_RUN_ID: linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}
       # Hosted Actions cannot read the separate private agentmem repository.
-      # The self-hosted macOS lane owns that integration gate; this matrix
+      # The self-hosted macOS lane owns that integration gate; this lane
       # declares the boundary so its skips are explicit rather than accidental.
       CCTALLY_AGENTMEM_TEST_POLICY: "hosted-private-unavailable"
       LC_ALL: "C.UTF-8"                                 # deterministic encoding/collation
@@ -83,7 +61,7 @@ jobs:
           fetch-tags: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '${{ matrix.python-version }}'
+          python-version: '3.11'
       # Required (NOT dead weight): cctally-test-all glob-runs every bin/cctally-*-test,
       # and cctally-npm-shim-test / cctally-npm-postinstall-test hard-fail (exit 1) without
       # the `node` binary.
@@ -97,8 +75,7 @@ jobs:
       # frontend estate is part of the authoritative bundle, so every lane that
       # runs the bundle must provision it — "the bundle passed" has to mean one
       # thing on every lane. Without this step the lane fails on every release
-      # tag push, which is the promotion gate at P, across all three Python
-      # versions, and this workflow is published to the public mirror, so it
+      # tag push, which is the promotion gate at P, and this workflow is published to the public mirror, so it
       # would break the public repository's CI too.
       - uses: actions/setup-node@v5
         with:
@@ -136,8 +113,7 @@ jobs:
           sqlite3 :memory: '.recover' >/dev/null
       # tests/requirements-dev.txt IS the toolchain, the same file and the same
       # install bin/cctally-test-remote and the two other authoritative lanes
-      # use (#529 S6, F20). The pin set is verified to install and close on
-      # every interpreter in this matrix — 3.11, 3.12 and 3.13. --no-deps makes
+      # use (#529 S6, F20). --no-deps makes
       # the pin a pin; `pip check` is the closure validator --no-deps otherwise
       # leaves unrun.
       - name: Install Python test deps
@@ -153,233 +129,16 @@ jobs:
       - name: Assert FTS5 before the suite
         run: bash bin/_lib-fts5-probe.sh require python
       - name: Run the suite
-        # Setting the root turns retained evidence AND console sanitization on;
-        # keep this step-scoped because the runner context is unavailable in
-        # job-level env. The upload below preserves the sanitized extract after
-        # $RUNNER_TEMP is deleted at the end of the job.
+        # The aggregator writes the sanitized failure extract here; keep this
+        # step-scoped because the runner context is unavailable in job-level
+        # env. The upload below preserves the extract after $RUNNER_TEMP is
+        # deleted at the end of the job.
         env:
-          CCTALLY_TEST_EVIDENCE_ROOT: ${{ runner.temp }}/cctally-test-evidence
+          CCTALLY_TEST_ALL_EXPORT_DIR: ${{ runner.temp }}/cctally-test-export
         run: bin/cctally-test-all
 
-      # #1121, NON-GATING and temporary. The first `v*` tag carrying the
-      # read-scope freshness fix must show its seven nodes ran among ordinary
-      # neighbours and passed on this leg, and a passing run publishes no
-      # per-node outcome. This prints a closed-vocabulary report of those nodes
-      # from the suite's own per-node durations artifact: fixed tokens only,
-      # never a path, node id, worker id, leg name or message from it.
-      # `continue-on-error` and the two-minute bound keep it from changing the
-      # job's conclusion, which is all promotion reads. Pinned by
-      # tests/test_private_ci_routing.py; the step and that test are removed
-      # in one commit once #1121 closes.
-      - name: Report the watched nodes
-        if: success()
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          CCTALLY_WATCHED_ARTIFACT: ${{ runner.temp }}/cctally-test-evidence/local/linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}/timings/pytest-tests.jsonl.gz
-        run: |
-          python3 - "$CCTALLY_WATCHED_ARTIFACT" <<'WATCHED_PY'
-          import gzip, json, re, sys
-
-          # The seven #1121 nodes, in the specification's order. Every printed
-          # name comes from this literal, never from the artifact.
-          WATCHED = (
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_retained_evidence_is_reused_at_the_bound",
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_retained_evidence_expires_past_the_bound",
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_root_changes_rediscover_at_once",
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_sync_scope_is_used_at_the_bound",
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_evidence_retained_from_a_sync_is_reused_at_the_bound",
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_sync_scope_expires_past_the_bound",
-              "tests/test_968_gate_reader_contracts.py::test_codex_read_scope_targeted_sync_exposes_no_whole_walk_scope",
-          )
-          PHASES = ("setup", "call", "teardown")
-          OUTCOMES = ("passed", "failed", "skipped")
-          # The two legs' recorded names (bin/cctally-test-all).
-          LEGS = {"pytest": "bulk", "benchmark": "serial"}
-          WORKER = re.compile(r"gw[0-9]+")
-          ODD = object()
-
-
-          def _start(value):
-              """A finite number, or None. JSON also decodes NaN and Infinity,
-              for which `value - value` is not zero."""
-              if isinstance(value, bool) or not isinstance(value, (int, float)):
-                  return None
-              return value if value - value == 0 else None
-
-
-          def _leg(mine):
-              """`(token, recorded name)`; the name only for one string leg."""
-              legs = {r.get("leg") if isinstance(r.get("leg"), str) else ODD for r in mine}
-              if not legs:
-                  return "absent", None
-              if len(legs) > 1:
-                  return "other", None
-              (leg,) = legs
-              if leg is ODD:
-                  return "other", None
-              return LEGS.get(leg, "other"), leg
-
-
-          def _phase(mine, phase):
-              found = [r for r in mine if r.get("phase") == phase]
-              if not found:
-                  return "absent"
-              if len(found) > 1:
-                  return "repeated"
-              outcome = found[0].get("outcome")
-              return outcome if isinstance(outcome, str) and outcome in OUTCOMES else "other"
-
-
-          def _worker(mine):
-              """`(token, worker id)`; the id only when all three phases ran
-              on one valid worker."""
-              ids = set()
-              for phase in PHASES:
-                  found = [r for r in mine if r.get("phase") == phase]
-                  if not found:
-                      return "unknown", None
-                  for r in found:
-                      value = r.get("workerId")
-                      if not isinstance(value, str) or not WORKER.fullmatch(value):
-                          return "unknown", None
-                      ids.add(value)
-              if len(ids) == 1:
-                  return "single", ids.pop()
-              return "split", None
-
-
-          def _placements(rows, worker, leg):
-              """`{node: setup start}` for every execution of `worker` in
-              `leg`, or None when any of them cannot be placed. A record in
-              `leg` without a valid worker id could belong to any worker, so it
-              unplaces them all."""
-              runs = {}
-              for r in rows:
-                  if r.get("leg") != leg:
-                      continue
-                  owner = r.get("workerId")
-                  if not isinstance(owner, str) or not WORKER.fullmatch(owner):
-                      return None
-                  if owner != worker:
-                      continue
-                  node = r.get("nodeId")
-                  if not isinstance(node, str):
-                      return None
-                  runs.setdefault(node, []).append(r)
-              placed = {}
-              for node, mine in runs.items():
-                  setups = [r for r in mine if r.get("phase") == "setup"]
-                  start = _start(setups[0].get("startedAt")) if len(setups) == 1 else None
-                  if start is None:
-                      return None
-                  placed[node] = start
-              return placed
-
-
-          def _adjacent(placed, node, later):
-              """`(class, node)` of the execution adjacent to `node` on one
-              side. A start shared with `node` leaves its order unknown on both
-              sides; two executions in the adjacent slot leave that side
-              unknown."""
-              own = placed[node]
-              if any(start == own for other, start in placed.items() if other != node):
-                  return "unknown", None
-              near = [start for start in placed.values() if (start > own if later else start < own)]
-              if not near:
-                  return "none", None
-              edge = min(near) if later else max(near)
-              adjacent = [other for other, start in placed.items() if start == edge]
-              if len(adjacent) != 1:
-                  return "unknown", None
-              return ("watched" if adjacent[0] in WATCHED else "ordinary"), adjacent[0]
-
-
-          def _side(placed, node, later):
-              return _adjacent(placed, node, later)[0]
-
-
-          def _beyond_run(placed, node, later):
-              """The class of the first execution past the run of consecutive
-              watched executions that holds `node`, walking one way: `ordinary`,
-              `none` or `unknown`, never `watched`."""
-              for _ in WATCHED:
-                  side, other = _adjacent(placed, node, later)
-                  if side != "watched":
-                      return side
-                  node = other
-              return "unknown"
-
-
-          def report(records):
-              objects = [r for r in records if isinstance(r, dict)]
-              footers = [r for r in objects if r.get("footer") is True]
-              rows = [r for r in objects if r.get("footer") is not True]
-              # A record that is not an object, or anything but one footer,
-              # leaves the artifact's completeness unknown.
-              intact = len(objects) == len(records) and len(footers) == 1
-              complete = footers[0].get("complete") if intact else None
-              if complete is True:
-                  artifact = "complete"
-              elif complete is False:
-                  artifact = "incomplete"
-              else:
-                  artifact = "unknown"
-              shown = artifact == "complete"
-              lines = []
-              for node in WATCHED:
-                  mine = [r for r in rows if r.get("nodeId") == node]
-                  leg, leg_name = _leg(mine)
-                  worker, worker_id = _worker(mine)
-                  phases = [_phase(mine, phase) for phase in PHASES]
-                  before = after = "unknown"
-                  among = False
-                  if worker_id is not None and leg_name is not None:
-                      placed = _placements(rows, worker_id, leg_name)
-                      if placed is not None:
-                          before, after = _side(placed, node, False), _side(placed, node, True)
-                          # Watched nodes the scheduler ran back to back are judged
-                          # as one run, by what ran just outside it.
-                          among = "ordinary" in (_beyond_run(placed, node, False),
-                                                 _beyond_run(placed, node, True))
-                  shown = (shown and leg == "bulk" and worker == "single"
-                           and phases == ["passed"] * 3 and among)
-                  lines.append(
-                      "watched %s: leg=%s worker=%s setup=%s call=%s teardown=%s before=%s after=%s"
-                      % (node.split("::", 1)[1], leg, worker, phases[0], phases[1], phases[2],
-                         before, after))
-              lines.append("watched summary: artifact=%s shown=%s"
-                           % (artifact, "yes" if shown else "no"))
-              return lines
-
-
-          def main(path):
-              """Print the report and return 0 whatever happens: a missing,
-              truncated or undecodable artifact prints the unreadable summary."""
-              try:
-                  records = []
-                  with gzip.open(path, "rt", encoding="utf-8") as handle:
-                      for line in handle:
-                          if line.strip():
-                              records.append(json.loads(line))
-                  lines = report(records)
-              except Exception:
-                  lines = ["watched summary: artifact=unreadable shown=no"]
-              try:
-                  for line in lines:
-                      print(line)
-              except Exception:
-                  pass
-              return 0
-
-
-          if __name__ == "__main__":
-              raise SystemExit(main(sys.argv[1] if len(sys.argv) > 1 else ""))
-          WATCHED_PY
-
-      # Failure-only, and BOUNDED: only the two export files, never logs/.
-      # `export/` is a sibling of `logs/` and never a parent, so this path
-      # cannot capture a raw log even by accident. The independent validator
+      # Failure-only, and BOUNDED: only the two files the aggregator writes into
+      # its export directory, which never holds a raw log. The independent validator
       # runs again here and REFUSES the artifact rather than transforming it a
       # second time — a single grammar used twice would give a classifier bug
       # two chances at the same text. It is the PUBLIC kernel that runs, because
@@ -388,7 +147,7 @@ jobs:
       - name: Validate the sanitized failure extract
         if: failure() || cancelled()
         env:
-          CCTALLY_EXTRACT: ${{ runner.temp }}/cctally-test-evidence/local/linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}/export/failure-context.txt
+          CCTALLY_EXTRACT: ${{ runner.temp }}/cctally-test-export/failure-context.txt
         run: |
           python3 - "$CCTALLY_EXTRACT" <<'VALIDATE_PY'
           import importlib.util, pathlib, sys
@@ -420,9 +179,9 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
-          name: failure-context-linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: failure-context-linux-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: ignore
           retention-days: 14
           path: |
-            ${{ runner.temp }}/cctally-test-evidence/local/linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}/export/failure-context.txt
-            ${{ runner.temp }}/cctally-test-evidence/local/linux-py${{ matrix.python-version }}-${{ github.run_id }}-${{ github.run_attempt }}/export/outcome.json
+            ${{ runner.temp }}/cctally-test-export/failure-context.txt
+            ${{ runner.temp }}/cctally-test-export/outcome.json

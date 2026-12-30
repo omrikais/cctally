@@ -367,7 +367,10 @@ class _Context:
                 cache_creation_tokens=cc, cache_read_tokens=cr,
                 cache_1h_tokens=cc1h, speed=speed)
             total += pricing._calculate_entry_cost(
-                model, usage, mode="auto", cost_usd=raw)
+                model, usage, mode="auto", cost_usd=raw,
+                # Unknown on purpose, as in migrations 008/009/010 whose stored
+                # amounts this recomputes (#1231 spec §4.4).
+                request_at=None)
         return total, len(rows)
 
     # -- retained journal facts -------------------------------------------

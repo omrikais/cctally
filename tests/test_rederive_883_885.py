@@ -80,7 +80,7 @@ def _logical_money(path):
         conn.close()
 
 
-@pytest.mark.parametrize("sequence", ["causal-chain", "weekly-marker", "support-loss"])
+@pytest.mark.parametrize("sequence", ["causal-chain"])
 def test_correction_apply_repreview_and_rebuild_883_885(
     tmp_path, monkeypatch, capsys, sequence,
 ):

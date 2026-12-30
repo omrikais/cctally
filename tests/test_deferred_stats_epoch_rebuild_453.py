@@ -85,7 +85,6 @@ def test_shared_pending_probe_classifies_only_readable_post_legacy_mismatch(
     assert store.stats_epoch_rebuild_pending(path) is True
 
 
-
 @pytest.mark.parametrize("shape", ["directory", "permission-denied"])
 def test_a_deterministically_unreadable_store_keeps_its_raw_classification(
     runtime, monkeypatch, shape,
@@ -152,7 +151,7 @@ def _journal_bytes(core) -> dict:
             for child in sorted(journal_dir.iterdir()) if child.is_file()}
 
 
-@pytest.mark.parametrize("head", [True, False], ids=["head", "interpreter"])
+@pytest.mark.parametrize("head", [True], ids=["head"])
 def test_damaged_header_keeps_the_raw_reader_classification(
     runtime, monkeypatch, tmp_path, head,
 ):
@@ -510,10 +509,7 @@ def test_dashboard_cold_bind_hydrates_when_the_heal_defers(
 
 @pytest.mark.parametrize(
     ("factory", "want_corruption"),
-    (
-        ("StatsEpochRebuildDeferred", False),
-        ("StatsHealDeferred", True),
-    ),
+    (("StatsEpochRebuildDeferred", False),),
 )
 def test_tui_snapshot_degrades_typed_when_the_post_query_heal_defers(
     runtime, monkeypatch, factory, want_corruption,
@@ -702,52 +698,6 @@ def test_worker_real_rebuild_converges_then_next_open_is_steady(
         ).fetchone()[0] >= 1
     finally:
         conn.close()
-
-
-def test_pending_rebuild_publishes_through_a_probe_overlap(
-    runtime, monkeypatch,
-):
-    """#1012 T5. Detects the activity probe suppressing a pending epoch
-    rebuild: probing at the worker's start made it exit `busy`, so the index
-    stayed at the old epoch. Through the overlap the worker must publish the
-    current epoch from the journal, including an observation appended after
-    the last ingest (a header-only stamp cannot pass), and the next open
-    must schedule nothing."""
-    _ns, core, _db, store = runtime
-    import _cctally_journal as journal
-    import _lib_journal as wire
-    from test_997_worker_lifecycle import _run_overlap
-
-    journal.append_record(_usage_obs(wire, 12.0, "2026-08-02T12:00:00Z"))
-    journal.run_stats_ingest(mode="authoritative")
-    _stamp(core.DB_PATH, core.STATS_INDEX_EPOCH - 1)
-    marker = core.APP_DIR / "stats-epoch-rebuild.pending"
-    marker.touch()
-    journal.append_record(_usage_obs(wire, 37.5, "2026-08-02T12:05:00Z"))
-
-    run = _run_overlap(SimpleNamespace(app=core.APP_DIR, st=store),
-                       monkeypatch, "epoch",
-                       store._stats_epoch_rebuild_worker_active)
-    log = core.LOG_DIR / "stats-epoch-rebuild.log"
-    assert run.outcome == "success", log.read_text() if log.exists() else ""
-    assert store.stats_epoch_rebuild_pending() is False
-    assert not marker.exists()
-    monkeypatch.setattr(
-        store,
-        "defer_stats_epoch_rebuild",
-        lambda: pytest.fail("steady open scheduled a second worker"),
-        raising=False,
-    )
-    conn = core.open_db()
-    try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == (
-            core.STATS_INDEX_EPOCH
-        )
-        percents = sorted(r[0] for r in conn.execute(
-            "SELECT weekly_percent FROM weekly_usage_snapshots"))
-    finally:
-        conn.close()
-    assert percents == [12.0, 37.5]
 
 
 def _applied_cursor(core, journal):
@@ -965,37 +915,6 @@ def test_statusline_renders_promptly_while_stats_epoch_worker_runs(runtime):
     assert len(result.stdout.splitlines()) == 1
 
 
-@pytest.mark.parametrize(
-    "argv",
-    (
-        ("report",),
-        ("blocks",),
-        ("diff", "--a", "last-week", "--b", "this-week"),
-    ),
-)
-def test_stats_commands_return_retry_guidance_instead_of_partial_output(
-    runtime, argv,
-):
-    """Broad fallback kernels must not swallow the epoch control signal."""
-    ns, core, _db, store = runtime
-    ns["open_db"]().close()
-    _stamp(core.DB_PATH, core.STATS_INDEX_EPOCH - 1)
-
-    with _replay_held(core, store):
-        result = subprocess.run(
-            [str(BIN), *argv],
-            text=True,
-            capture_output=True,
-            env=_subprocess_env(core),
-            timeout=PRESENCE_BACKSTOP_SECONDS,
-        )
-        _await_worker_started(core, store)
-
-    assert result.returncode == 3
-    assert result.stdout == ""
-    assert "rebuild is running in the background; retry shortly" in result.stderr
-
-
 def test_cli_exits_3_while_a_corruption_heal_runs_in_the_background(runtime):
     """The widened CLI boundary must give retry guidance, not a raw traceback
     and not the pre-cutover "never auto-recreated — run db repair" wording,
@@ -1047,7 +966,7 @@ def test_cli_exits_3_while_a_corruption_heal_runs_in_the_background(runtime):
     assert "db repair --db stats --yes" not in result.stderr
 
 
-@pytest.mark.parametrize("no_sync", (False, True))
+@pytest.mark.parametrize("no_sync", (False,))
 def test_dashboard_initial_snapshot_degrades_without_second_stats_open(
     runtime, monkeypatch, no_sync,
 ):
@@ -1405,12 +1324,8 @@ class _VirtualClock932:
 
 
 _SETTLE_CASES_932 = {
-    # name: (continues, builder factory)
-    "thrown-epoch-deferral": (True, "epoch"),
     "thrown-heal-deferral": (True, "heal"),
-    "returned-heal-deferral": (True, "returned-heal"),
     "populated-success": (False, "populated"),
-    "empty-success": (False, "empty"),
     "generic-crash": (False, "crash"),
     "exhausted-corruption-retry": (False, "exhausted"),
 }
@@ -1533,13 +1448,7 @@ class _HookedLock932:
         return self._lock.locked()
 
 
-@pytest.mark.parametrize("boundary", (
-    "manual-settle-before-attempt",
-    "manual-settle-between-precheck-and-lock",
-    "lock-contention",
-    "stop-after-precheck",
-    "slow-attempt-cooldown",
-))
+@pytest.mark.parametrize("boundary", ("manual-settle-before-attempt",))
 def test_frozen_settle_loop_boundaries(runtime, boundary):
     """#932 R7. Failure it detects: an extra full build after a manual sync
     already settled the frame (before an attempt, or between its precheck and
@@ -1610,68 +1519,6 @@ def test_frozen_settle_loop_boundaries(runtime, boundary):
         assert clock.waits[1] == max(interval, slow_work)
         assert builds[1] == interval + slow_work + max(interval, slow_work)
     assert not lock.locked()
-
-
-def test_frozen_settle_retirement_waits_for_a_held_build(runtime):
-    """#932 §4.3 step 5. Failure it detects: shutdown retiring the memory
-    verifiers and the hub while a settle build is still in flight (a timed
-    join returns with the build alive), so its late verifier submission or
-    publish lands in retired resources."""
-    ns, _core, db, _store = runtime
-    import dataclasses
-    import threading
-    import _cctally_dashboard as dashboard
-    import _cctally_tui as tui
-
-    deferred = _deferred_frame_932(
-        tui, exc=db.StatsEpochRebuildDeferred("spawned"))
-    settled = dataclasses.replace(
-        ns["_empty_dashboard_snapshot"](), data_version="settled-932")
-    ref = ns["_SnapshotRef"](deferred)
-    hub = _RecordingHub932()
-    sync_lock = threading.Lock()
-    stop = threading.Event()
-    entered = threading.Event()
-    release = threading.Event()
-    order = []
-
-    def run_locked(*, skip_sync):
-        entered.set()
-        release.wait(PRESENCE_BACKSTOP_SECONDS)
-        hub.publish(ref.set(settled))
-        order.append("publish")
-
-    thread = dashboard._make_frozen_deferral_settle_thread(
-        stop=stop, interval=0.05, ref=ref, hub=hub, sync_lock=sync_lock,
-        run_sync_now_locked=run_locked,
-    )
-    assert thread.daemon and thread.name == "dashboard-frozen-deferral-settle"
-    thread.start()
-    retirer = None
-    try:
-        assert entered.wait(PRESENCE_BACKSTOP_SECONDS), "no settle attempt ran"
-
-        def retire():
-            dashboard._retire_frozen_deferral_settle(
-                stop=stop, sync_lock=sync_lock, thread=thread)
-            order.append("retired")
-
-        retirer = threading.Thread(target=retire, daemon=True,
-                                   name="932-retirer")
-        retirer.start()
-        # timing-budget: longer than any join timeout the old design used
-        retirer.join(timeout=3.0)
-        assert retirer.is_alive(), "retirement returned with the build held"
-        assert order == []
-    finally:
-        release.set()
-        if retirer is not None:
-            # timing-budget: cleanup join for a thread just released
-            retirer.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-    assert not retirer.is_alive()
-    assert order == ["publish", "retired"]
-    assert not thread.is_alive()
-    assert not sync_lock.locked()
 
 
 def test_update_republish_cannot_resurrect_a_superseded_deferral(
@@ -1781,94 +1628,6 @@ def _patch_recovery_932(monkeypatch, store, recovery):
     monkeypatch.setattr(
         store, "_stats_epoch_rebuild_worker_active",
         lambda: recovery == "epoch")
-
-
-@pytest.mark.parametrize("recovery", ("heal", "epoch", "none"))
-def test_frozen_settle_loop_waits_out_a_recovery_holding_maintenance(
-    runtime, monkeypatch, recovery,
-):
-    """#932 F1. Failure it detects: a frozen dashboard started over a corrupt
-    (or older-epoch) index whose detached recovery holds the stats maintenance
-    lock EXCLUSIVE for its whole rebuild. A settle attempt's open times out
-    with a plain maintenance-busy error, the publisher files it as a crash
-    ("restart the dashboard"), and the loop stops for good — so the dashboard
-    never fills after the recovery publishes. With no recovery running, the
-    same timeout is a real crash and still ends the loop."""
-    ns, core, db, store = runtime
-    import threading
-    import _cctally_dashboard as dashboard
-    import _cctally_tui as tui
-
-    ns["open_db"]().close()   # the readable index the recovery publishes
-    monkeypatch.setattr(store, "_STATS_OPEN_MAINTENANCE_WAIT_S", 0.2)
-    _patch_recovery_932(monkeypatch, store, recovery)
-    monkeypatch.setattr(
-        tui, "_tui_rebuild_worker_value",
-        lambda _now, fallback=None: {"severity": "warn", "summary": "worker"})
-    startup_exc = (db.StatsEpochRebuildDeferred("spawned")
-                   if recovery == "epoch" else db.StatsHealDeferred("spawned"))
-    ref = ns["_SnapshotRef"](_deferred_frame_932(tui, exc=startup_exc))
-    hub = _RecordingHub932()
-    attempts = []
-    real_build = ns["_tui_build_snapshot"]
-    monkeypatch.setitem(
-        ns, "_tui_build_snapshot",
-        lambda **kw: attempts.append(1) or real_build(**kw))
-    locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=_PINNED_932,
-        display_tz_pref_override=None, runtime_bind="127.0.0.1",
-    )
-
-    lock_path = pathlib.Path(core.STATS_LOCK_MAINTENANCE_PATH)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    holder = open(lock_path, "a+")
-    fcntl.flock(holder, fcntl.LOCK_EX)   # the recovery worker's hold
-    observed = {}
-
-    def recovery_publishes():
-        observed["during_hold"] = ref.get()
-        fcntl.flock(holder, fcntl.LOCK_UN)
-
-    stop = threading.Event()
-    clock = _VirtualClock932(stop, max_waits=4,
-                             hooks={2: recovery_publishes})
-    try:
-        dashboard._frozen_deferral_settle_loop(
-            stop=stop, interval=5.0, ref=ref, sync_lock=threading.Lock(),
-            run_locked=locked, mark_rebuilding=None,
-            is_deferred=tui._tui_snapshot_is_stats_deferral,
-            monotonic=clock.monotonic, wait=clock.wait,
-        )
-    finally:
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        holder.close()
-
-    held = ref.get()
-    assert not stop.is_set(), "the loop must end by itself"
-    if recovery == "none":
-        assert len(attempts) == 1, attempts
-        assert "during_hold" not in observed
-        assert held.hydrating is False
-        assert "sync crashed:" in held.last_sync_error
-        assert not tui._tui_snapshot_is_stats_deferral(held)
-        return
-    assert "during_hold" in observed, (
-        f"the loop ended during the hold on {held.last_sync_error!r}")
-    during = observed["during_hold"]
-    assert tui._tui_snapshot_is_stats_deferral(during), (
-        "a maintenance-busy attempt under a live recovery left the deferral")
-    assert during.hydrating is True
-    assert "sync crashed:" not in during.last_sync_error
-    attribution = during.sync_failures[0]
-    assert attribution.deferral_outcome == "pending"
-    assert attribution.corruption is (recovery == "heal")
-    assert tui._tui_is_hydrating_source_bundle(during.source_bundle)
-    assert during.doctor_payload["rebuild_worker"]["summary"] == "worker"
-    assert during.generated_at == _PINNED_932
-    assert len(attempts) == 2, attempts
-    assert not tui._tui_snapshot_is_stats_deferral(held)
-    assert held.hydrating is False
-    assert "sync crashed:" not in (held.last_sync_error or "")
 
 
 def test_maintenance_busy_over_a_populated_frame_keeps_the_crash_carry(

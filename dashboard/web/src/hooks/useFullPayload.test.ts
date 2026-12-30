@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { renderHook, act } from '@testing-library/react';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { useFullPayload } from './useFullPayload';

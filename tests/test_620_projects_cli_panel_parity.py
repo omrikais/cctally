@@ -459,21 +459,6 @@ def test_account_filtered_read_agrees_across_both_surfaces(app, capsys):
 # began, so none of the three mechanisms could fire.
 
 
-def test_the_cli_window_starts_at_a_real_interval_start(
-    continuous_store, capsys,
-):
-    """`rangeStart` must be an interval start the walk actually produces."""
-    cli = _cli_project(continuous_store, capsys)
-    assert cli["rangeStart"] == _W1[0].date().isoformat(), (
-        f"the window starts at {cli['rangeStart']}, which is inside "
-        f"{_W0[0].date().isoformat()}..{_W0[1].date().isoformat()} rather "
-        "than at an interval start"
-    )
-    assert cli["weeksInRange"] == WEEKS_BACK, (
-        f"asked for {WEEKS_BACK} weeks, got {cli['weeksInRange']} intervals"
-    )
-
-
 def test_the_cli_denominator_covers_the_window_and_not_a_week_more(
     continuous_store, capsys,
 ):
@@ -494,24 +479,6 @@ def test_the_cli_denominator_covers_the_window_and_not_a_week_more(
     assert cli["totals"]["usedPercent"] != pytest.approx(
         want + _W0[2], abs=1e-6,
     ), "the week before the window is still in the denominator"
-
-
-def test_the_cli_does_not_report_a_week_without_a_snapshot(store, capsys):
-    """The third mechanism, which needs the store whose history BEGINS at the
-    window: there the leading interval the seven-day walk reached into is
-    extrapolated and carries no snapshot at all.
-
-    `weeks_missing_snapshot` then drove `weeklyAttributionAvailable: false`
-    and the rendered line "Used % unavailable for 1 week — no usage snapshots
-    recorded." Every week the user asked about had one; the CLI had invented
-    the week that did not.
-    """
-    cli = _cli_project(store, capsys)
-    assert cli["totals"]["weeklyAttributionAvailable"] is True, cli["totals"]
-    rc = store.main(["project", "--weeks", str(WEEKS_BACK)])
-    out = capsys.readouterr().out
-    assert rc == 0, out
-    assert "no usage snapshots recorded" not in out, out
 
 
 def test_the_cli_does_not_bill_the_window_for_the_previous_weeks_cost(

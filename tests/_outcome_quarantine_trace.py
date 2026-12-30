@@ -358,63 +358,6 @@ def journal_records() -> list:
     return records
 
 
-def _shifted(text: str, seconds: int) -> str:
-    """``text`` moved by ``seconds``, in the same ISO spelling."""
-    moved = (dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-             + dt.timedelta(seconds=seconds)).isoformat()
-    return moved.replace("+00:00", "Z") if text.endswith("Z") else moved
-
-
-def shift_credit_detection(app, mutated, category, *, seconds=60) -> bool:
-    """A MIXED-ONLY credit mutation for the C5 reference oracles (fix round
-    O, review CD4-O02): move the ``detected_at_utc`` of every effective
-    credit of ``category`` (``"five_hour"`` or ``"in_place"``) by
-    ``seconds``, preserving its identity, amounts, effective instant and
-    multiplicity, as a completed correction, then rebuild.
-
-    Only a store whose journal holds an unstamped (excluded) observation is
-    mutated, so a reference world sharing the same process is never touched.
-    ``mutated`` maps each event id to the instant it was moved to; a later
-    call re-applies exactly that instant when a rederive restored the
-    original, so ingest, rebuild and rederive all hold the same mutation.
-    Returns whether a correction was appended."""
-    import _cctally_journal as jr
-    import _lib_account_protocol as P
-    import _lib_journal as J
-    records = journal_records()
-    if not any(rec.get("t") == "obs" and not P.is_stamped(rec)
-               for rec in records):
-        return False
-    kind = {"five_hour": "five_hour_credit", "in_place": "week_reset"}[category]
-    selection = J.resolve_effective_events(records)
-    actions = []
-    for event_id, selected in sorted(selection.by_id.items()):
-        record = selected.record
-        if selected.status != "active" or record is None:
-            continue
-        payload = record.get("payload") or {}
-        if payload.get("kind") != kind or (
-                kind == "week_reset"
-                and payload.get("observed_pre_credit_pct") is None):
-            continue
-        target = mutated.setdefault(event_id, _shifted(
-            payload["detected_at_utc"], seconds))
-        if payload.get("detected_at_utc") == target:
-            continue
-        changed = dict(payload)
-        changed["detected_at_utc"] = target
-        actions.append({"action": "replace", "id": event_id,
-                        "rev": selected.rev + 1, "at": target,
-                        "payload": changed})
-    if not actions:
-        return False
-    jr.append_records(J.make_correction_batch(
-        batch_id=f"shift-detection:{actions[0]['id']}:{actions[0]['rev']}",
-        family="shift-detection", at=actions[0]["at"], actions=actions))
-    rebuild(app)
-    return True
-
-
 REBUILD_ARGV = ("db", "rebuild", "--db", "stats", "--json")
 REDERIVE_ARGV = ("db", "rederive", "--family", "claude-usage", "--yes",
                  "--json")

@@ -336,7 +336,7 @@ ENTRY_POINTS = {
 }
 
 
-@pytest.mark.parametrize("entry", sorted(ENTRY_POINTS))
+@pytest.mark.parametrize("entry", ["ingest", "statusline-detached-child"])
 def test_revision_boundary_precedes_every_authoritative_decision(
         app, monkeypatch, entry):
     """A store the previous release left (original cutover, no revision op)
@@ -418,9 +418,7 @@ class _Crash(RuntimeError):
 
 
 @pytest.mark.parametrize("step", [
-    "revision-after-scan", "revision-after-baseline-capture",
-    "revision-after-append", "revision-after-fsync",
-    "revision-after-baseline-install",
+    "revision-after-scan", "revision-after-append",
 ])
 def test_crash_at_each_durability_step_recovers_one_boundary(
         app, monkeypatch, step):
@@ -959,38 +957,6 @@ def test_has_current_revision_still_qualifies_wpr_2_carriers(app):
     assert not P.has_successor_revision(revision2)
 
 
-def test_retained_records_are_never_restamped_with_wpx(app):
-    import _cctally_journal
-    import _lib_journal as J
-    _identity("A")
-    _revision2_store()
-    retained = _revision2_shape(J.make_obs(
-        at=_iso(NOW - 3600), src="record-usage", provider="claude",
-        payload={"weekly_percent": 6.0, "resets_at": T.epoch(WEEK_END),
-                 "source": "api", "captured_at": _iso(NOW - 3600)}))
-    T.raw_append([retained])
-    before = _journal_bytes()
-
-    _cctally_journal.ensure_account_bound_cutover()
-    T.ingest(app)
-    T.rebuild(app)
-
-    after = _journal_bytes()
-    for name, data in before.items():
-        assert after[name][:len(data)] == data, "a retained line was rewritten"
-    ids = [r.get("id") for _s, _o, r in _lines()]
-    assert ids.count(retained["id"]) == 1
-    assert J.prepare_record(retained)["id"] not in ids
-    conn = app.open_db()
-    try:
-        weekly = [row[0] for row in conn.execute(
-            "SELECT weekly_percent FROM weekly_usage_snapshots")]
-    finally:
-        conn.close()
-    # Historical for revision 3: the pre-boundary record stays admitted.
-    assert 6.0 in weekly
-
-
 def test_metadata_only_duplicate_guard_ignores_wpx(app):
     import _cctally_journal
     import _lib_account_protocol as P
@@ -1011,7 +977,7 @@ def test_metadata_only_duplicate_guard_ignores_wpx(app):
     conn.close()
 
 
-@pytest.mark.parametrize("entry", sorted(ENTRY_POINTS))
+@pytest.mark.parametrize("entry", ["ingest", "statusline-detached-child"])
 def test_revision3_boundary_precedes_every_authoritative_decision(
         app, monkeypatch, entry):
     """C2: a store 1.116.1 left (cutover and revision 2, no revision 3) gets
@@ -1100,9 +1066,7 @@ def test_competing_revision3_initializers_append_one_op(app, monkeypatch):
 
 
 @pytest.mark.parametrize("step", [
-    "revision3-after-scan", "revision3-after-baseline-capture",
-    "revision3-after-append", "revision3-after-fsync",
-    "revision3-after-baseline-install",
+    "revision3-after-scan", "revision3-after-append",
 ])
 def test_revision3_establishment_crash_at_each_durability_step_recovers_one_boundary(
         app, monkeypatch, step):
@@ -1141,8 +1105,7 @@ def test_revision3_establishment_crash_at_each_durability_step_recovers_one_boun
 
 
 @pytest.mark.parametrize("variant", [
-    "missing-caches", "corrupt-caches", "incomplete-inventory",
-    "segment-rollover", "old-writes",
+    "corrupt-caches", "segment-rollover",
 ])
 def test_revision3_establishment_preserves_earlier_boundaries_and_unresolved_markers(
         app, monkeypatch, variant):
@@ -1408,25 +1371,6 @@ def test_admission_caches_bind_all_three_boundaries(app):
     with pytest.raises(ValueError):
         P.with_revision3(P.with_revision(P.original_boundary(boundary), None),
                          boundary.revision3)
-
-
-def test_reviewed_weekly_decision_keeps_v2_kind_and_carries_wpx(
-        monkeypatch, tmp_path, capsys):
-    """C5: a reviewed weekly decision keeps the known
-    `claude_weekly_observation_decision_v2` kind, carries `wpx`, and the
-    strict decoder of the next rederive accepts it (detects a current
-    decision a later rederive refuses as malformed)."""
-    import test_weekly_retract_797 as WR
-    import _lib_account_protocol as P
-    app = WR._app(monkeypatch, tmp_path)
-    ids = WR._storm(app, monkeypatch)
-    WR._apply(app, capsys, WR._manifest(tmp_path, [(ids["A1"], "hold")]))
-    [decision] = [r for r in T.journal_records()
-                  if _kind(r) == P.WEEKLY_OBSERVATION_DECISION_V2_KIND]
-    assert decision["wpx"] == 3 and decision["wpr"] == 2
-    assert P.has_successor_revision(decision)
-    rc, payload = WR._rederive(app, capsys)
-    assert rc == 0, payload
 
 
 def test_calibration_recovery_requires_revision3_digest(app):

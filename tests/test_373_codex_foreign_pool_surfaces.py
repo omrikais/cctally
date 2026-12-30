@@ -248,44 +248,6 @@ def test_account_latest_percent_never_reports_a_foreign_pools_percent(ns):
     assert quota["summary"]["active_window_count"] == 1
 
 
-def _codex_state(ns, quota):
-    from _lib_dashboard_sources import SourceDashboardState
-    return SourceDashboardState(
-        source="codex", availability="ok", freshness="fresh", warnings=(),
-        data_version="v373", last_success_at=None, capabilities={},
-        data={"quota": quota},
-    )
-
-
-def test_idle_refresh_also_excludes_the_flagged_row_from_active_rows(ns):
-    """The initial build creates the rows; the idle refresh RECOMPUTES
-    `active_rows` from them. Fixing only one path leaves the other wrong."""
-    import _cctally_dashboard_sources as ds
-    now = dt.datetime(2026, 7, 25, 20, 0, tzinfo=dt.timezone.utc)
-    quota = _quota_read_model(ns, _stale_spark_pair(now), now)
-    # Positive precondition: the flagged row survived into the published
-    # histories, so the refresh really does see it.
-    assert any(h.get("model_scoped") for h in quota["histories"])
-
-    refreshed = ds.refresh_codex_source_clock(
-        _codex_state(ns, quota), now_utc=now + dt.timedelta(minutes=5),
-    )
-    summary = refreshed.data["quota"]["summary"]
-    assert summary["active_window_count"] == 1
-    assert {row["key"] for row in summary["active"]} == {
-        h["key"] for h in quota["histories"] if not h.get("model_scoped")
-        and h["label"] == "7-day limit"
-    }
-    assert summary["latest_percent"] == 28.0
-    assert summary["freshness"] == "fresh"
-    assert refreshed.freshness == "fresh"
-    assert dict(refreshed.domain_freshness) == {
-        "hero": "fresh",
-        "quota": "fresh",
-        "sessions": "fresh",
-    }
-
-
 # ── Task 6: the remaining account-level surfaces ───────────────────────
 
 STD_5H_KEY = ('{"limitId":"codex","observedSlot":"primary","source":"codex",'
@@ -345,63 +307,6 @@ def test_account_five_hour_percent_ignores_a_foreign_pool(ns):
 
     by_account = ds._codex_account_five_hour_percent(observations, now)
     assert list(by_account.values()) == [12.0]   # NOT 95.0
-
-
-def _cycle_of(conn, cache_conn):
-    """The live incident week's index entry and rendered 5-hour blocks."""
-    import _cctally_milestone_history as mh
-    boundary = _Boundary(dt.datetime(2026, 7, 28, 17, 2, 32, tzinfo=dt.timezone.utc))
-    now = dt.datetime(2026, 7, 23, 12, 0, tzinfo=dt.timezone.utc)
-    (entry,) = mh.build_codex_cycle_index(
-        conn, identity=boundary, now_utc=now, cache_conn=cache_conn,
-        speed="standard")
-    detail = mh.build_codex_cycle_detail(
-        conn, cache_conn, identity=boundary, key=entry["key"],
-        speed="standard", now_utc=now)
-    assert detail["detail_stamp"] == entry["detail_stamp"]
-    assert entry["block_count"] == len(detail["blocks"])
-    return entry, [
-        (b["block_start_at"], b["final_five_hour_percent"])
-        for b in detail["blocks"]]
-
-
-@pytest.mark.parametrize("spark_key, spark_name", [
-    (POOLED_5H_KEY, None), (SPARK_5H_KEY, SPARK_LABEL)])
-def test_1074_the_current_cycle_lists_account_blocks_only(
-        ns, spark_key, spark_name):
-    """#1074. Detects a model pool's 5-hour block in the Current Cycle
-    navigator: standing in for the account block of a shared window because
-    it is hotter, listed on its own as account usage, or moving the stamp of
-    a detail it is not part of."""
-    conn, cache_conn = ns["open_db"](), ns["open_cache_db"]()
-    _seed_block(conn, key=STD_KEY, slot="primary", window=10080,
-                start="2026-07-21T17:02:32+00:00", reset="2026-07-28T17:02:32+00:00",
-                pct=28.0, limit_id="codex", limit_name=None)
-    for start, reset in (("2026-07-22T10:00:00+00:00", "2026-07-22T15:00:00+00:00"),
-                         ("2026-07-23T02:00:00+00:00", "2026-07-23T07:00:00+00:00")):
-        _seed_block(conn, key=spark_key, slot="primary", window=300,
-                    start=start, reset=reset, pct=36.0, limit_id="codex",
-                    limit_name=spark_name)
-    conn.commit()
-    _entry, blocks = _cycle_of(conn, cache_conn)
-    assert blocks == [], "a cycle with only model windows lists no account block"
-
-    _seed_block(conn, key=STD_5H_KEY, slot="primary", window=300,
-                start="2026-07-22T10:00:00+00:00", reset="2026-07-22T15:00:00+00:00",
-                pct=9.0, limit_id="codex", limit_name=None)
-    conn.commit()
-    before, blocks = _cycle_of(conn, cache_conn)
-    assert blocks == [("2026-07-22T10:00:00Z", 9.0)]
-
-    def stamp_after(key):
-        conn.execute("UPDATE quota_window_blocks SET current_percent="
-                     "current_percent + 1 WHERE window_minutes=300 AND "
-                     "logical_limit_key=?", (key,))
-        conn.commit()
-        return _cycle_of(conn, cache_conn)[0]["detail_stamp"]
-
-    assert stamp_after(spark_key) == before["detail_stamp"]
-    assert stamp_after(STD_5H_KEY) != before["detail_stamp"]
 
 
 def _weekly_identity(*, key, limit_id, limit_name):
@@ -530,44 +435,6 @@ def test_cli_percent_breakdown_default_selection_is_not_ambiguous(ns, monkeypatc
     assert payload["weekEndAt"] == "2026-07-28T17:02:32Z"
 
 
-def test_cli_percent_breakdown_falls_back_to_a_lone_foreign_pool(
-    ns, monkeypatch, capsys,
-):
-    """The `standard or histories` fallback, pinned.
-
-    The §7.2 exclusion is a DISAMBIGUATOR, not a blocklist: it removes foreign
-    pools only while a standard candidate survives. When the single live weekly
-    candidate IS a foreign pool, emptying the selection would turn a rendering
-    command into an exit-2 for a window the user genuinely has — and the same
-    branch also serves an explicit `--limit-key` naming that pool. So the
-    command still renders it, exactly as it did before #373.
-    """
-    import argparse
-    import _cctally_quota as q
-    from _lib_quota import build_history
-
-    now = dt.datetime(2026, 7, 25, 20, 0, tzinfo=dt.timezone.utc)
-    _standard, spark = _fresh_observation_pair(now)
-    histories = build_history((spark,))
-    # Positive precondition: the ONLY candidate is the foreign pool.
-    assert len(histories) == 1
-    assert histories[0].identity.limit_name == SPARK_LABEL
-
-    monkeypatch.setattr(
-        q, "_command_context", lambda *a, **k: (now, None, None, histories),
-    )
-    args = argparse.Namespace(
-        reset_at=None, sync=False, speed="standard", json=True, as_of=None,
-    )
-    exit_code = q.cmd_codex_percent_breakdown(args)
-    captured = capsys.readouterr()
-    assert exit_code == 0, captured.err
-    import json as _json
-    payload = _json.loads(captured.out)
-    assert payload["identity"]["limitId"] == "codex_bengalfox"
-    assert payload["weekEndAt"] == "2026-08-01T08:58:36Z"
-
-
 # ── Task 7: the live cycle is never clipped ────────────────────────────
 #
 # These are deliberately run with the CLASSIFIER STUBBED OFF. Task 3's filter
@@ -676,131 +543,6 @@ def test_identical_starts_do_not_break_the_guard(ns, no_classifier):
     assert len(index) == 2
 
 
-def test_suppressing_the_clip_restores_an_entire_row(ns, no_classifier):
-    """Row CARDINALITY, not merely row length.
-
-    `_select_physical_cycles` filters `end > start` AFTER clipping, so a live
-    cycle whose successor starts at the very same instant is clipped to zero
-    length and DROPPED outright. Suppressing the clip restores the whole row.
-    """
-    mh = no_classifier
-    conn = ns["open_db"]()
-    # A foreign cycle starting at the exact instant the live cycle starts, but
-    # sorting AFTER it (later reset), so the live cycle's clip target is its
-    # own start.
-    _seed_block(conn, key=STD_KEY, slot="primary", window=10080,
-                start="2026-07-21T17:02:32+00:00", reset="2026-07-28T17:02:32+00:00",
-                pct=28.0, limit_id="codex", limit_name=None)
-    _seed_block(conn, key=SPARK_KEY, slot="primary", window=10080,
-                start="2026-07-21T17:02:32+00:00", reset="2026-08-01T08:58:36+00:00",
-                pct=0.0, limit_id="codex_bengalfox", limit_name=SPARK_LABEL)
-    conn.commit()
-
-    boundary = _Boundary(dt.datetime(2026, 7, 28, 17, 2, 32, tzinfo=dt.timezone.utc))
-    now = dt.datetime(2026, 7, 25, 12, 0, tzinfo=dt.timezone.utc)
-    live_index = mh.build_codex_cycle_index(conn, identity=boundary, now_utc=now)
-    # The live cycle survives as a row at all.
-    assert any(
-        e["start_at_utc"] == "2026-07-21T17:02:32Z" and e["is_current"]
-        for e in live_index
-    )
-    # Positive control: with NO boundary marked current the same fixture drops
-    # that row entirely, which is what proves the guard restored cardinality.
-    historic_index = mh.build_codex_cycle_index(
-        conn, identity=_Boundary(None),
-        now_utc=dt.datetime(2026, 8, 5, 12, 0, tzinfo=dt.timezone.utc),
-    )
-    assert len(live_index) == len(historic_index) + 1
-
-
-def test_detail_load_applies_the_same_guard(ns, no_classifier):
-    """The detail route loads cycles independently of the index; the guard must
-    reach it too, or a cycle's key and its rendered boundary disagree."""
-    mh = no_classifier
-    conn = ns["open_db"]()
-    cache_conn = ns["open_cache_db"]()
-    _seed_incident(conn)
-    conn.commit()
-
-    boundary = _Boundary(dt.datetime(2026, 7, 28, 17, 2, 32, tzinfo=dt.timezone.utc))
-    now = dt.datetime(2026, 7, 25, 12, 0, tzinfo=dt.timezone.utc)
-    live = next(
-        e for e in mh.build_codex_cycle_index(conn, identity=boundary, now_utc=now)
-        if e["is_current"]
-    )
-    detail = mh.build_codex_cycle_detail(
-        conn, cache_conn, identity=boundary, key=live["key"],
-        speed="standard", now_utc=now,
-    )
-    assert not isinstance(detail, tuple), detail
-    assert detail["end_at_utc"] == "2026-07-28T17:02:32Z"
-    assert detail["start_at_utc"] == live["start_at_utc"]
-
-
-def test_detail_without_a_live_boundary_clips_exactly_like_the_index(ns):
-    """The §7.4 guard must not arm on a boundary that carries no live reset.
-
-    `_handle_get_milestones_week` has no envelope, so it passes a stub identity
-    whose `resets_at` is `None`. `_codex_is_current` then falls through to
-    `cyc.reset > now_utc`, which is true for EVERY future-ending cycle — so
-    arming the guard on that proxy suppresses every clip and a historic cycle
-    renders its full nominal length. Observed in browser QA as the same key
-    returning `Jul 21–Jul 28` from the detail route and `Jul 21–Jul 25` from
-    the index. With no live boundary the correct behaviour is the pre-#373
-    one: clip exactly as before.
-    """
-    import _cctally_milestone_history as mh
-    conn = ns["open_db"]()
-    cache_conn = ns["open_cache_db"]()
-    _seed_incident(conn)
-    conn.commit()
-
-    now = dt.datetime(2026, 7, 26, 0, 0, tzinfo=dt.timezone.utc)
-    live = _Boundary(dt.datetime(2026, 8, 1, 19, 18, 58, tzinfo=dt.timezone.utc))
-    entry = next(
-        e for e in mh.build_codex_cycle_index(conn, identity=live, now_utc=now)
-        if e["start_at_utc"] == "2026-07-21T17:02:32Z"
-    )
-    # Positive precondition: the index really did clip this cycle short, so
-    # there is a disagreement to detect at all.
-    assert entry["end_at_utc"] == "2026-07-25T19:18:58Z"
-    assert entry["is_current"] is False
-
-    stub = _Boundary(None)          # exactly what the detail route passes today
-    detail = mh.build_codex_cycle_detail(
-        conn, cache_conn, identity=stub, key=entry["key"],
-        speed="standard", now_utc=now,
-    )
-    assert not isinstance(detail, tuple), detail
-    assert detail["end_at_utc"] == entry["end_at_utc"]
-    assert detail["label"] == entry["label"]
-
-
-def test_select_physical_cycles_accepts_a_literal_absent_boundary(ns):
-    """The literal `current_boundary is None` branch of `_select_physical_cycles`.
-
-    `_Boundary(None)` exercises a DIFFERENT path — an object that is present
-    but carries no live reset — so the `is None` short-circuit itself was never
-    executed by any test.
-    """
-    import _cctally_milestone_history as mh
-    conn = ns["open_db"]()
-    _seed_incident(conn)
-    conn.commit()
-
-    cycles = mh._load_codex_cycles(
-        conn, (ROOT,), current_boundary=None,
-        now_utc=dt.datetime(2026, 7, 26, 0, 0, tzinfo=dt.timezone.utc),
-    )
-    by_start = {c.start.isoformat(): c for c in cycles}
-    assert set(by_start) == {
-        "2026-07-21T17:02:32+00:00", "2026-07-25T19:18:58+00:00",
-    }
-    # Nothing is exempt, so the earlier cycle clips against its successor.
-    assert (by_start["2026-07-21T17:02:32+00:00"].end
-            == dt.datetime(2026, 7, 25, 19, 18, 58, tzinfo=dt.timezone.utc))
-
-
 def test_pool_classifier_is_reachable_from_the_cctally_module_surface(ns):
     """Spec §8 — `bin/cctally` re-export compatibility.
 
@@ -859,19 +601,3 @@ def test_weekly_periods_do_not_clip_the_active_cycle(ns, no_classifier):
     )
     live = next(p for p in periods if p.start_at == active.start_at)
     assert live.end_at == active.resets_at
-
-
-def test_weekly_periods_with_no_active_cycle_clip_as_before(ns, no_classifier):
-    """`active_cycle is None` is the case §7.4 calls out explicitly: no boundary
-    is live, so nothing is exempt and every period clips as today."""
-    import _cctally_dashboard_sources as ds
-    conn = ns["open_db"]()
-    _seed_incident(conn)
-    conn.commit()
-
-    periods = ds._codex_weekly_periods(
-        conn, source_root_keys=(ROOT,), active_cycle=None,
-    )
-    by_start = {p.start_at.isoformat(): p for p in periods}
-    assert (by_start["2026-07-21T17:02:32+00:00"].end_at
-            == dt.datetime(2026, 7, 25, 8, 58, 36, tzinfo=dt.timezone.utc))

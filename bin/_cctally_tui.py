@@ -219,6 +219,7 @@ from _cctally_core import (
     _canonicalize_optional_iso,
     _latest_reset_event_for_end,
     make_week_ref,
+    without_tracebacks,
 )
 from _lib_display_tz import (
     format_display_dt,
@@ -235,6 +236,7 @@ from _lib_fmt import _fmt_usd_accounting, stable_sum
 # shared no-op singleton), so the _tui_build_snapshot seam wraps below cost
 # nothing on the default path.
 import _lib_cpu_pacer
+import _lib_data_dir
 import _lib_perf as _perf
 import _lib_tick_stats as _tick_stats
 import _lib_write_io
@@ -302,6 +304,7 @@ from _cctally_dashboard_sources import (
 from _cctally_quota import QuotaProjectionIncomplete
 from _lib_dashboard_sources import (
     CURRENT_WEEK_DEPENDENT_READS,
+    SOURCE_ORDER,
     SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
     SourceDashboardBundle,
@@ -317,8 +320,9 @@ from _lib_dashboard_sources import (
     claude_weekly_retired_digest,
     codex_stats_digest,
     combined_accounting_version,
-    compose_all_state,
+    compose_all_sources,
     dashboard_resource_key,
+    default_source,
     degrade_source_state,
     reuse_coherent_source_state,
     settled_codex_cycle_unavailable,
@@ -1036,6 +1040,10 @@ class TuiPercentMilestone:
     cumulative_cost_usd: float
     marginal_cost_usd: float | None
     five_hour_pct_at_crossing: float | None
+    # #961: a later five-hour credit retired the reading above; the effective
+    # percentage is set only where it is proven.
+    five_hour_retired: bool = False
+    effective_five_hour_pct_at_crossing: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1099,11 +1107,9 @@ def _tui_build_percent_milestones(
             return []
         # The scope's segment IS the active one (no second lookup): it was
         # resolved through the same chokepoint, scoped and as-of bounded.
-        return _tui_percent_milestone_rows([
-            r for r in get_milestones_for_week(
-                conn, cycle_scope.week_start_date, account_key=account_key)
-            if int(r["reset_event_id"] or 0) == int(cycle_scope.reset_event_id)
-        ])
+        return _tui_percent_milestone_rows(
+            conn, cycle_scope.week_start_date, int(cycle_scope.reset_event_id),
+            account_key=account_key)
     latest = conn.execute(
         "SELECT week_start_date, week_end_at FROM weekly_usage_snapshots "
         "WHERE week_end_at IS NOT NULL "
@@ -1148,17 +1154,26 @@ def _tui_build_percent_milestones(
             if seg_row is not None:
                 active_segment = int(seg_row["id"])
 
-    rows = [
-        r for r in get_milestones_for_week(conn, latest["week_start_date"])
-        if int(r["reset_event_id"] or 0) == active_segment
-    ]
-    return _tui_percent_milestone_rows(rows)
+    return _tui_percent_milestone_rows(
+        conn, latest["week_start_date"], active_segment, account_key=None)
 
 
-def _tui_percent_milestone_rows(rows) -> list[TuiPercentMilestone]:
-    """`percent_milestones` rows as `TuiPercentMilestone`s, in row order."""
+def _tui_percent_milestone_rows(
+    conn, week_start_date, segment, *, account_key,
+) -> list[TuiPercentMilestone]:
+    """One segment's `percent_milestones` rows as `TuiPercentMilestone`s, in
+    row order."""
+    with _tui_store_access().read_group(conn):
+        rows = [
+            r for r in get_milestones_for_week(
+                conn, week_start_date, account_key=account_key)
+            if int(r["reset_event_id"] or 0) == segment
+        ]
+        retired = sys.modules["cctally"].retired_five_hour_crossings(
+            conn, rows)
     out: list[TuiPercentMilestone] = []
     for r in rows:
+        fact = retired.get(r["id"])
         try:
             crossed = parse_iso_datetime(r["captured_at_utc"], "captured_at_utc")
         except ValueError:
@@ -1172,6 +1187,9 @@ def _tui_percent_milestone_rows(rows) -> list[TuiPercentMilestone]:
             five_hour_pct_at_crossing=(float(r["five_hour_percent_at_crossing"])
                                        if r["five_hour_percent_at_crossing"] is not None
                                        else None),
+            five_hour_retired=fact is not None,
+            effective_five_hour_pct_at_crossing=(
+                None if fact is None else fact.effective_percent),
         ))
     return out
 
@@ -1305,16 +1323,33 @@ def _tui_snapshot_awaits_stats(snapshot) -> bool:
     stats read. A frozen dashboard's settle loop runs while it is true."""
     if _tui_snapshot_is_stats_deferral(snapshot):
         return True
-    if not _tui_is_hydrating_source_bundle(
-            getattr(snapshot, "source_bundle", None)):
-        return False
+    return (_tui_is_hydrating_source_bundle(
+                getattr(snapshot, "source_bundle", None))
+            and bool(_tui_snapshot_stats_refusals(snapshot)))
+
+
+def _tui_snapshot_stats_refusals(snapshot) -> set:
+    """``(refusal, refusal_source)`` of every stats.db read refusal
+    ``snapshot`` reports (#1199 §4.4)."""
+    refusals = set()
     for item in getattr(snapshot, "sync_failures", None) or ():
         read = (item.get if isinstance(item, dict)
                 else functools.partial(getattr, item))
         if (read("database", None) == "stats"
                 and read("refusal", None) is not None):
-            return True
-    return False
+            refusals.add((read("refusal", None), read("refusal_source", None)))
+    return refusals
+
+
+def _tui_snapshot_retries_stats(snapshot) -> bool:
+    """True iff a frozen dashboard must build again by itself: the frame
+    awaits stats.db, or it kept older rows because another process held
+    stats.db when the user saved a setting or refreshed (#1103): a writer, or
+    maintenance proven by its lock. Any other refusal, a leftover repair
+    marker included, needs a repair that a retry cannot give."""
+    return _tui_snapshot_awaits_stats(snapshot) or any(
+        refusal == "busy" or (refusal, source) == ("maintenance", "lock")
+        for refusal, source in _tui_snapshot_stats_refusals(snapshot))
 
 
 def _tui_stats_refusal_fields(
@@ -1542,6 +1577,27 @@ def _tui_redraw_zone_text(frame, display_tz) -> dict:
         redrawn.append(dataclasses.replace(
             row, label=blocks_row_label(start, display_tz)))
     return {"blocks_panel": redrawn}
+
+
+def _tui_carried_frame_settings(frame, display_tz_pref_override) -> dict:
+    """The settings saved since ``frame`` was built, for a publication that
+    carries its rows because no build could run (#1103), as
+    ``dataclasses.replace`` fields: the envelope's config precompute, whose
+    display zone every render-time text follows, and the text
+    `_tui_redraw_zone_text` can redraw. Reads no store. Never raises: a
+    failed read keeps the settings the frame has."""
+    try:
+        raw_config = load_config()
+        with _tui_owner_precompute_scope():
+            precompute = _tui_precompute_envelope_config(raw_config)
+        return {
+            "envelope_precompute": precompute,
+            **_tui_redraw_zone_text(frame, _resolve_display_tz_obj(
+                _apply_display_tz_override(
+                    raw_config, display_tz_pref_override))),
+        }
+    except Exception:  # noqa: BLE001 - the refused build is what is reported
+        return {}
 
 
 def _tui_last_coherent_frame(prior, pending: _TuiStoreRefusalPending, *,
@@ -2265,7 +2321,8 @@ class DataSnapshot:
     # the envelope stays a pure renderer. `None` means no change is active,
     # which is also what an absent, malformed or quarantined calibration
     # renders. Distinct from `meter_rate_changes` above, which is the event
-    # HISTORY; this is whether the current regime is a successor.
+    # HISTORY; this is whether the current regime is a successor. With several
+    # accounts it is the one `current_week` shows (#1038).
     quota_rate_change: "dict | None" = None
     # ---- 5h in-place credit (v1.7.x) ----
     # Already-envelope-shaped dicts for the CurrentWeekModal's new 5h
@@ -2463,6 +2520,11 @@ class DataSnapshot:
     #: travels with, so every copy of a frame carries it and a freeze replaces
     #: it for exactly the panels it replaces. Published under `legacy`.
     panel_read_failures: "tuple[str, ...]" = ()
+    #: #1168: the 5h anchors `blocks_panel` was grouped with
+    #: (`_lib_blocks.pack_recorded_anchors`), or None when they are unknown.
+    #: Installed and replaced only together with those rows. Server-private,
+    #: never serialized.
+    blocks_panel_anchors: "tuple | None" = None
     # #1215: retain the exact immutable error assembled with the sidecars.
     # A later ingest can add an untyped error without changing the sidecars.
     upgrade_error: str | None = field(default=None, repr=False)
@@ -2944,13 +3006,13 @@ def _tui_card_reading(conn, *, now_utc: dt.datetime,
             conn, now_utc=now_utc, **scope_fields)
     except sqlite3.Error as exc:
         if reading_errors is not None:
-            reading_errors.append(exc)
+            reading_errors.append(without_tracebacks(exc))
         return None, None, _TuiWeeklyReadingRequest(**scope_fields)
     try:
         return scope, _tui_weekly_reading_at(conn, scope, now_utc), None
     except sqlite3.Error as exc:
         if reading_errors is not None:
-            reading_errors.append(exc)
+            reading_errors.append(without_tracebacks(exc))
         return scope, None, None
 
 
@@ -4434,14 +4496,16 @@ def _tui_project_claude_source_data(legacy_envelope: object) -> dict[str, object
 
     budget_settings = _tui_source_copy(legacy.get("alerts_settings"))
     if isinstance(budget_settings, dict):
-        # The legacy top-level settings mirror contains Codex capability flags
-        # for its combined/dashboard compatibility surface.  They are not
-        # Claude-provider facts and would make a reused Claude state stale
-        # after a Codex-only budget/config change.
+        # The legacy top-level settings mirror contains Codex and Antigravity
+        # capability flags for its combined/dashboard compatibility surface.
+        # They are not Claude-provider facts and would make a reused Claude
+        # state stale after another provider's budget/config change.
         for key in (
             "codex_budget_configured",
             "codex_budget_alerts_enabled",
             "codex_projected_enabled",
+            "antigravity_budget_configured",
+            "antigravity_budget_alerts_enabled",
         ):
             budget_settings.pop(key, None)
     return {
@@ -4600,6 +4664,13 @@ class _ProjectedBudgetEvents(tuple):
 #: `_tui_claude_recent_24h_usd`), so neither the build nor the idle clock
 #: holds or re-reads the trailing day's rows.
 _CLAUDE_BUDGET_PROJECTED_KEY = "claude_budget_projected"
+
+#: #1168: server-private ``clock_data`` key of a Claude generation: the 5h
+#: anchors its published Blocks rows were grouped with
+#: (`_lib_blocks.pack_recorded_anchors`). It travels with the generation
+#: through every reuse, degrade, retention and freeze, so a block detail can
+#: regroup a listed row after the current panel has moved on.
+_CLAUDE_BLOCK_ANCHORS_KEY = "claude_block_anchors"
 
 
 def _tui_claude_parse_status_instant(value) -> dt.datetime:
@@ -5305,6 +5376,7 @@ def _tui_claude_budget_events_from_rows(
             timestamp.astimezone(dt.timezone.utc),
             c._calculate_entry_cost(
                 entry.model, entry.usage, mode="auto", cost_usd=entry.cost_usd,
+                request_at=entry.timestamp,
             ),
         ))
     return tuple(events)
@@ -6221,6 +6293,7 @@ def _tui_build_source_bundle(
     frozen_sources=None,
     claude_failed_legs: "tuple[str, ...]" = (),
     claude_read_failures: "tuple[str, ...]" = (),
+    claude_block_anchors: "tuple | None" = None,
 ) -> SourceDashboardBundle:
     """Build one frozen source bundle after the dashboard's coordinated ingest.
 
@@ -6238,6 +6311,10 @@ def _tui_build_source_bundle(
     state is reused or retained only when it carries the same ones: the
     legs above cannot tell a recovered card from an account child that
     still fails the same leg.
+
+    ``claude_block_anchors`` (#1168): the 5h anchors the Blocks rows of
+    ``claude_data`` were grouped with. The Claude state constructed here
+    carries them (``_CLAUDE_BLOCK_ANCHORS_KEY``).
 
     ``frozen_sources`` (#862 T11, §5.6): the providers this build serves
     frozen because their base rows are being refilled, each with its last
@@ -7176,6 +7253,7 @@ def _tui_build_source_bundle(
                        if isinstance(claude_budget_events,
                                      _ProjectedBudgetEvents) else {}),
                     **_tui_cold_leg_mark("claude"),
+                    _CLAUDE_BLOCK_ANCHORS_KEY: claude_block_anchors,
                 },
                 combined_accounting=claude_combined_accounting,
                 aggregate_scope=claude_aggregate_scope,
@@ -7321,12 +7399,21 @@ def _tui_build_source_bundle(
             codex.account_scope if codex_built_this_tick
             else _tui_resolve_account_scope(stats_conn, "codex"),
         )
-        combined = compose_all_state(claude, codex)
+        # #1146: the build's last step replaces this with the current one
+        # (`_tui_publish_antigravity`); until then All keeps the published
+        # third source.
+        antigravity = (
+            prior_bundle.sources["antigravity"] if prior_bundle is not None
+            else _dashboard_antigravity().hydrating_state())
         bundle = SourceDashboardBundle(
             source_schema_version=SOURCE_SCHEMA_VERSION,
-            default_source="claude",
-            source_order=("claude", "codex", "all"),
-            sources={"claude": claude, "codex": codex, "all": combined},
+            default_source=(prior_bundle.default_source
+                            if prior_bundle is not None else "claude"),
+            default_source_pending=(prior_bundle is None
+                                    or prior_bundle.default_source_pending),
+            source_order=SOURCE_ORDER,
+            sources={"claude": claude, "codex": codex, "antigravity": antigravity,
+                     "all": compose_all_sources(claude, codex, antigravity)},
             retractions=captured_retractions,
         )
         # #862 §1 Amendment F1 (F1.5): a provider the build's cut does not
@@ -7560,6 +7647,123 @@ def _tui_release_for_uncovered_claude(cache_conn, *, opened_file):
         "claude", cache_conn, opened_file=opened_file, dependency=None)
 
 
+def _dashboard_antigravity():
+    """The dashboard's Antigravity source (#1146). Only a dashboard build
+    loads it: the TUI publishes no source bundle."""
+    import _cctally_dashboard_antigravity
+    return _cctally_dashboard_antigravity
+
+
+#: A change signal's Antigravity part (`publication_suffix`), always last.
+_TUI_ANTIGRAVITY_SUFFIX = re.compile(r"\.g[0-9a-f]{16}\Z")
+#: The data directory and those of its Claude and Codex known to hold data.
+_TUI_PROVIDERS_WITH_DATA: "tuple[str, frozenset]" = ("", frozenset())
+
+
+def _tui_provider_has_data(provider: str, stats_conn) -> bool:
+    """Whether the stores retain anything of ``provider`` (#1146 §6.9). Asked
+    until it is true, which it then stays for this process."""
+    global _TUI_PROVIDERS_WITH_DATA
+    data_dir = str(_cctally_core.APP_DIR)
+    found = (_TUI_PROVIDERS_WITH_DATA[1]
+             if _TUI_PROVIDERS_WITH_DATA[0] == data_dir else frozenset())
+    if provider in found:
+        return True
+
+    def one(conn, sql: str) -> bool:
+        return conn.execute(sql).fetchone() is not None
+    has = provider == "claude" and one(
+        stats_conn, "SELECT 1 FROM weekly_usage_snapshots LIMIT 1")
+    if not has:
+        cache_conn = _tui_open_cache_read()
+        try:
+            has = one(cache_conn, "SELECT 1 FROM session_entries LIMIT 1"
+                      if provider == "claude"
+                      else "SELECT 1 FROM codex_session_entries LIMIT 1") or (
+                provider == "codex" and one(
+                    cache_conn, "SELECT 1 FROM quota_window_snapshots"
+                    " WHERE source = 'codex' LIMIT 1"))
+        finally:
+            cache_conn.close()
+    if has:
+        _TUI_PROVIDERS_WITH_DATA = (data_dir, found | {provider})
+    return has
+
+
+def _tui_default_source(build, *, stats_conn, unread) -> "tuple[str, bool]":
+    """`default_source` over what this rebuild knows. ``unread`` names the
+    providers whose ingest failed or whose rows are being refilled: one with
+    no data among them is not known to have none."""
+    known: dict = {}
+    for provider in ("claude", "codex"):
+        try:
+            has = _tui_provider_has_data(provider, stats_conn)
+        except (sqlite3.Error, _cctally_core.StoreUnavailable, OSError):
+            has = False
+            unread = (*unread, provider)
+        known[provider] = True if has else None if provider in unread else False
+        if has:
+            break
+    decided = build.has_data or (
+        _dashboard_antigravity().worker_view().first_attempt_done
+        and not build.read_failed)
+    return default_source(
+        claude=known["claude"], codex=known.get("codex", False),
+        antigravity=build.has_data if decided else None)
+
+
+def _tui_publish_antigravity(snap, *, stats_conn, now_utc: dt.datetime,
+                             display_tz: "dt.tzinfo | None", raw_config,
+                             unread: "tuple[str, ...]" = ()):
+    """``snap`` with the Antigravity source as it is now, All composed from
+    it, the first-visit source and the change signal (#1146 §6.4, §6.9).
+
+    The last read of every dashboard build, idle or full: after the cut
+    handle's release, so it spends none of the pin, and after the project
+    sweep, so a regroup reaches this source in the same build. A frame it
+    leaves untouched is returned itself."""
+    bundle = snap.source_bundle
+    if bundle is None:
+        return snap
+    source = _dashboard_antigravity()
+    config = raw_config if raw_config is not None else load_config()
+
+    def context():
+        return source.read_context(
+            stats_conn=stats_conn, now_utc=now_utc,
+            range_start=_tui_common_source_range_start(
+                snap.daily_panel, now_utc=now_utc, display_tz=display_tz),
+            display_tz_name=getattr(display_tz, "key", None),
+            week_start_idx=_cctally().WEEKDAY_MAP[
+                _cctally_core.get_week_start_name(config)],
+            raw_config=config)
+    build = source.next_antigravity_build(context)
+    default, pending = _tui_default_source(
+        build, stats_conn=stats_conn, unread=unread)
+    version = _TUI_ANTIGRAVITY_SUFFIX.sub("", snap.data_version)
+    if version:
+        version += source.publication_suffix(build)
+    if build.state is not bundle.sources["antigravity"]:
+        claude, codex = bundle.sources["claude"], bundle.sources["codex"]
+        antigravity = build.state
+        try:
+            combined = compose_all_sources(claude, codex, antigravity)
+        except Exception:  # noqa: BLE001 — never at Claude's or Codex's cost
+            _lib_log.get_logger("dashboard").error(
+                "antigravity source composition failed", exc_info=True)
+            antigravity = source.failed_state()
+            combined = compose_all_sources(claude, codex, antigravity)
+        bundle = dataclasses.replace(bundle, sources={
+            "claude": claude, "codex": codex, "antigravity": antigravity,
+            "all": combined})
+    if (default, pending) != (bundle.default_source, bundle.default_source_pending):
+        bundle = dataclasses.replace(
+            bundle, default_source=default, default_source_pending=pending)
+    if bundle is snap.source_bundle and version == snap.data_version:
+        return snap
+    return dataclasses.replace(snap, source_bundle=bundle, data_version=version)
+
+
 def _tui_hydrating_source_bundle(
         unread: "tuple[str, ...]" = ()) -> SourceDashboardBundle:
     """Return the honest no-ingest source state used by the cheap dashboard seed.
@@ -7595,11 +7799,14 @@ def _tui_hydrating_source_bundle(
         domain_freshness={"hero": "stale", "quota": "stale", "sessions": "stale"},
         panel_read_failures=(unread, ()),
     )
+    antigravity = _dashboard_antigravity().hydrating_state()
     return SourceDashboardBundle(
         source_schema_version=SOURCE_SCHEMA_VERSION,
         default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
+        default_source_pending=True,
+        source_order=SOURCE_ORDER,
+        sources={"claude": claude, "codex": codex, "antigravity": antigravity,
+                 "all": compose_all_sources(claude, codex, antigravity)},
     )
 
 
@@ -8277,6 +8484,16 @@ def _tui_quota_rate_change(conn, account_key):
         stats_conn=conn)
 
 
+def _tui_displayed_rate_change(conn, cw):
+    """The rate change of the account the card ``cw`` shows (#1038): the
+    merged bucket's with one account, and none with several and no card or an
+    unattributed one."""
+    qcal = _cctally()._load_sibling("_cctally_quota_calibration")
+    usable, account_key = qcal.rate_change_account(
+        conn, getattr(cw, "account_key", None))
+    return _tui_quota_rate_change(conn, account_key) if usable else None
+
+
 def _tui_build_claude_account_weeks(
     conn: sqlite3.Connection,
     now_utc: dt.datetime,
@@ -8488,7 +8705,10 @@ def _tui_build_snapshot_once(
     sync_failures: list[SyncFailureAttribution] = []
     try:
         if busy_open is not None:
-            raise busy_open
+            try:
+                raise busy_open
+            finally:
+                busy_open = None    # its traceback holds this frame (#1104)
 
         def capture_failure(
             leg: str,
@@ -8514,6 +8734,7 @@ def _tui_build_snapshot_once(
         weekly_periods: list[WeeklyPeriodRow] = []
         monthly_periods: list[MonthlyPeriodRow] = []
         blocks_panel: list[BlocksPanelRow] = []
+        blocks_panel_anchors: "tuple | None" = None
         daily_panel:  list[DailyPanelRow]  = []
         alerts: list[dict] = []
         meter_rate_changes: list[dict] = []
@@ -8567,9 +8788,9 @@ def _tui_build_snapshot_once(
                                     exc
                                 ):
                                     raise
-                                return None, exc
+                                return None, without_tracebacks(exc)
                             except Exception as exc:
-                                return None, exc
+                                return None, without_tracebacks(exc)
 
                         operations = [_claude_leg]
                         operation_origins = ["view_model.claude.sync"]
@@ -8587,9 +8808,9 @@ def _tui_build_snapshot_once(
                                         exc
                                     ):
                                         raise
-                                    return None, exc
+                                    return None, without_tracebacks(exc)
                                 except Exception as exc:
-                                    return None, exc
+                                    return None, without_tracebacks(exc)
 
                             operations.append(_codex_leg)
                             operation_origins.append("view_model.codex.sync")
@@ -8772,6 +8993,16 @@ def _tui_build_snapshot_once(
         # snapshot)`` memo lives in ``_lib_snapshot_cache`` (single-writer here).
         # The signature is computed AFTER the top-of-rebuild ingest so a fresh
         # tail-ingested row is reflected before the idle decision is made.
+        def unread_providers():
+            """The providers this build does not know to be without data
+            (#1146 §6.9): a failed or contended ingest, or a refill."""
+            frozen = (serving_decisions.frozen_states()
+                      if serving_decisions is not None else None) or {}
+            if claude_ingest_failed or claude_ingest_contended or "claude" in frozen:
+                yield "claude"
+            if codex_ingest_failed or codex_ingest_contended or "codex" in frozen:
+                yield "codex"
+
         dispatch_key = None
         # #862 H2: read by the week index memo, set by the dispatch read.
         dispatch_sig = None
@@ -9029,6 +9260,12 @@ def _tui_build_snapshot_once(
                                     restamp=_tui_restamp(
                                         dispatch_sig, dispatch_retractions),
                                     retry_unlive=_tui_first_attempt())
+                        with _perf.phase("build.antigravity"):
+                            idle_snap = _tui_publish_antigravity(
+                                idle_snap, stats_conn=conn, now_utc=now_utc,
+                                display_tz=_build_display_tz,
+                                raw_config=raw_config,
+                                unread=tuple(unread_providers()))
                         assert _sc is not None
                         # #1108: the key records the scope the published
                         # Codex was built under, which the adapter's own
@@ -9308,6 +9545,7 @@ def _tui_build_snapshot_once(
                             display_tz=_build_display_tz,
                         )
                         blocks_panel = list(_blocks_view.rows)
+                        blocks_panel_anchors = _blocks_view.recorded_anchors
                         blocks_total_cost_usd = _blocks_view.total_cost_usd
                         blocks_total_tokens = _blocks_view.total_tokens
                 except Exception as exc:
@@ -9369,7 +9607,7 @@ def _tui_build_snapshot_once(
                 # #1015 spec 5.6: over the CLEAN regimes, on this tick's own
                 # stats connection; a superseded transition or unverifiable
                 # correction facts show no marker.
-                quota_rate_change = _tui_quota_rate_change(conn, None)
+                quota_rate_change = _tui_displayed_rate_change(conn, cw)
             except Exception as exc:
                 capture_failure("quota_rate_change", "calibration", exc)
         # ---- 5h in-place credit (v1.7.x) ----
@@ -9638,6 +9876,8 @@ def _tui_build_snapshot_once(
                 _panel["sessions"], _panel["weekly_history"],
                 _panel["weekly_periods"], _panel["monthly_periods"],
                 _panel["blocks_panel"], _panel["daily_panel"])
+            blocks_panel_anchors = claude_freeze_panels.get(
+                "blocks_panel_anchors")
             daily_total_cost_usd = _panel["daily_total_cost_usd"]
             daily_total_tokens = _panel["daily_total_tokens"]
             monthly_total_cost_usd = _panel["monthly_total_cost_usd"]
@@ -9704,6 +9944,7 @@ def _tui_build_snapshot_once(
             weekly_periods=weekly_periods,
             monthly_periods=monthly_periods,
             blocks_panel=blocks_panel,
+            blocks_panel_anchors=blocks_panel_anchors,
             daily_panel=daily_panel,
             alerts=alerts,
             meter_rate_changes=meter_rate_changes,
@@ -9814,6 +10055,7 @@ def _tui_build_snapshot_once(
                         claude_failed_legs=_tui_claude_projection_legs(
                             build_failed_legs),
                         claude_read_failures=snap.panel_read_failures,
+                        claude_block_anchors=snap.blocks_panel_anchors,
                     )
                 if source_bundle is None:
                     raise RuntimeError("source bundle builder returned no bundle")
@@ -9939,6 +10181,11 @@ def _tui_build_snapshot_once(
                             restamp=_tui_restamp(
                                 dispatch_sig, dispatch_retractions),
                             retry_unlive=_tui_first_attempt())
+            with _perf.phase("build.antigravity"):
+                snap = _tui_publish_antigravity(
+                    snap, stats_conn=conn, now_utc=now_utc,
+                    display_tz=_build_display_tz, raw_config=raw_config,
+                    unread=tuple(unread_providers()))
         else:
             # #862 §5.5 amendment 5a: the Claude panels were the last reads
             # in the cut handle (the TUI publishes no source bundle).
@@ -10036,7 +10283,10 @@ def _tui_build_snapshot_once(
                 pending.errors = (*pending.errors, *late_errors)
                 pending.failures = (*pending.failures, *late_failures)
         _p_snapshot.__exit__(*sys.exc_info())
-        raise pending
+        try:
+            raise pending
+        finally:
+            del pending     # its traceback holds this frame (#1104)
     except Exception as exc:
         if _tui_is_stats_query_maintenance(exc):
             _p_snapshot.__exit__(*sys.exc_info())
@@ -10331,7 +10581,7 @@ def _tui_precompute_outcome(compute, *args) -> tuple:
     try:
         return compute(*args), None
     except Exception as exc:  # noqa: BLE001 — settled by the publishing leg
-        return None, exc
+        return None, without_tracebacks(exc)
 
 
 def _tui_doctor_precompute_leg(now_utc: dt.datetime,
@@ -10550,7 +10800,8 @@ def _tui_precompute_envelope_config(raw_config: dict) -> dict:
     """Precompute the config / update-state reads `snapshot_to_envelope`
     needs (#268 M4, spec §6).
 
-    Returns ``{config, update_state, update_suppress}``: the raw
+    Returns ``{config, update_state, update_suppress}``, and
+    ``pricing_notice`` while one is pending (#1185): the raw
     ``load_config()`` dict (the envelope layers the display-tz override on it
     purely and reads the alerts/budget/dashboard blocks off it) plus the
     update-state / update-suppress payloads with the SAME error sentinels the
@@ -10567,10 +10818,12 @@ def _tui_precompute_envelope_config(raw_config: dict) -> dict:
         update_suppress = c._load_update_suppress()
     except Exception:
         update_suppress = {"skipped_versions": [], "remind_after": None}
+    notice = c._cctally_pricing_pack.pending_notice()
     return {
         "config": raw_config,
         "update_state": update_state,
         "update_suppress": update_suppress,
+        **({} if notice is None else {"pricing_notice": notice}),
     }
 
 
@@ -10618,7 +10871,8 @@ def _tui_read_content_revision(stats_conn):
     try:
         return _content_revision.read_claude_content_revision(stats_conn), None
     except _content_revision.StatsContentRevisionUnreadable as exc:
-        return _TUI_UNREADABLE_CONTENT_REVISION, exc
+        return (_TUI_UNREADABLE_CONTENT_REVISION,
+                without_tracebacks(exc))
 
 
 def _tui_read_claude_input_identity(stats_conn):
@@ -11060,18 +11314,18 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
                 # never runs while the marker is set) and retains nothing.
                 idle_retention = (prior_retained_failure, frozenset())
                 if claude is not prior_claude or codex is not prior_codex:
-                    source_bundle = SourceDashboardBundle(
-                        source_schema_version=source_bundle.source_schema_version,
-                        default_source=source_bundle.default_source,
-                        source_order=source_bundle.source_order,
+                    antigravity = source_bundle.sources["antigravity"]
+                    # #862 §5.10: a reclock rebuilds no provider, so the
+                    # counts the providers were built at carry over.
+                    source_bundle = dataclasses.replace(
+                        source_bundle,
                         sources={
                             "claude": claude,
                             "codex": codex,
-                            "all": compose_all_state(claude, codex),
+                            "antigravity": antigravity,
+                            "all": compose_all_sources(
+                                claude, codex, antigravity),
                         },
-                        # #862 §5.10: a reclock rebuilds no provider, so
-                        # the counts the providers were built at carry over.
-                        retractions=source_bundle.retractions,
                     )
             elif source_stats_conn is not None:
                 # A provider can become coherent without changing the global
@@ -11137,6 +11391,7 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
                         if getattr(prior, "panel_retry", None) is not None
                         else ()),
                     claude_read_failures=prior.panel_read_failures,
+                    claude_block_anchors=prior.blocks_panel_anchors,
                 )
                 # #888 S2: a validated adapter clears the marker; one whose
                 # post-validation fell back to the prior bundle carries it.
@@ -11357,7 +11612,7 @@ def _tui_is_hydrating_source_bundle(bundle) -> bool:
     """True iff ``bundle`` is the bootstrap shape `_tui_hydrating_source_bundle`
     builds: both PROVIDER states' ``data_version`` starts ``hydrating:``.
 
-    The ``all`` state is a composition of the two (`compose_all_state`), with a
+    The ``all`` state is a composition of them (`compose_all_sources`), with a
     hashed version of its own, so it is not part of the test.
     """
     if bundle is None:
@@ -11743,6 +11998,8 @@ class _TuiSyncThread:
         self._now_utc = now_utc
         self._display_tz_pref_override = display_tz_pref_override
         self._stop = threading.Event()
+        #: Why the data folder may not be used any more (#1001 §4.4).
+        self.data_dir_lost: "str | None" = None
         self._thread = threading.Thread(target=self._run, daemon=True,
                                         name="tui-sync")
 
@@ -11775,6 +12032,9 @@ class _TuiSyncThread:
             try:
                 with _cctally_core.operation_boundary("snapshot-build"):
                     self._rebuild_once()
+            except _lib_data_dir.DataDirLost as exc:
+                self.data_dir_lost = str(exc)    # The main loop ends the TUI.
+                return
             except _cctally_core.QueryAuthorityViolation:
                 # Spec 5.2: an owner thread logs a violation, skips that
                 # publication (snapshot publication refuses on the latch) and
@@ -11794,6 +12054,9 @@ class _TuiSyncThread:
                 time.sleep(0.1)
 
     def _rebuild_once(self) -> None:
+        # #1001 §4.4: a cycle never starts on a folder that took the place of
+        # the one this process was admitted to.
+        _lib_data_dir.require_admitted()
         # #787 / #861 spec 5.11: a frame a completed build produced with
         # every store read succeeding (`_tui_frame_is_coherent`) is the last
         # coherent one, kept while the owner resolves a store.
@@ -11848,6 +12111,7 @@ class _TuiSyncThread:
                 weekly_periods=prev.weekly_periods,
                 monthly_periods=prev.monthly_periods,
                 blocks_panel=prev.blocks_panel,
+                blocks_panel_anchors=prev.blocks_panel_anchors,
                 daily_panel=prev.daily_panel,
                 daily_total_cost_usd=prev.daily_total_cost_usd,
                 daily_total_tokens=prev.daily_total_tokens,
@@ -13463,6 +13727,14 @@ def _tui_modal_current_week(snap, runtime, width):
                         if ms.five_hour_pct_at_crossing is not None else "—")
             line += f" {{dim}}{five_str:<5}{{/}}"
         rows.append(line)
+        # #961: on its own line, because the compact modal has no room for it
+        # beside the figure. `getattr`: the modal is also driven by duck-typed
+        # rows that predate the field.
+        if show_5h and getattr(ms, "five_hour_retired", False):
+            effective = ms.effective_five_hour_pct_at_crossing
+            note = "retired reading" + (
+                "" if effective is None else f" · {effective:.0f}% effective")
+            rows.append(f"{{dim}}{note:>56}{{/}}")
     if runtime.modal_snap_pending:
         if len(rows) > 10:
             runtime.modal_scroll = len(rows) + len(header) - 10
@@ -14150,7 +14422,7 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
         `StatsRebuildDeferred`, and a maintenance-busy open while a detached
         recovery holds maintenance over a held deferral frame. The prior frame
         is kept; only the rebuild-worker aggregate, the explicit attribution,
-        the latch and the clock change.
+        the latch, the clock and the saved settings change.
         """
         prev = ref.get()
         # #997 D10: the doctor gather cannot run during the deferral, so
@@ -14177,6 +14449,7 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
             sync_failures=(_tui_deferral_attribution(exc),),
             generated_at=deferred_now,
             hydrating=True,
+            **_tui_carried_frame_settings(prev, display_tz_pref_override),
         )
         # #1179: a frame a build completed keeps its rows and their own
         # failed reads; one that no build completed holds no rows, so whether
@@ -14897,6 +15170,13 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                         _lib_write_io.observe_accounting_tick(
                             ended_ns=_time.monotonic_ns(),
                             census_complete=False, residuals={})
+                # #1146 S3 §6.2: the Claude and Codex operations are over,
+                # whatever became of them, so the dashboard's Antigravity
+                # worker may run one sync beside this rebuild. The number is
+                # the one this tick gets in the ring; ticks do not overlap.
+                granted = getattr(_locked, "on_ingested", None)
+                if granted is not None:
+                    granted(_tick_stats.snapshot().tick_seq + 1)
                 # #1196 spec §6.1: a failure that raised nothing (a routed
                 # child failure, an aborted walk) is a sync error too, set
                 # before the projector gate so `owner_tick` is skipped and
@@ -14967,7 +15247,9 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                         sync_failures=(
                             prior_snapshot.sync_failures
                             if _tui_snapshot_is_stats_deferral(prior_snapshot)
-                            else ()))
+                            else ()),
+                        **_tui_carried_frame_settings(
+                            prior_snapshot, display_tz_pref_override))
                 else:
                     # #1196 spec §6.1/§6.6: the release candidates are exempt
                     # from their entries for this build only (never while the
@@ -15155,6 +15437,7 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                 # assembly); clear the latch even if ``prev`` was a hydrating
                 # seed/partial, so the client doesn't stay stuck in skeletons.
                 hydrating=awaiting,
+                **_tui_carried_frame_settings(prev, display_tz_pref_override),
             )
             crashed = ref.set(crashed)   # #583 S2 §6.2: publish what is held
             tick.mark_degraded()
@@ -15413,7 +15696,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
             render(), console=console, screen=True,
             auto_refresh=False, transient=False,
         ) as live:
-            while not should_exit["flag"]:
+            while not should_exit["flag"] and not sync.data_dir_lost:
                 key = reader.read(timeout=float(args.refresh))
                 if key is not None:
                     redraw, quit_ = _tui_handle_key(key, runtime, ref)
@@ -15443,6 +15726,8 @@ def cmd_tui(args: argparse.Namespace) -> int:
                 signal.signal(signal.SIGCONT, prev_sigcont)
             except Exception:
                 pass
+    if sync.data_dir_lost:
+        raise _lib_data_dir.DataDirLost(sync.data_dir_lost)
     return 0
 
 

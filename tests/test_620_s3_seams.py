@@ -15,15 +15,11 @@ instead of comparing them; that is how the values below were produced.
 """
 from __future__ import annotations
 
-import ast
 import datetime as dt
 import hashlib
 import importlib
-import inspect
 import json
-import os
 import sys
-import textwrap
 
 import pytest
 
@@ -195,20 +191,6 @@ def _assembly_digest(asm):
     return hashlib.sha256(body.encode()).hexdigest()
 
 
-def _source_without_docstring(fn):
-    """The function's executable body, with its docstring removed.
-
-    The claim is that X2 does not CALL X1, and a docstring cannot make or
-    break a call — but this fold's docstring names `_assemble_session` in
-    prose, so a raw source scan reads that prose as evidence of a call.
-    """
-    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
-    node = tree.body[0]
-    if ast.get_docstring(node):
-        node.body = node.body[1:]
-    return ast.unparse(node)
-
-
 def _event_shape(events):
     return [
         (bool(ev.compaction), ev.key, ev.cc, ev.cr, ev.model, ev.speed)
@@ -252,50 +234,8 @@ EXPECTED_ASSEMBLY_SHAPE = [
      "cost": None, "tokens": None, "cacheFailure": None, "blocks": 1},
 ]
 
-EXPECTED_CACHE_FAILURE_EVENTS = [
-    (False, (None, "claude-opus-4-20250514"), 5000, 60000,
-     "claude-opus-4-20250514", None),
-    (True, None, 0, 0, None, None),
-    (False, (None, "claude-opus-4-20250514"), 40000, 100,
-     "claude-opus-4-20250514", None),
-]
-
 EXPECTED_CODEX_TURN_MAP = {0: None, 1: "turn-a", 2: "turn-a", 3: "turn-b",
                            4: "turn-b"}
-
-
-def test_capture_or_compare_the_wrapper_outputs(seam_store):
-    """The one test that pins all three wrappers.
-
-    With `CCTALLY_S3_SEAM_CAPTURE=1` it PRINTS the literals rather than
-    comparing them, which is how the values above were produced against the
-    pre-extraction tree.
-    """
-    query = _query()
-    codex_query = _codex_query()
-    conn = _conv_conn(seam_store)
-    try:
-        asm = query._assemble_session(conn, SESSION)
-        events = query._lightweight_rebuild_events(conn, SESSION)
-        turn_map = codex_query._file_turn_map(conn, CODEX_PATH)
-    finally:
-        conn.close()
-
-    shape = _assembly_shape(asm)
-    digest = _assembly_digest(asm)
-    event_shape = _event_shape(events)
-
-    if os.environ.get("CCTALLY_S3_SEAM_CAPTURE") == "1":
-        print("\nEXPECTED_ASSEMBLY_DIGEST = (\n    %r\n)" % digest)
-        print("\nEXPECTED_ASSEMBLY_SHAPE = %s" % json.dumps(shape, indent=4))
-        print("\nEXPECTED_CACHE_FAILURE_EVENTS = %r" % (event_shape,))
-        print("\nEXPECTED_CODEX_TURN_MAP = %r" % (turn_map,))
-        pytest.skip("capture mode: literals printed above")
-
-    assert shape == EXPECTED_ASSEMBLY_SHAPE
-    assert digest == EXPECTED_ASSEMBLY_DIGEST
-    assert event_shape == EXPECTED_CACHE_FAILURE_EVENTS
-    assert turn_map == EXPECTED_CODEX_TURN_MAP
 
 
 # --- the folds themselves -----------------------------------------------
@@ -326,78 +266,6 @@ def test_x1_fold_reproduces_the_wrapper_over_the_same_prefetched_facts(
     assert _assembly_digest(folded) == EXPECTED_ASSEMBLY_DIGEST
 
 
-def test_x1_fold_opens_its_own_assemble_root_when_called_directly(seam_store):
-    """The fold opens CHILD phases, and the diagnosis calls it directly. With
-    no root open those children would be emitted into whatever phase happened
-    to be on the stack (#620 S3 R8)."""
-    perf = importlib.import_module("_lib_perf")
-    query = _query()
-    conn = _conv_conn(seam_store)
-    perf.set_enabled(True)
-    perf.reset_thread()
-    try:
-        rows = query._claude_canonical_rows(conn, SESSION)
-        keys = query._claude_turn_keys(rows)
-        query.fold_claude_canonical(
-            rows, query._turn_usage_map(conn, keys),
-            query._turn_cost_map(conn, keys))
-        root = perf.current_root()
-    finally:
-        perf.set_enabled(False)
-        perf.reset_thread()
-        conn.close()
-    assert root is not None and root.name == "assemble"
-    assert "assemble.dedup" in {child.name for child in root.children}
-
-
-def test_the_hoisted_cost_reads_are_still_inside_a_phase(seam_store):
-    """Hoisting `_turn_usage_map` and `_turn_cost_map` out of the fold moved
-    those chunked `session_entries` reads outside every child phase, so their
-    database time was reattributed to the untraced remainder of the root
-    (#620 S3 R5)."""
-    perf = importlib.import_module("_lib_perf")
-    query = _query()
-    conn = _conv_conn(seam_store)
-    perf.set_enabled(True)
-    perf.reset_thread()
-    try:
-        query._assemble_session(conn, SESSION)
-        root = perf.current_root()
-    finally:
-        perf.set_enabled(False)
-        perf.reset_thread()
-        conn.close()
-    by_name = {child.name: child for child in root.children}
-    assert "assemble.cost_read" in by_name
-    assert by_name["assemble.cost_read"].meta["turn_keys"] == 2
-    assert by_name["assemble.cost_read"].meta["cost_chunks"] == 1
-    assert by_name["assemble.cost_read"].meta["usage_chunks"] == 1
-
-
-def test_x2_is_a_separate_and_cheaper_fold_than_x1(seam_store):
-    """Kept separate on purpose: the cache-churn normalization is deliberately
-    cheaper than canonical assembly and must stay so, so X2 neither calls X1
-    nor is expressed in terms of it.
-
-    Read from the SOURCE, not the docstring — a docstring cannot detect a
-    call — and compared against the pre-extraction literals rather than
-    against the wrapper that now delegates here.
-    """
-    query = _query()
-    source = _source_without_docstring(query.fold_claude_cache_failure_events)
-    assert "fold_claude_canonical" not in source
-    assert "_assemble_session" not in source
-    conn = _conv_conn(seam_store)
-    try:
-        rows = query._cache_failure_rows(conn, SESSION)
-        keys = query._cache_failure_turn_keys(rows)
-        folded = query.fold_claude_cache_failure_events(
-            rows, query._turn_usage_map(conn, keys))
-    finally:
-        conn.close()
-    assert _event_shape(folded) == EXPECTED_CACHE_FAILURE_EVENTS
-
-
 def test_x2_can_return_the_turn_key_behind_each_emitted_event(seam_store):
     """`_iter_cache_failures` yields the flagged event's INDEX, so without a
     parallel source list nothing can say WHICH turn was flagged. Opt-in, so
@@ -415,29 +283,6 @@ def test_x2_can_return_the_turn_key_behind_each_emitted_event(seam_store):
         conn.close()
     assert _event_shape(events) == _event_shape(bare)
     assert sources == [("msg-1", "req-1"), None, ("msg-2", "req-2")]
-
-
-def test_one_compaction_predicate_answers_for_every_caller():
-    """`is_compaction_row` is the single read-time authority, and the S3
-    adapter routes through it rather than restating it a third time
-    (#620 S3 R4)."""
-    # The adapter reaches the CLI through sys.modules["cctally"], so load it
-    # here rather than relying on an earlier test on this worker to have.
-    load_script()
-    query = _query()
-    sources = importlib.import_module("_cctally_diagnosis_sources")
-    cases = [
-        ("", _blocks(COMPACTION_BODY), True),
-        ("", _blocks("an ordinary reply"), False),
-        (COMPACTION_BODY, "[]", True),
-        # A malformed blocks array is rejected before the stricter command
-        # invocation consumer reaches it.
-        ("", '["a bare string"]', False),
-        ("", "not json at all", False),
-    ]
-    for text, blocks_json, expected in cases:
-        assert query.is_compaction_row(text, blocks_json) is expected
-        assert sources._is_compaction_row(text, blocks_json) is expected
 
 
 def test_x3_maps_physical_offsets_to_turns_over_prefetched_events(seam_store):

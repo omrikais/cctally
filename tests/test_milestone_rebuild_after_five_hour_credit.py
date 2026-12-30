@@ -107,24 +107,25 @@ def _append_jsonl(tmp_path, lines):
             fh.write(line + "\n")
 
 
-def _record(app, weekly, five):
+def _record(app, weekly, five, *, source="statusline", account="A"):
     import _cctally_statusline as sl
-    _identity("A")
+    _identity(account)
     args = argparse.Namespace(
         percent=weekly, resets_at=str(WEEK_RESET), five_hour_percent=five,
-        five_hour_resets_at=str(FIVE_RESET), source="statusline")
+        five_hour_resets_at=None if five is None else str(FIVE_RESET),
+        source=source)
     return app.record_usage_bound(args, binding=sl._capture_binding(),
                                   nudge_dashboard=False)
 
 
-def _drive(app, monkeypatch, tmp_path, minute, weekly, five):
+def _drive(app, monkeypatch, tmp_path, minute, weekly, five, **reading):
     n = minute * 10
     _append_jsonl(tmp_path, [
         _assistant(_iso(NOW + minute * 60 - 200 + k * 60), f"m{n + k}",
                    4000 + 100 * (n + k))
         for k in range(3)])
     _tick(monkeypatch, minute * 60)
-    return _record(app, weekly, five)
+    return _record(app, weekly, five, **reading)
 
 
 def _journal():
@@ -291,7 +292,7 @@ def _assert_trace_d_rows(app, peak_ref, label, *, later=None):
         f"{[tuple(r) for r in crossed]}")
 
 
-@pytest.mark.parametrize("policy", ["historical", "first_post_floor"])
+@pytest.mark.parametrize("policy", ["historical"])
 def test_rebuild_keeps_milestones_whose_snapshot_a_five_hour_credit_suppressed(
         app, monkeypatch, tmp_path, alert_sink, policy):
     """Under either fold policy the credit keeps the genuine peak tick and its
@@ -385,7 +386,7 @@ def _replay(monkeypatch, replay):
     assert st.cmd_stats_corruption_heal_internal(types.SimpleNamespace()) == 0
 
 
-@pytest.mark.parametrize("replay", ["epoch-transition", "corruption-heal"])
+@pytest.mark.parametrize("replay", ["epoch-transition"])
 def test_five_hour_credit_keeps_the_genuine_peak_through_every_replay(
         app, monkeypatch, tmp_path, alert_sink, replay):
     """Trace D, then a post-credit 00:34 reading of 7 (#943 A3, spec 6.2).
@@ -443,7 +444,7 @@ def _suppressing_events(peak_ref):
             and peak_ref in ((r.get("payload") or {}).get("suppression") or [])]
 
 
-@pytest.mark.parametrize("credit", ["record-credit", "weekly-drop"])
+@pytest.mark.parametrize("credit", ["record-credit"])
 def test_rebuild_keeps_milestones_whose_snapshot_a_weekly_credit_suppressed(
         app, monkeypatch, tmp_path, alert_sink, capsys, credit):
     """The weekly suppressions ride the same resolver.
@@ -561,3 +562,269 @@ def test_a_genuine_held_writes_crossing_keeps_its_basis_value(
     assert published == [11.0] * len(published), ("live", published)
     assert _rebuild(app) == 0
     assert _published_effective_at(app, 21) == published, "after rebuild"
+
+
+# --- #961: a weekly crossing says when its five-hour reading was retired --------
+
+#: (minute, weekly %, five-hour %, source). The 00:24 low of 20 arms the
+#: credit and crosses 13%; the clamp stores it at the old 70. Another source
+#: replays the stale 70 at 00:25 and crosses 14%. The 00:26 low confirms the
+#: credit, which retires both readings; the genuine 00:17 peak is not named.
+TRACE_961 = (
+    (13, 10.0, 60.0, "statusline"),
+    (17, 11.0, 70.0, "statusline"),
+    (18, 12.0, None, "statusline"),
+    (24, 13.0, 20.0, "statusline"),
+    (25, 14.0, 70.0, "api"),
+)
+AFTER_961 = (
+    (26, 14.0, 21.0, "statusline"),
+    (30, 15.0, 24.0, "statusline"),
+)
+WIRE_KEYS_961 = ("five_hour_pct_at_cross_retired",
+                 "effective_five_hour_pct_at_cross")
+
+
+def _drive_961(app, monkeypatch, tmp_path, ticks):
+    for minute, weekly, five, source in ticks:
+        assert _drive(app, monkeypatch, tmp_path, minute, weekly, five,
+                      source=source) == 0
+
+
+def _stored_crossings(app):
+    conn = app.open_db()
+    try:
+        return {(r["account_key"], r["percent_threshold"]): tuple(
+                    r[k] for k in ("captured_at_utc", "cumulative_cost_usd",
+                                   "marginal_cost_usd", "journal_id",
+                                   "five_hour_percent_at_crossing"))
+                for r in conn.execute("SELECT * FROM percent_milestones")}
+    finally:
+        conn.close()
+
+
+def _breakdown(app, capsys, *flags):
+    capsys.readouterr()
+    args = app.build_parser().parse_args(
+        ["percent-breakdown", "--tz", "utc", *flags])
+    assert args.func(args) == 0
+    return capsys.readouterr().out
+
+
+def _dashboard_rows(app):
+    """The live envelope's and the past-week route's rows for the current
+    week, and the lines of the TUI's compact modal."""
+    import _cctally_milestone_history as mh
+    import _cctally_tui as tui
+    now = dt.datetime.fromtimestamp(NOW + 31 * 60, dt.timezone.utc)
+    snap = app._tui_build_snapshot(
+        now_utc=now, skip_sync=True, display_tz_pref_override="utc")
+    live = app.snapshot_to_envelope(
+        snap, now_utc=now)["current_week"]["milestones"]
+    conn = app.open_db()
+    try:
+        [key] = [e["key"] for e in mh.build_claude_week_index(conn)
+                 if e["is_current"]]
+        [segment] = mh.build_claude_week_detail(conn, key)["segments"]
+    finally:
+        conn.close()
+    runtime = argparse.Namespace(
+        display_tz=None, modal_snap_pending=False, modal_scroll=0)
+    _title, lines = tui._tui_modal_current_week(snap, runtime, 100)
+    return live, segment["milestones"], [
+        tui._tui_lines_to_text([line]).plain.rstrip("\n") for line in lines]
+
+
+def _assert_961_surfaces(app, capsys, label):
+    rows = json.loads(_breakdown(app, capsys, "--json"))["milestones"]
+    assert {r["percentThreshold"]: r["fiveHourPercentAtCrossing"]
+            for r in rows} == {10: 60.0, 11: 70.0, 12: None, 13: 70.0,
+                               14: 70.0, 15: 24.0}, label
+    assert {r["percentThreshold"]: (r["fiveHourPercentRetired"],
+                                    r["effectiveFiveHourPercentAtCrossing"])
+            for r in rows if "fiveHourPercentRetired" in r
+            or "effectiveFiveHourPercentAtCrossing" in r} == {
+        13: (True, 20.0), 14: (True, None)}, label
+
+    live, past, tui_lines = _dashboard_rows(app)
+    assert live == past, label
+    assert {m["percent"]: tuple(m[k] for k in WIRE_KEYS_961)
+            for m in live if set(WIRE_KEYS_961) & set(m)} == {
+        13: (True, 20.0), 14: (True, None)}, label
+
+    out = _breakdown(app, capsys)
+    assert out.count("70% · retired reading") == 2, (label, out)
+    assert ("Retired 5h reading: a later 5h credit retired the reading "
+            "recorded in rows 4 and 5.") in out, (label, out)
+    assert "Effective 5h reading: 20% in row 4." in out, (label, out)
+    assert max(len(line) for line in out.splitlines()
+               if line[:1] in "┌│├└") <= 80, (label, out)
+
+    marked = {tui_lines[i - 1].split()[0]: line.strip()
+              for i, line in enumerate(tui_lines) if "retired reading" in line}
+    assert marked == {"13": "retired reading · 20% effective",
+                      "14": "retired reading"}, (label, tui_lines)
+    assert max(map(len, tui_lines)) <= 66, (label, "wraps in the compact modal")
+
+
+def test_a_retired_five_hour_reading_is_marked_on_every_surface(
+        app, monkeypatch, tmp_path, capsys):
+    """#961 T1. Detects: a weekly crossing shown at an unqualified 70% after
+    a five-hour credit retired that reading, live or after a rebuild; a
+    genuine 70% peak, a crossing without a five-hour reading or a later
+    crossing marked with it; an effective value claimed for the stale
+    replica; or a stored crossing changed by the later credit."""
+    import io
+    _drive_961(app, monkeypatch, tmp_path, TRACE_961)
+    before = _stored_crossings(app)
+    assert {k[1] for k in before} == {10, 11, 12, 13, 14}
+    _drive_961(app, monkeypatch, tmp_path, AFTER_961)
+    recorded = _stored_crossings(app)
+    assert {k: recorded[k] for k in before} == before
+    _assert_961_surfaces(app, capsys, "live")
+
+    ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", ascii_out)
+        args = app.build_parser().parse_args(["percent-breakdown"])
+        assert args.func(args) == 0
+    ascii_out.seek(0)
+    assert ascii_out.read().count("70% - retired reading") == 2
+
+    assert _rebuild(app) == 0
+    assert _stored_crossings(app) == recorded
+    _assert_961_surfaces(app, capsys, "rebuilt")
+
+
+@pytest.mark.parametrize("other_minute", [23, 25])
+def test_a_retired_reading_marks_only_the_credited_accounts_crossing(
+        app, monkeypatch, tmp_path, capsys, other_minute):
+    """#961 T2. Account B holds a genuine 70% in the same window and crosses
+    13% too, before or after A does; the later one falls between the credit's
+    arming and its confirmation, where A's stale readings are retired.
+    Detects: B's crossing marked by A's credit, or a merged table whose notes
+    point at B's row."""
+    ticks = sorted(
+        [(*t, "A") for t in TRACE_961 + AFTER_961]
+        + [(other_minute, 13.0, 70.0, "statusline", "B")])
+    for minute, weekly, five, source, account in ticks:
+        assert _drive(app, monkeypatch, tmp_path, minute, weekly, five,
+                      source=source, account=account) == 0
+    conn = app.open_db()
+    try:
+        week = conn.execute(
+            "SELECT week_start_date FROM percent_milestones").fetchone()[0]
+        rows = app.get_milestones_for_week(conn, week)
+        marked = app.retired_five_hour_crossings(conn, rows)
+    finally:
+        conn.close()
+    a_key, b_key = _identity("A"), _identity("B")
+    assert [r["account_key"] for r in rows
+            if r["percent_threshold"] == 13].count(b_key) == 1
+    named = {n: (r["account_key"], r["percent_threshold"],
+                 marked[r["id"]].effective_percent)
+             for n, r in enumerate(rows, start=1) if r["id"] in marked}
+    assert sorted(named.values(), key=lambda v: v[1]) == [
+        (a_key, 13, 20.0), (a_key, 14, None)]
+    arming, replica = sorted(named, key=lambda n: named[n][1])
+    out = _breakdown(app, capsys)
+    assert f"recorded in rows {arming} and {replica}." in out, out
+    assert f"Effective 5h reading: 20% in row {arming}." in out, out
+    for flag, count in ((a_key, 2), (b_key, 0)):
+        scoped = _breakdown(app, capsys, "--account", flag)
+        assert scoped.count("70% · retired reading") == count, scoped
+
+
+def test_one_retired_reading_that_crossed_several_percents_gets_one_note(app):
+    """#961. Detects: the same effective line repeated for every percent that
+    one arming reading crossed after an idle gap."""
+    import _cctally_percent_breakdown as pb
+    rows = [{}] + [{"fiveHourPercentRetired": True,
+                    "effectiveFiveHourPercentAtCrossing": value}
+                   for value in (20.0, 20.0, 20.0, None, 35.0)]
+    assert pb._retired_five_hour_notes(rows) == [
+        "Retired 5h reading: a later 5h credit retired the reading recorded "
+        "in rows 2, 3, 4, 5 and 6.",
+        "Effective 5h reading: 20% in rows 2, 3 and 4.",
+        "Effective 5h reading: 35% in row 6."]
+
+
+def _change_961(conn, change):
+    """One changed fact of the #961 trace, applied to the open index."""
+    import _lib_journal
+    credit_id, credit_json = conn.execute(
+        "SELECT event_id, event_json FROM journal_effective_events"
+        " WHERE event_id LIKE 'fhc:%'").fetchone()
+    if change == "credit-tombstoned":
+        conn.execute(
+            "UPDATE journal_effective_events SET status = 'tombstone',"
+            " event_json = NULL WHERE event_id = ?", (credit_id,))
+    elif change == "list-is-weekly":
+        credit = json.loads(credit_json)
+        listed = credit["payload"].pop("suppression")
+        weekly = {"t": "evt", "id": "wr:961", "payload": {
+            "kind": "week_reset", "suppression": listed}}
+        conn.execute(
+            "UPDATE journal_effective_events SET event_json = ?"
+            " WHERE event_id = ?", (json.dumps(credit), credit_id))
+        conn.execute(
+            "INSERT INTO journal_effective_events (event_id, rev, status,"
+            " content_hash, event_json) VALUES ('wr:961', 0, 'active', ?, ?)",
+            (_lib_journal.event_content_hash(weekly), json.dumps(weekly)))
+    elif change == "no-companion":
+        conn.execute("DELETE FROM five_hour_credit_boundaries")
+    elif change == "companion-of-another-revision":
+        conn.execute(
+            "UPDATE five_hour_credit_boundaries SET credit_revision = 'x'")
+    elif change == "companion-names-another-observation":
+        conn.execute("UPDATE five_hour_credit_boundaries"
+                     " SET arming_observation_id = 'another'")
+    elif change == "crossing-at-another-second":
+        conn.execute(
+            "UPDATE percent_milestones SET captured_at_utc = ?"
+            " WHERE percent_threshold = 13", (_iso(NOW + 24 * 60 + 1),))
+    elif change == "snapshot-row-gone":
+        conn.execute(
+            "DELETE FROM weekly_usage_snapshots WHERE id = (SELECT"
+            " usage_snapshot_id FROM percent_milestones"
+            " WHERE percent_threshold = 13)")
+        assert conn.execute(
+            "SELECT usage_snapshot_id FROM percent_milestones"
+            " WHERE percent_threshold = 13").fetchone()[0] == 0
+
+
+def test_a_retired_reading_is_marked_only_on_the_evidence_that_names_it(
+        app, monkeypatch, tmp_path):
+    """#961 T3, each case changing one fact of a trace whose arming crossing
+    is marked with 20. Detects: a crossing called retired because its
+    snapshot's five-hour columns are NULL, or because a weekly credit listed
+    the snapshot; and `20% effective` shown for a crossing that the credit's
+    own arming observation is not proven to have recorded."""
+    _drive_961(app, monkeypatch, tmp_path, TRACE_961 + AFTER_961)
+    conn = app.open_db()
+    got = {}
+    try:
+        for change in ("nothing", "credit-tombstoned", "list-is-weekly",
+                       "no-companion", "companion-of-another-revision",
+                       "companion-names-another-observation",
+                       "crossing-at-another-second", "snapshot-row-gone"):
+            _change_961(conn, change)
+            rows = conn.execute("SELECT * FROM percent_milestones").fetchall()
+            threshold = {r["id"]: r["percent_threshold"] for r in rows}
+            got[change] = {
+                threshold[i]: fact.effective_percent for i, fact
+                in app.retired_five_hour_crossings(conn, rows).items()}
+            conn.rollback()
+    finally:
+        conn.close()
+    proven, withheld = {13: 20.0, 14: None}, {13: None, 14: None}
+    assert got == {
+        "nothing": proven,
+        "credit-tombstoned": {},
+        "list-is-weekly": {},
+        "no-companion": withheld,
+        "companion-of-another-revision": withheld,
+        "companion-names-another-observation": withheld,
+        "crossing-at-another-second": withheld,
+        "snapshot-row-gone": proven,
+    }

@@ -286,12 +286,6 @@ def family(path: pathlib.Path) -> dict:
     return out
 
 
-def main_identity(path: pathlib.Path) -> tuple:
-    st = os.lstat(path)
-    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
-            hashlib.sha256(path.read_bytes()).hexdigest())
-
-
 def corrupt_second_page(path: pathlib.Path) -> None:
     """Damage a page that opening never reads; only quick_check finds it."""
     raw = bytearray(path.read_bytes())

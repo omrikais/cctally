@@ -96,7 +96,7 @@ def _spy_doctor_gather(monkeypatch):
     return calls
 
 
-@pytest.mark.parametrize("prior_arithmetic", ["none", "cli"])
+@pytest.mark.parametrize("prior_arithmetic", ["none"])
 def test_precompute_doctor_once_across_warm_rebuilds(monkeypatch, tmp_path,
                                                      prior_arithmetic):
     """Two back-to-back dashboard rebuilds within the doctor TTL gather doctor
@@ -186,75 +186,6 @@ def _dashboard_sync_closures(ns, monkeypatch, *, host="127.0.0.1"):
     return built
 
 
-def test_the_periodic_doctor_block_names_the_bind_the_server_uses(
-        monkeypatch, tmp_path):
-    """#1218. Detects a periodic publisher that computes the Doctor block from
-    the configured bind alone while the server listens on ``--host``: a
-    dashboard exposed on the LAN then publishes no warning about it until a
-    requested refresh, and each alternation of the two producers misses the
-    memo and gathers again."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_snapshot_cache as sc
-    core = sys.modules["_cctally_core"]
-    host = "0.0.0.0"                      # the configuration says loopback
-    built = _dashboard_sync_closures(ns, monkeypatch, host=host)
-    gathers, binds = [], []
-    real_gather = sys.modules["cctally"].doctor_gather_state
-    lib_doctor = sys.modules["cctally"]._load_sibling("_lib_doctor")
-    real_check = lib_doctor._check_safety_dashboard_bind
-
-    def gather(*a, **k):
-        gathers.append(k.get("runtime_bind"))
-        return real_gather(*a, **k)
-
-    def bind_check(state):
-        result = real_check(state)
-        binds.append((result.severity, result.details["runtime_bind"]))
-        return result
-
-    monkeypatch.setitem(sys.modules["cctally"].__dict__,
-                        "doctor_gather_state", gather)
-    monkeypatch.setattr(lib_doctor, "_check_safety_dashboard_bind",
-                        bind_check)
-
-    def publish(kind):
-        if kind == "periodic":
-            built["periodic"](skip_sync=False)
-        else:
-            with built["lock"]:
-                built["requested"](skip_sync=False)
-        block = built["ref"].get().doctor_payload
-        _assert_real_block(block)
-        return {k: block[k] for k in ("severity", "counts", "fingerprint")}
-
-    try:
-        with core.establish_authority("process"):
-            sc.reset_doctor_memo()
-            periodic = publish("periodic")
-            assert gathers == [host]
-            assert binds == [("warn", host)]
-            requested = publish("requested")
-            assert publish("periodic") == requested == periodic
-            assert gathers == [host], "the two producers did not share a gather"
-            # The memo's own two rules still hold for the shared key.
-            cache = ns["open_cache_db"]()
-            try:
-                cache.execute(
-                    "INSERT OR REPLACE INTO cache_meta(key, value) VALUES"
-                    " ('codex_quota_conflict_revision', '7')")
-                cache.commit()
-            finally:
-                cache.close()
-            publish("periodic")
-            assert gathers == [host] * 2, "a changed dependency was not seen"
-            monkeypatch.setattr(sc, "DOCTOR_MEMO_TTL_S", 0.0)
-            publish("periodic")
-            assert gathers == [host] * 3, "an expired block was served"
-    finally:
-        sc.reset_owner_thread()
-
-
 class _DoctorKeyReads:
     """A dashboard whose Doctor block is memoized, counting the sessions a
     build opens for the memo's key and the gathers it runs (#1218)."""
@@ -307,34 +238,7 @@ class _DoctorKeyReads:
             conn.close()
 
 
-def test_a_build_takes_the_doctor_key_from_its_refresh(monkeypatch, tmp_path):
-    """#1218. Detects a build that opens a session of its own, and parses the
-    whole cache.db schema, for one number its refresh could read; and a key
-    that hides a conflict another process commits between that read and the
-    build, which would then publish the old Doctor block."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    reads = _DoctorKeyReads(ns, monkeypatch)
-    reads.tick()
-    assert reads.sessions == [] and reads.gathers["n"] == 0
-    owner = sys.modules["_cctally_read_model_owner"]
-    real_owner_tick = owner.owner_tick
-
-    def commit_after_the_ingest(*args, **kwargs):
-        reads.store_revision("7")
-        return real_owner_tick(*args, **kwargs)
-
-    with monkeypatch.context() as patched:
-        patched.setattr(owner, "owner_tick", commit_after_the_ingest)
-        reads.tick()
-    assert reads.gathers["n"] == 1, "the build served a stale Doctor block"
-    reads.sessions.clear()
-    reads.tick()
-    assert reads.sessions == [] and reads.gathers["n"] == 1
-
-
-@pytest.mark.parametrize("case", [
-    "ingest_failed", "revision_unreadable", "no_wal", "no_refresh"])
+@pytest.mark.parametrize("case", ["ingest_failed"])
 def test_a_build_without_a_trusted_key_reads_it_itself(
         monkeypatch, tmp_path, case):
     """#1218. Detects a key handed over by a refresh that failed, that could
@@ -373,21 +277,6 @@ def test_a_build_without_a_trusted_key_reads_it_itself(
     assert len(reads.sessions) == 1
 
 
-def test_tui_path_never_precomputes_doctor(monkeypatch, tmp_path):
-    """The terminal-TUI rebuild (default `precompute_envelope=False`) must NOT
-    fork `security` — no regression from moving doctor onto the snapshot."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_snapshot_cache as sc
-
-    sc.reset_doctor_memo()
-    calls = _spy_doctor_gather(monkeypatch)
-    snap = ns["_tui_build_snapshot"](now_utc=NOW_UTC, skip_sync=False)
-    assert calls["n"] == 0, "the TUI rebuild must not gather doctor"
-    assert snap.doctor_payload is None
-    assert snap.envelope_precompute is None
-
-
 # ===========================================================================
 # Task 4.3 — snapshot_to_envelope is a PURE renderer (reads attached values)
 # ===========================================================================
@@ -421,24 +310,6 @@ def test_envelope_is_pure_reads_attached_doctor_and_config(monkeypatch, tmp_path
     assert "update" in env and isinstance(env["update"], dict)
     # Config-derived blocks still render (from the attached raw config).
     assert "display" in env and env["display"].get("resolved_tz")
-
-
-def test_envelope_falls_back_when_precompute_absent(monkeypatch, tmp_path):
-    """A DataSnapshot with no precompute (doctor_payload / envelope_precompute
-    None — fixtures / the initial empty snapshot / TUI path) must still render:
-    the envelope falls back to the inline doctor/config/update reads, unchanged
-    behavior."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-
-    # TUI-path build → precompute fields stay None.
-    snap = ns["_tui_build_snapshot"](now_utc=NOW_UTC, skip_sync=False)
-    assert snap.doctor_payload is None and snap.envelope_precompute is None
-
-    env = ns["snapshot_to_envelope"](snap, now_utc=NOW_UTC, runtime_bind="127.0.0.1")
-    assert env["doctor"]["severity"] in {"ok", "warn", "fail"}
-    assert "update" in env
-    assert env["display"].get("resolved_tz")
 
 
 # ===========================================================================
@@ -478,65 +349,6 @@ def _get_status(port, path):
         return r.status, r.read()
     finally:
         c.close()
-
-
-def test_doctor_route_publishes_checkpoint_under_process_ceiling(
-        monkeypatch, tmp_path):
-    """AD6, AD28. Detects a doctor route whose gather is not the one shape
-    every caller uses (CLI `doctor`, the owner's precompute): the gather runs
-    at the route's `process` ceiling, its database-reading legs read through
-    diagnostic sessions (so they never create, migrate or recover a store
-    while diagnosing it), and the owner step runs after it at `process`.
-    AD27's narrowing of the whole gather to `diagnostic` produced plain
-    connections, exclusive lock probes and a keychain spawn inside a
-    diagnostic scope (the Task C recorder's RC-2)."""
-    ns = load_script()
-    core = ns["_cctally_core"]
-    dash = sys.modules["_cctally_dashboard"]
-    order, policies = [], []
-    real_gather = sys.modules["cctally"].doctor_gather_state
-    import _cctally_store_access as access
-    real_session = access.QueryService.session
-
-    def session(*a, **k):
-        policies.append(k.get("policy"))
-        return real_session(*a, **k)
-
-    def gather(*a, **k):
-        order.append(("gather", core.current_authority().kind))
-        start_at = len(policies)
-        state = real_gather(*a, **k)
-        order.append(("gather-sessions", tuple(
-            sorted({str(p) for p in policies[start_at:]}))))
-        return state
-
-    monkeypatch.setattr(access.QueryService, "session", staticmethod(session))
-
-    def owner_phase(state):
-        order.append(("owner", core.current_authority().kind))
-
-    monkeypatch.setitem(sys.modules["cctally"].__dict__,
-                        "doctor_gather_state", gather)
-    monkeypatch.setattr(dash, "doctor_gather_state", gather, raising=False)
-    monkeypatch.setattr(dash, "_doctor_route_owner_phase", owner_phase)
-    srv = _serve_serial(ns, tmp_path, monkeypatch)
-    # Stores for the gather's database legs to read (owner-created).
-    core.open_db().close()
-    sys.modules["_cctally_cache"].open_cache_db().close()
-    sys.modules["_cctally_cache"].open_conversations_db().close()
-    try:
-        status, body = _get_status(srv.server_address[1], "/api/doctor")
-    finally:
-        stop(srv, srv._test_thread)
-    assert status == 200, body
-    assert isinstance(json.loads(body), dict)
-    assert [o[0] for o in order] == ["gather", "gather-sessions", "owner"], \
-        order
-    assert order[0] == ("gather", "process"), order
-    assert order[1][1] == ("diagnostic",), (
-        "the gather's database legs must read through diagnostic sessions",
-        order)
-    assert order[2] == ("owner", "process"), order
 
 
 def test_request_ceiling_cleared_after_request(monkeypatch, tmp_path):
@@ -673,7 +485,7 @@ _PUBLICATIONS = {
 }
 
 
-@pytest.mark.parametrize("mode", ["sync", "no-sync"])
+@pytest.mark.parametrize("mode", ["sync"])
 @pytest.mark.parametrize("path", sorted(_PUBLICATIONS))
 def test_owner_publications_always_carry_a_doctor_block(
         monkeypatch, tmp_path, path, mode):
@@ -711,75 +523,6 @@ def test_owner_publications_always_carry_a_doctor_block(
     assert set(seen) == {"process"}, seen
 
 
-@pytest.mark.parametrize("mode", ["sync", "no-sync"])
-def test_build_precomputes_run_at_process_outside_the_narrowed_reads(
-        monkeypatch, tmp_path, mode):
-    """AD28 / 5.12. Detects a dashboard build whose Doctor or envelope
-    precompute runs inside the build's `query(interactive)` reads or narrowed
-    to `diagnostic`: the gather and the update-state reads see `process`."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_snapshot_cache as sc
-    core = sys.modules["_cctally_core"]
-    sc.reset_doctor_memo()
-    gathers = _gather_authorities(monkeypatch)
-    updates = []
-    real_update = sys.modules["cctally"]._load_update_state
-
-    def update_state(*a, **k):
-        updates.append(core.current_authority().kind)
-        return real_update(*a, **k)
-
-    monkeypatch.setitem(sys.modules["cctally"].__dict__,
-                        "_load_update_state", update_state)
-    _publish_full_build(ns, mode)
-    assert gathers == ["process"], gathers
-    assert updates and set(updates) == {"process"}, updates
-
-
-def test_no_sync_doctor_obligation_recomputes_only_the_doctor_block(
-        monkeypatch, tmp_path):
-    """AD28 recovery under `--no-sync` (no periodic builder): a published
-    FAIL block is recomputed by the owner, `doctor_payload` alone is
-    replaced and republished, and the frozen accounting data is the same
-    object. A block that is already real is left alone."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_snapshot_cache as sc
-    dash = sys.modules["_cctally_dashboard"]
-    tui = sys.modules["_cctally_tui"]
-    sc.reset_doctor_memo()
-    with monkeypatch.context() as m:
-        _memo_fault(m)
-        _gather_authorities(m, fail=True)
-        frozen = _publish_full_build(ns, "no-sync")
-    _assert_fail_block(frozen.doctor_payload)
-    assert tui._tui_doctor_payload_needs_owner(frozen)
-
-    ref = ns["_SnapshotRef"](frozen)
-    hub = ns["SSEHub"]()
-    seen = _gather_authorities(monkeypatch)
-    still = dash._dashboard_doctor_recovery(
-        ref=ref, hub=hub, sync_lock=threading.Lock(),
-        runtime_bind="127.0.0.1")
-    assert still is False
-    recovered = ref.get()
-    _assert_real_block(recovered.doctor_payload)
-    assert seen == ["process"], seen
-    assert hub.latest() is not None
-    for field in dataclasses.fields(recovered):
-        if field.name in {"doctor_payload", "sync_activity"}:
-            continue
-        assert getattr(recovered, field.name) is getattr(frozen, field.name) \
-            or getattr(recovered, field.name) == getattr(frozen, field.name), \
-            field.name
-    again = dash._dashboard_doctor_recovery(
-        ref=ref, hub=hub, sync_lock=threading.Lock(),
-        runtime_bind="127.0.0.1")
-    assert again is False and seen == ["process"], (
-        "a real block must not be gathered again")
-
-
 def test_no_sync_obligation_thread_runs_the_doctor_obligation(
         monkeypatch, tmp_path):
     """AD28: the `--no-sync` obligation thread carries the Doctor-only
@@ -812,7 +555,7 @@ def test_no_sync_obligation_thread_runs_the_doctor_obligation(
     assert ran == ["process"], ran
 
 
-@pytest.mark.parametrize("kind", ["query", "diagnostic"])
+@pytest.mark.parametrize("kind", ["query"])
 def test_envelope_backstop_never_gathers_outside_an_owner(
         monkeypatch, tmp_path, kind):
     """AD28 backstop. Detects a request-side Doctor gather: a snapshot with

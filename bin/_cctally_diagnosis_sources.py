@@ -58,6 +58,7 @@ from typing import Any, Collection, Iterable, Mapping, NamedTuple, Sequence
 import _cctally_core
 import _lib_accounts
 import _lib_codex_pools
+import _lib_data_dir
 import _lib_diagnosis as kernel
 import _lib_pricing
 from _lib_diagnosis import (
@@ -67,7 +68,8 @@ from _lib_diagnosis import (
 )
 from _lib_fmt import stable_sum
 from _lib_pricing import (
-    _calculate_entry_cost, _resolve_codex_pricing, claude_usage_dict,
+    _calculate_entry_cost, _resolve_codex_pricing, _resolve_model_pricing,
+    claude_usage_dict,
 )
 
 UTC = dt.timezone.utc
@@ -1186,11 +1188,13 @@ def _read_claude_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
         # under-prices, and the diagnosis would inherit that silently too.
         # `cost_usd_raw` is still read, for the population digest: the digest
         # covers the facts read, not the facts used.
-        cost = _calculate_entry_cost(model, usage, mode="calculate")
+        cost = _calculate_entry_cost(
+            model, usage, mode="calculate", request_at=timestamp)
         project_path = row["project_path"]
         project = c._resolve_project_key(project_path, "git-root", resolver_cache)
         session_id = row["session_id"]
         source_path = str(row["source_path"] or "")
+        is_fallback = _claude_pricing_is_fallback(model)
         entries.append(AccountingEntry(
             timestamp=timestamp,
             model=model,
@@ -1205,10 +1209,10 @@ def _read_claude_entries(scope: DiagnosisScope, conn: sqlite3.Connection,
             output_tokens=int(row["output_tokens"] or 0),
             cache_create_tokens=int(row["cache_create_tokens"] or 0),
             cache_read_tokens=int(row["cache_read_tokens"] or 0),
-            is_fallback_pricing=_claude_pricing_is_fallback(model),
+            is_fallback_pricing=is_fallback,
             project_identity_resolved=not project.is_unknown,
             session_identity_resolved=bool(session_id),
-            pricing_resolved=not _claude_pricing_is_fallback(model),
+            pricing_resolved=not is_fallback,
             source_path=source_path,
             msg_id=(row["msg_id"] if expanded else None),
             req_id=(row["req_id"] if expanded else None),
@@ -1233,13 +1237,11 @@ def _claude_pricing_is_fallback(model: str) -> bool:
     """Whether this model priced through a fallback rather than its own row.
 
     `_calculate_entry_cost` returns only a float, so the qualification is
-    otherwise lost between pricing resolution and the row that reports it.
+    otherwise lost between pricing resolution and the row that reports it. It
+    asks the resolver that priced the entry, so a provider-prefixed name such
+    as `anthropic/claude-sonnet-4-6` counts as its own row (#1231).
     """
-    c = _cctally()
-    pricing = getattr(c, "CLAUDE_MODEL_PRICING", None)
-    if not isinstance(pricing, Mapping):
-        return False
-    return model not in pricing
+    return _resolve_model_pricing(model, warn=False) is None
 
 
 _CLAUDE_BLOCKS_SQL = """
@@ -2361,10 +2363,12 @@ _CODEX_THREADS_BY_NATIVE_SQL = """
 # silently under-prices — and this map is one keystroke away from feeding a
 # cost fold. `input_tokens` (#929) is appended LAST so the existing row
 # indexes stay valid: a flagged turn's wasted estimate selects its pricing card
-# from the request's real prompt, input + creation + read.
+# from the request's real prompt, input + creation + read. `timestamp_utc`
+# (#1231) follows it for the same estimate: it is the accounting row's time,
+# which decides whether the retired Claude 4.6 long-context card applied.
 _CLAUDE_TURN_TOKENS_SQL = (
     "SELECT msg_id, req_id, cache_create_tokens, cache_read_tokens, "
-    "       cache_create_1h_tokens, speed, input_tokens "
+    "       cache_create_1h_tokens, speed, input_tokens, timestamp_utc "
     "FROM session_entries WHERE "
 )
 
@@ -2526,7 +2530,7 @@ def _claude_turn_token_map(conn: sqlite3.Connection,
                            keys: Sequence[tuple], account_key: str | None
                            ) -> dict[tuple, dict]:
     """`{(msg_id, req_id): {"cache_creation", "cache_read", "cache_1h",
-    "speed", "input"}}`.
+    "speed", "input", "request_at"}}`.
 
     The cache-churn walk begins BEFORE the window, and those turns are state:
     their tokens move the running maximum and they contribute no support,
@@ -2550,6 +2554,7 @@ def _claude_turn_token_map(conn: sqlite3.Connection,
                 "cache_1h": row[4],
                 "speed": row[5],
                 "input": int(row[6] or 0),
+                "request_at": row[7],
             }
     return usage
 
@@ -2811,13 +2816,15 @@ def _evaluate_cache_churn(scope: DiagnosisScope, bundle: StoreBundle,
                 continue
             flagged_keys.add(key)
             flagged_sessions.add(session)
-            # #929: the flagged request's real prompt selects the card.
+            # #929, #1231: the flagged request's real prompt and time select
+            # the card.
             turn = usage.get(key) or {}
             wasted.append(query._cache_failure_wasted_usd(
                 model, lost, speed=speed,
                 prompt_tokens=(turn.get("input", 0)
                                + turn.get("cache_creation", 0)
-                               + turn.get("cache_read", 0))))
+                               + turn.get("cache_read", 0)),
+                request_at=turn.get("request_at")))
 
     known = set(all_sessions)
     seeded = set(streams)
@@ -4883,7 +4890,8 @@ def _worker_initargs() -> tuple:
         name: str(getattr(_cctally_core, name)) for name in _WORKER_CORE_PATHS
     }
     verdicts = _store_access.header_verdict_handoff((paths["DB_PATH"],))
-    return (str(c.__file__), paths, verdicts)
+    return (str(c.__file__), paths, verdicts, _lib_data_dir.gate_request(),
+            c._cctally_pricing_pack.adopted_payload())
 
 
 def _probed_header_verdicts() -> tuple:
@@ -4925,8 +4933,15 @@ def _adopt_header_verdicts(payload):
 
 def _spawn_worker_init(cctally_path: str,
                        store_paths: Mapping[str, str],
-                       header_verdicts=()) -> None:
+                       header_verdicts=(), data_dir_gate=None,
+                       pricing_payload=None) -> None:
     """Initialize a safe spawned/forkserver dashboard worker.
+
+    DATA_DIR_GATE admits the worker to its parent's data folder (#1001 §4.3):
+    under a forkserver it inherits no lock.
+
+    PRICING_PAYLOAD is the pricing pack the parent prices from (#1185): the
+    worker never runs `main`, and choosing again could give other prices.
 
     HEADER_VERDICTS seed the worker's AD19 cache before its first read
     (AD30). Each stays keyed by the stat identity the parent observed, so a
@@ -4935,6 +4950,7 @@ def _spawn_worker_init(cctally_path: str,
     import importlib.util
     import pathlib
 
+    _lib_data_dir.readmit(data_dir_gate)
     # The canonical entry point is deliberately extensionless (`bin/cctally`),
     # so `spec_from_file_location` cannot infer a loader from its suffix.
     # Name the source loader explicitly; this executes the same file the
@@ -4946,6 +4962,7 @@ def _spawn_worker_init(cctally_path: str,
     module = importlib.util.module_from_spec(spec)
     sys.modules["cctally"] = module
     spec.loader.exec_module(module)
+    module._cctally_pricing_pack.adopt_payload(pricing_payload)
     for name, raw in store_paths.items():
         setattr(_cctally_core, name, pathlib.Path(raw))
     import _cctally_store_access as _store_access
@@ -5488,10 +5505,51 @@ def _run_process_with_deadline(task, args, *, timeout_seconds: float,
             process.close()
 
 
+@dataclass(frozen=True)
+class DashboardDiagnosis:
+    """What `/api/diagnosis` publishes (#1146 §6.10): the report, each
+    provider's own extra wire keys, and whether an Antigravity question met a
+    store no finished read vouches for."""
+
+    report: kernel.DiagnosisReport
+    extras: Mapping[str, Any] = field(default_factory=dict)
+    unsettled: bool = False
+
+
+def build_dashboard_diagnosis(scope: DiagnosisScope, *,
+                              measured_at: dt.datetime | None = None,
+                              transcripts_visible: bool) -> DashboardDiagnosis:
+    """The dashboard route's diagnosis: `build_diagnosis` for Claude and
+    Codex, the CLI's own Antigravity leg for ``antigravity``, both for
+    ``all``. Its Antigravity leg shows finished reads only, and under ``all``
+    a store without Antigravity adds nothing to the answer."""
+    import _cctally_diagnosis as commands
+
+    now = measured_at or dt.datetime.now(UTC)
+    if scope.source == ANTIGRAVITY_SOURCE:
+        leg, _notes = commands._antigravity_explain_leg(
+            sys.modules[__name__], scope, scope.display_tz, settled_only=True)
+        return DashboardDiagnosis(
+            commands.antigravity_report(leg, scope, now),
+            commands.antigravity_extras(leg), leg.unsettled)
+    report = build_diagnosis(scope, measured_at=measured_at,
+                             transcripts_visible=transcripts_visible)
+    if scope.source != "all":
+        return DashboardDiagnosis(report)
+    leg, _notes = commands._antigravity_explain_leg(
+        sys.modules[__name__], commands._scope_for(
+            sys.modules[__name__], scope, ANTIGRAVITY_SOURCE),
+        scope.display_tz, settled_only=True)
+    if leg.state == "absent":
+        return DashboardDiagnosis(report)
+    return DashboardDiagnosis(commands.compose_all_report(report, leg)[0],
+                              commands.antigravity_extras(leg))
+
+
 def _build_diagnosis_process_task(scope: DiagnosisScope,
                                   measured_at: dt.datetime | None,
                                   transcripts_visible: bool):
-    return build_diagnosis(
+    return build_dashboard_diagnosis(
         scope, measured_at=measured_at,
         transcripts_visible=transcripts_visible,
     )
@@ -5501,7 +5559,7 @@ def build_diagnosis_bounded(scope: DiagnosisScope, *,
                             measured_at: dt.datetime | None = None,
                             transcripts_visible: bool,
                             timeout_seconds: float,
-                            retirement=None) -> kernel.DiagnosisReport:
+                            retirement=None) -> DashboardDiagnosis:
     """Build one dashboard diagnosis in a worker that retires itself at
     TIMEOUT_SECONDS; RETIREMENT is `_run_process_with_deadline`'s list."""
     return _run_process_with_deadline(
@@ -5724,12 +5782,12 @@ def _unavailable_provider_result(scope: DiagnosisScope, *,
     )
 
 
-# --- #1144 S1 §6.11.2: the CLI-only Antigravity leg -----------------------
+# --- #1144 S1 §6.11.2: the Antigravity leg --------------------------------
 #
 # Built OUTSIDE `build_diagnosis` and `command_query_phase`: it reads
 # `antigravity_attempts` through one cache-only query session, opens no
-# stats.db or conversations store, and never syncs. The dashboard's
-# `/api/diagnosis` keeps the legacy two-provider set.
+# stats.db or conversations store, and never syncs. `cmd_explain` and
+# `build_dashboard_diagnosis` add it to the two-provider report themselves.
 
 from dataclasses import replace as _dc_replace  # noqa: E402
 
@@ -5751,6 +5809,8 @@ class AntigravityDiagnosis:
 
     result: kernel.ProviderResult
     coverage: Any
+    #: Withheld because no finished read vouches for the store.
+    unsettled: bool = False
 
     @property
     def state(self) -> str:

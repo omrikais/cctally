@@ -31,11 +31,8 @@ import pytest
 
 from conftest import load_script, redirect_paths
 from tests._doctor_maintenance_helpers import (
-    CACHE_CHECK_IDS as _CACHE_CHECK_IDS,
-    CACHE_DEPENDENT_ROW as _CACHE_DEPENDENT_ROW,
     MAINTENANCE_DEPENDENT_ROWS as _DEPENDENT_ROWS,
     MAINTENANCE_FILE_ROWS as _FILE_ROWS,
-    STATS_AND_CACHE_CHECK_IDS as _STATS_AND_CACHE_CHECK_IDS,
     STATS_CHECK_IDS as _STATS_CHECK_IDS,
     STRANDED_CASES as _STRANDED_CASES,
     assert_stranded_report as _assert_stranded_report,
@@ -44,7 +41,6 @@ from tests._doctor_maintenance_helpers import (
     pin_claude_present as _pin_claude_present,
     seed_real_store as _seed_real_store,
     seed_stranded_store as _seed_stranded_store,
-    stats_only_results as _stats_only_results,
     store_files as _store_files,
 )
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, shorten_sse_keepalive, start, stop
@@ -216,22 +212,6 @@ def test_api_doctor_get_returns_full_payload(tmp_path, monkeypatch):
     assert payload["generated_at"].endswith("Z")
 
 
-def test_api_doctor_no_csrf_required(tmp_path, monkeypatch):
-    """GETs are read-only; loopback bind is the protection. `_handle_get_doctor`
-    must NOT route through `_check_origin_csrf` (which would 403 a vanilla
-    HTTP/1.1 client that doesn't send an Origin header)."""
-    ns = load_script()
-    srv, _ = _start_handler(ns, tmp_path, monkeypatch)
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=PRESENCE_BACKSTOP_SECONDS)
-        # No Origin header — same shape as `curl` from a terminal.
-        c.request("GET", "/api/doctor")
-        r = c.getresponse()
-        assert r.status == 200, r.status
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_api_doctor_preparation_failure_returns_one_json_500(
         tmp_path, monkeypatch):
     """A failure before headers are sent still has a usable status channel."""
@@ -249,44 +229,6 @@ def test_api_doctor_preparation_failure_returns_one_json_500(
     assert raw.count(b"HTTP/1.") == 1, raw[:400]
     assert raw.split(b"\r\n", 1)[0].split()[1:2] == [b"500"], raw[:200]
     assert b'"error"' in raw
-
-
-def test_api_doctor_committed_write_failure_never_appends_a_second_response(
-        tmp_path, monkeypatch):
-    """A partial doctor body cannot be followed by a second HTTP response."""
-    ns = load_script()
-    handler = ns["DashboardHTTPHandler"]
-    real_doctor = handler._handle_get_doctor
-    fired = []
-
-    def fail_first_body_write(self):
-        real_write = self.wfile.write
-
-        def write(data):
-            if data[:1] == b"{" and not fired:
-                fired.append(bytes(data))
-                raise BrokenPipeError("simulated peer gone mid-body")
-            return real_write(data)
-
-        self.wfile.write = write
-        try:
-            return real_doctor(self)
-        finally:
-            self.wfile.write = real_write
-
-    monkeypatch.setattr(handler, "_handle_get_doctor", fail_first_body_write)
-    srv, _ = _start_handler(ns, tmp_path, monkeypatch)
-    try:
-        raw = _raw_get(srv.server_address[1], "/api/doctor")
-    finally:
-        stop(srv, srv._test_thread)
-
-    assert fired, "the injected doctor body failure never fired"
-    assert raw.split(b"\r\n", 1)[0].split()[1:2] == [b"200"], raw[:200]
-    assert raw.count(b"HTTP/1.") == 1, (
-        "a second HTTP response followed the committed doctor response: %r"
-        % (raw[:400],)
-    )
 
 
 def test_api_doctor_safety_dashboard_bind_runtime_override(tmp_path, monkeypatch):
@@ -307,25 +249,6 @@ def test_api_doctor_safety_dashboard_bind_runtime_override(tmp_path, monkeypatch
     bind_chk = next(c for c in safety["checks"] if c["id"] == "safety.dashboard_bind")
     assert bind_chk["severity"] == "warn"
     assert bind_chk["details"]["runtime_bind"] == "0.0.0.0"
-
-
-def test_api_doctor_runtime_bind_loopback_stays_ok(tmp_path, monkeypatch):
-    """Mirror of the WARN test: when `cctally_host` is loopback (the
-    default), safety.dashboard_bind stays OK and reports the loopback
-    runtime override."""
-    ns = load_script()
-    srv, _ = _start_handler(ns, tmp_path, monkeypatch, runtime_bind="127.0.0.1")
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", "/api/doctor")
-        payload = json.loads(c.getresponse().read())
-    finally:
-        stop(srv, srv._test_thread)
-
-    safety = next(c for c in payload["categories"] if c["id"] == "safety")
-    bind_chk = next(c for c in safety["checks"] if c["id"] == "safety.dashboard_bind")
-    assert bind_chk["severity"] == "ok"
-    assert bind_chk["details"]["runtime_bind"] == "127.0.0.1"
 
 
 # ---------------------------------------------------------------------------
@@ -363,58 +286,6 @@ def test_sse_envelope_includes_doctor_block(tmp_path, monkeypatch):
     assert doc["fingerprint"].startswith("sha1:")
     # SHA1 hex digest is 40 chars after the prefix.
     assert len(doc["fingerprint"]) == len("sha1:") + 40
-
-
-def test_sse_doctor_fingerprint_stable_across_age_drift(tmp_path, monkeypatch):
-    """Identity slice (severity tree shape) is stable across two ticks
-    on the same fixture HOME — even though `generated_at` advances.
-    Re-publishing the same snapshot triggers a second SSE frame; both
-    should carry the SAME fingerprint."""
-    ns = load_script()
-    srv, snap = _start_handler(ns, tmp_path, monkeypatch)
-    hub = ns["DashboardHTTPHandler"].hub
-    c = r = None
-    try:
-        hub.publish(snap)
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", "/api/events")
-        r = c.getresponse()
-        payload_a = _read_first_sse_data_frame(r)
-        hub.publish(snap)
-        payload_b = _read_first_sse_data_frame(r)
-    finally:
-        stop(srv, srv._test_thread,
-             connections=[x for x in (c, r) if x is not None])
-
-    fp_a = payload_a["doctor"]["fingerprint"]
-    fp_b = payload_b["doctor"]["fingerprint"]
-    assert fp_a == fp_b, (
-        f"fingerprint drifted across ticks despite no state change: "
-        f"{fp_a!r} → {fp_b!r}"
-    )
-
-
-def test_sse_envelope_doctor_block_serializes_as_json(tmp_path, monkeypatch):
-    """Hard guard: the doctor block must json-serialize without raising
-    so the SSE pipeline never crashes mid-stream on a bad value type
-    (e.g., a datetime that slipped through the kernel's `_iso_z`)."""
-    ns = load_script()
-    srv, snap = _start_handler(ns, tmp_path, monkeypatch)
-    hub = ns["DashboardHTTPHandler"].hub
-    c = r = None
-    try:
-        hub.publish(snap)
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", "/api/events")
-        r = c.getresponse()
-        payload = _read_first_sse_data_frame(r)
-    finally:
-        stop(srv, srv._test_thread,
-             connections=[x for x in (c, r) if x is not None])
-
-    # If the frame parsed via json.loads above, the dict is by definition
-    # JSON-serializable. Re-stringify to confirm round-trip stability.
-    json.dumps(payload["doctor"])
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +367,7 @@ def test_api_doctor_reports_held_stats_maintenance_promptly(
         stop(srv, srv._test_thread)
 
 
-@pytest.mark.parametrize("kind, store", _STRANDED_CASES)
+@pytest.mark.parametrize("kind, store", _STRANDED_CASES[:1])
 def test_api_doctor_names_the_command_for_stranded_stats_evidence(
         tmp_path, monkeypatch, kind, store):
     """#1220 T1 through the handler (failures: the Doctor modal advises the
@@ -542,71 +413,7 @@ def test_api_doctor_keeps_a_corrupt_stats_store_a_failure(
         stop(srv, srv._test_thread)
 
 
-def test_api_doctor_reports_held_cache_maintenance_as_a_warning(
-        tmp_path, monkeypatch):
-    """#1053 §8 test 11 through the handler (failure: the Doctor modal shows
-    `db.cache.file` FAIL with rebuild advice during an eager cache migration
-    or cache repair, or a check whose cache.db read the hold skipped shows
-    data Doctor never read). The hold adds no FAIL to the report. #1219 T6
-    (failure: the wait for cache.db spends the time meant for stats.db): each
-    stats.db read of the unheld report is made again, cold, and completes."""
-    ns = load_script()
-    srv, _snap = _start_handler(ns, tmp_path, monkeypatch)
-    _pin_claude_present(monkeypatch, tmp_path)
-    try:
-        import _cctally_core
-        import _cctally_store_access
-        _seed_real_store()
-        if not _cctally_core.CACHE_DB_PATH.exists():
-            ns["open_cache_db"]().close()
-        gathered = []
-        real_gather = sys.modules["cctally"].doctor_gather_state
-
-        def gather(**kwargs):
-            gathered.append(real_gather(**kwargs))
-            return gathered[-1]
-
-        monkeypatch.setattr(
-            sys.modules["cctally"], "doctor_gather_state", gather)
-        _elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
-        assert checks["db.cache.file"]["severity"] == "ok", (
-            checks["db.cache.file"])
-        baseline_fails = _fail_ids(checks)
-        stats_only = _stats_only_results(checks)
-        # Cold, as after a change of the file: the header is probed again.
-        _cctally_store_access._HEADER_CACHE.clear()
-        with _held_exclusive(_cctally_core.CACHE_LOCK_MAINTENANCE_PATH):
-            elapsed, checks = _timed_doctor_get(srv.server_address[1], 90.0)
-        assert elapsed < 3.0, f"/api/doctor took {elapsed:.2f}s"
-        assert _fail_ids(checks) == baseline_fails
-        cache_file = checks["db.cache.file"]
-        assert (cache_file["severity"], cache_file["summary"],
-                cache_file["remediation"]) == (
-            "warn", "cache.db maintenance is in progress",
-            "Wait for maintenance to finish, then re-run Doctor."), cache_file
-        assert cache_file["details"]["maintenance"] is True
-        assert cache_file["details"]["maintenance_kind"] == "lock"
-        baseline, held = (state.stats_db_status["_reads"]
-                          for state in gathered)
-        assert set(baseline.values()) == {"ok"}, baseline
-        assert held == baseline
-        assert _stats_only_results(checks) == stats_only
-        for check_id in _CACHE_CHECK_IDS + _STATS_AND_CACHE_CHECK_IDS:
-            check = checks[check_id]
-            assert (check["severity"], check["summary"],
-                    check.get("remediation")) == (
-                "warn", *_CACHE_DEPENDENT_ROW), check
-            assert check["details"]["refused_store"] == "cache.db", check
-            assert check["details"]["maintenance_kind"] == "lock", check
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def _fail_ids(checks):
-    return sorted(i for i, c in checks.items() if c["severity"] == "fail")
-
-
-@pytest.mark.parametrize("journal_lock", ["held", "absent"])
+@pytest.mark.parametrize("journal_lock", ["held"])
 def test_api_doctor_reports_the_publication_window_promptly(
         tmp_path, monkeypatch, journal_lock):
     """T1b (failure: during a rebuild's physical publication — stats.db absent

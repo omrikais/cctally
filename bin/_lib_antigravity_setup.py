@@ -456,6 +456,37 @@ def managed_registration(command) -> "str | None":
     return None
 
 
+def registered_data_dirs(home) -> "list[tuple[str, str]]":
+    """``(setup flag, data folder)`` of every receiver that agy starts now. Agy
+    starts it directly, so it keeps writing to the folder that setup saw (#1001).
+    A settings file that cannot be read names none."""
+    found = []
+
+    def add(flag, command):
+        if managed_registration(command) is None:
+            return
+        tokens = shlex.split(command)
+        for index, token in enumerate(tokens):
+            path = (tokens[index + 1] if token == "--data-dir" and index + 1 < len(tokens)
+                    else token.split("=", 1)[1] if token.startswith("--data-dir=") else None)
+            if path and (flag, path) not in found:
+                found.append((flag, path))
+
+    try:
+        doc = json.loads(_read_target(_target(home)) or b"{}")
+        add("--antigravity", (_status_line(doc) or {}).get("command"))
+    except (OSError, ValueError, SettingsTooLarge):
+        pass
+    try:
+        entry = _parse_hooks_doc(_read_target(_hooks_target(home))).get(HOOKS_ENTRY_NAME)
+        for event in HOOKS_EVENTS:
+            for handler in entry.get(event) or ():
+                add("--antigravity-hooks", handler.get("command"))
+    except (OSError, ValueError, AttributeError, TypeError, SettingsTooLarge):
+        pass
+    return found
+
+
 def _status_line(obj) -> "dict | None":
     value = obj.get("statusLine") if isinstance(obj, dict) else None
     return value if isinstance(value, dict) else None
@@ -984,3 +1015,300 @@ def antigravity_install(data_dir, home, *, force_dev: bool) -> SetupResult:
 
 def antigravity_uninstall(data_dir, home, *, force_dev: bool) -> SetupResult:
     return _run(data_dir, home, force_dev=force_dev, uninstall=True)
+
+
+# ── global Antigravity lifecycle hooks (`~/.gemini/config/hooks.json`) ────
+
+HOOKS_ENTRY_NAME = "cctally-quota"
+HOOKS_EVENTS = ("PostInvocation", "Stop")
+HOOKS_FILE_NAME = "hooks.json"
+HOOKS_TIMEOUT_S = 5
+
+HOOKS_DRIFT_MESSAGE = (
+    "~/.gemini/config/hooks.json already contains a non-cctally "
+    f"'{HOOKS_ENTRY_NAME}' hook; cctally left it unchanged."
+)
+HOOKS_FOREIGN_MESSAGE = (
+    f"'{HOOKS_ENTRY_NAME}' in ~/.gemini/config/hooks.json is already managed "
+    "by cctally from another data directory; uninstall it there first."
+)
+HOOKS_INVALID_MESSAGE = (
+    "~/.gemini/config/hooks.json is not one JSON object; cctally left it "
+    "unchanged (%s)."
+)
+
+
+def _hooks_target(home) -> pathlib.Path:
+    return pathlib.Path(os.path.realpath(os.path.join(
+        os.fspath(home), ".gemini", "config"))) / HOOKS_FILE_NAME
+
+
+def _hooks_manifest(data_dir) -> "dict | None":
+    raw = P.read_json_file(P.hooks_manifest_path(data_dir))
+    return raw if isinstance(raw, dict) else None
+
+
+def _write_hooks_manifest(data_dir, body: dict) -> None:
+    path = P.hooks_manifest_path(data_dir)
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    P.atomic_write_bytes(
+        path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def _hooks_backup(data_dir, current: bytes) -> str:
+    directory = P.hooks_manifest_path(data_dir).parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    path = directory / ("hooks.json.%s.bak" % stamp)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        view = memoryview(current)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return str(path)
+
+
+def _hooks_command(*, interpreter: str, libdir: str, registration: str,
+                   data_dir: str) -> str:
+    receiver = os.path.join(libdir, RECEIVER_MODULE)
+    parts = [interpreter, receiver, "--hook", "--registration", registration,
+             "--data-dir", data_dir]
+    return " ".join(shlex.quote(p) for p in parts)
+
+
+def _hooks_entry(command: str) -> dict:
+    handler = {"type": "command", "command": command, "timeout": HOOKS_TIMEOUT_S}
+    return {
+        "enabled": True,
+        "PostInvocation": [dict(handler)],
+        "Stop": [dict(handler)],
+    }
+
+
+def _managed_hook_registration(entry) -> "str | None":
+    """Extract our registration ID from a ``cctally-quota`` hook object, or None."""
+    if not isinstance(entry, dict):
+        return None
+    found = set()
+    for event in HOOKS_EVENTS:
+        handlers = entry.get(event)
+        if not isinstance(handlers, list) or not handlers:
+            return None
+        for h in handlers:
+            if not isinstance(h, dict):
+                return None
+            cmd = h.get("command")
+            reg = managed_registration(cmd) if isinstance(cmd, str) else None
+            if reg is None or "--hook" not in shlex.split(cmd):
+                return None
+            found.add(reg)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _parse_hooks_doc(raw: "bytes | None") -> dict:
+    if raw is None:
+        return {}
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("not an object")
+    return obj
+
+
+def _hooks_receiver_exists(manifest: dict) -> bool:
+    return _receiver_exists(manifest)
+
+
+def antigravity_hooks_status(data_dir, home) -> SetupStatus:
+    """Read-only status of the global Antigravity App/IDE quota hook."""
+    target = _hooks_target(home)
+    manifest = _hooks_manifest(data_dir)
+    mine = (manifest or {}).get("registration_id") \
+        if (manifest or {}).get("state") == "committed" else None
+    try:
+        raw = _read_target(target)
+    except SettingsTooLarge:
+        return SetupStatus("drifted", str(target),
+                           (manifest or {}).get("state"), mine,
+                           reason="hooks_too_large")
+    try:
+        doc = _parse_hooks_doc(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return SetupStatus("drifted", str(target),
+                           (manifest or {}).get("state"), mine,
+                           reason="invalid_hooks")
+    entry = doc.get(HOOKS_ENTRY_NAME)
+    owner = _managed_hook_registration(entry) if entry is not None else None
+    if owner is not None and owner != mine:
+        return SetupStatus("managed_elsewhere", str(target),
+                           (manifest or {}).get("state"), mine,
+                           reason="managed_elsewhere")
+    if mine is not None:
+        if entry is None:
+            return SetupStatus("drifted", str(target), "committed", mine,
+                               reason="entry_removed")
+        if owner != mine:
+            return SetupStatus("drifted", str(target), "committed", mine,
+                               reason="entry_modified")
+        if not _hooks_receiver_exists(manifest):
+            return SetupStatus("receiver_missing", str(target), "committed", mine,
+                               reason="receiver_missing")
+        return SetupStatus("installed", str(target), "committed", mine)
+    if entry is not None:
+        return SetupStatus("drifted", str(target), None, None,
+                           reason="foreign_entry")
+    return SetupStatus("not_installed", str(target))
+
+
+def antigravity_hooks_plan(data_dir, home) -> SetupPlan:
+    status = antigravity_hooks_status(data_dir, home)
+    if P.writer_refused(data_dir, os.environ, home):
+        return SetupPlan(status, "refuse", reason="protected_root")
+    if status.status == "installed":
+        return SetupPlan(status, "none")
+    if status.status in ("managed_elsewhere", "drifted", "receiver_missing"):
+        return SetupPlan(status, "refuse", reason=status.reason or status.status)
+    exists = _hooks_target(home).exists()
+    cmd = _hooks_command(
+        interpreter=sys.executable, libdir=lib_dir(),
+        registration="aghook-<generated>", data_dir=os.fspath(data_dir))
+    return SetupPlan(status, "install", splice="update" if exists else "create",
+                     command=cmd)
+
+
+def antigravity_hooks_install(data_dir, home, *, force_dev: bool) -> SetupResult:
+    del force_dev
+    if P.writer_refused(data_dir, os.environ, home):
+        return SetupResult(2, "refused", "refused",
+                           ["Refusing: " + P.PROTECTED_DATA_DIR_MESSAGE],
+                           {"reason": "protected_root"})
+    target = _hooks_target(home)
+    try:
+        current = _read_target(target)
+    except SettingsTooLarge:
+        return SetupResult(2, "drifted", "refused",
+                           ["~/.gemini/config/hooks.json is larger than 1 MiB; "
+                            "cctally left it unchanged."],
+                           {"reason": "hooks_too_large", "target": str(target)})
+    try:
+        doc = _parse_hooks_doc(current)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        return SetupResult(2, "not_installed", "refused",
+                           [HOOKS_INVALID_MESSAGE % exc],
+                           {"reason": "invalid_hooks", "target": str(target)})
+    manifest = _hooks_manifest(data_dir)
+    mine = (manifest or {}).get("registration_id") \
+        if (manifest or {}).get("state") == "committed" else None
+    entry = doc.get(HOOKS_ENTRY_NAME)
+    owner = _managed_hook_registration(entry) if entry is not None else None
+    if owner is not None and owner != mine:
+        return SetupResult(2, "managed_elsewhere", "refused",
+                           [HOOKS_FOREIGN_MESSAGE],
+                           {"reason": "managed_elsewhere", "target": str(target)})
+    if mine is not None:
+        if owner == mine:
+            if not _hooks_receiver_exists(manifest):
+                return SetupResult(2, "receiver_missing", "refused",
+                                   ["cctally's Antigravity hook receiver no longer "
+                                    "exists; run cctally setup --antigravity-hooks "
+                                    "--uninstall, then re-install."],
+                                   {"reason": "receiver_missing", "target": str(target)})
+            return SetupResult(0, "installed", "none",
+                               ["Antigravity App/IDE quota hook already installed."],
+                               {"target": str(target), "registration_id": mine})
+        if entry is not None:
+            return SetupResult(2, "drifted", "refused", [HOOKS_DRIFT_MESSAGE],
+                               {"reason": "entry_modified", "target": str(target)})
+    elif entry is not None:
+        return SetupResult(2, "drifted", "refused", [HOOKS_DRIFT_MESSAGE],
+                           {"reason": "foreign_entry", "target": str(target)})
+
+    if not os.path.isdir(data_dir):
+        os.makedirs(data_dir, 0o700, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    registration = "aghook-" + secrets.token_hex(8)
+    assert Q.REGISTRATION_RE.fullmatch(registration)
+    interpreter, libdir = sys.executable, lib_dir()
+    command = _hooks_command(
+        interpreter=interpreter, libdir=libdir, registration=registration,
+        data_dir=os.fspath(data_dir))
+    updated = dict(doc)
+    updated[HOOKS_ENTRY_NAME] = _hooks_entry(command)
+    new_bytes = (json.dumps(updated, indent=2) + "\n").encode("utf-8")
+    backup = _hooks_backup(data_dir, current) if current is not None else None
+    mode = os.stat(target).st_mode if current is not None else None
+    _replace_target(target, new_bytes, current, mode)
+    _write_hooks_manifest(data_dir, {
+        "version": MANIFEST_VERSION,
+        "state": "committed",
+        "registration_id": registration,
+        "target": str(target),
+        "interpreter": interpreter,
+        "lib_dir": libdir,
+        "data_dir": os.fspath(data_dir),
+        "command": command,
+        "created_file": current is None,
+        "backup": backup,
+        "updated_at": _now(),
+    })
+    return SetupResult(
+        0, "installed", "installed",
+        [f"Installed cctally's Antigravity App/IDE quota hook in {target}.",
+         "PostInvocation and Stop hooks will capture quota via "
+         "`agy usage --json` in the background (throttled every 60s)."],
+        {"target": str(target), "registration_id": registration})
+
+
+def antigravity_hooks_uninstall(data_dir, home, *, force_dev: bool) -> SetupResult:
+    del force_dev
+    if P.writer_refused(data_dir, os.environ, home):
+        return SetupResult(2, "refused", "refused",
+                           ["Refusing: " + P.PROTECTED_DATA_DIR_MESSAGE],
+                           {"reason": "protected_root"})
+    target = _hooks_target(home)
+    manifest = _hooks_manifest(data_dir)
+    state = (manifest or {}).get("state")
+    try:
+        current = _read_target(target)
+    except SettingsTooLarge:
+        return SetupResult(2, "drifted", "refused",
+                           ["~/.gemini/config/hooks.json is larger than 1 MiB; "
+                            "cctally left it unchanged."],
+                           {"reason": "hooks_too_large", "target": str(target)})
+    try:
+        doc = _parse_hooks_doc(current)
+    except (ValueError, UnicodeDecodeError, RecursionError) as exc:
+        return SetupResult(2, "not_installed", "refused",
+                           [HOOKS_INVALID_MESSAGE % exc],
+                           {"reason": "invalid_hooks", "target": str(target)})
+    mine = (manifest or {}).get("registration_id") if state == "committed" else None
+    entry = doc.get(HOOKS_ENTRY_NAME)
+    owner = _managed_hook_registration(entry) if entry is not None else None
+    if owner is not None and owner != mine:
+        return SetupResult(2, "managed_elsewhere", "refused",
+                           [HOOKS_FOREIGN_MESSAGE],
+                           {"reason": "managed_elsewhere", "target": str(target)})
+    if state in (None, "removed"):
+        return SetupResult(0, "not_installed", "none",
+                           ["cctally's Antigravity App/IDE quota hook is not installed."],
+                           {"target": str(target)})
+    if entry is not None and owner != mine:
+        return SetupResult(2, "drifted", "refused", [HOOKS_DRIFT_MESSAGE],
+                           {"reason": "entry_modified", "target": str(target)})
+    action = "removed"
+    if entry is not None:
+        updated = {k: v for k, v in doc.items() if k != HOOKS_ENTRY_NAME}
+        mode = os.stat(target).st_mode if current is not None else None
+        if not updated and manifest.get("created_file"):
+            _replace_target(target, None, current, mode)
+            action = "removed_file"
+        else:
+            new_bytes = (json.dumps(updated, indent=2) + "\n").encode("utf-8")
+            _replace_target(target, new_bytes, current, mode)
+    _write_hooks_manifest(data_dir, dict(manifest, state="removed", updated_at=_now()))
+    return SetupResult(
+        0, "not_installed", action,
+        [f"Removed cctally's Antigravity App/IDE quota hook from {target}."],
+        {"target": str(target), "registration_id": mine})

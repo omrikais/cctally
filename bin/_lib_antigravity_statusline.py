@@ -23,7 +23,8 @@ Deadlines, measured from start on the monotonic clock:
 * ``os._exit(0)`` by 0.9 s unchained, 4.0 s chained.
 
 Lean by contract: only the stdlib, ``_lib_antigravity_quota``,
-``_lib_antigravity_paths`` and the pure ``account_key`` of ``_lib_accounts``;
+``_lib_antigravity_paths``, ``_lib_data_dir`` and the pure ``account_key`` of
+``_lib_accounts``;
 never ``sqlite3``, ``bin/cctally`` or a ``_cctally_*`` module (a test walks
 the import closure).
 """
@@ -79,6 +80,7 @@ class _Ctx:
         self.registration = opts.get("registration") or None
         self.data_dir = opts.get("data_dir") or None
         self.chain = opts.get("chain")
+        self.hook = bool(opts.get("hook"))
         self.saved_err = saved_err
         self.deadline = t0 + (EXIT_UNCHAINED_S if self.chain is None else EXIT_CHAINED_S)
         self.stop_at = self.deadline - _STOP_MARGIN_S
@@ -117,10 +119,16 @@ def main(argv=None):
         ctx = _Ctx(t0, opts, saved_err)
         ctx.wall0 = wall0
         _start_watchdog(ctx.deadline - _WATCHDOG_MARGIN_S)
-        _run(ctx)
+        if ctx.hook:
+            _run_hook(ctx)
+        else:
+            _run(ctx)
     except BaseException:
         try:
-            if ctx is None or (ctx.chain is None and not ctx.wrote_output):
+            if ctx is not None and ctx.hook:
+                if not ctx.wrote_output:
+                    _write_out(ctx, b"{}\n", t0 + EXIT_UNCHAINED_S - _STOP_MARGIN_S)
+            elif ctx is None or (ctx.chain is None and not ctx.wrote_output):
                 _write_out(ctx, (FALLBACK_LINE + "\n").encode("utf-8"),
                            t0 + EXIT_UNCHAINED_S - _STOP_MARGIN_S)
         except BaseException:
@@ -151,6 +159,10 @@ def _parse_args(argv):
     index = 0
     while index < len(argv):
         arg = argv[index]
+        if arg == "--hook":
+            opts["hook"] = True
+            index += 1
+            continue
         key, sep, value = arg.partition("=")
         if sep and key in names:
             opts[names[key]] = value
@@ -185,6 +197,63 @@ def _load_libs():
         return Q, P
     except Exception:
         return None
+
+
+def _run_hook(ctx):
+    """Global Antigravity lifecycle hook mode (``PostInvocation`` / ``Stop``).
+
+    Replies ``{}`` immediately so Antigravity's synchronous hook loop never
+    stalls, then detaches ``_antigravity-usage-capture`` when outside cooldown
+    and not already covered by an active ``agy`` CLI ``statusLine`` receiver.
+    """
+    import json
+
+    _read_stdin(ctx)
+    _write_out(ctx, b"{}\n", ctx.stop_at)
+    if not ctx.data_dir:
+        return
+    libs = _load_libs()
+    if libs is None:
+        return
+    _Q, P = libs
+    data_dir = os.path.abspath(ctx.data_dir)
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    if not _admitted(home, data_dir):
+        return
+    cli_root = P.cli_root(home)
+    roots = P.protected_roots(os.environ, home, cli_root)
+    if P.inside_protected(data_dir, roots) or any(
+            P.inside_protected(d, roots) for d in P.state_write_dirs(data_dir)):
+        return
+    h_manifest = P.read_json_file(P.hooks_manifest_path(data_dir))
+    if not (isinstance(h_manifest, dict) and h_manifest.get("state") == "committed"):
+        return
+    if ctx.registration and h_manifest.get("registration_id") != ctx.registration:
+        return
+    # Skip spawning `agy usage --json` for `agy` CLI turns when `statusLine`
+    # is already installed and committed (the CLI delivers quota on stdin).
+    transcript_path = None
+    if ctx.payload:
+        try:
+            event = json.loads(ctx.payload.decode("utf-8", errors="replace"))
+            if isinstance(event, dict) and isinstance(event.get("transcriptPath"), str):
+                transcript_path = event["transcriptPath"]
+        except ValueError:
+            transcript_path = None
+    if transcript_path:
+        s_manifest = P.read_json_file(P.manifest_path(data_dir))
+        if (isinstance(s_manifest, dict) and s_manifest.get("state") == "committed"
+                and P.inside_protected(transcript_path, (cli_root,))):
+            return
+    if not P.hook_throttle_due(data_dir):
+        return
+    try:
+        P.ensure_state_dir(data_dir)
+    except OSError:
+        return
+    P.spawn_usage_capture(
+        data_dir, interpreter=sys.executable, cctally_path=ctx.cctally_path,
+        registration_id=h_manifest.get("registration_id"))
 
 
 def _run(ctx):
@@ -290,6 +359,17 @@ def _authorized(manifest, registration, cli_root) -> bool:
             and manifest.get("cli_root") == cli_root)
 
 
+def _admitted(home, data_dir) -> bool:
+    """Whether the data folder may be used now (#1001 §4.4): it is not being
+    moved, and it is not a copy that a move replaced. The lock is kept until the
+    receiver exits."""
+    try:
+        import _lib_data_dir
+        return _lib_data_dir.admit_path(home, data_dir).status in ("admitted", "bootstrap")
+    except Exception:
+        return False
+
+
 def _capture(ctx, Q, P):
     started = time.monotonic()
     try:
@@ -307,6 +387,8 @@ def _capture_inner(ctx, Q, P):
     data_dir = os.path.abspath(ctx.data_dir)
     home = os.environ.get("HOME") or os.path.expanduser("~")
     cli_root = P.cli_root(home)
+    if not _admitted(home, data_dir):
+        return
     # 1–2: registration and data dir present; manifest committed with R and
     # the current CLI root.
     if not _authorized(P.read_json_file(P.manifest_path(data_dir)), ctx.registration,

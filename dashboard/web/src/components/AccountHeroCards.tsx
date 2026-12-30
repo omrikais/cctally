@@ -187,7 +187,7 @@ export function AccountHeroCards() {
   const combined = activeSource === 'all';
   const sources: SourceName[] = combined
     ? ['claude', 'codex']
-    : [activeSource as SourceName];
+    : activeSource === 'antigravity' ? [] : [activeSource];
   const groups = sources.flatMap((source) => {
     const entry = (env?.sources?.[source] ?? null) as SourceEntry<unknown> | null;
     const accounts = sourceAccounts(entry);

@@ -46,9 +46,13 @@ import {
   type ProjectsTableRow,
 } from '../lib/projectsColumns';
 import { providerIsDecorated } from '../store/accountFocus';
-import { presentationProjects } from '../lib/dashboardPresentation';
+import { CostFigure } from '../components/AntigravityFigures';
+import { emptyCopy, LOCAL_HISTORY } from '../lib/antigravity';
+import { presentationProjects, type ProjectPresentationRow } from '../lib/dashboardPresentation';
+import { formatSpan } from '../lib/projectWindow';
+import { PROVIDER_LABEL } from '../lib/providers';
 import { withheldMessage } from '../lib/withheldCopy';
-import type { DashboardSelection, SourceName } from '../types/envelope';
+import type { DashboardSelection } from '../types/envelope';
 
 // Mobile sort-cycle pill (≤640w). Mirrors PROJECTS_COLUMNS ids and
 // their `defaultDirection`s (see lib/projectsColumns.ts) so:
@@ -77,6 +81,9 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
   // #416 — the expansion of a scoped panel stays scoped (see `useScopedSnapshot`).
   const env = useScopedSnapshot(source);
   const isClaude = source === 'claude';
+  // Its rows are calendar totals of calls, so nothing here is about a billing
+  // cycle or a share of quota.
+  const isAntigravity = source === 'antigravity';
   // #556 S2 §3.7 — the adapter returns a discriminated outcome, and this modal
   // renders all three states: `available` supplies rows, `withheld` gets its
   // own copy naming the missing fact (see `withheldCopy` below and the ranked-
@@ -94,8 +101,13 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
   const withheldCopy = sourceResult != null && sourceResult.state === 'withheld'
     ? withheldMessage(sourceResult, 'ranking')
     : null;
+  // A bar is a cost, so a project without one is only in the table.
+  const rankedRows = (sourceRows ?? []).flatMap(
+    (row) => row.cost == null ? [] : [{ ...row, cost: row.cost }]);
   const display = useDisplayTz();
   const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
+  const range = sourceResult?.state === 'available' ? sourceResult.range : null;
+  const span = formatSpan(range && { startAt: range.start_at, endAt: range.end_at }, ctx);
   const projectKey = useSyncExternalStore(subscribeStore, () => getState().openProjectKey);
   const windowWeeks = useSyncExternalStore(
     subscribeStore,
@@ -236,7 +248,8 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
         shareOfWindow: null as number | null,
       };
     });
-  const baseRows: Array<ProjectsTableRow & { source?: SourceName }> = isClaude
+  type TableRow = ProjectsTableRow & Pick<Partial<ProjectPresentationRow>, 'source' | 'antigravity'>;
+  const baseRows: TableRow[] = isClaude
     ? legacyRows
     : (sourceRows ?? []).map((row) => ({
         key: row.key,
@@ -246,28 +259,31 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
         firstSeenAt: row.firstSeenAt,
         lastSeenAt: row.lastSeenAt,
         windowCost: row.cost,
+        antigravity: row.antigravity,
         windowPct: null,
         shareOfWindow: row.pct,
       }));
   // Second pass: fill shareOfWindow now that totalWindowCost is known.
   // Stored as 0–100 so `fmt.pct0` renders directly (matches `windowPct`).
-  const totalWindowCost = baseRows.reduce((s, r) => s + r.windowCost, 0);
+  const totalWindowCost = baseRows.reduce((s, r) => s + (r.windowCost ?? 0), 0);
   for (const r of baseRows) {
     r.shareOfWindow =
-      totalWindowCost > 0 ? (r.windowCost / totalWindowCost) * 100 : null;
+      totalWindowCost > 0 && r.windowCost != null ? (r.windowCost / totalWindowCost) * 100 : null;
   }
 
   // Apply override when set; otherwise fall back to cost-desc (spec §3.4
   // "Default sort: cost desc"). `applyTableSort` does NOT mutate its
   // input — slice() inside.
-  const tableRows: Array<ProjectsTableRow & { source?: SourceName }> = sortOverride
+  const columns = isAntigravity
+    ? PROJECTS_COLUMNS.filter((column) => column.id !== 'used_pct') : PROJECTS_COLUMNS;
+  const tableRows: TableRow[] = sortOverride
     ? applyTableSort(baseRows, PROJECTS_COLUMNS, sortOverride)
     : applyTableSort(baseRows, PROJECTS_COLUMNS, {
         column: 'cost',
         direction: 'desc',
       });
 
-  const activeRows = tableRows.filter((r) => r.windowCost > 0);
+  const activeRows = tableRows.filter((r) => r.windowCost == null || r.windowCost > 0);
   const collapsedRows = activeRows.slice(0, ACTIVE_COLLAPSE_LIMIT);
   const hiddenWhenCollapsed = tableRows.length - collapsedRows.length;
   const visibleRows = tableExpanded ? tableRows : collapsedRows;
@@ -413,7 +429,8 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
     <Modal
       // #750 S4 D2/D6: the buckets are billing CYCLES. `windowWeeks` is a
       // frozen wire name; only the rendered noun changes.
-      title={`Projects · last ${windowWeeks} ${windowWeeks === 1 ? 'cycle' : 'cycles'}`}
+      title={isAntigravity ? 'Projects'
+        : `Projects · last ${windowWeeks} ${windowWeeks === 1 ? 'cycle' : 'cycles'}`}
       accentClass="accent-magenta"
       headerExtras={
         <ShareIcon
@@ -428,7 +445,7 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
       }
     >
       <div className="projects-modal-body">
-        <div className="projects-controls">
+        {!isAntigravity && <div className="projects-controls">
           <div className="projects-control-group" role="radiogroup" aria-label="Window">
             {WINDOW_PILLS.map((w) => (
               <button
@@ -470,17 +487,17 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
               $ absolute
             </button>
           </div>
-        </div>
+        </div>}
 
         {/* #620 S1 D2/D13 — the definitions in rendered text, under the
             selector whose window both of them are relative to. */}
-        <p className="projects-caption">{PROJECTS_WINDOW_CAPTION}</p>
+        {!isAntigravity && <p className="projects-caption">{PROJECTS_WINDOW_CAPTION}</p>}
         {/* #620 S1 D1 — the merged-fold clause, gated on the SELECTION as well
             as on the R8 decoration signal. The sentence names a Claude fold,
             so on the Codex tab it would describe a population this table's
             figures are not computed over. Under All the ranking does fold
             every Claude account into one row set, so it stays there. */}
-        {source !== 'codex' && providerIsDecorated(env, 'claude') && (
+        {(isClaude || source === 'all') && providerIsDecorated(env, 'claude') && (
           <p className="projects-caption projects-merged-note">
             {PROJECTS_MERGED_ACCOUNTS_NOTE}
           </p>
@@ -494,7 +511,10 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
 
         {!isClaude && (
           <div className="projects-notice m-unavailable">
-            {sourceRows == null
+            {isAntigravity ? sourceRows == null
+              ? emptyCopy(env, source, 'Project totals are unavailable.')
+              : span == null ? LOCAL_HISTORY : `${span}. ${LOCAL_HISTORY}`
+              : sourceRows == null
               ? 'Project metadata is unavailable; accounting remains current.'
               : 'Provider-native project totals are available for the current source window; historical window controls are unavailable.'}
           </div>
@@ -507,9 +527,10 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
             windowWeeks={windowWeeks}
             onProjectSelect={(key) => setSelectedKey(key)}
           />
-        ) : !isClaude && sourceRows && sourceRows.length > 0 ? (
+        ) : !isClaude && rankedRows.length > 0 ? (
           <ProjectsRankedBars
-            series={sourceRows.slice(0, 6).map((row) => ({
+            total={totalWindowCost}
+            series={rankedRows.slice(0, 6).map((row) => ({
               key: row.key,
               bucket_path: row.label,
               label: row.label,
@@ -540,7 +561,7 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
 
         <table className="projects-table">
           <SortableHeader
-            columns={PROJECTS_COLUMNS}
+            columns={columns}
             override={sortOverride}
             onChange={(next) =>
               dispatch({ type: 'SET_TABLE_SORT', table: 'projects', override: next })
@@ -570,7 +591,7 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
                 >
                   <td className="project">
                     <ProjectLabel label={r.displayKey ?? r.key} />
-                    {r.source && <span className={`source-chip source-chip--${r.source}`}>{r.source === 'claude' ? 'Claude' : 'Codex'}</span>}
+                    {r.source && <span className={`source-chip source-chip--${r.source}`}>{PROVIDER_LABEL[r.source]}</span>}
                   </td>
                   <td>{r.sessionsCount}</td>
                   <td className={`started first-seen${!isClaude && r.firstSeenAt == null ? ' m-unavailable' : ''}`}>
@@ -579,8 +600,8 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
                   <td className={`started last-seen${!isClaude && r.lastSeenAt == null ? ' m-unavailable' : ''}`}>
                     {fmt.dateShort(r.lastSeenAt, ctx) ?? (isClaude ? '—' : 'Unavailable')}
                   </td>
-                  <td className={costClass(r.windowCost)}>{fmt.usd2(r.windowCost)}</td>
-                  <td className={!isClaude && r.windowPct == null ? 'm-unavailable' : undefined}>{r.windowPct == null ? (isClaude ? '—' : 'Unavailable') : fmt.pct0(r.windowPct)}</td>
+                  <td className={costClass(r.windowCost)}><CostFigure cost={r.windowCost} antigravity={r.antigravity} /></td>
+                  {!isAntigravity && <td className={!isClaude && r.windowPct == null ? 'm-unavailable' : undefined}>{r.windowPct == null ? (isClaude ? '—' : 'Unavailable') : fmt.pct0(r.windowPct)}</td>}
                   <td>{r.shareOfWindow == null ? '—' : fmt.pct0(r.shareOfWindow)}</td>
                 </tr>
                 {isClaude && isMobile && selectedKey === r.key && (
@@ -625,10 +646,10 @@ function CanonicalProjectsModal({ source }: { source: DashboardSelection }) {
           className="projects-modal-footer-hint"
           data-testid="projects-modal-footer-hint"
           hints={[
-            { keys: <><kbd>1</kbd>/<kbd>4</kbd>/<kbd>8</kbd>/<kbd>0</kbd></>, label: 'window' },
+            ...(isAntigravity ? [] : [{ keys: <><kbd>1</kbd>/<kbd>4</kbd>/<kbd>8</kbd>/<kbd>0</kbd></>, label: 'window' }]),
             { keys: <kbd>↑↓</kbd>, label: 'row' },
             { keys: <kbd>Enter</kbd>, label: 'drill' },
-            { keys: <kbd>s</kbd>, label: 'share/$' },
+            ...(isAntigravity ? [] : [{ keys: <kbd>s</kbd>, label: 'share/$' }]),
             { keys: <kbd>Esc</kbd>, label: 'close' },
           ]}
         />

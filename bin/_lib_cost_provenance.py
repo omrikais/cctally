@@ -150,8 +150,9 @@ def _whole_request_violations(_lib_pricing, model, card, multiplier) -> list:
     Every premium rate of the declared tier must be present and positive, the
     marker must name a tier, the card must not mix in another tier's rates, the
     derived premium 1-hour write rate (premium input x multiplier) must be
-    positive, and the card must carry no unrecognised `_above_` field. The
-    selector and `check_table_shapes` refuse the same cards.
+    positive, the card must carry no unrecognised `_above_` field, and the
+    tier's end, when it has one, must be readable (#1231). The selector and
+    `check_table_shapes` refuse the same cards.
     """
     out = []
     tier = _lib_pricing._declared_whole_request_tier(card)
@@ -170,6 +171,8 @@ def _whole_request_violations(_lib_pricing, model, card, multiplier) -> list:
         out.append((model, f"cache_write_1h{suffix}"))
     for field in _lib_pricing._unrecognised_whole_request_fields(card):
         out.append((model, field))
+    if _lib_pricing._whole_request_end_problem(card, tier):
+        out.append((model, _lib_pricing.CLAUDE_WHOLE_REQUEST_ENDS_KEY))
     return out
 
 
@@ -177,10 +180,10 @@ def claude_entry_rates_positive(card, entry, snapshot) -> bool:
     """True iff every rate that prices one of ``entry``'s tokens is positive.
 
     Mirrors `_lib_pricing._calculate_entry_cost` term by term: the card is
-    first resolved to the one the entry's prompt selects (#929, #930), then
-    each used token class is priced at that card's rate, and a known 1-hour
-    cache-write split prices its share at the derived input-times-multiplier
-    rate.
+    first resolved to the one the entry's prompt, time and speed select (#929,
+    #930, #1231), then each used token class is priced at that card's rate, and
+    a known 1-hour cache-write split prices its share at the derived
+    input-times-multiplier rate.
     """
     if card is None:
         return False
@@ -194,6 +197,8 @@ def claude_entry_rates_positive(card, entry, snapshot) -> bool:
             input_tokens=int(entry.input_tokens or 0),
             cache_creation_tokens=flat,
             cache_read_tokens=int(entry.cache_read_tokens or 0),
+            request_at=entry.timestamp,
+            speed=getattr(entry, "speed", None),
         )
     except ValueError:
         return False

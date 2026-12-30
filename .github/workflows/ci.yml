@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   # Test regime reset (Codex Q11). A private push to main runs only the static
-  # checks of what it changed: the merge command's quick gate ran before the
+  # checks of what it changed: the merge command ran the full test run before the
   # push, and a release verifies its exact commit in release-candidate.yml. The
   # check runs under the runner supervisor's local mode at exactly the pushed
   # commit, waiting at most 300 s for the host lock; a busy host (exit 75)
@@ -178,7 +178,7 @@ jobs:
       github.event_name == 'pull_request' &&
       github.repository == 'omrikais/cctally'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     concurrency:
@@ -204,7 +204,6 @@ jobs:
       CCTALLY_AGENTMEM_TEST_POLICY: "hosted-private-unavailable"
       LC_ALL: "C.UTF-8"                                 # deterministic encoding/collation
       TZ: "Etc/UTC"                                     # repo gotcha: Etc/UTC, not UTC
-      CCTALLY_TEST_RUN_ID: pr-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -215,7 +214,7 @@ jobs:
           fetch-tags: true
       - uses: actions/setup-python@v6
         with:
-          python-version: '3.13'
+          python-version: '3.11'
       - uses: actions/setup-node@v5
         with:
           node-version-file: 'dashboard/web/.nvmrc'
@@ -271,7 +270,7 @@ jobs:
         run: npm ci
       - name: Run cctally test suite
         # This phase has its own bound so a genuinely wedged harness is named
-        # and terminated before consuming the whole 60-minute job timeout,
+        # and terminated before consuming the whole 90-minute job timeout,
         # which also covers the later Vitest and Playwright phases.
         #
         # The full vitest estate used to run again as a separate step here.
@@ -285,17 +284,16 @@ jobs:
         # estate again as its own step. It no longer does: the estate has
         # exactly one declared execution per push, inside the bundle.
         #
-        # #529 S2. Setting the root turns retained evidence AND console
-        # sanitization on. Keep it step-scoped because the runner context is
-        # unavailable in job-level env; the failure-only upload below preserves
-        # the sanitized extract after $RUNNER_TEMP is deleted.
+        # The aggregator writes the sanitized failure extract here. Keep it
+        # step-scoped because the runner context is unavailable in job-level
+        # env; the failure-only upload below preserves the extract after
+        # $RUNNER_TEMP is deleted.
         env:
-          CCTALLY_TEST_EVIDENCE_ROOT: ${{ runner.temp }}/cctally-test-evidence
-        run: timeout --kill-after=30s 30m bin/cctally-test-all
+          CCTALLY_TEST_ALL_EXPORT_DIR: ${{ runner.temp }}/cctally-test-export
+        run: timeout --kill-after=30s 60m bin/cctally-test-all
 
-      # Failure-only, and BOUNDED: only the two export files, never logs/.
-      # `export/` is a sibling of `logs/` and never a parent, so this path
-      # cannot capture a raw log even by accident. The independent validator
+      # Failure-only, and BOUNDED: only the two files the aggregator writes into
+      # its export directory, which never holds a raw log. The independent validator
       # runs again here and REFUSES the artifact rather than transforming it a
       # second time — a single grammar used twice would give a classifier bug
       # two chances at the same text. It is the PUBLIC kernel that runs, because
@@ -304,7 +302,7 @@ jobs:
       - name: Validate the sanitized failure extract
         if: failure() || cancelled()
         env:
-          CCTALLY_EXTRACT: ${{ runner.temp }}/cctally-test-evidence/local/pr-${{ github.run_id }}-${{ github.run_attempt }}/export/failure-context.txt
+          CCTALLY_EXTRACT: ${{ runner.temp }}/cctally-test-export/failure-context.txt
         run: |
           python3 - "$CCTALLY_EXTRACT" <<'VALIDATE_PY'
           import importlib.util, pathlib, sys
@@ -340,8 +338,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
           path: |
-            ${{ runner.temp }}/cctally-test-evidence/local/pr-${{ github.run_id }}-${{ github.run_attempt }}/export/failure-context.txt
-            ${{ runner.temp }}/cctally-test-evidence/local/pr-${{ github.run_id }}-${{ github.run_attempt }}/export/outcome.json
+            ${{ runner.temp }}/cctally-test-export/failure-context.txt
+            ${{ runner.temp }}/cctally-test-export/outcome.json
 
       # Reader real-browser smoke net (#281 S3) on the PR lane. External PRs
       # pick up this e2e signal on the public mirror (omrikais/cctally), where

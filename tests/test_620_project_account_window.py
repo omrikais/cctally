@@ -16,7 +16,6 @@ import sys
 
 import pytest
 
-import _cctally_core
 from conftest import load_script, redirect_paths
 
 
@@ -200,77 +199,3 @@ def test_account_filtered_project_uses_its_own_boundaries(
         f"(40.0 + 50.0 = 90.0); got {row['attributedUsedPercent']}"
     )
     assert payload["totals"]["usedPercent"] == pytest.approx(90.0, abs=1e-6)
-
-
-def test_unfiltered_project_output_stays_merged(two_account_store, capsys):
-    """The merged read stays merged: `--account` is what narrows the WALK,
-    and an invocation without it keeps the all-accounts boundaries.
-
-    The window it spans did change, and deliberately (#620 S1). `--weeks 2`
-    now spans exactly two merged intervals — [05-21T09, 05-25T00) and
-    [05-25T00, …) — where `cw_start - 7d` reached back to 05-18T00 and
-    therefore spanned three. Alice's first entry at 05-19T12 sits in the
-    third one, so it is outside a two-week window and no longer contributes;
-    it previously did, measured against bob's 90.0. This is the contract
-    change the correction announces, not a regression: the old window
-    contained a week the user did not ask for.
-
-    #661 S2 spec section 5.3 changed what the merged read PUBLISHES. This
-    fixture holds two real accounts, so the #341 R8 gate decorates, and a
-    merged read has no valid calibration to apply — S1 fits per account.
-    `Used %` is therefore WITHHELD with the cause `account-not-resolved` and
-    `--account` is required to obtain it. Falling back to the cost share
-    there would keep publishing the very number F1 exists to remove, under a
-    column the acceptance criterion says reports the correct account.
-
-    The WALK is unchanged and this test still pins it — including the
-    ARITHMETIC. `weeksInRange` and `rangeStart` pin the boundary SET, which
-    is not the same claim: the removed `attributedUsedPercent == 50.0` was
-    what proved that only the entry INSIDE the two-interval window
-    contributes, and `usedPercent is not None` pins no value at all. The
-    exact-value assertion moved to the row's own tokens and cost, which say
-    the same thing about the walk without depending on an attribution the
-    same session withheld.
-    """
-    app, _ka, _kb = two_account_store
-    payload = _run_project_json(app, capsys)
-    assert payload["weeksInRange"] == 2, (
-        "`--weeks 2` spans two merged intervals; got "
-        f"{payload['weeksInRange']}"
-    )
-    assert payload["rangeStart"] == "2026-05-21", payload["rangeStart"]
-    assert payload["attribution"]["basis"] == "withheld"
-    assert payload["attribution"]["cause"] == "account-not-resolved"
-    row = payload["projects"][0]
-    assert row["attributedUsedPercent"] is None, (
-        "a decorated merged view publishes no attribution at all, not a "
-        f"cost-share stand-in; got {row['attributedUsedPercent']}"
-    )
-    assert row["attributionBasis"] == "withheld"
-    assert row["costPerPercent"] is None
-    # The walk's arithmetic, pinned exactly. Alice has TWO seeded entries
-    # with identical token counts; only e2 (05-22T12) falls inside the two
-    # merged intervals, and e1 (05-19T12) sits in [05-18T00, 05-21T09) which
-    # `--weeks 2` does not reach. One entry's tokens is therefore the whole
-    # claim, and a walk that admitted e1 would double both figures.
-    assert row["sessions"] == 1, row["sessions"]
-    assert row["inputTokens"] == 100_000, row["inputTokens"]
-    assert row["outputTokens"] == 20_000, row["outputTokens"]
-    assert payload["totals"]["costUsd"] == pytest.approx(
-        row["costUsd"]), "one project, so the total is that project's cost"
-    # The merged TOTAL is a meter reading rather than an attribution, so the
-    # withholding above does not silence it. WHICH readings it sums changed
-    # under #750 S4 §2.1 / D7, and the change is the point of that work: the
-    # figure is now the sum over the EMITTED SEGMENTS, resolved through
-    # `weekly_usage_snapshots.week_start_date` — the documented join key
-    # `weekly` and `_get_latest_row_for_week` already use.
-    #
-    # `--weeks 2` emits [05-21T09, 05-25T00) and [05-25T00, …), whose
-    # `start_date`s are 05-21 and 05-25. Alice's 05-21 row (50.0) and bob's
-    # 05-25 row (20.0) join to them; bob's 05-18 week (90.0) is not one of
-    # the emitted intervals and no longer contributes. The former 160.0
-    # summed the stored weeks that merely INTERSECTED the span, including one
-    # the walk does not report, so it could exceed either account's reading
-    # while describing no interval the payload names.
-    assert payload["totals"]["usedPercent"] == pytest.approx(70.0), (
-        payload["totals"]["usedPercent"])

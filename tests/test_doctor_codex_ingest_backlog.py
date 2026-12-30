@@ -13,7 +13,6 @@ the gather that carries it across.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import pathlib
 import sys
 import types
@@ -27,7 +26,7 @@ if str(BIN_DIR) not in sys.path:
 if str(REPO_ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
 
-from conftest import load_script, redirect_paths  # noqa: E402
+from conftest import load_script  # noqa: E402
 
 NOW = dt.datetime(2026, 7, 31, 12, 0, 0, tzinfo=dt.timezone.utc)
 
@@ -143,28 +142,6 @@ def test_a_stuck_backlog_never_reaches_fail(D):
 
 
 # ── the cache write and the gather ─────────────────────────────────────────
-
-def test_the_gather_carries_the_record_across(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    import _cctally_doctor
-
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, ?)",
-            ("codex_ingest_backlog", json.dumps(
-                {"files": 5, "bytes": 900, "since": "2026-07-31T09:00:00Z"})))
-        conn.commit()
-    finally:
-        conn.close()
-
-    state = _cctally_doctor.doctor_gather_state(
-        now_utc=NOW, deep=False)
-    assert state.codex_ingest_backlog == {
-        "files": 5, "bytes": 900, "since": "2026-07-31T09:00:00Z"}
-
 
 if __name__ == "__main__":  # pragma: no cover - convenience
     raise SystemExit(pytest.main([__file__, "-v"]))

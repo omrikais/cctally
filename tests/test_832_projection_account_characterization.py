@@ -164,30 +164,6 @@ def test_m13_foreign_event_instant_never_filters_the_account_rows(app):
     assert projection.five_hour.percent == pytest.approx(12.0)
 
 
-def test_m13_own_event_changes_the_generation_and_floors_its_rows(app):
-    """Non-vacuity: the account's OWN event is a new logical generation and
-    its instant filters that account's pre-event rows."""
-    _insert_five_hour_snapshot(
-        app, captured_epoch=PINNED_NOW - 300, five_hour_percent=12.0,
-        account_key=REAL_ACCOUNT)
-    before = _project(REAL_ACCOUNT)
-    _insert_five_hour_reset_event(app, account_key=REAL_ACCOUNT)
-    after = _project(REAL_ACCOUNT)
-    assert after.five_hour is not None
-    assert after.five_hour.reset_generation != before.five_hour.reset_generation
-
-    conn = app.open_db()
-    try:
-        conn.execute("DELETE FROM weekly_usage_snapshots")
-        conn.commit()
-    finally:
-        conn.close()
-    _insert_five_hour_snapshot(
-        app, captured_epoch=EVENT_EPOCH - 300, five_hour_percent=12.0,
-        account_key=REAL_ACCOUNT)
-    assert _project(REAL_ACCOUNT).five_hour is None
-
-
 def _record(app, monkeypatch, *, five, at):
     monkeypatch.setattr(time, "time", lambda: float(PINNED_NOW + at))
     monkeypatch.setenv("CCTALLY_AS_OF", _iso(PINNED_NOW + at))

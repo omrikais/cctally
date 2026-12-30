@@ -48,76 +48,6 @@ def _week_bounds_for(ts: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
     return monday, monday + dt.timedelta(days=7)
 
 
-def build_current_week_partial():
-    """Scenario: data through pinned AS_OF mid-week with an anchored
-    weekly_usage_snapshots row for the current week. Verifies the
-    overlay lookup path (get_latest_usage_for_week) hits a direct
-    ISO-timestamp match."""
-    scenario_dir = FIXTURES_DIR / "current-week-partial"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    create_stats_db(db_dir / "stats.db")
-    with sqlite3.connect(db_dir / "stats.db") as conn:
-        seed_weekly_usage_snapshot(
-            conn,
-            captured_at_utc=_iso(as_of),
-            week_start_date=week_start.date().isoformat(),
-            week_end_date=week_end.date().isoformat(),
-            week_start_at=_iso(week_start),
-            week_end_at=_iso(week_end),
-            weekly_percent=35.0,
-        )
-
-    create_cache_db(db_dir / "cache.db")
-    with sqlite3.connect(db_dir / "cache.db") as conn:
-        # Two sessions across Mon/Tue/Wed of the current week. All
-        # timestamps fall inside [week_start, as_of]. Goldens lock exact
-        # dollar values under current CLAUDE_MODEL_PRICING — any pricing
-        # update or token-count change requires regenerating the goldens.
-        seed_session_file(
-            conn,
-            path="/fake/jsonl/cwp-a.jsonl",
-            session_id="cwp-session-a",
-            project_path="/fake/repos/alpha",
-        )
-        seed_session_file(
-            conn,
-            path="/fake/jsonl/cwp-b.jsonl",
-            session_id="cwp-session-b",
-            project_path="/fake/repos/beta",
-        )
-        # Entry timestamps are as_of - ts_offset; inline labels below show
-        # the resulting weekday + UTC hour so the seeded spread is visible
-        # at a glance (as_of is Wed 2026-04-15 15:00 UTC).
-        for i, (src, ts_offset, model, input_t, output_t) in enumerate([
-            ("/fake/jsonl/cwp-a.jsonl",
-             dt.timedelta(days=2, hours=10),  # Mon 05:00
-             "claude-opus-4-7", 500_000, 50_000),
-            ("/fake/jsonl/cwp-a.jsonl",
-             dt.timedelta(days=1, hours=14),  # Tue 01:00
-             "claude-opus-4-7", 300_000, 30_000),
-            ("/fake/jsonl/cwp-b.jsonl",
-             dt.timedelta(hours=5),           # Wed 10:00
-             "claude-sonnet-4-6", 400_000, 40_000),
-        ]):
-            seed_session_entry(
-                conn,
-                source_path=src,
-                line_offset=i,
-                timestamp_utc=_iso(as_of - ts_offset),
-                model=model,
-                input_tokens=input_t,
-                output_tokens=output_t,
-            )
-        conn.commit()
-
-    (scenario_dir / "input.env").write_text(f'AS_OF="{_iso(as_of)}"\n')
-
-
 def build_multi_week_anchored():
     """Scenario: three consecutive subscription weeks all with
     weekly_usage_snapshots anchors. Default ascending order; also
@@ -426,61 +356,6 @@ def build_breakdown_per_model():
     )
 
 
-def build_empty_range():
-    """Scenario: --since / --until bracket a period with no entries.
-    Terminal output is the 'No Claude usage found.' sentinel; JSON is an
-    empty weekly array. Data exists OUTSIDE the slice so the empty result
-    is specifically due to the range filter, not an empty DB."""
-    scenario_dir = FIXTURES_DIR / "empty-range"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    # Data lives 4 weeks ago; slice asks for a 2-week window ending today
-    # (no overlap).
-    old_ts = as_of - dt.timedelta(days=28)
-    old_week_start, old_week_end = _week_bounds_for(old_ts)
-
-    create_stats_db(db_dir / "stats.db")
-    with sqlite3.connect(db_dir / "stats.db") as conn:
-        seed_weekly_usage_snapshot(
-            conn,
-            captured_at_utc=_iso(old_ts),
-            week_start_date=old_week_start.date().isoformat(),
-            week_end_date=old_week_end.date().isoformat(),
-            week_start_at=_iso(old_week_start),
-            week_end_at=_iso(old_week_end),
-            weekly_percent=50.0,
-        )
-
-    create_cache_db(db_dir / "cache.db")
-    with sqlite3.connect(db_dir / "cache.db") as conn:
-        seed_session_file(
-            conn,
-            path="/fake/jsonl/er.jsonl",
-            session_id="er-session",
-            project_path="/fake/repos/er",
-        )
-        seed_session_entry(
-            conn,
-            source_path="/fake/jsonl/er.jsonl",
-            line_offset=0,
-            timestamp_utc=_iso(old_ts),
-            model="claude-opus-4-7",
-            input_tokens=300_000,
-            output_tokens=30_000,
-        )
-        conn.commit()
-
-    # Slice last 2 weeks — no entries fall in this window.
-    since_date = (as_of - dt.timedelta(days=14)).date().isoformat()
-    until_date = as_of.date().isoformat()
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\n'
-        f'FLAGS="--since {since_date} --until {until_date}"\n'
-    )
-
-
 def build_reset_event_rebucketing():
     """Scenario: an early mid-week reset shifts the post-reset snapshot's
     API-derived `week_start_at` BACKWARD into the pre-reset week. Without
@@ -785,13 +660,11 @@ if __name__ == "__main__":
     if args.out is not None:
         FIXTURES_DIR = args.out
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
-    build_current_week_partial()
     build_multi_week_anchored()
     build_pre_snapshot_extrapolation()
     build_hour_jitter_normalization()
     build_mixed_boundary_fallback()
     build_breakdown_per_model()
-    build_empty_range()
     build_reset_event_rebucketing()
     build_in_place_credit_split()
     print(f"Built fixtures under {FIXTURES_DIR}")

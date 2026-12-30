@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { getState, subscribeStore } from '../store/store';
 import type { PanelGate } from '../lib/sourceGating';
-import type { SourceName } from '../types/envelope';
+import { PROVIDER_CHIP, PROVIDER_LABEL, type SourceName } from '../lib/providers';
 
 // Small provider-aware primitives shared by the canonical panels. Provider
 // adaptation lives in dashboardPresentation.ts; there is deliberately no
@@ -13,8 +13,8 @@ export function useActiveSource() {
 
 export function SourceChip({ source }: { source: SourceName }) {
   return (
-    <span className={`source-chip source-chip--${source}`} data-source={source}>
-      {source === 'claude' ? 'Claude' : 'Codex'}
+    <span className={`source-chip ${PROVIDER_CHIP[source]}`} data-source={source}>
+      {PROVIDER_LABEL[source]}
     </span>
   );
 }

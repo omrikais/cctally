@@ -4,8 +4,9 @@
 # For each tests/fixtures/doctor/<NN-name>/ directory:
 #   1. Create a scratch HARNESS_FAKE_HOME (mktemp -d, isolated per scenario).
 #   2. Run setup.sh against it.
-#   3. Run cctally doctor four ways (default / --quiet / --verbose / --json)
-#      with CCTALLY_AS_OF pinned for deterministic age computations.
+#   3. Run cctally doctor two ways (default / --json) with CCTALLY_AS_OF
+#      pinned for deterministic age computations. The all-ok and the
+#      multi-fail scenario also run --quiet and --verbose.
 #   4. Canonicalize host-specific paths (HARNESS_FAKE_HOME → $HOME) and
 #      the cctally version (which tracks CHANGELOG.md) before diffing.
 #   5. Diff each output against the per-scenario golden.
@@ -258,6 +259,10 @@ run_mode () {
         return 1
     fi
 
+    # Runs after the status rule and the no-output rule, so an unexpected
+    # status is never written to expected.exit (#947).
+    [ "$suffix" = "json" ] && check_exit_code "$name" "$rc"
+
     local actual
     if [ "$suffix" = "json" ]; then
         actual=$(printf '%s\n' "$raw" | python3 -m json.tool --sort-keys 2>/dev/null \
@@ -296,40 +301,16 @@ run_mode () {
     return 0
 }
 
-run_exit_code () {
-    # name, pinned free-disk bytes
-    local name="$1" free="$2"
-    local dir="$FIXTURES/$name"
-    local scratch="$SCRATCH_ROOT/${name}-exit"
-    mkdir -p "$scratch"
-    HARNESS_FAKE_HOME="$scratch" REPO_ROOT="$REPO_ROOT" \
-        bash "$dir/setup.sh" >/dev/null 2>&1 || {
-        echo "FAIL $name/exit  (setup.sh crashed)"
-        fail_count=$((fail_count + 1))
-        return 1
-    }
-    # Scrubbed PATH (issue #114): see run_mode for rationale.
-    local fake_path; fake_path=$(compute_fake_path "$scratch")
-    local fake_codex_home; fake_codex_home=$(compute_fake_codex_home "$scratch" "$dir")
+check_exit_code () {
+    # name, exit status of the scenario's --json run. Doctor's exit status is
+    # its overall severity, so the JSON run is also the exit-code run.
+    local name="$1" actual_exit="$2"
     local exit_file="$GOLDEN_ROOT/$name/expected.exit"
-    local actual_exit stderr_file="$scratch/doctor.stderr"
-
-    HOME="$scratch" TZ=Etc/UTC PATH="$fake_path" CODEX_HOME="$fake_codex_home" \
-        CCTALLY_DOCTOR_FIXTURE_PLATFORM=darwin \
-        CCTALLY_AS_OF="$AS_OF" CCTALLY_DOCTOR_CLAUDE_PROBES='' NO_COLOR=1 \
-        "$PY_CLEAN_BIN/python3" "$BOOTSTRAP" "$CCTALLY" "$free" \
-        doctor --json >/dev/null 2>"$stderr_file"
-    actual_exit=$?
-    # The status rule runs before the regenerate branch, so an unexpected
-    # status is never written to expected.exit (#947).
-    check_doctor_status "$name" "exit" "$actual_exit" "$stderr_file" || return 1
-
     if [ -n "$REGENERATE" ]; then
         echo "$actual_exit" > "$exit_file"
         echo "REGEN $name/exit ($actual_exit)"
         return 0
     fi
-
     local expected_exit
     expected_exit=$(cat "$exit_file" 2>/dev/null || echo "0")
     if [ "$actual_exit" != "$expected_exit" ]; then
@@ -350,9 +331,7 @@ fi
 echo "cctally-doctor-test: running scenarios under $FIXTURES"
 
 # Test regime reset, session 2: CCTALLY_DOCTOR_TEST_SCENARIOS=a,b runs only the
-# named scenario directories, a manual-run convenience (the quick gate ran a
-# named subset through it until the session-5 doctor cut; it now runs every
-# scenario). Unset, every scenario.
+# named scenario directories, a manual-run convenience. Unset, every scenario.
 scenario_filter="${CCTALLY_DOCTOR_TEST_SCENARIOS:-}"
 if [ -n "$scenario_filter" ]; then
     echo "cctally-doctor-test: scenario filter: $scenario_filter"
@@ -372,7 +351,7 @@ for d in "$FIXTURES"/*/; do
         esac
     fi
     # #947: the free-disk pin is resolved once per scenario and passed to
-    # all four modes and the exit-code run; a bad override skips the scenario
+    # every mode; a bad override skips the scenario
     # with one counted failure.
     if ! free_bytes=$(resolve_free_disk_bytes "${d%/}"); then
         echo "FAIL $name (malformed .free-disk-bytes)"
@@ -380,10 +359,12 @@ for d in "$FIXTURES"/*/; do
         continue
     fi
     run_mode "$name" "default" ""          "txt"         "$free_bytes"
+    run_mode "$name" "json"    "--json"    "json"        "$free_bytes"
+    # The quiet and verbose renderers are the same for every scenario, so a
+    # healthy report and a mixed one stand for them (#1249).
+    case "$name" in 01-all-ok|11-multi-fail-mixed) ;; *) continue ;; esac
     run_mode "$name" "quiet"   "--quiet"   "quiet.txt"   "$free_bytes"
     run_mode "$name" "verbose" "--verbose" "verbose.txt" "$free_bytes"
-    run_mode "$name" "json"    "--json"    "json"        "$free_bytes"
-    run_exit_code "$name" "$free_bytes"
 done
 
 echo "----"

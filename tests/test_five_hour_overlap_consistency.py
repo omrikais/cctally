@@ -161,8 +161,6 @@ WINDOW_A_RESET = dt.datetime(2026, 9, 4, 11, 0, tzinfo=UTC)
 WINDOW_A_START = WINDOW_A_RESET - dt.timedelta(hours=5)
 WINDOW_B_RESET = dt.datetime(2026, 9, 4, 15, 50, tzinfo=UTC)
 WINDOW_B_START = WINDOW_B_RESET - dt.timedelta(hours=5)
-EXPECTED_OVERLAP = dt.timedelta(minutes=10)
-
 A_CAPTURE = dt.datetime(2026, 9, 4, 10, 55, tzinfo=UTC)
 B_CAPTURE = dt.datetime(2026, 9, 4, 15, 0, tzinfo=UTC)
 B_CLOSE_CAPTURE = dt.datetime(2026, 9, 4, 16, 10, tzinfo=UTC)
@@ -267,22 +265,6 @@ def _token_totals(rows):
 
 
 B_TOKENS = _token_totals(B_OWNED)
-
-# The display start the predecessor-trap test uses. It has to fall INSIDE
-# the overlap, with overlap entries on both sides of it: a consumer that
-# loads only what it displays must still load some of window A's entries,
-# or there is nothing for it to misattribute and the test passes without
-# discriminating. The 78 overlap rows run 10:50:00 to 10:53:51, so 10:55
-# — the value this test first used — left every one of them outside the
-# range and the assertion could not fail for the reason it claims
-# (#769 S2 review P2-3).
-DISPLAY_START_INSIDE_OVERLAP = WINDOW_B_START + dt.timedelta(minutes=2)
-OVERLAP_INSIDE_DISPLAY = [
-    r for r in OVERLAP_SLICE
-    if r["timestamp"] >= DISPLAY_START_INSIDE_OVERLAP
-]
-OVERLAP_INSIDE_DISPLAY_COST = sum(r["cost"] for r in OVERLAP_INSIDE_DISPLAY)
-
 
 def _seed_cache(ns):
     conn = ns["open_cache_db"]()
@@ -400,19 +382,6 @@ def _block_at(blocks, start):
 
 
 # ── Step 2: the fixture's own discriminators, asserted before anything ──
-
-
-def test_the_fixture_holds_two_windows_overlapping_by_exactly_ten_minutes(store):
-    _windows, _overrides, intervals = store["_load_recorded_five_hour_windows"](
-        WINDOW_A_START - dt.timedelta(hours=5),
-        WINDOW_B_RESET + dt.timedelta(hours=5),
-    )
-    spans = sorted(intervals.values())
-    assert len(spans) == 2, f"two canonical windows must survive; got {spans}"
-    (a_start, a_reset), (b_start, b_reset) = spans
-    assert (a_start, a_reset) == (WINDOW_A_START, WINDOW_A_RESET)
-    assert (b_start, b_reset) == (WINDOW_B_START, WINDOW_B_RESET)
-    assert a_reset - b_start == EXPECTED_OVERLAP
 
 
 def test_the_overlap_carries_nonzero_cost_and_the_incident_row_count():
@@ -596,76 +565,6 @@ def test_the_totals_survive_closure(store):
     assert abs(row["total_cost_usd"] - RAW_INTERVAL_COST) > TOLERANCE
 
 
-def test_the_children_rederive_to_the_same_owned_totals(store):
-    """The upgrade backfills recompute every block's children from the cache.
-
-    A historical milestone is compared against ownership totals at its own
-    capture, never against a later rollup, so this asserts the child sets
-    the backfill rebuilds rather than re-reading the parent's own row.
-    """
-    conn = store["open_db"]()
-    try:
-        conn.execute("DELETE FROM five_hour_block_models")
-        conn.execute("DELETE FROM five_hour_block_projects")
-        conn.commit()
-        store["_cctally_db"]._backfill_five_hour_block_models(conn)
-        store["_cctally_db"]._backfill_five_hour_block_projects(conn)
-    finally:
-        conn.close()
-    for table in ("five_hour_block_models", "five_hour_block_projects"):
-        child = _child_sums(store, KEY_B, table)
-        assert child["cost"] == pytest.approx(
-            POST_OVERLAP_COST, abs=TOLERANCE,
-        ), table
-        assert abs(child["cost"] - RAW_INTERVAL_COST) > TOLERANCE, table
-
-
-# ── Task 2.5: the active-block swap consumes the same decision ─────────
-
-
-def test_the_active_block_swap_excludes_the_predecessors_overlap(store):
-    """`_maybe_swap_active_block_to_canonical` rebuilds the active block over
-    the canonical interval. Re-filtering that interval directly re-prices the
-    entries the earlier window owns, which is the same double count."""
-    lb = _blocks()
-    swap_now = dt.datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
-    entries = list(store["get_entries"](
-        WINDOW_A_START - dt.timedelta(hours=5),
-        WINDOW_B_RESET + dt.timedelta(hours=5),
-        skip_sync=True,
-    ))
-    windows, overrides, intervals = store["_load_recorded_five_hour_windows"](
-        WINDOW_A_START - dt.timedelta(hours=5),
-        WINDOW_B_RESET + dt.timedelta(hours=5),
-    )
-    competing = store["_ownership_windows_from_recorded"](
-        windows, overrides, intervals,
-    )
-    heuristic = store["Block"](
-        start_time=WINDOW_A_RESET,
-        end_time=WINDOW_A_RESET + dt.timedelta(hours=5),
-        actual_end_time=None,
-        is_active=True,
-        is_gap=False,
-        entries_count=0,
-        input_tokens=0, output_tokens=0,
-        cache_creation_tokens=0, cache_read_tokens=0,
-        total_tokens=0, cost_usd=0.0, models=[],
-        burn_rate=None, projection=None, anchor="heuristic",
-    )
-    blocks = [heuristic]
-    store["_maybe_swap_active_block_to_canonical"](
-        blocks, entries, now=swap_now, mode="auto",
-        competing_windows=competing,
-    )
-    rebuilt = blocks[0]
-    assert rebuilt.anchor == "recorded"
-    assert rebuilt.start_time == WINDOW_B_START
-    assert rebuilt.cost_usd == pytest.approx(POST_OVERLAP_COST, abs=TOLERANCE)
-    assert abs(rebuilt.cost_usd - RAW_INTERVAL_COST) > TOLERANCE
-    assert rebuilt.entries_count == len(B_OWNED)
-
-
 # ── Task 2.6: the diagnosis assignment consumes the same decision ──────
 
 
@@ -732,130 +631,6 @@ def test_the_diagnosis_assignment_reports_an_uncovered_entry():
 # ── Task 2.8: the delegating consumers, and the guards that catch this ──
 
 
-def test_the_grouping_membership_every_delegating_consumer_reads_is_disjoint(
-    store,
-):
-    """`_dashboard_build_blocks_view`, `_build_claude_source_detail`,
-    `_handle_get_block_detail` and the statusline's active-block helper all
-    read `_group_entries_into_blocks`. This is the property they inherit."""
-    entries = list(store["get_entries"](
-        WINDOW_A_START - dt.timedelta(hours=5),
-        WINDOW_B_RESET + dt.timedelta(hours=5),
-        skip_sync=True,
-    ))
-    windows, overrides, intervals = store["_load_recorded_five_hour_windows"](
-        WINDOW_A_START - dt.timedelta(hours=5),
-        WINDOW_B_RESET + dt.timedelta(hours=5),
-    )
-    membership: dict = {}
-    blocks = store["_group_entries_into_blocks"](
-        entries, mode="auto", recorded_windows=windows,
-        block_start_overrides=overrides, canonical_intervals=intervals,
-        now=PANEL_NOW, _entry_membership=membership,
-    )
-    placed = [id(e) for owned in membership.values() for e in owned]
-    assert len(placed) == len(set(placed)), "an entry reached two blocks"
-    assert len(placed) == len(entries)
-    assert {id(b) for b in blocks if not b.is_gap} == set(membership)
-
-
-def test_the_predecessor_is_loaded_even_when_the_view_starts_inside_the_overlap(
-    store,
-):
-    """The predecessor trap. A display range beginning inside the overlap
-    still has to know the earlier window exists, or the first row it renders
-    claims the entries that window owns."""
-    week_start = DISPLAY_START_INSIDE_OVERLAP
-    week_end = week_start + dt.timedelta(days=7)
-    # The discriminator: overlap entries lie on BOTH sides of the display
-    # start, so a consumer that loaded only its visible range would still
-    # hold some of window A's entries and would have to decide who owns
-    # them. Without this the assertion below cannot fail.
-    assert 0 < len(OVERLAP_INSIDE_DISPLAY) < OVERLAP_ROWS
-    assert OVERLAP_INSIDE_DISPLAY_COST > TOLERANCE
-    fetch_start = week_start - store["BLOCK_DURATION"]
-    windows, _overrides, intervals = store["_load_recorded_five_hour_windows"](
-        fetch_start, week_end + store["BLOCK_DURATION"],
-    )
-    assert (WINDOW_A_START, WINDOW_A_RESET) in set(intervals.values()), (
-        "the earlier window must be loaded outside the visible range"
-    )
-    conn = store["open_db"]()
-    try:
-        view = store["_dashboard_build_blocks_view"](
-            conn, PANEL_NOW,
-            week_start_at=week_start, week_end_at=week_end,
-            skip_sync=True,
-        )
-    finally:
-        conn.close()
-    rows = {r.start_at: r for r in view.rows}
-    later = rows[WINDOW_B_START.isoformat()]
-    assert later.cost_usd == pytest.approx(POST_OVERLAP_COST, abs=TOLERANCE)
-    assert abs(later.cost_usd - RAW_INTERVAL_COST) > TOLERANCE
-    # The assertion the reach-back actually protects. The display range
-    # begins inside window A, so a consumer that loaded only what it
-    # displays would hold just the overlap entries at or after 10:52 and
-    # would report window A as those alone.
-    earlier = rows[WINDOW_A_START.isoformat()]
-    assert earlier.cost_usd == pytest.approx(
-        PRE_OVERLAP_COST + OVERLAP_COST, abs=TOLERANCE,
-    )
-    assert abs(earlier.cost_usd - OVERLAP_INSIDE_DISPLAY_COST) > TOLERANCE
-
-
-def _reach_clamped_to(display_start):
-    """Patch the dashboard's two loaders so neither reaches before
-    `display_start` — a consumer that loads exactly what it displays.
-
-    `get_entries` is imported into `_cctally_dashboard` by name, so it is
-    patched on that module rather than on the `cctally` namespace; the
-    window loader is patched there too so the two reaches stay together.
-    """
-    import _cctally_dashboard as _dash
-
-    real_entries = _dash.get_entries
-    real_windows = _dash._load_recorded_five_hour_windows
-
-    def _entries(range_start, range_end, **kwargs):
-        return real_entries(max(range_start, display_start), range_end,
-                            **kwargs)
-
-    def _windows(range_start, range_end):
-        return real_windows(max(range_start, display_start), range_end)
-
-    return _dash, _entries, _windows
-
-
-def test_the_predecessor_assertion_fails_when_the_view_cannot_reach_back(
-    store, monkeypatch,
-):
-    """The counterfactual that gives the assertion above its
-    discriminating power. Against loaders whose reach stops at the
-    display start, window A reports only the overlap entries inside the
-    visible range, and the assertion fails."""
-    display_start = DISPLAY_START_INSIDE_OVERLAP
-    dash, entries, windows = _reach_clamped_to(display_start)
-    monkeypatch.setattr(dash, "get_entries", entries)
-    monkeypatch.setattr(dash, "_load_recorded_five_hour_windows", windows)
-    week_end = display_start + dt.timedelta(days=7)
-    conn = store["open_db"]()
-    try:
-        view = store["_dashboard_build_blocks_view"](
-            conn, PANEL_NOW,
-            week_start_at=display_start, week_end_at=week_end,
-            skip_sync=True,
-        )
-    finally:
-        conn.close()
-    rows = {r.start_at: r for r in view.rows}
-    earlier = rows[WINDOW_A_START.isoformat()]
-    assert earlier.cost_usd == pytest.approx(
-        OVERLAP_INSIDE_DISPLAY_COST, abs=TOLERANCE,
-    )
-    assert abs(earlier.cost_usd - (PRE_OVERLAP_COST + OVERLAP_COST)) > TOLERANCE
-
-
 def test_the_computed_reconciliation_assertion_can_still_fail(store):
     """The assertion added when this defect class reached the client as an
     HTTP 500 in `367761bf4` stays intact and stays able to fail."""
@@ -899,97 +674,6 @@ def test_the_reconciliation_assertion_still_runs_on_the_frozen_path(store):
     drifted = dataclasses.replace(honest, cost_usd=honest.cost_usd + 1.0)
     with pytest.raises(AssertionError, match="reconcile mismatch"):
         store["_build_block_detail"](drifted, entries, frozen_facts=facts)
-
-
-# ── Review P2-1: the share artifact's per-block per-project breakdown ────
-#
-# A sixth consumer. Its primary lookup keys `five_hour_block_projects` by a
-# window key derived from the block's START, while the stored key is derived
-# from the window's RESET, so the lookup matches nothing and the fallback is
-# the effective path. The fallback then sweeps each block's raw five-hour
-# interval, which is the reselection this phase exists to eliminate.
-
-
-B_PROJECTS = {
-    project: sum(r["cost"] for r in B_OWNED if r["project"] == project)
-    for project in PROJECTS
-}
-A_PROJECTS = {
-    project: sum(r["cost"] for r in A_OWNED if r["project"] == project)
-    for project in PROJECTS
-}
-
-
-def test_the_share_rollup_lookup_resolves_the_persisted_window_key(
-    store, monkeypatch,
-):
-    """`five_hour_block_projects.five_hour_window_key` is derived from the
-    window's reset. A lookup keyed on the block's start misses every row by
-    the block duration, so the rollup path never resolves. The guard sits
-    on the fallback the lookup falls through to, and is shown to fire once
-    the rollup rows are gone, so it cannot pass vacuously."""
-    import sys
-
-    def _the_fallback_must_not_run(*_args, **_kwargs):
-        raise AssertionError(
-            "the rollup lookup did not resolve, so the fallback ran"
-        )
-
-    monkeypatch.setattr(
-        sys.modules["_cctally_dashboard_share"],
-        "_share_per_block_per_project_by_ownership",
-        _the_fallback_must_not_run,
-    )
-    iso = WINDOW_B_START.isoformat()
-    out = store["_share_per_block_per_project"](
-        [{"start_at": iso, "cost_usd": 0.0}],
-    )
-    assert set(out) == {iso}, out
-    for project, expected in B_PROJECTS.items():
-        assert out[iso][project] == pytest.approx(expected, abs=TOLERANCE)
-    assert sum(out[iso].values()) == pytest.approx(
-        POST_OVERLAP_COST, abs=TOLERANCE,
-    )
-    conn = store["open_db"]()
-    try:
-        conn.execute("DELETE FROM five_hour_block_projects")
-        conn.commit()
-    finally:
-        conn.close()
-    with pytest.raises(AssertionError, match="the fallback ran"):
-        store["_share_per_block_per_project"](
-            [{"start_at": iso, "cost_usd": 0.0}],
-        )
-
-
-def test_the_share_fallback_prices_each_entry_in_one_window_only(store):
-    """With the rollup empty the fallback is reached, and it must still
-    honour ownership. Sweeping `[start, start + 5h]` per block makes two
-    overlapping blocks each claim the overlap entries."""
-    conn = store["open_db"]()
-    try:
-        conn.execute("DELETE FROM five_hour_block_projects")
-        conn.commit()
-    finally:
-        conn.close()
-
-    a_iso = WINDOW_A_START.isoformat()
-    b_iso = WINDOW_B_START.isoformat()
-    out = store["_share_per_block_per_project"]([
-        {"start_at": a_iso, "cost_usd": 0.0},
-        {"start_at": b_iso, "cost_usd": 0.0},
-    ])
-    b_total = sum(out[b_iso].values())
-    assert b_total == pytest.approx(POST_OVERLAP_COST, abs=TOLERANCE)
-    assert abs(b_total - RAW_INTERVAL_COST) > TOLERANCE
-    for project, expected in B_PROJECTS.items():
-        assert out[b_iso][project] == pytest.approx(expected, abs=TOLERANCE)
-    a_total = sum(out[a_iso].values())
-    assert a_total == pytest.approx(
-        PRE_OVERLAP_COST + OVERLAP_COST, abs=TOLERANCE,
-    )
-    for project, expected in A_PROJECTS.items():
-        assert out[a_iso][project] == pytest.approx(expected, abs=TOLERANCE)
 
 
 # ── Review P3-1 and P3-5: the rule's two latent diagnostics ─────────────

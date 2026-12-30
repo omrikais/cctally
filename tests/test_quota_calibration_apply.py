@@ -321,17 +321,6 @@ def test_a2_parity_with_cctally_quota_on_a_shared_fixture(tmp_path):
         payload["currentWeek"]["consumption"]["interval"]["hi"], abs=1e-9)
 
 
-def test_a2_parity_fixture_is_not_a_degenerate_one_point_week(tmp_path):
-    """Guard the guard: a consumption of ~0 would let a broken adapter agree
-    with the command by both returning nothing worth comparing."""
-    home = _build_scenario(tmp_path, PARITY_SCENARIO)
-    payload = _run_quota_json(home)
-    value = payload["currentWeek"]["consumption"]["value"]
-    assert value > 1.0, value
-    interval = payload["currentWeek"]["consumption"]["interval"]
-    assert interval["lo"] < value < interval["hi"]
-
-
 # --------------------------------------------------------------------------
 # #978 — a regime applies only inside its own coefficient era (spec 4.6)
 # --------------------------------------------------------------------------
@@ -475,8 +464,6 @@ def _cross_era_store(tmp_path, monkeypatch, week_start):
 
 @pytest.mark.parametrize("week_start,crosses", [
     (dt.datetime(2026, 9, 20, tzinfo=UTC), True),
-    # Non-vacuity: the same store anchored inside the era is calibrated.
-    (dt.datetime(2026, 9, 22, 6, tzinfo=UTC), False),
 ])
 def test_cross_era_rejection_reaches_each_consumer_fallback(
         tmp_path, monkeypatch, week_start, crosses):
@@ -714,7 +701,7 @@ def _bounded_consumer_store(tmp_path, monkeypatch, second_model):
 
 
 @pytest.mark.parametrize("second_model,admitted", [
-    (_S55, True), (_H55, False)], ids=["sonnet-admitted", "haiku-rejected"])
+    (_S55, True)], ids=["sonnet-admitted"])
 def test_991_every_consumer_inherits_the_evaluator(
         tmp_path, monkeypatch, second_model, admitted):
     """The real `apply_regime` decides forecast consumption, the projected

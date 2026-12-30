@@ -26,6 +26,11 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 
+# A loader that finds this file by path need not have bin/ on sys.path.
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _lib_data_dir
+
 
 def _cctally():
     return sys.modules["cctally"]
@@ -92,18 +97,24 @@ def _init_paths_from_env() -> None:
     global CLAUDE_PROJECTS_DIR, CLAUDE_JSON_PATH
     global TELEMETRY_INSTALL_ID_PATH, TELEMETRY_LAST_BEAT_PATH
     global TELEMETRY_NOTICE_SHOWN_PATH, TELEMETRY_FIRST_SEEN_PATH
+    global PRICING_PACK_PATH, PRICING_UPDATE_STATE_PATH
+    global PRICING_UPDATE_LAST_FETCH_PATH, PRICING_UPDATE_LOCK_PATH
+    global PRICING_NOTICE_PATH
 
     home = pathlib.Path.home()
 
     # Dev-instance isolation (docs/superpowers/specs/2026-05-26-dev-instance-
     # isolation-design.md). Resolve the APP_DIR base first; all other path
     # constants derive from it. First match wins:
-    #   1. explicit CCTALLY_DATA_DIR override (also the test/harness pin)
+    #   1. explicit CCTALLY_DATA_DIR override (also the test/harness pin). One
+    #      that names the default path or the recorded folder becomes the
+    #      default path, so a disk that is gone is never recreated (#1001)
     #   2. auto-detected dev checkout -> cctally-dev (sets DEV_MODE)
     #   3. prod default (byte-identical to pre-feature behavior)
     _data_dir_override = os.environ.get("CCTALLY_DATA_DIR", "").strip()
     if _data_dir_override:
-        APP_DIR = pathlib.Path(_data_dir_override).expanduser()
+        APP_DIR = pathlib.Path(
+            _lib_data_dir.normalize_override(home, _data_dir_override))
         DEV_MODE = False
     elif _is_dev_checkout():
         APP_DIR = home / ".local" / "share" / "cctally-dev"
@@ -256,6 +267,14 @@ def _init_paths_from_env() -> None:
     TELEMETRY_NOTICE_SHOWN_PATH = APP_DIR / "telemetry.notice-shown"
     TELEMETRY_FIRST_SEEN_PATH = APP_DIR / "telemetry.first-seen"
 
+    # Fetched model prices (#1185). An installation that never fetches has
+    # none of these files.
+    PRICING_PACK_PATH = APP_DIR / "pricing-pack-v1.json"
+    PRICING_UPDATE_STATE_PATH = APP_DIR / "pricing-update-state.json"
+    PRICING_UPDATE_LAST_FETCH_PATH = APP_DIR / "pricing-update.last-fetch"
+    PRICING_UPDATE_LOCK_PATH = APP_DIR / "pricing-update.lock"
+    PRICING_NOTICE_PATH = APP_DIR / "pricing-notice.json"
+
     CLAUDE_SETTINGS_PATH = home / ".claude" / "settings.json"
 
     # Claude's own identity file (#341): `~/.claude.json` carries the
@@ -360,6 +379,71 @@ def _real_prod_data_dir() -> pathlib.Path:
     except Exception:
         home = pathlib.Path.home()
     return home / ".local" / "share" / "cctally"
+
+
+def production_home() -> "pathlib.Path | None":
+    """The home folder whose installation `_real_prod_data_dir` names, or None
+    where a test pointed that seam at some other folder."""
+    prod = _real_prod_data_dir()
+    if len(prod.parents) < 3:
+        return None
+    home = prod.parents[2]
+    return home if prod == _lib_data_dir.default_data_dir(home) else None
+
+
+def _production_record() -> "tuple[dict | None, bool]":
+    """The production installation's location record, and whether one exists
+    that cannot be read."""
+    home = production_home()
+    if home is None:
+        return None, False
+    try:
+        return _lib_data_dir.read_record(home), False
+    except _lib_data_dir.RecordInvalid:
+        return None, True
+
+
+def _recorded_entries(record: "dict | None") -> "list[dict]":
+    if not record:
+        return []
+    move = record["move"] or {}
+    entries = [record["active"], move.get("from"), move.get("to"), *record["retained"]]
+    return [entry for entry in entries if entry]
+
+
+def protected_data_dirs() -> "tuple[pathlib.Path, ...]":
+    """Every folder that holds, or held, the production data (#1001 §4.10): the
+    default path, the folder it leads to, and the recorded ones, which stay
+    protected when their link is lost or their disk is away."""
+    found = [_real_prod_data_dir()]
+    home = production_home()
+    if home is not None:
+        location = _lib_data_dir.classify(home, scan=False)
+        found += [location.folder, *(e["path"] for e in location.inactive)]
+        found += [e["path"] for e in _recorded_entries(_production_record()[0])]
+    return tuple(dict.fromkeys(pathlib.Path(path) for path in found if path))
+
+
+def is_protected_data_dir(path) -> bool:
+    """Whether a development binary has to leave ``path`` alone (#1001 §4.10).
+
+    By file identity, so any spelling counts, and by the folder's own marker, so
+    a copy that the user renamed counts too. A record that cannot be read could
+    name any folder: then only the development and preview folders are free."""
+    if any(_lib_data_dir.same_place(path, known) for known in protected_data_dirs()):
+        return True
+    record, unreadable = _production_record()
+    if unreadable:
+        return (os.path.isdir(path)
+                and not _lib_data_dir.is_sibling(production_home(), path))
+    known = {entry["folderId"] for entry in _recorded_entries(record)}
+    if not known:
+        return False
+    try:
+        marker = _lib_data_dir.read_marker(path)
+    except OSError:
+        return False
+    return bool(marker) and marker.get("folderId") in known
 
 
 # === Statusline-persist / OAuth-backfill tunables ==========================
@@ -981,7 +1065,36 @@ def _is_private_owned_dir(target) -> bool:
             and st.st_uid == os.geteuid())
 
 
+def data_dir_request() -> dict:
+    """How this process selected ``APP_DIR``, as `_lib_data_dir.classify`
+    takes it (#1001). A path that is not the default one counts as an override,
+    also when a test set ``APP_DIR`` directly."""
+    home = pathlib.Path.home()
+    if DEV_MODE:
+        return {"development": True}
+    if APP_DIR == _lib_data_dir.default_data_dir(home):
+        return {}
+    return {"override": str(APP_DIR), "preview": is_preview_channel()}
+
+
+def data_dir_location(**options) -> "_lib_data_dir.Location":
+    """The classifier's answer for this process. Reads only."""
+    return _lib_data_dir.for_report(_lib_data_dir.classify(
+        pathlib.Path.home(), **{**data_dir_request(), **options}))
+
+
+def data_dir_shown(location: "_lib_data_dir.Location") -> str:
+    """The path that reports name: the folder that a link leads to, and
+    otherwise the path as it was given."""
+    if location.source in ("link", "recorded") and location.folder:
+        return location.folder
+    return str(APP_DIR)
+
+
 def ensure_dirs() -> None:
+    # #1001 §4.4: the folder may have been replaced since this process was
+    # admitted, and one that is created here is locked at once.
+    _lib_data_dir.require_admitted()
     # #1216 §5.8: `load_config()` reaches here on every sync tick. When both
     # directories are already private and the user's, nothing is created or
     # hardened; the only AD20 duty left is retiring a stale access record,
@@ -994,6 +1107,7 @@ def ensure_dirs() -> None:
         return
     APP_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _lib_data_dir.require_admitted()
     # cache.db holds plaintext conversation prose at rest (Plan 2, spec §5), so
     # the data dir must be 0700. Hardening it here in the shared primitive means
     # a stats-first cold start — open_db() materializing APP_DIR before any
@@ -1538,6 +1652,25 @@ def store_refusal_record(exc: BaseException) -> "dict | None":
             and getattr(exc, "query_refusal", False)):
         return {"store": exc.store, "reason": exc.reason, "detail": str(exc)}
     return None
+
+
+def without_tracebacks(exc):
+    """``exc``, fit to be kept after its ``except`` block ends (#1104).
+
+    A traceback holds every frame up to the thread's root, and one of those
+    frames usually holds the kept error, so the error and all those frames
+    keep each other alive. The dashboard keeps such a cycle once a full
+    collection has met it. The errors ``exc`` was raised from hold their own
+    tracebacks, so they lose them too. An error raised again gets a new one:
+    raise a copy of a kept error, not the error itself."""
+    links, seen = [exc], set()
+    while links:
+        link = links.pop()
+        if link is not None and id(link) not in seen:
+            seen.add(id(link))
+            link.__traceback__ = None
+            links += (link.__cause__, link.__context__)
+    return exc
 
 
 class QueryAuthorityViolation(BaseException):

@@ -13,10 +13,14 @@ import { SortableHeader } from '../components/SortableHeader';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
 import { PanelReadFailures } from '../components/PanelReadFailure';
-import { failedSources, panelReadState } from '../lib/dashboardPresentation';
+import { compositionText } from '../lib/allComposition';
+import { compositionSources, failedSources, panelReadState } from '../lib/dashboardPresentation';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
+import { CostFigure } from '../components/AntigravityFigures';
+import { emptyCopy } from '../lib/antigravity';
 import { fmt } from '../lib/fmt';
+import { isSourceName, PROVIDER_LABEL } from '../lib/providers';
 import { modelChipClass, modelChipStyle } from '../lib/model';
 import { HighlightText } from '../lib/highlightText';
 import { rovingAction } from '../lib/sessionsRovingKeyboard';
@@ -82,6 +86,7 @@ export function SourceSessionsGrid() {
 
   const isMobile = useIsMobile();
   const isAll = activeSource === 'all';
+  const { made, missing } = compositionText(env);
   const view = resolveSourceView(env, activeSource);
   const gate = gateSessions(view);
   const rows = getRenderedSourceRows();
@@ -100,11 +105,13 @@ export function SourceSessionsGrid() {
   const transcriptsOn = transcriptsEnabled(env);
   const total = activeSource === 'claude'
     ? env?.sessions?.total ?? rows.length
-    : activeSource === 'codex'
+    : activeSource !== 'all'
       ? (view.entry?.data as { sessions?: { total_sessions?: number } } | null)?.sessions?.total_sessions ?? rows.length
       : allRows.length;
-  const emptyLabel = activeSource === 'claude' ? 'No sessions yet.' : isAll ? 'No sessions yet.' : 'No Codex sessions yet.';
-  const tableTestId = activeSource === 'claude' ? 'claude-sessions-table' : isAll ? 'source-sessions-table' : 'codex-sessions-table';
+  const emptyLabel = activeSource === 'claude' || activeSource === 'all'
+    ? 'No sessions yet.'
+    : emptyCopy(env, activeSource, `No ${PROVIDER_LABEL[activeSource]} sessions yet.`);
+  const tableTestId = isAll ? 'source-sessions-table' : `${activeSource}-sessions-table`;
 
   // #299 roving-tabindex: the single body tab stop is the ROW keyed by identity
   // (the opaque source key), surviving re-sort/re-filter; falls back to the
@@ -157,7 +164,7 @@ export function SourceSessionsGrid() {
     if (action.kind === 'activateRow') {
       const src = tr.dataset.detailSource;
       const key = tr.dataset.detailKey;
-      if ((src === 'claude' || src === 'codex') && key) {
+      if (isSourceName(src) && key) {
         if (activeSource === 'claude' && src === 'claude') {
           dispatch({ type: 'OPEN_MODAL', kind: 'session', sessionId: key });
         } else {
@@ -232,7 +239,9 @@ export function SourceSessionsGrid() {
               className="sessions-account-note"
               data-testid="sessions-account-note"
               title={isAll
-                ? `Showing only ${scope.card?.label ?? 'this account'}'s Codex sessions. Claude sessions are not filtered by account.`
+                ? `Showing only ${scope.card?.label ?? 'this account'}'s Codex sessions. ${
+                  compositionSources(env, 'all').filter((source) => source !== 'codex')
+                    .map((source) => PROVIDER_LABEL[source]).join(' and ')} sessions are not filtered by account.`
                 : `Showing only ${scope.card?.label ?? 'this account'}'s sessions.`}
             >
               {isAll ? 'Codex: ' : ''}
@@ -305,7 +314,7 @@ export function SourceSessionsGrid() {
           would contradict a recency claim. Must precede the mobile controls,
           or its negative top margin pulls it into their padded strip. */}
       {isAll && (
-        <div className="panel-range-note">both providers, interleaved</div>
+        <div className="panel-range-note">{made}, interleaved{missing != null ? ` · ${missing}` : ''}</div>
       )}
       {isMobile && <SessionsControls unavailable={unread} />}
       <div className="panel-body panel-body--scroll" id="panel-sessions-body">
@@ -390,14 +399,17 @@ export function SourceSessionsGrid() {
                         tabIndex={-1}
                         aria-label={activeSource === 'claude'
                           ? r.title ? `Open session details: ${r.title}` : `Open session details, started ${recency}`
-                          : `Open ${r.source} session details: ${sessionTitle}`}
+                          : `Open ${r.source} session details: ${sessionTitle}${r.source === 'antigravity' ? ` in ${r.project}` : ''}`}
                         onClick={(e) => {
                           e.stopPropagation();
                           openSession(r);
                         }}
                       >
                         {isAll && <SourceChip source={r.source} />}
-                        {r.title ? <HighlightText text={r.title} query={searchText} /> : <span className="sess-title-empty" aria-hidden="true">—</span>}
+                        {r.title
+                          // Beside the provider chip the desktop column has no room for the call count.
+                          ? <span className={isAll && r.antigravity ? 'sess-calls' : undefined}><HighlightText text={r.title} query={searchText} /></span>
+                          : <span className="sess-title-empty" aria-hidden="true">—</span>}
                       </button> : r.title ? <HighlightText text={r.title} query={searchText} /> : <span className="sess-title-empty" aria-hidden="true">—</span>}
                     </td>
                     <td className="project" role="gridcell">
@@ -414,7 +426,9 @@ export function SourceSessionsGrid() {
                       ) : <span title="Project still resolving"><HighlightText text={r.project} query={searchText} /></span>}
                     </td>
                     <td className="num cache" role="gridcell">{r.cacheHitPct == null ? '—' : fmt.pct0(r.cacheHitPct)}</td>
-                    <td className={`num cost ${costClass(r.costUsd)}`} role="gridcell"><HighlightText text={fmt.usd2(r.costUsd)} query={searchText} /></td>
+                    <td className={`num cost ${costClass(r.costUsd)}`} role="gridcell">{r.antigravity
+                      ? <CostFigure cost={r.costUsd} antigravity={r.antigravity} />
+                      : <HighlightText text={fmt.usd2(r.costUsd)} query={searchText} />}</td>
                   </tr>
                 );
               })}

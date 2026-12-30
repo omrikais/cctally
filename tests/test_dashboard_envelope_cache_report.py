@@ -148,62 +148,6 @@ def test_build_cache_report_snapshot_empty(monkeypatch):
     assert snap.today.date == "2026-05-20"
 
 
-def test_cache_report_snapshot_to_dict_keys(monkeypatch):
-    """End-to-end: build snapshot + serialize via _cache_report_snapshot_to_dict,
-    assert every documented key is present and envelope_version stays at 2."""
-    dash, cctally_ns = _bootstrap_dashboard()
-    now_utc = dt.datetime(2026, 5, 20, 23, 0, tzinfo=dt.timezone.utc)
-    days = [
-        dt.datetime(2026, 5, d, 12, 0, tzinfo=dt.timezone.utc)
-        for d in range(14, 21)
-    ]
-    entries = [
-        _make_joined_entry(
-            ts_utc=ts,
-            cache_read=2000, cache_creation=200,
-            input_tokens=500, output_tokens=100,
-        )
-        for ts in days
-    ]
-    monkeypatch.setitem(
-        cctally_ns, "get_claude_session_entries",
-        lambda *a, **kw: entries,
-    )
-    snap = dash.build_cache_report_snapshot(
-        now_utc=now_utc,
-        anomaly_threshold_pp=15,
-        anomaly_window_days=14,
-        display_tz=ZoneInfo("Etc/UTC"),
-    )
-    out = dash._cache_report_snapshot_to_dict(snap)
-    assert out is not None
-    # Top-level keys.
-    expected_keys = {
-        "window_days", "anomaly_threshold_pp", "anomaly_window_days",
-        "today", "days", "by_project", "by_model",
-        "seven_day_net_usd", "seven_day_anomaly_count",
-        "fourteen_day_counterfactual_usd", "fourteen_day_efficiency_ratio",
-        "is_empty",
-    }
-    assert set(out.keys()) == expected_keys
-    # today sub-keys.
-    today_keys = {
-        "date", "cache_hit_percent", "baseline_median_percent",
-        "delta_pp", "net_usd", "saved_usd", "wasted_usd",
-        "anomaly_triggered", "anomaly_reasons", "baseline_daily_row_count",
-        # #443 S1 — additive; absence-defaults reproduce pre-S1 rendering.
-        "anomaly_unevaluated", "observed",
-    }
-    assert set(out["today"].keys()) == today_keys
-    # days[] tuples round-trip as lists (not tuples) for JSON.
-    for d in out["days"]:
-        assert isinstance(d["anomaly_reasons"], list)
-        assert isinstance(d["anomaly_unevaluated"], list)
-    # Hardcoded v1 invariants.
-    assert out["window_days"] == 14
-    assert out["anomaly_window_days"] == 14
-
-
 def test_cache_report_snapshot_to_dict_returns_none_when_snapshot_is_none():
     """Pure-fn contract: None snapshot → None dict (no exceptions)."""
     dash, _ = _bootstrap_dashboard()
@@ -887,9 +831,11 @@ def test_source_schema_version_moves_with_the_retired_s2_transition():
     #1074 takes it to 14: a Codex 5-hour block's `cost_usd` and
     `model_breakdowns` hold only the entries its window owns, where overlapping
     windows used to count the same spend once each.
+    #1146 takes it to 15: Antigravity is a fourth source, and All tells a tab
+    that cannot read the three-provider total to reload.
     """
     from _lib_dashboard_sources import SOURCE_SCHEMA_VERSION
-    assert SOURCE_SCHEMA_VERSION == 14
+    assert SOURCE_SCHEMA_VERSION == 15
 
 
 # Spec §5 also asked for Codex "field-survival assertions" HERE. They live

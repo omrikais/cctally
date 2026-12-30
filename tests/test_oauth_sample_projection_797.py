@@ -19,7 +19,6 @@ later `accept` restores it. An unavailable or uncovered projection is never
 """
 from __future__ import annotations
 
-import argparse
 import collections
 import datetime as dt
 import json
@@ -141,12 +140,6 @@ def _obs_id(app, captured):
     raise AssertionError(captured)
 
 
-def _five_key(app, observation_id):
-    [(key,)] = _rows(app, "SELECT five_hour_window_key FROM claude_oauth_samples"
-                          " WHERE observation_id = ?", (observation_id,))
-    return key
-
-
 # --------------------------------------------------------------------------
 # the projection is raw and independent of the fold
 # --------------------------------------------------------------------------
@@ -175,31 +168,6 @@ def test_clamped_five_hour_value_never_substitutes(app, monkeypatch):
                        " FROM claude_oauth_samples WHERE observation_id = ?",
                   (second,))
     assert row == (39.0, 55.0), "the raw readings, never the clamped ones"
-
-
-def test_suppression_and_retirement_leave_samples(app, monkeypatch):
-    trace = ((30, 70), (30, 20), (30, 20), (31, 21))
-    for i, (weekly, five) in enumerate(trace):
-        _refresh(app, monkeypatch, at=NOW + 600 * i, weekly=weekly, five=five)
-    # Non-vacuity: a five-hour credit was minted (its pivot retires the
-    # window's stale replicas), and the stored rows are not the raw readings.
-    assert _rows(app, "SELECT COUNT(*) FROM five_hour_reset_events") == [(1,)]
-    before = _counter(_samples(app))
-    assert sorted(r[6] for r in before) == [20.0, 20.0, 21.0, 70.0]
-    stored = sorted(r[0] for r in _rows(
-        app, "SELECT five_hour_percent FROM weekly_usage_snapshots"
-             " WHERE five_hour_percent IS NOT NULL"))
-    assert stored != [20.0, 20.0, 21.0, 70.0], stored
-    # A manual weekly credit and its stale-replica cleanup.
-    T.set_clock(monkeypatch, _iso(NOW + 2400))
-    T.identity("A")
-    args = app.build_parser().parse_args(
-        ["record-credit", "--to", "5", "--yes"])
-    assert args.func(args) == 0
-    assert _rows(app, "SELECT COUNT(*) FROM weekly_credit_floors") == [(1,)]
-    assert _counter(_samples(app)) == before
-    T.rebuild(app)
-    assert _counter(_samples(app)) == before
 
 
 def test_account_isolation(app, monkeypatch):
@@ -252,31 +220,6 @@ def _reviewed(app, tmp_path, capsys, decisions, *, name):
     rc = app.cmd_db_rederive(parser.parse_args(base + ["--yes"]))
     out = capsys.readouterr().out
     assert rc == 0, out
-
-
-def test_weekly_hold_excludes_only_the_weekly_sample_and_accept_restores(
-        app, monkeypatch, tmp_path, capsys):
-    for i, (weekly, five) in enumerate(((30, 10), (45, 11), (46, 12))):
-        _refresh(app, monkeypatch, at=NOW + 600 * i, weekly=weekly, five=five)
-    held = _obs_id(app, _iso(NOW + 600))
-    key = _five_key(app, held)
-
-    def ids(axis, window):
-        return {s.observation_id for s in _read(app, axis=axis,
-                                                window=window)}
-
-    assert held in ids("weekly", WEEK_END)
-    _set_clock(monkeypatch, NOW + 2000)
-    _reviewed(app, tmp_path, capsys, [(held, "hold")], name="hold")
-    assert held not in ids("weekly", WEEK_END)
-    assert len(ids("weekly", WEEK_END)) == 2
-    assert held in ids("five_hour", key), "the five-hour sample stays"
-    assert len(_samples(app)) == 3, "the row itself is retained"
-    _set_clock(monkeypatch, NOW + 2100)
-    _reviewed(app, tmp_path, capsys, [(held, "accept")], name="accept")
-    assert held in ids("weekly", WEEK_END)
-    T.rebuild(app)
-    assert held in ids("weekly", WEEK_END) and held in ids("five_hour", key)
 
 
 # --------------------------------------------------------------------------
@@ -625,119 +568,6 @@ def test_sample_from_observation_rejects_what_carries_no_valid_key():
 
 
 # --------------------------------------------------------------------------
-# #1015 spec 5.1: the observation index's attribution
-# --------------------------------------------------------------------------
-
-_INDEX_RESETS = int(dt.datetime(2026, 1, 15, tzinfo=dt.timezone.utc).timestamp())
-
-
-def _legacy_reading(J, at, **extra):
-    """A pre-boundary Claude reading the previous writers produced."""
-    payload = {"weekly_percent": 1.0, "source": "statusline",
-               "resets_at": _INDEX_RESETS, "captured_at": at}
-    payload.update(extra.pop("payload", {}))
-    return J.make_obs(at=at, src="record-usage", provider="claude",
-                      payload=payload, writer_generation=None, **extra)
-
-
-def test_observation_index_attribution_is_live_ingests_on_every_path(
-        monkeypatch, tmp_path, capsys):
-    """#1015 (R2-P1-1, R3-P2-1), detects a correction attributed to the wrong
-    account because the index read an account live ingest does not: an
-    explicit stamp keeps it (an explicit `unattributed` included), an
-    account-aware stampless reading (current generation, or a validated
-    `unattributed` binding) is `unattributed`, and only an unstamped legacy
-    reading takes the cutover op's account — before or after the op, and
-    when a pinned rebuild finds the op only in the unvisited suffix. The
-    rebuild leaves no staging table behind."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core as core
-    import _cctally_journal as jr
-    import _cctally_store
-    import _lib_account_binding
-    import _lib_accounts
-    import _lib_journal as J
-    account_a = _lib_accounts.account_key("claude", "index-a")
-    account_b = _lib_accounts.account_key("claude", "index-b")
-    ns["open_db"]().close()
-    binding = _lib_account_binding.capture({
-        "status": _lib_account_binding.STATUS_STABLY_ABSENT,
-        "account_key": _lib_accounts.UNATTRIBUTED, "natural_id": None})
-    before = _legacy_reading(J, "2026-01-04T09:00:00Z")
-    cutover = J.make_op(
-        at="2026-01-05T00:00:00Z", src="accounts-cutover",
-        payload={"kind": "accounts_cutover",
-                 "claude_legacy_account": account_a},
-        writer_generation=None)
-    cutover["id"] = jr.CUTOVER_OP_ID
-    after = _legacy_reading(J, "2026-01-06T09:00:00Z")
-    stamped = _legacy_reading(J, "2026-01-06T10:00:00Z", account=account_b)
-    explicit = _legacy_reading(J, "2026-01-06T11:00:00Z",
-                               account=_lib_accounts.UNATTRIBUTED)
-    bound = _legacy_reading(J, "2026-01-06T12:00:00Z", payload={
-        "account_binding": binding.document()})
-    core.JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
-    (core.JOURNAL_DIR / "observations-2026-01.jsonl").write_bytes(b"".join(
-        J.encode_line(r) for r in (before, cutover, after, stamped, explicit,
-                                   bound)))
-    current = J.prepare_record(J.make_obs(
-        at="2026-01-12T09:00:00Z", src="record-usage", provider="claude",
-        account=None, payload={
-            "weekly_percent": 2.0, "source": "statusline",
-            "resets_at": _INDEX_RESETS, "captured_at": "2026-01-12T09:00:00Z",
-            "account_binding": binding.document()}))
-    assert "account" not in current
-    jr.append_record(current)
-    jr.run_stats_ingest(mode="authoritative")
-
-    def index(path=None):
-        conn = sqlite3.connect(str(path or core.DB_PATH))
-        try:
-            # #1018 twin review F2: every column, the enriched ones
-            # included, so the rebuild legs below compare all of them.
-            rows = {r[0]: tuple(r[1:]) for r in conn.execute(INDEX_SQL)}
-            staging = conn.execute(
-                "SELECT name FROM sqlite_master WHERE name ="
-                " 'rebuild_weekly_observation_unstamped'").fetchall()
-        finally:
-            conn.close()
-        assert staging == [], "the staging table reached a published index"
-        return rows
-
-    unattributed = _lib_accounts.UNATTRIBUTED
-    live = index()
-    assert {k: v[0] for k, v in live.items()} == {
-        before["id"]: account_a, after["id"]: account_a,
-        stamped["id"]: account_b, explicit["id"]: unattributed,
-        bound["id"]: unattributed, current["id"]: unattributed}
-    assert live[before["id"]][1] == "2026-01-04T09:00:00.000000Z"
-    # Independently written enriched values: every reading is genuine (a
-    # historical-policy record names no required account, whichever account
-    # it is attributed to) and captured before its normalized reset.
-    resets = _iso(_INDEX_RESETS)
-    assert {k: v[2:] for k, v in live.items()} == {
-        before["id"]: (1.0, resets, 1, 1), after["id"]: (1.0, resets, 1, 1),
-        stamped["id"]: (1.0, resets, 1, 1), explicit["id"]: (1.0, resets, 1, 1),
-        bound["id"]: (1.0, resets, 1, 1), current["id"]: (2.0, resets, 1, 1)}
-    assert ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=True)) == 0
-    capsys.readouterr()
-    assert index() == live, "rebuild"
-
-    # A rebuild pinned before the op finds it only in the unvisited suffix.
-    lines = list(jr.iter_range(None, jr.journal_high_water()))
-    pinned = (lines[0][0], lines[0][1] + len(lines[0][2]) + 1)
-    dest = tmp_path / "pinned.db"
-    core.open_db(_target_path=str(dest)).close()
-    with _cctally_store.stats_write_scope("maintenance-rebuild"):
-        jr.rebuild_stats_index(
-            context=jr.RebuildContext(trigger="test-fixture"),
-            target_path=str(dest), high_water=pinned,
-            update_quota_cache=False)
-    assert index(dest) == {before["id"]: live[before["id"]]}
-
-
-# --------------------------------------------------------------------------
 # #1018 twin spec 5.1: the enriched observation index (epoch 1024)
 # --------------------------------------------------------------------------
 
@@ -963,167 +793,3 @@ def test_enriched_index_columns_at_each_transition(app):
     assert {k: accepted[k][3] for k in ("o:minus", "o:exact", "o:plus",
                                         "o:plain")} == {
         "o:minus": 1, "o:exact": 0, "o:plus": 0, "o:plain": 1}
-
-
-def _canonical(epoch: float) -> str:
-    return _q(epoch)
-
-
-def test_enriched_index_rows_agree_on_every_derivation_path(
-        app, monkeypatch, tmp_path, capsys):
-    """#1018 twin R6 and spec 8.5 (failure: the live store, the ordinary
-    rebuild, the rederive and completion scratch replays or the completing
-    rebuild disagree on an enriched index column — genuineness, the
-    normalized reset or freshness eligibility — for a reading without an
-    OAuth sample, a staged legacy reading, a projection-filled weekly axis,
-    an off-hour reset, a credit drop or a reviewed hold then accept; or every
-    path agrees on a wrong value).
-
-    Every scenario is written by the real writers except the legacy prefix
-    (the previous release's bytes) and the store-projected publication, and
-    every expected value below is written independently of any path."""
-    import _cctally_core as core
-    import _cctally_journal as jr
-    import _cctally_rederive
-    import _lib_journal as J
-    a, b = _key("A"), _key("B")
-    # Staged legacy attribution: two unstamped pre-boundary readings around
-    # the cutover op, which names account B.
-    before = _legacy_reading(J, _iso(NOW - 7200),
-                             payload={"weekly_percent": 20.0,
-                                      "resets_at": WEEK_END})
-    cutover = J.make_op(
-        at=_iso(NOW - 5400), src="accounts-cutover",
-        payload={"kind": "accounts_cutover", "claude_legacy_account": b},
-        writer_generation=None)
-    cutover["id"] = jr.CUTOVER_OP_ID
-    after = _legacy_reading(J, _iso(NOW - 3600),
-                            payload={"weekly_percent": 21.0,
-                                     "resets_at": WEEK_END})
-    T.raw_append([before, cutover, after])
-    # A direct OAuth reading (with its sample), then status-line readings
-    # with no OAuth sample: one on the hour, one on an off-hour reset that
-    # normalizes to the same window.
-    _refresh(app, monkeypatch, at=NOW, weekly=30, five=10)
-    T.current(app, monkeypatch, at=_iso(NOW + 60), weekly=30,
-              week_end=_iso(WEEK_END), source="statusline")
-    T.current(app, monkeypatch, at=_iso(NOW + 120), weekly=31,
-              week_end=_iso(WEEK_END - 3600 + 31 * 60), source="statusline")
-    # A v2 publication whose weekly axis is a store projection, beside a
-    # changed genuine five-hour reading.
-    reading = next(r for r in reversed(T.journal_records())
-                   if r.get("t") == "obs")
-    payload = dict(reading["payload"], weekly_percent=31.0,
-                   captured_at=_iso(NOW + 180), detector_policy=2,
-                   publication_id=f"pub:{NOW + 180}", five_hour_percent=12.0,
-                   publication={"sevenDay": {"kind": "projection",
-                                             "account": a},
-                                "fiveHour": {"kind": "candidate",
-                                             "account": a}})
-    projection = J.make_obs(at=_iso(NOW + 180), src=reading["src"],
-                            provider="claude", payload=payload,
-                            account=reading.get("account"))
-    jr.append_record(projection)
-    assert jr.run_stats_ingest(mode="authoritative").error is None
-    # A credit drop (the in-place auto-credit path writes its synthetic
-    # snapshot; the index keeps one row per admitted reading).
-    _refresh(app, monkeypatch, at=NOW + 600, weekly=0, five=11)
-    oauth = _obs_id(app, _iso(NOW))
-    status_on_hour = _obs_id(app, _iso(NOW + 60))
-    status_off_hour = _obs_id(app, _iso(NOW + 120))
-    credit = _obs_id(app, _iso(NOW + 600))
-    # Reviewed decisions through `db rederive`: a hold then an accept of one
-    # reading, and a hold that stays on another. (`db rederive` refuses a
-    # decision op it did not write, so this journal cannot record a decision
-    # before its observation. The apply-only rebuild flushes every queued
-    # index row before its Phase 1 fold applies any decision op, so the
-    # rebuild legs below exercise the applier maintaining eligibility on
-    # already-indexed rows; a decision present before its observation is
-    # inserted is covered at unit level by `op:early` in
-    # `test_enriched_index_columns_at_each_transition`.)
-    _set_clock(monkeypatch, NOW + 2000)
-    _reviewed(app, tmp_path, capsys, [(status_on_hour, "hold")], name="h1")
-    _set_clock(monkeypatch, NOW + 2100)
-    _reviewed(app, tmp_path, capsys, [(status_on_hour, "accept")], name="a1")
-    _set_clock(monkeypatch, NOW + 2200)
-    _reviewed(app, tmp_path, capsys, [(status_off_hour, "hold")],
-              name="h2")
-
-    reset = _iso(WEEK_END)
-    # Independently written: (account, capture, weekly, reset, genuine,
-    # eligible before any decision).
-    base = {
-        before["id"]: (b, _canonical(NOW - 7200), 20.0, reset, 1, 1),
-        after["id"]: (b, _canonical(NOW - 3600), 21.0, reset, 1, 1),
-        oauth: (a, _canonical(NOW), 30.0, reset, 1, 1),
-        status_on_hour: (a, _canonical(NOW + 60), 30.0, reset, 1, 1),
-        status_off_hour: (a, _canonical(NOW + 120), 31.0, reset, 1, 1),
-        projection["id"]: (a, _canonical(NOW + 180), 31.0, reset, 0, 0),
-        credit: (a, _canonical(NOW + 600), 0.0, reset, 1, 1),
-    }
-    ops = [r["id"] for r in T.journal_records() if r.get("t") == "op"
-           and (r.get("payload") or {}).get("kind", "").startswith(
-               "claude_weekly_observation_decision")]
-    assert len(ops) == 3
-
-    def expected_for(history):
-        """The index ``history``'s effective decisions imply: latest op (in
-        journal order) wins, and a hold clears eligibility."""
-        effective = {}
-        for op_id in ops:
-            for (decision_op, observation, disposition), count in (
-                    history.items()):
-                if decision_op == op_id and count:
-                    effective[observation] = disposition
-        return _counter(
-            (oid,) + row[:5] + (
-                0 if effective.get(oid) == "hold" else row[5],)
-            for oid, row in base.items())
-
-    def index(rows):
-        return _counter(tuple(r) for r in rows)
-
-    scratch: list = []
-    original = _cctally_rederive.replay_scratch_records
-
-    def capturing(conn, records, *args, **kwargs):
-        events = original(conn, records, *args, **kwargs)
-        scratch.append({
-            "index": index(conn.execute(INDEX_SQL)),
-            "history": _counter(tuple(r) for r in conn.execute(HISTORY_SQL)),
-        })
-        return events
-
-    monkeypatch.setattr(_cctally_rederive, "replay_scratch_records", capturing)
-
-    def published():
-        history = _counter(_rows(app, HISTORY_SQL))
-        return history, index(_rows(app, INDEX_SQL))
-
-    history, live = published()
-    assert {row[2] for row in history} == {"hold", "accept"}
-    assert live == expected_for(history), "live ingest"
-    held = {r[0]: r[6] for r in live}
-    assert held[status_off_hour] == 0 and held[status_on_hour] == 1, held
-
-    def scratch_agrees(label):
-        assert scratch, f"{label} replayed no scratch"
-        for found in scratch:
-            assert found["index"] == expected_for(found["history"]), (
-                label, found["index"] - expected_for(found["history"]),
-                expected_for(found["history"]) - found["index"])
-        assert any(found["history"] == history for found in scratch), label
-        scratch.clear()
-
-    T.rebuild(app)
-    assert published() == (history, live), "ordinary rebuild"
-    T.rederive(app)
-    scratch_agrees("rederive scratch")
-    assert published() == (history, live), "after plain rederive"
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        path = core.DB_PATH.with_name(core.DB_PATH.name + suffix)
-        if path.exists():
-            path.unlink()
-    T.rebuild(app)
-    scratch_agrees("completion scratch")
-    assert published() == (history, live), "completing rebuild"

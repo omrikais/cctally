@@ -12,10 +12,13 @@ import {
 } from './alertIdentity';
 import { resolveSourceView } from '../store/sourceView';
 import {
+  makeAntigravityAlert,
+  makeAntigravityEnvelope,
   makeClaudeSourceData,
   makeClaudeSourceEntry,
   makeCodexSourceEntry,
   makeAllSourceEntry,
+  makeRecordedAntigravityData,
   makeSourceEnvelope,
   type SourceEnvelopeSlice,
 } from '../test-utils/sourceEnvelope';
@@ -169,6 +172,19 @@ describe('selectSourceAlertRows — active-source projection for the panel', () 
     // 00:00Z on the 20th, so Codex is genuinely first.
     const allRows = selectSourceAlertRows(resolveSourceView(env, 'all'));
     expect(allRows.map((r) => r.source)).toEqual(['codex', 'claude']);
+  });
+
+  // #1146 — once Antigravity takes part, the rows of the All view move to
+  // `composed`. Reading the older key would show an empty list, and an
+  // Antigravity row has no chip of its own yet.
+  it('reads the composed list, Antigravity rows included', () => {
+    const slice = makeAntigravityEnvelope('participating');
+    const composed = slice.sources.all.data!.composed!;
+    const own = makeAntigravityAlert();
+    composed.alerts.rows = [codexBudgetRow, own];
+    slice.sources.all.data!.alerts.rows = [];
+    const view = resolveSourceView(slice as unknown as Envelope, 'all');
+    expect(selectSourceAlertRows(view)).toEqual([codexBudgetRow, own]);
   });
 });
 
@@ -440,5 +456,29 @@ describe('alertAccount — the shared account accessor (#700)', () => {
     expect(alertAccount(entry)).toEqual({ key: 'acct-work', label: 'work-account' });
     const { accountKey: _k, accountLabel: _l, ...undecorated } = entry;
     expect(alertAccount(undecorated)).toBeNull();
+  });
+});
+
+// #1146 — the failure detected: an Antigravity crossing that takes a Codex
+// identity is hidden by a Codex crossing of the same period and threshold, or
+// is printed as Codex's.
+describe('Antigravity budget alerts', () => {
+  const own = makeAntigravityAlert();
+
+  it('has an identity, a chip and a severity of its own', () => {
+    expect(toastAlertId(own)).toBe(`antigravity:${own.key}`);
+    expect(seedFormsForRow(own)).toContain(`antigravity:${own.key}`);
+    expect(alertDisplay({ ...own, threshold: 90 })).toMatchObject({
+      source: 'antigravity', sourceLabel: 'Antigravity', chipLabel: 'BUDGET',
+      severity: 'warn', whenIso: own.alerted_at,
+    });
+  });
+
+  it('reaches the toast pipeline, and no account focus hides it', () => {
+    const slice = makeAntigravityEnvelope('partial', { data: makeRecordedAntigravityData() });
+    expect(collectToastAlertRows(slice as unknown as Envelope).map(toastAlertId))
+      .toContain(`antigravity:${own.key}`);
+    expect(filterAlertRowsForFocus([own], { claude: 'a'.repeat(32), codex: 'b'.repeat(32) }))
+      .toEqual([own]);
   });
 });

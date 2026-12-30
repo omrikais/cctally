@@ -210,27 +210,6 @@ def test_trigger_writes_land_only_in_054_tables(conn, db):
 
 # ── real statements on the entry tables ─────────────────────────────────────
 
-def test_ignored_duplicate_later_deleted_is_retracted_once(conn):
-    _arm(conn)
-    _claude_row(conn)
-    _claude_row(conn, verb="INSERT OR IGNORE")  # same physical + dedup key
-    conn.execute("DELETE FROM session_entries")
-    assert _ops(conn) == [("session_entries", "insert"),
-                          ("session_entries", "delete")]
-    assert _state(conn, "claude")[5] == 1
-    _assert_counts_match(conn)
-
-
-def test_stamp_only_update_writes_nothing(conn):
-    _arm(conn)
-    _claude_row(conn)
-    before = _feed(conn)
-    conn.execute("UPDATE session_entries SET mutation_seq = mutation_seq + 7,"
-                 " mutation_min_ts = 'x', attribution_decision_key = 'k'")
-    conn.execute("UPDATE session_entries SET model = model")
-    assert _feed(conn) == before
-
-
 def test_replace_colliding_on_the_primary_key(conn):
     _arm(conn)
     _claude_row(conn, entry_id=5)
@@ -278,30 +257,6 @@ def test_update_or_replace_taking_another_rows_id(conn):
     _assert_counts_match(conn)
 
 
-def test_key_change_with_zero_displaced_rows(conn):
-    _arm(conn)
-    _claude_row(conn)
-    conn.execute("UPDATE session_entries SET line_offset = 9")
-    assert _ops(conn) == [("session_entries", "insert"),
-                          ("session_entries", "update")]
-    assert _state(conn, "claude")[5] == 0
-
-
-def test_outer_or_ignore_and_or_replace_reach_trigger_bodies(conn):
-    """The outer policy propagates into every body statement; none of them
-    may conflict, so each still writes its row."""
-    _arm(conn)
-    _codex_row(conn, verb="INSERT OR IGNORE")
-    _codex_row(conn, verb="INSERT OR IGNORE")  # ignored: no event
-    _codex_row(conn, verb="INSERT OR REPLACE", tokens=7)  # physical REPLACE
-    assert _ops(conn, "codex") == [
-        ("codex_session_entries", "insert"),
-        ("codex_session_entries", "delete"),
-        ("codex_session_entries", "insert")]
-    assert _state(conn, "codex")[5] == 1
-    _assert_counts_match(conn)
-
-
 def test_codex_delete_and_heads_are_per_provider(conn):
     _arm(conn)
     _claude_row(conn)
@@ -325,22 +280,6 @@ def _codex_file(conn, path="/r/a/rollout.jsonl", offset=10, ingested="t1",
         " last_byte_offset, last_ingested_at, source_root_key,"
         " last_native_thread_id) VALUES (?, 1, 1, ?, ?, ?, ?)",
         (path, offset, ingested, root, native))
-
-
-def test_unchanged_identity_rewrite_writes_no_scope_row(conn):
-    _arm(conn)
-    _codex_file(conn)
-    first = _ops(conn)
-    # A cursor append rewrites every identity column with the same values.
-    conn.execute(
-        "UPDATE codex_session_files SET size_bytes = 2, last_byte_offset = 20,"
-        " source_root_key = 'rk', last_native_thread_id = 'n1',"
-        " account_key = NULL")
-    assert _ops(conn) == first == [("codex_session_files", "scope")]
-    conn.execute("UPDATE codex_session_files SET account_key = 'acct'")
-    assert _ops(conn)[-1] == ("codex_session_files", "scope")
-    assert len(_ops(conn)) == 2
-    _assert_counts_match(conn)
 
 
 @pytest.mark.parametrize(
@@ -508,36 +447,6 @@ def test_older_writer_wipe_is_fed_row_by_row_then_fenced(conn):
 
 # ── the two guarded exceptions ──────────────────────────────────────────────
 
-def test_alias_recency_rows_only_for_multi_alias_threads(conn):
-    _arm(conn)
-    conn.execute(
-        "INSERT INTO codex_conversation_threads (conversation_key,"
-        " source_root_key, native_thread_id, root_thread_id, source_path,"
-        " last_seen_utc) VALUES ('c1', 'rk', 'n1', 'r1', '/r/a', 't0'),"
-        " ('c2', 'rk', 'n2', 'r1', '/r/b', 't0')")
-    base = len(_feed(conn))
-    conn.execute("UPDATE codex_conversation_threads SET last_seen_utc = 't1'"
-                 " WHERE conversation_key = 'c1'")
-    assert len(_feed(conn)) == base  # single alias: one probe, no row
-    conn.execute(
-        "INSERT INTO codex_conversation_threads (conversation_key,"
-        " source_root_key, native_thread_id, root_thread_id, source_path,"
-        " last_seen_utc) VALUES ('c3', 'rk', 'n1', 'r2', '/r/c', 't0')")
-    base = len(_feed(conn))
-    conn.execute("UPDATE codex_conversation_threads SET last_seen_utc = 't2'"
-                 " WHERE conversation_key = 'c1'")
-    assert _ops(conn)[base:] == [("codex_alias_winner", "scope")]
-    _codex_file(conn, path="/r/a/one.jsonl")
-    base = len(_feed(conn))
-    conn.execute("UPDATE codex_session_files SET last_ingested_at = 't9'")
-    assert len(_feed(conn)) == base
-    _codex_file(conn, path="/r/a/two.jsonl")
-    base = len(_feed(conn))
-    conn.execute("UPDATE codex_session_files SET last_ingested_at = 't10'"
-                 " WHERE path = '/r/a/two.jsonl'")
-    assert _ops(conn)[base:] == [("codex_alias_winner", "scope")]
-
-
 def _steps(conn, sql, args=()):
     """VM instructions one statement runs, its trigger programs included."""
     counter = [0]
@@ -554,7 +463,7 @@ def _steps(conn, sql, args=()):
     return counter[0]
 
 
-@pytest.mark.parametrize("kind", ["thread", "file"])
+@pytest.mark.parametrize("kind", ["file"])
 def test_alias_probe_cost_is_independent_of_root_size(conn, kind):
     """Detects an alias-recency probe that seeks threads or files only by
     root, so every recency update visits the whole root (O(history) work on

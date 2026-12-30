@@ -188,6 +188,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import functools
 import json
 import math
 import os
@@ -215,6 +216,7 @@ def _cctally():
 # === Honest imports from extracted homes ===================================
 # Spec 2026-05-17-cctally-core-kernel-extraction.md §3.3.
 import _cctally_core
+import _lib_data_dir
 from _cctally_core import eprint, _now_utc
 from _cctally_config import save_config
 
@@ -513,6 +515,7 @@ def _save_update_state(state: dict[str, Any]) -> None:
     writers via ``UPDATE_LOCK_PATH`` (spec §5.3).
     """
     c = _cctally()
+    _lib_data_dir.require_admitted()
     _cctally_core.UPDATE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(state, indent=2, sort_keys=True) + "\n"
@@ -565,6 +568,7 @@ def _save_update_suppress(suppress: dict[str, Any]) -> None:
     """Persist ``update-suppress.json`` atomically. Same idiom as
     :func:`_save_update_state`."""
     c = _cctally()
+    _lib_data_dir.require_admitted()
     _cctally_core.UPDATE_SUPPRESS_PATH.parent.mkdir(parents=True, exist_ok=True)
     payload = (
         json.dumps(suppress, indent=2, sort_keys=True) + "\n"
@@ -619,6 +623,7 @@ def _acquire_update_lock() -> int:
         COMMAND=cctally update
     """
     c = _cctally()
+    _lib_data_dir.require_admitted()
     _cctally_core.UPDATE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(
         str(_cctally_core.UPDATE_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o644
@@ -707,6 +712,7 @@ def _write_install_success_record(version: str) -> None:
     step can neither hide a new install nor revive an old one.
     """
     path = _cctally_core.INSTALL_SUCCESS_RECORD_PATH
+    _lib_data_dir.require_admitted()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = (json.dumps({
         "_schema": _INSTALL_SUCCESS_RECORD_SCHEMA,
@@ -779,6 +785,15 @@ def _update_lock_is_held() -> bool:
         os.close(fd)
 
 
+def _open_update_log():
+    """Open ``update.log`` for appending. The folder is checked first (#1001
+    §4.4): an install can outlast a disk, and what then has the path is not
+    ours."""
+    _lib_data_dir.require_admitted()
+    _cctally_core.UPDATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    return open(_cctally_core.UPDATE_LOG_PATH, "a", encoding="utf-8")
+
+
 def _rotate_update_log_if_needed() -> None:
     """Rotate ``update.log`` → ``update.log.1`` when the live log
     crosses :data:`UPDATE_LOG_ROTATE_BYTES` (1 MB, spec §1.5).
@@ -792,6 +807,7 @@ def _rotate_update_log_if_needed() -> None:
     No-op when the file is absent or below threshold.
     """
     c = _cctally()
+    _lib_data_dir.require_admitted()
     try:
         size = _cctally_core.UPDATE_LOG_PATH.stat().st_size
     except FileNotFoundError:
@@ -1368,6 +1384,7 @@ def _do_update_check() -> None:
 
     # Touch marker FIRST — crash safety: a dead process mid-fetch must
     # not trigger another fetch within the TTL window.
+    _lib_data_dir.require_admitted()
     _cctally_core.UPDATE_CHECK_LAST_FETCH_PATH.parent.mkdir(parents=True, exist_ok=True)
     _cctally_core.UPDATE_CHECK_LAST_FETCH_PATH.touch()
 
@@ -1616,17 +1633,28 @@ def _spawn_detached_with_pid(
     return proc.pid
 
 
-def _exec_after_bulk_fence(exec_fn, entrypoint, argv) -> None:
+def _exec_after_bulk_fence(exec_fn, entrypoint, argv, before_exec=None) -> None:
     """#1157 §3.3: replace this process's image only after its bulk
     children are ended and reaped (`shutdown_fence`), so none outlives the
-    image as an orphan holding store locks. A failed exec reopens the
-    coordinator: the dashboard keeps serving."""
+    image as an orphan holding store locks. The Antigravity reader ends too
+    (#1146): its child holds the data folder, and its copies of conversations
+    stay while this process lives. A failed exec reopens the coordinator and
+    starts the reader again: the dashboard keeps serving. ``before_exec`` runs
+    last, and what it raises counts as a failed exec (#1185)."""
     import _lib_bulk_pass
+    antigravity = sys.modules.get("_cctally_dashboard_antigravity")
+    reader = antigravity.active_worker() if antigravity is not None else None
     _lib_bulk_pass.shutdown_fence()
+    if reader is not None:
+        reader.stop()
     try:
+        if before_exec is not None:
+            before_exec()
         exec_fn(entrypoint, argv)
     except BaseException:
         _lib_bulk_pass.reopen_after_fence()
+        if reader is not None:
+            reader.start()
         raise
 
 
@@ -1657,21 +1685,19 @@ def cmd_update_check_internal(args) -> int:
     """Hidden ``_update-check`` subcommand handler (spec §3.6).
 
     The detached-refresh worker — not user-facing. Logs lifecycle
-    events to ``update.log`` and rotates if needed. Always returns 0
-    (any error is logged but the process exits cleanly so the parent
-    spawn-and-forget contract holds).
+    events to ``update.log`` and rotates if needed. Returns 0 also after an
+    error, which is logged. The parent never reads the exit code, which is 3
+    when the data folder leaves during the check (#1001).
     """
     c = _cctally()
-    # Ensure APP_DIR exists so log + state writes succeed on first run.
-    _cctally_core.UPDATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(_cctally_core.UPDATE_LOG_PATH, "a", encoding="utf-8") as log_fd:
+        with _open_update_log() as log_fd:
             _log_update_event(log_fd, "CHECK_START")
             c._do_update_check()
             _log_update_event(log_fd, "CHECK_EXIT", rc=0)
     except Exception as e:
         try:
-            with open(_cctally_core.UPDATE_LOG_PATH, "a", encoding="utf-8") as log_fd:
+            with _open_update_log() as log_fd:
                 _log_update_event(log_fd, "CHECK_EXIT", rc=1, error=str(e)[:200])
         except Exception:
             pass
@@ -2367,10 +2393,9 @@ def _do_update_install(
                 quoted = " ".join(shlex.quote(c2) for c2 in cmd)
                 print(f"Would run: {quoted}")
         return 0
-    _cctally_core.UPDATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     lock_fd = c._acquire_update_lock()
     try:
-        with open(_cctally_core.UPDATE_LOG_PATH, "a", encoding="utf-8") as log_fd:
+        with _open_update_log() as log_fd:
             _log_update_event(log_fd, "INSTALL_START", method=method.method)
             for step_name, cmd in steps:
                 _log_update_event(log_fd, "STEP_START", name=step_name)
@@ -2505,12 +2530,16 @@ def _execvp_target_problem(entrypoint: str, argv: "list[str]") -> "str | None":
 
 class AutomaticRestartInProgress(Exception):
     """``UpdateWorker.start`` refused: the install watcher holds the restart
-    claim (#868, maintainer decision 6)."""
+    claim (#868, maintainer decision 6). ``reason`` is a
+    `RestartCandidate.reason`."""
 
-    def __init__(self, version: str) -> None:
+    def __init__(self, version: str, reason: str = "install") -> None:
         self.version = version
+        self.reason = reason
+        purpose = ("use new model prices" if reason == "pricing"
+                   else f"load v{version}")
         super().__init__(
-            f"The dashboard is restarting to load v{version}. "
+            f"The dashboard is restarting to {purpose}. "
             "Try again in a moment.")
 
 
@@ -2549,6 +2578,7 @@ class UpdateWorker:
         # while held, else None. Guarded by ``_lock`` together with
         # ``_current_id``, so a claim and an admitted run exclude each other.
         self._auto_restart_version: "str | None" = None
+        self._auto_restart_reason = "install"
 
     def start(self, version: "str | None") -> tuple[bool, str]:
         """Begin a run. Returns (accepted, run_id).
@@ -2561,7 +2591,8 @@ class UpdateWorker:
         """
         with self._lock:
             if self._auto_restart_version is not None:
-                raise AutomaticRestartInProgress(self._auto_restart_version)
+                raise AutomaticRestartInProgress(
+                    self._auto_restart_version, self._auto_restart_reason)
             if self._current_id is not None:
                 return (False, self._current_id)
             # Reap any stale entries from prior no-consumer runs. Safe
@@ -2584,7 +2615,8 @@ class UpdateWorker:
         with self._lock:
             return {"current_run_id": self._current_id}
 
-    def claim_automatic_restart(self, version: str) -> bool:
+    def claim_automatic_restart(self, version: str,
+                                reason: str = "install") -> bool:
         """Claim the in-place restart for the install watcher (#868).
 
         Fails while an update run is admitted, because that run owns its own
@@ -2598,6 +2630,7 @@ class UpdateWorker:
                     or self._auto_restart_version is not None):
                 return False
             self._auto_restart_version = version
+            self._auto_restart_reason = reason
             return True
 
     def release_automatic_restart(self) -> None:
@@ -2683,9 +2716,8 @@ class UpdateWorker:
                     },
                 )
             c._preflight_install(method, resolved_version)
-            _cctally_core.UPDATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
             lock_fd = c._acquire_update_lock()
-            log_fd = open(_cctally_core.UPDATE_LOG_PATH, "a", encoding="utf-8")
+            log_fd = _open_update_log()
             _log_update_event(log_fd, "INSTALL_START", method=method.method)
             for step_name, cmd in c._build_update_steps(method, resolved_version):
                 self._emit(run_id, {"type": "step", "name": step_name})
@@ -2767,6 +2799,38 @@ class InstallBootState:
     version: "str | None"
     root: "pathlib.Path | None"
     record_token: "str | None"
+    # #1185: where this process runs from, whatever is first on PATH, and the
+    # files of its `bin/`. None when they could not be read.
+    running_root: "pathlib.Path | None" = None
+    running_files: "dict[str, tuple] | None" = None
+
+
+def _running_root() -> pathlib.Path:
+    return pathlib.Path(os.path.realpath(__file__)).parent.parent
+
+
+def _program_files(root) -> "dict[str, tuple] | None":
+    """Name to size, modification time and inode of every file in
+    ``<root>/bin``."""
+    try:
+        with os.scandir(root / "bin") as entries:
+            found = {}
+            for entry in entries:
+                if entry.is_file():
+                    stat = entry.stat()
+                    found[entry.name] = (
+                        stat.st_size, stat.st_mtime_ns, stat.st_ino)
+            return found
+    except OSError:
+        return None
+
+
+def installation_intact(boot: InstallBootState) -> bool:
+    """Whether the program this process runs is still the one on disk (#1185).
+    An installer that replaces files in place, such as a manual npm install,
+    gives no sign when it is done, so any change says no."""
+    return (boot.running_root is not None and boot.running_files is not None
+            and _program_files(boot.running_root) == boot.running_files)
 
 
 def capture_install_boot_state() -> InstallBootState:
@@ -2777,17 +2841,42 @@ def capture_install_boot_state() -> InstallBootState:
         version=latest[0] if latest else None,
         root=_install_root_for_entrypoint(c.ORIGINAL_ENTRYPOINT),
         record_token=record.token if record else None,
+        running_root=_running_root(),
+        running_files=_program_files(_running_root()),
     )
 
 
 @dataclass(frozen=True)
 class RestartCandidate:
-    """A proven newer install. ``identity`` keys the retry budget: the version
-    with the record token (updater) or the resolved install root (Homebrew)."""
+    """A proven newer install (``reason`` is ``"install"``), or other model
+    prices for this one (``"pricing"``, #1185; ``version`` is then their
+    revision). ``identity`` keys the retry budget: the version with the record
+    token (updater) or the resolved install root (Homebrew), or the
+    `_cctally_pricing_pack.RestartGoal`."""
 
     version: str
     evidence: str
     identity: tuple
+    reason: str = "install"
+
+    def announcement(self, boot_version) -> str:
+        if self.reason == "install":
+            return (f"[update] restarting dashboard: v{boot_version} "
+                    f"-> v{self.version} ({self.evidence} install)")
+        return f"[pricing] restarting dashboard to use {self.evidence}"
+
+    def failure(self, exc) -> str:
+        if self.reason == "install":
+            return f"[update] automatic restart to v{self.version} failed: {exc}"
+        return (f"[pricing] automatic restart to use {self.evidence} "
+                f"failed: {exc}")
+
+
+def _restart_target_root(entrypoint: str, argv: "list[str]"):
+    """The install root `_resolve_execvp_target`'s answer starts."""
+    script = (argv[1] if len(argv) >= 2 and pathlib.Path(argv[1]).parts[-2:]
+              == ("bin", "cctally") else entrypoint)
+    return _install_root_for_entrypoint(script)
 
 
 class InstallWatch:
@@ -2801,6 +2890,11 @@ class InstallWatch:
     stopped before the exec, and an in-flight write is interrupted as in a
     crash. The claim on ``UpdateWorker`` keeps an admitted update run as the
     sole owner of its own restart.
+
+    It also restarts the same installation when a new process would use other
+    model prices (#1185). Such a restart must start exactly the files this
+    process runs, so it checks them once more under the update lock, right
+    before the exec.
     """
 
     def __init__(self, boot, *, worker_fn, exec_fn=os.execvp,
@@ -2819,6 +2913,9 @@ class InstallWatch:
         self._flush_s = flush_s
         # identity -> (failed attempts, monotonic time of the next attempt)
         self._attempts: dict = {}
+        # The pricing restart the log already called impossible.
+        self._told: "tuple | None" = None
+        self._update_lock: "int | None" = None
         self._stop = threading.Event()
         self._thread: "threading.Thread | None" = None
 
@@ -2831,6 +2928,48 @@ class InstallWatch:
             pass
 
     def find_candidate(self) -> "RestartCandidate | None":
+        candidate = self._find_install()
+        if candidate is None and not _update_lock_is_held():
+            candidate = self._find_prices()
+        return candidate
+
+    def _find_prices(self) -> "RestartCandidate | None":
+        import _cctally_pricing_pack
+        goal = _cctally_pricing_pack.wanted_restart()
+        if goal is None or not installation_intact(self._boot):
+            return None
+        what = ("the built-in model prices" if goal.source == "built-in"
+                else f"the model prices of {max(goal.revision.split('/'))}")
+        if _restart_target_root(
+                *_cctally()._resolve_execvp_target()) != self._boot.running_root:
+            if self._told != goal:
+                self._told = goal
+                self._say(f"[pricing] {what} apply at the next dashboard start: "
+                          "the cctally command now starts another installation")
+            return None
+        return RestartCandidate(goal.revision, what, goal, "pricing")
+
+    def _last_look(self, candidate, target) -> None:
+        """#1185: nothing may have changed since the checks before the bulk
+        fence, which can take a while. The update lock stays held until the
+        exec closes it, so no updater replaces the files under it."""
+        import _cctally_pricing_pack
+        self._update_lock = _cctally()._acquire_update_lock()
+        again = self._find_prices()
+        if (again is None or again.identity != candidate.identity
+                or _cctally()._resolve_execvp_target() != target):
+            raise UpdateError("the installation or its prices changed")
+        os.environ[_cctally_pricing_pack.RESTART_ENV] = (
+            _cctally_pricing_pack.restart_env(candidate.identity))
+
+    def _undo_last_look(self) -> None:
+        import _cctally_pricing_pack
+        os.environ.pop(_cctally_pricing_pack.RESTART_ENV, None)
+        lock, self._update_lock = self._update_lock, None
+        if lock is not None:
+            _cctally()._release_update_lock(lock)
+
+    def _find_install(self) -> "RestartCandidate | None":
         boot = self._boot
         if boot.version is None:
             return None
@@ -2881,18 +3020,27 @@ class InstallWatch:
                     problem = "the install changed before the restart"
             if problem is not None:
                 raise UpdateError(problem)
-            if not worker.claim_automatic_restart(candidate.version):
+            if not worker.claim_automatic_restart(
+                    candidate.version, candidate.reason):
                 return "deferred"
             claimed = True
-            self._say(f"[update] restarting dashboard: v{self._boot.version} "
-                      f"-> v{candidate.version} ({candidate.evidence} install)")
+            self._say(candidate.announcement(self._boot.version))
             # Lets a POST /api/update already refused under the claim finish
             # writing its 503 before the process image is replaced.
             self._sleep(self._flush_s)
             if self._stop.is_set():
                 worker.release_automatic_restart()
                 return "stopped"
-            _exec_after_bulk_fence(self._exec, entrypoint, argv)
+            if candidate.reason == "install":
+                _exec_after_bulk_fence(self._exec, entrypoint, argv)
+            else:
+                try:
+                    _exec_after_bulk_fence(
+                        self._exec, entrypoint, argv,
+                        before_exec=functools.partial(
+                            self._last_look, candidate, (entrypoint, argv)))
+                finally:
+                    self._undo_last_look()
         except Exception as exc:  # noqa: BLE001 — a failed attempt keeps serving
             if claimed:
                 worker.release_automatic_restart()
@@ -2900,8 +3048,7 @@ class InstallWatch:
             delay = (self._retry_delays[failures - 1]
                      if failures <= len(self._retry_delays) else math.inf)
             self._attempts[candidate.identity] = (failures, now + delay)
-            self._say(f"[update] automatic restart to v{candidate.version} "
-                      f"failed: {exc}")
+            self._say(candidate.failure(exc))
             return "failed"
         return "exec"
 
@@ -2928,6 +3075,9 @@ class InstallWatch:
 
 class _DashboardUpdateCheckThread(threading.Thread):
     """Dedicated update-check polling thread (spec §3.5).
+
+    It also starts the detached worker that fetches model prices when that is
+    due (#1185).
 
     Independent of the data-sync thread so it runs even under
     ``--no-sync`` (codex review fix #5). Wakes once per
@@ -2995,6 +3145,8 @@ class _DashboardUpdateCheckThread(threading.Thread):
         c = _cctally()
         while not self._stop_event.is_set():
             try:
+                import _cctally_pricing_pack
+                _cctally_pricing_pack.spawn_if_due()
                 # Self-heal runs every tick (every 30 min by default),
                 # NOT gated by `_is_update_check_due`'s 24h TTL. Catches
                 # the case where the user upgrades the npm package
@@ -3024,8 +3176,7 @@ class _DashboardUpdateCheckThread(threading.Thread):
                 # silently disable the polling cadence for the rest
                 # of the dashboard's lifetime.
                 try:
-                    _cctally_core.UPDATE_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-                    with open(_cctally_core.UPDATE_LOG_PATH, "a", encoding="utf-8") as log_fd:
+                    with _open_update_log() as log_fd:
                         _log_update_event(
                             log_fd, "CHECK_FAILED", error=str(e)[:200]
                         )

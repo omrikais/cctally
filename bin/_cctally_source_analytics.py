@@ -4303,27 +4303,36 @@ def _antigravity_command_label(args: object) -> str:
             or str(getattr(args, "command", "analytics")))
 
 
-def _antigravity_projects(conn, keys, group: str) -> dict:
+def antigravity_project_rows(conn, keys) -> list:
+    """``[(conversation_key, workspace_folder, git_root)]``: what
+    ``antigravity_population`` resolves, for a caller that ends its read
+    before it folds."""
+    import _cctally_antigravity_ingest as ingest
+    rows: list = []
+    for chunk in ingest._chunks(sorted({k for k in keys if k})):
+        marks = ",".join("?" * len(chunk))
+        rows.extend(tuple(row) for row in conn.execute(
+            "SELECT conversation_key, workspace_folder, git_root"
+            " FROM antigravity_conversations WHERE conversation_key IN ("
+            + marks + ")", chunk))
+    return rows
+
+
+def _antigravity_projects(rows, group: str, resolver_cache=None) -> dict:
     """``{conversation_key: (project_key, project_label)}`` per §6.5: the
     workspace folder through the selected grouping (exactly as a Codex
     thread's cwd), else the native git-root URI as the project root, else
     the unassigned bucket. Grouping never uses a basename."""
-    import _cctally_antigravity_ingest as ingest
-    resolution = _CodexProjectResolution(group)
+    resolution = _CodexProjectResolution(group, resolver_cache)
     out: dict = {}
-    for chunk in ingest._chunks(sorted(k for k in keys if k)):
-        marks = ",".join("?" * len(chunk))
-        for key, folder, git_root in conn.execute(
-                "SELECT conversation_key, workspace_folder, git_root"
-                " FROM antigravity_conversations WHERE conversation_key IN ("
-                + marks + ")", chunk):
-            if folder:
-                resolved, label = resolution.resolve(folder, None)
-            elif git_root:
-                resolved, label = git_root, _project_label(git_root)
-            else:
-                resolved = label = "(unassigned)"
-            out[key] = (opaque_project_key("antigravity", "antigravity", resolved), label)
+    for key, folder, git_root in rows:
+        if folder:
+            resolved, label = resolution.resolve(folder, None)
+        elif git_root:
+            resolved, label = git_root, _project_label(git_root)
+        else:
+            resolved = label = "(unassigned)"
+        out[key] = (opaque_project_key("antigravity", "antigravity", resolved), label)
     return out
 
 
@@ -4333,14 +4342,20 @@ def _antigravity_unassigned() -> tuple[str, str]:
 
 
 def antigravity_population(conn, attempts, *, group: str = "git-root",
-                           savings: bool = False) -> list:
+                           savings: bool = False, project_rows=None,
+                           resolver_cache=None) -> list:
     """Measured, priced, project-resolved attempts with collision-safe labels
     over exactly ``attempts`` (one read snapshot). Shared by the analytics
-    legs and the explain leg, so both resolve projects identically."""
+    legs, the explain leg and the dashboard, so all resolve projects
+    identically. ``project_rows`` are ``antigravity_project_rows`` already
+    read (``conn`` is then unused); ``resolver_cache`` is the dashboard
+    owner's observing memo (#1059)."""
     import _lib_antigravity_report as report
     import _lib_pricing
-    projects = _antigravity_projects(
-        conn, {a.conversation_key for a in attempts}, group)
+    if project_rows is None:
+        project_rows = antigravity_project_rows(
+            conn, {a.conversation_key for a in attempts})
+    projects = _antigravity_projects(project_rows, group, resolver_cache)
     population = []
     for row in attempts:
         project_key, project_label = projects.get(

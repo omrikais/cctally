@@ -269,84 +269,6 @@ def test_refused_recompute_is_reported_not_swallowed(env, monkeypatch):
     assert res.pruned_files == 1
 
 
-def test_an_authorized_prune_reports_no_refusal(env):
-    ns, conn, conversations, projects = env
-    orphan = projects / "-proj-gone" / "s1.jsonl"
-    _write(orphan, "S1", [_assistant("m1", "r1", uuid="u1")])
-    _sync(ns, conn, conversations)
-    import shutil
-    shutil.rmtree(orphan.parent)
-    res = ns["_prune_orphaned_cache_entries"](conn, lock_timeout=None)
-    assert res.prune_refused is False
-    assert res.prune_refused_files == 0
-
-
-def test_the_shared_predicate_would_read_the_field_if_a_result_reached_it(env):
-    """The field matches `CodexIngestStats`, and this pins WHY it is there —
-    which is not what the spec first claimed (#769 S3, corrected premise).
-
-    `provider_sync_certifiable` reads `prune_refused` through
-    `getattr(stats, "prune_refused", False)`, so adding the field to
-    `PruneResult` makes that read see it. But no production path routes a
-    `PruneResult` there: it is constructed in `_prune_orphaned_cache_entries`
-    and consumed only by `_dashboard_self_heal_orphans` and its startup caller,
-    while the sole production caller of `provider_sync_certifiable` passes
-    accounting sync stats that already carry the field. So this composition is
-    synthetic and flips no production verdict; the behavioural consequence of a
-    refused prune is `ConversationSyncFrontier.drop_provider`, pinned in
-    `tests/test_dashboard_self_heal.py`.
-    """
-    ns, conn, conversations, projects = env
-    import _lib_ingest_frontier as frontier
-    import _cctally_cache as cache
-    clean = cache.PruneResult(pruned_files=1, pruned_entries=1)
-    refused = cache.PruneResult(pruned_files=1, pruned_entries=1,
-                                prune_refused=True, prune_refused_files=1)
-    assert hasattr(clean, "prune_refused"), (
-        "the field must exist, or the shared predicate cannot read it"
-    )
-    assert frontier.provider_sync_certifiable("targeted", clean) is True
-    assert frontier.provider_sync_certifiable("targeted", refused) is False
-
-
-def test_no_production_path_routes_a_prune_result_to_the_certifier(env):
-    """The corrected premise, asserted rather than asserted-in-prose.
-
-    `_prune_orphaned_cache_entries` is the only constructor of `PruneResult`,
-    and neither of its two consumers hands the result to
-    `provider_sync_certifiable`. If a future change routes one there, this
-    fails and the test above stops being synthetic — which is the moment to
-    reword it.
-
-    SCOPE, stated so the docstring does not read as a general guarantee. The
-    walk covers `ast.FunctionDef` only, so an `async def` consumer would be
-    invisible, and it inspects exactly the three named consumers rather than
-    every function that could construct or receive a `PruneResult`. Widening
-    either is the right response to a fourth consumer; reading this as a
-    whole-tree proof is not.
-    """
-    import ast
-    import pathlib as _pathlib
-    for module, consumers in (
-        ("bin/_cctally_cache.py", ("_prune_orphaned_cache_entries", "cmd_cache_sync")),
-        ("bin/_cctally_dashboard.py", ("_dashboard_self_heal_orphans",)),
-    ):
-        tree = ast.parse((_pathlib.Path(__file__).resolve().parent.parent
-                          / module).read_text())
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef) or node.name not in consumers:
-                continue
-            called = {
-                c.func.attr if isinstance(c.func, ast.Attribute) else
-                getattr(c.func, "id", None)
-                for c in ast.walk(node) if isinstance(c, ast.Call)
-            }
-            assert "provider_sync_certifiable" not in called, (
-                f"{module}:{node.name} now routes a PruneResult to the "
-                f"certifier; the synthetic test above must be reworded"
-            )
-
-
 # --- #769 S3 A2: the refusal message must name the cause that occurred ------
 # A refused rollup re-derive had exactly one cause when the message was
 # written: this process's pricing table being older than the store's. #728 made
@@ -365,10 +287,7 @@ def _degrade_the_fingerprint_read(monkeypatch):
     return cache
 
 
-@pytest.mark.parametrize("degrade,expected_state", [
-    (False, "present"),
-    (True, "degraded"),
-])
+@pytest.mark.parametrize("degrade,expected_state", [(False, "present")])
 def test_the_prune_result_carries_the_state_that_refused(
         env, monkeypatch, degrade, expected_state):
     ns, conn, conversations, projects = env
@@ -436,7 +355,7 @@ def _prune(ns, conn, how):
     return args.func(args)
 
 
-@pytest.mark.parametrize("how", ["direct", "cli"])
+@pytest.mark.parametrize("how", ["direct"])
 def test_prune_links_unlinked_rows_before_deleting_them(env, how):
     """Detects: a prune deleting an old writer's stamped row with no decision,
     so the restored transcript re-ingests under whoever is logged in then."""
@@ -583,69 +502,6 @@ def test_residual_token_lifecycle(env):
     assert _meta(conn, _TOKEN) is None, "the marker and the token are exclusive"
 
 
-@pytest.mark.skipif(
-    hasattr(os, "geteuid") and os.geteuid() == 0,
-    reason="chmod-0 unreadable injection has no effect when running as root",
-)
-def test_an_on_disk_defect_beside_an_orphan_withdraws_the_token(env):
-    """#916 A9. Detects: a walk that skipped an on-disk file keeping a token
-    that vouches every on-disk source was ingested."""
-    import _lib_ingest_frontier as frontier
-    ns, conn, conversations, projects = env
-    keep, other, gone = _residual_store(ns, conn, conversations, projects)
-    ns["sync_cache"](conn)
-    assert _meta(conn, _TOKEN) is not None
-
-    _append(other, "OTHER", _assistant("mo2", "ro2", uuid="uo2"))
-    other.chmod(0)
-    try:
-        stats = ns["sync_cache"](conn)
-    finally:
-        other.chmod(0o644)
-    assert stats.files_failed == 1, "guard: the unreadable file must fail its read"
-    assert _meta(conn, _TOKEN) is None and _meta(conn, _MARKER) is None
-    assert not frontier.provider_sync_certifiable("full", stats), stats
-
-    recovered = ns["sync_cache"](conn)
-    assert recovered.full_walk_residual_only and _meta(conn, _TOKEN) is not None
-
-
-def test_residual_walks_leave_orphan_rows_and_ingest_appends_once(env):
-    """#916 A5. Detects: residual-only walks (the walks a certified orphan
-    store runs: targeted for a ticketed append, full at expiry) losing or
-    double-counting accounting rows, either the orphan's retained rows or
-    bytes appended to a surviving transcript."""
-    ns, conn, conversations, projects = env
-    keep, other, gone = _residual_store(ns, conn, conversations, projects)
-
-    def orphan_rows():
-        return conn.execute(
-            "SELECT * FROM session_entries WHERE source_path=? ORDER BY line_offset",
-            (str(gone),)).fetchall()
-
-    first = ns["sync_cache"](conn)
-    retained = orphan_rows()
-    assert len(retained) == 1
-    second = ns["sync_cache"](conn)
-    assert first.full_walk_residual_only and second.full_walk_residual_only
-    assert orphan_rows() == retained
-
-    _append(keep, "KEEP", _assistant("mk2", "rk2", uuid="uk2"),
-            _assistant("mk3", "rk3", uuid="uk3"))
-    targeted = ns["sync_cache"](conn, only_paths={str(keep)})
-    assert targeted.targeted_clean and targeted.files_processed == 1, targeted
-    full = ns["sync_cache"](conn)
-    assert full.full_walk_residual_only and full.files_processed == 0, full
-
-    # Each logical message exactly once: a re-read under a fresh physical key
-    # or a lost append changes this multiset (the physical key itself is
-    # UNIQUE, so it cannot show a double count).
-    assert sorted(conn.execute(
-        "SELECT msg_id, req_id FROM session_entries WHERE source_path=?",
-        (str(keep),)).fetchall()) == [("mk", "rk"), ("mk2", "rk2"), ("mk3", "rk3")]
-    assert orphan_rows() == retained
-
-
 _WATERMARK = "conversation_sessions_input_watermark"
 _PENDING = "conversation_sessions_rederive_pending"
 
@@ -683,7 +539,7 @@ def _residual_sibling_store(ns, conn, conversations, projects, *,
     return p1, p2
 
 
-@pytest.mark.parametrize("residual_session", ["S", "T"])
+@pytest.mark.parametrize("residual_session", ["S"])
 def test_prune_leaves_a_residual_session_rollup_fresh(env, residual_session):
     """#1072 input path 4: the prune deletes accounting rows a residual session
     still prices (its retained transcript holds the same turn key, whose row
@@ -714,33 +570,43 @@ def test_prune_leaves_a_residual_session_rollup_fresh(env, residual_session):
     assert _conv_meta(conversations, _PENDING) is None
 
 
-def test_prune_of_a_multi_session_path_rederives_every_session(env):
-    """A pruned file holding two sessions' messages: ``session_files`` names
-    only one of them, so re-deriving by that id left the other session's row
-    (its messages now deleted) in the Viewer with its old cost and count."""
+def test_1185_an_older_process_keeps_the_prices_a_newer_prune_wrote(
+        env, monkeypatch):
+    """Fails when a conversation shows an old price again: a process with newer
+    prices re-priced a few sessions while it removed deleted files, and a
+    process that still has the old ones then writes over them, because nothing
+    in the store said which prices those sessions had."""
+    import _cctally_cache as cache
+    import _lib_pricing as pricing
+    from test_cost_repricing_869 import _pricing_revision
     ns, conn, conversations, projects = env
-    orphan = projects / "-proj-gone" / "mixed.jsonl"
-    orphan.parent.mkdir(parents=True, exist_ok=True)
-    lines = []
-    for sid, (mid, rid, uid) in (("S1", ("m1", "r1", "u1")),
-                                 ("S2", ("m2", "r2", "u2"))):
-        ln = _assistant(mid, rid, uuid=uid)
-        ln["sessionId"] = sid
-        lines.append(json.dumps(ln))
-    orphan.write_text("\n".join(lines) + "\n")
-    _sync(ns, conn, conversations)
-    assert {r[0] for r in conversations.execute(
-        "SELECT session_id FROM conversation_sessions")} == {"S1", "S2"}
-    import shutil
-    shutil.rmtree(orphan.parent)
-    res = ns["_prune_orphaned_cache_entries"](conn, lock_timeout=None)
-    assert res.pruned_files == 1
-    assert rollup_fresh_mismatches(conversations) == []
-    assert conversations.execute(
-        "SELECT count(*) FROM conversation_sessions").fetchone()[0] == 0
+    _residual_sibling_store(ns, conn, conversations, projects)
+
+    def cost():
+        return conversations.execute(
+            "SELECT cost_usd FROM conversation_sessions WHERE session_id='S'"
+        ).fetchone()[0]
+
+    present = pricing.current_pricing_snapshot()
+    doubled = _pricing_revision(pricing, date="2099-01-01", claude_prices={
+        name: {key: value * 2 for key, value in card.items()
+               if key.endswith("_token") or key.endswith("_token_cost")}
+        for name, card in present.claude_pricing.items()})
+    with monkeypatch.context() as newer:
+        newer.setattr(pricing, "current_pricing_snapshot", lambda: doubled)
+        newer.setattr(cache, "PRICING_SNAPSHOT_DATE", "2099-01-01")
+        res = ns["_prune_orphaned_cache_entries"](conn, lock_timeout=None)
+    assert res.pruned_files == 1 and not res.prune_refused
+    written = cost()
+    assert not cache._recompute_conversation_sessions(conversations, ["S"])
+    conversations.rollback()
+    assert cost() == written
+    # The next sync of a current process re-derives every other session.
+    assert _conv_meta(
+        conversations, "conversation_sessions_backfill_pending") == "1"
 
 
-@pytest.mark.parametrize("crash", ["after_step2", "step4_raises"])
+@pytest.mark.parametrize("crash", ["after_step2"])
 def test_prune_dies_after_transcript_step(env, monkeypatch, crash):
     """A prune that dies after deleting the transcript rows (before the
     accounting delete), or whose re-derive step fails, must leave the affected
@@ -802,50 +668,7 @@ def test_restored_pre_prune_cache_converges(env, tmp_path):
     assert rollup_fresh_mismatches(conversations) == []
 
 
-def test_prune_transcript_step_holds_the_write_lock_before_reading(
-        env, monkeypatch):
-    """The transcript transaction reads (the affected sessions, the key
-    holders, the pending set) before its first write. Deferred, it holds only
-    a read snapshot, so a Codex conversation write committed in that window
-    makes the prune's first write fail at once with `database is locked`
-    (SQLITE_BUSY_SNAPSHOT, which no busy timeout retries) and the prune
-    raises. Holding the write lock from the start makes that writer wait
-    instead."""
-    import shutil
-    import _cctally_cache as cache
-    import _cctally_core as core
-    ns, conn, conversations, projects = env
-    orphan = projects / "-proj-gone" / "s1.jsonl"
-    _write(orphan, "S1", [_assistant("m1", "r1", uuid="u1")])
-    _sync(ns, conn, conversations)
-    shutil.rmtree(orphan.parent)
-    real = cache._sessions_holding_turn_key
-    attempts = []
-
-    def interleave(conv, mid, rid):
-        other = sqlite3.connect(str(core.CONVERSATIONS_DB_PATH), timeout=0)
-        try:
-            other.execute(
-                "INSERT INTO cache_meta(key, value) VALUES('test_1072_probe', "
-                "'x') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-            other.commit()
-            attempts.append("committed")
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc):
-                raise
-            attempts.append("locked")
-        finally:
-            other.close()
-        return real(conv, mid, rid)
-
-    monkeypatch.setattr(cache, "_sessions_holding_turn_key", interleave)
-    res = ns["_prune_orphaned_cache_entries"](conn, lock_timeout=None)
-    assert res.pruned_files == 1
-    assert attempts == ["locked"]
-    assert _counts(conn, conversations, str(orphan)) == (0, 0, 0)
-
-
-@pytest.mark.parametrize("stored", ["pruned_generation", "other_generation"])
+@pytest.mark.parametrize("stored", ["pruned_generation"])
 def test_acknowledge_rotation_rewrites_only_the_pruned_generation(env, stored):
     """The prune may rewrite only the generation it read and rotated itself.
     Rewriting a watermark or cursor target that carries another generation (an

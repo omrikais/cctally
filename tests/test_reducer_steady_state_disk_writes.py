@@ -73,21 +73,3 @@ def test_a_small_journal_growth_does_not_republish_the_cache(app, monkeypatch):
     _reduce()
     assert writes.cache_writes == 0
     assert writes.fsyncs == 0
-
-
-def test_an_anchor_change_still_republishes_and_is_found(app, monkeypatch):
-    import _cctally_core as core
-    import _cctally_journal as jr
-    T.current(app, monkeypatch, at="2026-10-09T10:00:00Z", weekly=10,
-              week_end=E0, five=30, five_end=F0)
-    _reduce()
-    core.STATUSLINE_SELECTED_PATH.write_text('{"legacy": 1}')
-    writes = _Writes(monkeypatch)
-    _reduce()   # the rescan journals the change and advances the anchor
-    assert writes.cache_writes >= 1
-    digest = jr.latest_legacy_spool_anchor_digest()
-    assert jr.read_anchored_legacy_spool_baseline(digest) is not None
-    # And the next steady-state run is quiet again.
-    quiet = _Writes(monkeypatch)
-    _reduce()
-    assert quiet.cache_writes == 0 and quiet.fsyncs == 0

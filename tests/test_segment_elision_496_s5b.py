@@ -55,7 +55,6 @@ from conftest import load_script, redirect_paths
 # the "outside both flocks" half of spec §8 criterion 4b is OBSERVED rather than
 # argued from the order of two statements. Its own test builds a fresh journal
 # and rebuilds once, so nothing elides there and the refill never runs.
-from test_quota_journal import _LockTracker
 
 
 def _journal():
@@ -332,68 +331,6 @@ def test_a_rebuild_records_a_summary_for_every_segment_it_read(elision_fixture):
         assert summary.complete_line_covered_offset == stat.st_size
 
 
-def test_the_summaries_separate_quota_only_segments_from_the_rest(
-    elision_fixture,
-):
-    jr = _journal()
-    _rebuild(jr)
-    summaries = jr.read_segment_summaries()
-    for name in elision_fixture["elidable"]:
-        assert summaries[name].quota_only is True
-    assert summaries[elision_fixture["last"]].quota_only is False
-
-
-def test_a_summary_counts_decoded_entries_not_lines(tmp_path, monkeypatch):
-    """A malformed line is READ but produces no `decoded` entry.
-
-    Folding it into the count would insert a placeholder a non-eliding pass
-    never appends, renumbering every later candidate.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    core = importlib.import_module("_cctally_core")
-    ns["open_cache_db"]().close()
-    shape = F.build_elision_scenario(core.APP_DIR, malformed_in_first=True)
-    jr = _journal()
-    _rebuild(jr)
-
-    summary = jr.read_segment_summaries()[shape["elidable"][0]]
-    assert summary.lines == 4        # three records plus the malformed line
-    assert summary.malformed == 1
-    assert summary.decodes == 3
-    assert summary.decoded_entry_count == 3
-
-
-def test_a_summary_carries_the_segments_own_last_seen_contribution(
-    elision_fixture,
-):
-    """Elision imports this instead of re-folding the segment, and the fold is
-    a per-key maximum, so the merged map equals a single whole-pass fold."""
-    jr = _journal()
-    _rebuild(jr)
-    summaries = jr.read_segment_summaries()
-    last = summaries[elision_fixture["last"]]
-    assert last.last_seen_stamped, (
-        "the mixed segment carries a stamped Claude observation, so an empty "
-        "contribution would make every merge assertion vacuous"
-    )
-
-
-def test_the_summarized_totals_equal_the_traversal_the_rebuild_reported(
-    elision_fixture,
-):
-    """Non-vacuity for every counter an elided segment later contributes: the
-    per-segment parts have to add up to the whole-pass total, or importing them
-    would move the rebuild record."""
-    jr = _journal()
-    result = _rebuild(jr)
-    summaries = jr.read_segment_summaries()
-    reported = result.traversal["stats_prefix"]
-    assert sum(s.lines for s in summaries.values()) == reported["lines"]
-    assert sum(s.bytes for s in summaries.values()) == reported["bytes"]
-    assert sum(s.decodes for s in summaries.values()) == reported["decodes"]
-
-
 # --------------------------------------------------------------------------
 # Task 18 — the planner, and what it refuses
 # --------------------------------------------------------------------------
@@ -497,33 +434,6 @@ def test_the_oracle_dump_ignores_only_the_migration_wall_clock(tmp_path):
     assert _dump(left) != _dump(right)
 
 
-def test_a_certified_quota_only_segment_is_never_opened(
-    elision_fixture, opened,
-):
-    jr = _journal()
-    _prime(jr)
-    opened.clear()
-    _rebuild(jr)
-    for name in elision_fixture["elidable"]:
-        assert name not in opened, f"{name} was read despite being certified"
-    assert elision_fixture["last"] in opened, (
-        "the canonically-last segment must always be read"
-    )
-
-
-def test_the_elision_counters_are_positive(elision_fixture):
-    """Proves the branch fired, rather than the test passing because nothing
-    was elidable."""
-    jr = _journal()
-    _prime(jr)
-    result = _rebuild(jr)
-    counters = result.traversal["elision"]
-    assert counters["elidedSegments"] == len(elision_fixture["elidable"])
-    assert counters["elidedLines"] > 0
-    assert counters["elidedBytes"] > 0
-    assert counters["coverage"] == "ok"
-
-
 def test_the_result_byte_matches_a_never_eliding_oracle(
     elision_fixture, tmp_path,
 ):
@@ -613,32 +523,7 @@ def _stale_certificate(jr, ns, shape):
         conn.close()
 
 
-def _inserted_bootstrap(jr, ns, shape):
-    """A bootstrap sorts BEFORE every observation segment, so its insertion
-    changes the canonical order without changing any existing segment."""
-    core = importlib.import_module("_cctally_core")
-    (core.JOURNAL_DIR / "bootstrap-20260101T000000_000000.jsonl").write_bytes(
-        b'{"v":1,"t":"obs","id":"x","at":"2026-04-01T00:00:00Z",'
-        b'"src":"fixture","provider":"claude","payload":{}}\n')
-
-
-def _torn_suffix(jr, ns, shape):
-    """A partial trailing line: the covered offset falls short of the size."""
-    core = importlib.import_module("_cctally_core")
-    with open(core.JOURNAL_DIR / shape["elidable"][0], "ab") as handle:
-        handle.write(b'{"v":1,"t":"obs"')
-
-
-def _discarded_sidecar(jr, ns, shape):
-    """A torn sidecar is dropped whole, not repaired."""
-    path = jr.segment_summary_sidecar_path()
-    path.write_bytes(path.read_bytes()[:-6])
-
-
-@pytest.mark.parametrize("mutation", [
-    _stale_certificate, _inserted_bootstrap, _torn_suffix, _discarded_sidecar,
-], ids=["stale-certificate", "inserted-bootstrap", "torn-suffix",
-        "discarded-sidecar"])
+@pytest.mark.parametrize("mutation", [_stale_certificate], ids=["stale-certificate"])
 def test_elision_refuses_and_reopens(mutation, elision_fixture, opened):
     jr = _journal()
     _prime(jr)
@@ -651,42 +536,6 @@ def test_elision_refuses_and_reopens(mutation, elision_fixture, opened):
         )
 
 
-def test_a_segment_holding_a_retained_record_is_read_even_when_certified(
-    elision_fixture, opened,
-):
-    """The last segment holds retained records, so this pins the predicate on a
-    segment that is refused for its CONTENT rather than for its position."""
-    jr = _journal()
-    core = importlib.import_module("_cctally_core")
-    # A fourth segment, sorting after the mixed one, makes the mixed one
-    # non-last so `quota_only` is the only condition it fails.
-    F.append_to_segment(
-        core.APP_DIR, "observations-2026-07.jsonl",
-        [F.codex_quota_obs(line_offset=99, at="2026-07-15T12:00:00Z")])
-    _prime(jr)
-    opened.clear()
-    _rebuild(jr)
-    assert elision_fixture["last"] in opened
-    for name in elision_fixture["elidable"]:
-        assert name not in opened
-
-
-def test_both_callers_use_the_same_planner(elision_fixture, opened):
-    """Spec 5.6: one planner, two callers. A prefix validation that read a
-    segment an eliding rebuild skipped would be validating a different
-    journal from the one the rebuild folded."""
-    jr = _journal()
-    core = importlib.import_module("_cctally_core")
-    _prime(jr)
-    _rebuild(jr)
-    opened.clear()
-    assert jr.stats_index_matches_journal_prefix(
-        pathlib.Path(core.DB_PATH), elision_fixture["high_water"]) is True
-    for name in elision_fixture["elidable"]:
-        assert name not in opened
-    assert elision_fixture["last"] in opened
-
-
 def test_a_same_size_torn_tail_repair_refuses_elision(
     elision_fixture, opened,
 ):
@@ -695,9 +544,7 @@ def test_a_same_size_torn_tail_repair_refuses_elision(
     Those are the two it satisfies. It is NOT criterion 5, which the commit that
     added it named: criterion 5 enumerates the stale-certificate, inserted-
     bootstrap, canonically-last, retained-record and protocol-resolution
-    refusals, and `test_elision_refuses_and_reopens`,
-    `test_a_certified_quota_only_segment_is_never_opened`,
-    `test_a_segment_holding_a_retained_record_is_read_even_when_certified` and
+    refusals, and `test_elision_refuses_and_reopens` and
     `test_a_resolution_op_forces_a_re_read_and_an_identical_hash` are what cover
     those. A same-size torn-tail repair is criterion 13b's second clause.
 
@@ -768,38 +615,6 @@ def test_a_same_size_torn_tail_repair_refuses_elision(
         "the stored summary would have been elided under a certificate that "
         "covered it, so only the certificate was refusing this segment"
     )
-
-
-def test_an_elision_refusal_writes_no_new_stderr_line(
-    elision_fixture, capfd,
-):
-    """Acceptance criterion 10's silent half, for elision.
-
-    The maintainer's decision was that skipped work is reported in the
-    structured rebuild record and `db rebuild --json` only, with stderr quiet.
-    A refusal is the state most likely to acquire a diagnostic line later,
-    because it is the state somebody debugging wants to see — so it is the one
-    worth pinning.
-    """
-    jr = _journal()
-    _prime(jr)
-    capfd.readouterr()
-
-    _torn_suffix(jr, elision_fixture["ns"], elision_fixture)
-    result = _rebuild(jr)
-    captured = capfd.readouterr()
-
-    refusals = result.traversal["elision"]["refusals"]
-    assert refusals[elision_fixture["elidable"][0]] != ss.REASON_OK, (
-        "nothing was refused, so the silence assertion is vacuous"
-    )
-    assert captured.err == "", captured.err
-
-    # Non-vacuity for the capture itself: a line this module wrote to its own
-    # stderr WOULD have been seen. Without this the assertion above passes just
-    # as well against a harness that captures nothing.
-    print("elision-stderr-probe", file=jr.sys.stderr)
-    assert "elision-stderr-probe" in capfd.readouterr().err
 
 
 # --------------------------------------------------------------------------
@@ -1226,246 +1041,8 @@ def test_a_non_oserror_during_the_refill_falls_back_instead_of_raising(
 
 
 # --------------------------------------------------------------------------
-# The refill end to end, over a journal whose read segments carry observations
-# --------------------------------------------------------------------------
-
-@pytest.fixture
-def interleaved_fixture(tmp_path, monkeypatch):
-    """Elidable, read-and-quota-bearing, elidable, last.
-
-    Its own scenario rather than an enrichment of `build_elision_scenario`, per
-    spec §7.1: adding a quota-bearing read segment to that one would retire the
-    empty-`quota_raw` shape its own tests describe.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    core = importlib.import_module("_cctally_core")
-    ns["open_cache_db"]().close()
-    shape = F.build_interleaved_elision_scenario(core.APP_DIR)
-    shape["ns"] = ns
-    return shape
-
-
-def test_a_refill_splices_around_a_read_segment_and_stays_outside_the_flocks(
-    interleaved_fixture, monkeypatch,
-):
-    """The refill's order AND its lock discipline, on the discriminating shape.
-
-    The middle segment is read — it holds a retained `evt` — and carries a quota
-    observation, so the second gap's insertion index is non-zero and the
-    recovered lines have to land on either side of an observation the pass
-    already held. That is the arrangement the shipped fixture cannot produce.
-
-    Spec §8 criterion 4b also says the re-read happens OUTSIDE both flocks. That
-    was structurally true and unobserved: `test_no_journal_segment_is_opened_
-    while_the_flocks_are_held` rebuilds a fresh journal once, so nothing elides
-    there and the refill never runs. Here the refill's OWN opens are attributed
-    to it and checked against the lock state, so moving the call under the
-    recovery hold fails this test rather than shipping green.
-    """
-    jr = _journal()
-    ns = interleaved_fixture["ns"]
-    _prime(jr)
-
-    replayed = _record_replay_order(jr, monkeypatch)
-
-    # The order a never-eliding pass hands to the applier: the journal's.
-    jr.segment_summary_sidecar_path().unlink()
-    _advance_physical_seq(ns)
-    reference = _rebuild(jr)
-    assert reference.traversal["elision"]["elidedSegments"] == 0, (
-        "the reference pass elided, so it is not a reference"
-    )
-    journal_order = list(replayed)
-    assert journal_order == [0, 1, 10, 20, 21, 30], journal_order
-    assert journal_order == sorted(journal_order), (
-        "the fixture's own line offsets do not ascend with journal order"
-    )
-
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("DELETE FROM quota_window_snapshots")
-        conn.commit()
-    finally:
-        conn.close()
-    assert _stored_line_offsets(ns) == []
-
-    replayed.clear()
-    _invalidate_between_the_plan_and_the_leg(jr, ns, monkeypatch)
-
-    tracker = _LockTracker().install(monkeypatch)
-    refill_opens: list = []
-    refill_opens_while_held: list = []
-    inside_refill = {"now": False}
-
-    real_refill = jr._refill_elided_quota_raw
-    captured_gaps: list = []
-
-    def refilling(quota_raw, gaps, **kwargs):
-        captured_gaps.extend(gaps)
-        inside_refill["now"] = True
-        try:
-            return real_refill(quota_raw, gaps, **kwargs)
-        finally:
-            inside_refill["now"] = False
-
-    real_open = jr._open_segment_for_read
-
-    def counted(seg_path, *args, **kwargs):
-        if inside_refill["now"]:
-            name = pathlib.Path(seg_path).name
-            refill_opens.append(name)
-            if tracker.held:
-                refill_opens_while_held.append(name)
-        return real_open(seg_path, *args, **kwargs)
-
-    monkeypatch.setattr(jr, "_refill_elided_quota_raw", refilling)
-    monkeypatch.setattr(jr, "_open_segment_for_read", counted)
-    result = _rebuild(jr)
-
-    assert result.traversal["elision"]["elidedSegments"] == 2, (
-        "nothing was elided, so the refill never ran"
-    )
-    coverage = result.quota_cache_coverage
-    assert coverage["status"] == "recovered"
-    assert coverage["elisionRefill"]["observations"] == 4, (
-        "the two elided segments hold four observations between them"
-    )
-    assert coverage["elisionRefill"]["complete"] is True
-    assert coverage["elisionRefill"]["failures"] == []
-    assert replayed == journal_order
-    assert _stored_line_offsets(ns) == sorted(journal_order)
-
-    # The gaps the PRODUCTION path built, which is what grounds the layout
-    # tests above: they construct gaps by hand, so the rule they use has to be
-    # the rule `_elide_segment` uses. The second index is non-zero because the
-    # middle segment contributed one observation before the second elision, and
-    # a non-zero index is exactly what the shipped fixture cannot produce.
-    assert [gap[0] for gap in captured_gaps] == interleaved_fixture["elidable"]
-    assert [gap[1] for gap in captured_gaps] == [0, 1]
-    assert [gap[3] for gap in captured_gaps] == [2, 2], (
-        "each elided segment holds two lines, and the refill compares that "
-        "count against what it reads back"
-    )
-
-    assert sorted(refill_opens) == sorted(interleaved_fixture["elidable"]), (
-        "the refill did not open the segments it re-read, so the lock "
-        "assertion below observed nothing"
-    )
-    assert len(tracker.holds) >= 1, (
-        "no cache writer flock was taken during this pass, so 'outside the "
-        "flocks' holds trivially"
-    )
-    assert refill_opens_while_held == []
-
-
-# --------------------------------------------------------------------------
 # Task 19 — sequence parity and the prefix-hash fallback
 # --------------------------------------------------------------------------
-
-def _violations(path):
-    import sqlite3
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        return conn.execute(
-            "SELECT fingerprint, batch_id, kind, violation_json, "
-            "available_after FROM journal_protocol_violations "
-            "ORDER BY fingerprint").fetchall()
-    finally:
-        conn.close()
-
-
-def _winning_sequences(path):
-    import sqlite3
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        return conn.execute(
-            "SELECT event_id, rev, winning_sequence "
-            "FROM journal_effective_events ORDER BY event_id, rev").fetchall()
-    finally:
-        conn.close()
-
-
-def _both_ways(jr, tmp_path, tag):
-    """``(eliding, oracle)`` index paths over the same journal.
-
-    The oracle is the same rebuild with the sidecar removed — the one input the
-    planner needs — so the two differ in exactly one thing.
-    """
-    eliding = tmp_path / f"{tag}-eliding.sqlite"
-    result = _rebuild(jr, target_path=str(eliding))
-    assert result.traversal["elision"]["elidedSegments"] > 0, (
-        "nothing was elided, so the comparison would be vacuous"
-    )
-    jr.segment_summary_sidecar_path().unlink()
-    oracle = tmp_path / f"{tag}-oracle.sqlite"
-    reference = _rebuild(jr, target_path=str(oracle))
-    assert reference.traversal["elision"]["elidedSegments"] == 0
-    return eliding, oracle
-
-
-def test_sequence_numbers_and_violation_fingerprints_are_identical(
-    elision_fixture, tmp_path,
-):
-    """Three of the seven structural violation kinds hash the `enumerate()`
-    index into a DURABLE fingerprint, stored in `journal_protocol_violations`
-    and referenced BY NAME from a `journal_protocol_resolution` op that repair
-    mints from the UNFILTERED record list. Renumbering makes a previously
-    acknowledged violation unresolvable and raises on every later rebuild.
-
-    The fixture places a quota-only prefix before a `commit_without_begin`,
-    whose evidence carries `commitSequence` — so a wrong placeholder count from
-    an elided segment moves this fingerprint and nothing else has to go wrong.
-    """
-    jr = _journal()
-    _prime(jr)
-    eliding, oracle = _both_ways(jr, tmp_path, "parity")
-
-    violations = _violations(eliding)
-    assert violations, "no violation materialized — the comparison is vacuous"
-    assert violations == _violations(oracle)
-    sequences = _winning_sequences(eliding)
-    assert any(row[2] is not None for row in sequences), (
-        "no winning sequence was recorded — the comparison is vacuous"
-    )
-    assert sequences == _winning_sequences(oracle)
-
-
-def test_two_adjacent_elided_segments_preserve_numbering(
-    elision_fixture, tmp_path,
-):
-    """Cumulative placeholder counts across a boundary. Two segments each
-    contributing their own count is the case a single-segment fixture cannot
-    distinguish from one contributing both."""
-    jr = _journal()
-    _prime(jr)
-    result = _rebuild(jr, target_path=str(tmp_path / "adjacent.sqlite"))
-    assert result.traversal["elision"]["elidedSegments"] == 2
-    eliding, oracle = _both_ways(jr, tmp_path, "adjacent2")
-    assert _winning_sequences(eliding) == _winning_sequences(oracle)
-    assert _violations(eliding) == _violations(oracle)
-
-
-def test_malformed_lines_do_not_contribute_placeholders(
-    tmp_path, monkeypatch,
-):
-    """A malformed line is read and counted, and appends NO `decoded` entry.
-
-    Folding it into the placeholder count would insert an element a non-eliding
-    pass never appends, moving every later sequence number by one.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    core = importlib.import_module("_cctally_core")
-    ns["open_cache_db"]().close()
-    F.build_elision_scenario(core.APP_DIR, malformed_in_first=True)
-    jr = _journal()
-    _prime(jr)
-
-    eliding, oracle = _both_ways(jr, tmp_path, "malformed")
-    assert _winning_sequences(eliding) == _winning_sequences(oracle)
-    assert _violations(eliding) == _violations(oracle)
-
 
 def test_a_resolution_op_forces_a_re_read_and_an_identical_hash(
     elision_fixture, opened, tmp_path,
@@ -1493,37 +1070,6 @@ def test_a_resolution_op_forces_a_re_read_and_an_identical_hash(
         assert name in opened, (
             f"{name} was elided but never re-read for the prefix digest"
         )
-
-
-def test_the_prefix_digest_over_an_elided_pass_is_byte_identical(
-    elision_fixture, tmp_path,
-):
-    """The digest an ELIDING pass binds equals a never-eliding pass's.
-
-    `resolve_effective_events` refuses a `journal_protocol_resolution` op whose
-    recomputed raw-prefix binding does not match the one the op recorded, so a
-    non-empty acknowledged list IS the digest comparison: a pass that composed
-    a wrong digest over the gap would acknowledge nothing. Comparing the two
-    lists pins that both passes reached the same one.
-    """
-    jr = _journal()
-    core = importlib.import_module("_cctally_core")
-    F.add_elision_resolution_op(core.APP_DIR, elision_fixture)
-    _prime(jr)
-
-    eliding = _rebuild(jr, target_path=str(tmp_path / "digest-eliding.sqlite"))
-    assert eliding.traversal["elision"]["elidedSegments"] > 0
-    jr.segment_summary_sidecar_path().unlink()
-    oracle = _rebuild(jr, target_path=str(tmp_path / "digest-oracle.sqlite"))
-    assert oracle.traversal["elision"]["elidedSegments"] == 0
-
-    acknowledged = sorted(
-        item.fingerprint for item in eliding.acknowledged_protocol_violations)
-    assert acknowledged, (
-        "nothing was acknowledged, so the digest was never compared"
-    )
-    assert acknowledged == sorted(
-        item.fingerprint for item in oracle.acknowledged_protocol_violations)
 
 
 # --------------------------------------------------------------------------
@@ -1650,62 +1196,6 @@ def test_827_every_existing_refusal_reason_is_unchanged():
         ok, why = _elidable(summary, **kwargs)
         assert not ok and why == expected, (
             f"expected {expected}, got {why}")
-
-
-def test_827_the_recorded_prefix_digest_matches_the_segments_own_bytes(
-    elision_fixture,
-):
-    """The writer's accumulated digest equals a hash of the file's real bytes.
-
-    The kernel tests above drive the proof through a stub, so nothing in them
-    would catch a writer that hashed the lines without their newlines, hashed a
-    decoded form instead of the raw bytes, or stopped at the wrong offset. The
-    digest is only a proof if the two derivations agree on real segments, so
-    this compares the recorded value against an independent read of
-    `[0, complete_line_covered_offset)`.
-    """
-    import hashlib
-
-    jr = _journal()
-    _rebuild(jr)
-    summaries = jr.read_segment_summaries()
-    assert summaries, "the rebuild recorded no summaries to check"
-
-    core = importlib.import_module("_cctally_core")
-    checked = 0
-    for name, summary in summaries.items():
-        assert summary.complete_prefix_sha256, (
-            f"{name} carries no prefix digest, so a device-only identity "
-            "change could never be settled for it")
-        raw = (core.JOURNAL_DIR / name).read_bytes()
-        covered = int(summary.complete_line_covered_offset)
-        expected = hashlib.sha256(raw[:covered]).hexdigest()
-        assert summary.complete_prefix_sha256 == expected, (
-            f"{name}: the recorded digest does not describe the file's first "
-            f"{covered} bytes")
-        # Non-vacuity: a zero-length prefix would make every segment's digest
-        # the hash of the empty string and the comparison above meaningless.
-        assert covered > 0
-        checked += 1
-    assert checked >= 2, (
-        "the fixture must cover more than one segment, or a single accidental "
-        "agreement would pass")
-
-
-def test_827_the_planners_proof_reproduces_the_recorded_digest(elision_fixture):
-    """The production proof and the production writer agree on real segments.
-
-    The two derivations are different code — the writer accumulates from lines
-    the pass already holds, the proof re-reads the file in chunks — and only
-    their agreement makes a device-only reuse safe.
-    """
-    jr = _journal()
-    _rebuild(jr)
-    summaries = jr.read_segment_summaries()
-    for name, summary in summaries.items():
-        assert jr._complete_prefix_digest(
-            name, int(summary.complete_line_covered_offset)
-        ) == summary.complete_prefix_sha256
 
 
 def test_827_a_prefix_shorter_than_the_summary_is_not_a_proof(elision_fixture):

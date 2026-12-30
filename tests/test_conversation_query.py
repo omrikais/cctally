@@ -3855,9 +3855,11 @@ def test_wasted_cost_is_write_minus_read_on_lost_prefix():
     lost = min(140_000, max(0, 130_000 - 0))   # 130_000
     assert cf["tokens_recreated"] == lost
     write = _calculate_entry_cost("claude-opus-4-8",
-                                  {"cache_creation_input_tokens": lost})
+                                  {"cache_creation_input_tokens": lost},
+                                  request_at=None)
     read = _calculate_entry_cost("claude-opus-4-8",
-                                 {"cache_read_input_tokens": lost})
+                                 {"cache_read_input_tokens": lost},
+                                 request_at=None)
     assert abs(cf["est_wasted_usd"] - (write - read)) < 1e-12
     assert cf["est_wasted_usd"] > 0
 
@@ -4199,7 +4201,8 @@ def _reference_turn_costs(c, keys):
         # every 1-hour write at the 5-minute rate would make the parity
         # assertion agree with the production helper only by both being wrong.
         out[(m, r)] = cq._entry_cost(
-            *row[:6], cc_1h=row[6], speed=row[7] if len(row) > 7 else None
+            *row[:6], cc_1h=row[6], speed=row[7] if len(row) > 7 else None,
+            request_at=None,
         )
     return out
 
@@ -4703,6 +4706,73 @@ def test_memo_concurrent_cold_consumers_share_one_producer(tmp_path, monkeypatch
     assert len(results) == 4
     assert calls["n"] == 1
     assert all(result is results[0] for result in results)
+
+
+@pytest.mark.parametrize("source", ["claude", "codex"])
+def test_a_cancelled_outline_frees_what_it_built(
+        source, monkeypatch, collector_off):
+    """#1104. Failure it detects: each time the reader leaves a conversation
+    before its outline is ready, the dashboard keeps the half-built outline.
+    The saved error held the frames of the callers it was raised in, and they
+    held the flight it was saved on; a full collection during the build
+    freezes that cycle for the life of the process."""
+    import threading
+    import weakref
+    import _lib_codex_conversation_query as ccq
+
+    class Built(list):
+        """A list a weak reference can watch."""
+
+    entered, waiting, built = threading.Event(), threading.Event(), []
+
+    def cancelled_build(*_args, **_kwargs):
+        partial = Built([1, 2, 3])
+        built.append(weakref.ref(partial))
+        entered.set()
+        assert waiting.wait(PRESENCE_BACKSTOP_SECONDS)
+        raise RuntimeError("cancelled")
+
+    if source == "claude":
+        module, inflight = cq, cq._ASM_INFLIGHT
+        monkeypatch.setattr(cq, "_rollup_authoritative", lambda _conn: True)
+        monkeypatch.setattr(cq, "_assemble_memo_key", lambda *_a: ("k",))
+        monkeypatch.setattr(cq, "_assemble_session", cancelled_build)
+        ask = lambda: cq._assemble_session_memoized(None, "sid")
+    else:
+        module, inflight = ccq, ccq._CODEX_OUTLINE_INFLIGHT
+        monkeypatch.setattr(ccq, "_codex_outline_memo_key", lambda *_a: ("k",))
+        monkeypatch.setattr(ccq, "_outline_envelope", cancelled_build)
+        ask = lambda: ccq._codex_outline_memoized(None, "v1.k", "standard")
+    raised = []
+
+    def reader():
+        try:
+            ask()
+        except RuntimeError as exc:
+            raised.append(str(exc))
+
+    try:
+        producer = threading.Thread(target=reader)
+        producer.start()
+        assert entered.wait(PRESENCE_BACKSTOP_SECONDS)
+        flight = inflight[("k",)]
+        real_wait = flight.event.wait
+
+        def announced_wait(*args):
+            waiting.set()
+            return real_wait(*args)
+
+        flight.event.wait = announced_wait
+        waiter = threading.Thread(target=reader)
+        waiter.start()
+        for thread in (producer, waiter):
+            thread.join(PRESENCE_BACKSTOP_SECONDS)
+            assert not thread.is_alive()
+        assert raised == ["cancelled"] * 2, "both readers saw the failure"
+        del flight, real_wait, announced_wait
+        assert built[0]() is None, f"{module.__name__} kept the outline"
+    finally:
+        waiting.set()
 
 
 # ---------------------------------------------------------------------------
@@ -5833,7 +5903,7 @@ def _cost_order_db(scope):
         "input_tokens INTEGER, output_tokens INTEGER, cache_create_tokens "
         "INTEGER, cache_read_tokens INTEGER, cost_usd_raw REAL, "
         "cache_create_1h_tokens INTEGER, speed TEXT, mutation_seq INTEGER, "
-        "account_key TEXT);")
+        "account_key TEXT, timestamp_utc TEXT);")
     accounts = {"table": ["x", None, "y", "unattributed", "x"],
                 "real": ["acct-a"] * 5,
                 "unattributed": [None, "unattributed", None, "unattributed",
@@ -5847,7 +5917,7 @@ def _cost_order_db(scope):
                   (rid, "s", uuid, "m" + key, "r" + key, acct, f"t{ts}"))
     for key, raw, seq in (("K1", 1.0, None), ("K2", 1e16, 7), ("K3", -1e16, 3)):
         c.execute("INSERT INTO session_entries VALUES "
-                  "(?,?,'m',0,0,0,0,?,0,NULL,?,?)",
+                  "(?,?,'m',0,0,0,0,?,0,NULL,?,?,'2026-06-01T00:00:00Z')",
                   ("m" + key, "r" + key, raw, seq, accounts[0]))
     c.execute("CREATE TEMP TABLE _scope (account_key TEXT)")
     c.execute("INSERT INTO _scope VALUES ('acct-a')")
@@ -5878,7 +5948,8 @@ def test_session_cost_map_sums_in_uuid_then_id_order(monkeypatch, scope):
     account index) and the stored unscoped row disagree in the last bits and a
     reused row stops being byte-identical to a fresh one."""
     monkeypatch.setattr(cq, "_entry_cost",
-                        lambda model, inp, out, cc, cr, raw, **_kw: raw)
+                        lambda model, inp, out, cc, cr, raw, *, cc_1h,
+                        speed, request_at: raw)
     c = _cost_order_db(scope)
     costs = {("mK1", "rK1"): 1.0, ("mK2", "rK2"): 1e16, ("mK3", "rK3"): -1e16}
     # The frozen pre-#1068 traversal: the old statement's encounter order

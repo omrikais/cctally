@@ -248,7 +248,8 @@ def _stage_cache_with_entries(
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}')",
                 (
                     e["source"], e.get("line", 0), e["ts"],
-                    "claude-opus-4-7", 0, e["out"], 0, 0,
+                    e.get("model", "claude-opus-4-7"), e.get("in", 0),
+                    e["out"], 0, e.get("read", 0),
                 ),
             )
         conn.commit()
@@ -490,3 +491,42 @@ def test_009_null_project_path_collapses_to_unknown(tmp_path, monkeypatch):
 
     # NULL collapses to '(unknown)' sentinel.
     assert proj_rows == [("(unknown)",)]
+
+
+def test_009_prices_long_claude_46_requests_at_the_standard_card(
+        tmp_path, monkeypatch):
+    """Detects migration 009 starting to charge the Claude 4.6 long-context
+    premium in a closed block (#1231 A12): a released migration keeps the
+    amount it has always written, $1.05 + $0.63, not $1.975 + $1.185."""
+    db = _load_db()
+    core = db._cctally_core
+    _pin_resolver_to_fake_home(core, tmp_path, monkeypatch)
+    projects = tmp_path / "claude_projects"
+    projects.mkdir()
+    (projects / "x.jsonl").write_text("{}\n")
+    monkeypatch.setattr(core, "CLAUDE_PROJECTS_DIR", projects)
+    stats_path = tmp_path / "stats.db"
+    cache_path = tmp_path / "cache.db"
+    monkeypatch.setattr(core, "CACHE_DB_PATH", cache_path)
+    _stage_stats_with_blocks(stats_path, blocks=[
+        (1, 100, "2026-03-10T00:00:00+00:00", "2026-03-10T04:50:00+00:00",
+         1, 2000, 9.0)])
+    _stage_cache_with_entries(cache_path, entries=[
+        {"source": "/tmp/session1.jsonl", "line": line, "model": model,
+         "ts": "2026-03-10T02:00:00+00:00", "in": 150_000, "read": 100_000,
+         "out": 10_000}
+        for line, model in enumerate(("claude-opus-4-6", "claude-sonnet-4-6"))])
+
+    stats = sqlite3.connect(stats_path)
+    try:
+        db._009_recompute_five_hour_blocks_dedup_fix(stats)
+        total = stats.execute(
+            "SELECT total_cost_usd FROM five_hour_blocks").fetchone()[0]
+        models = dict(stats.execute(
+            "SELECT model, cost_usd FROM five_hour_block_models").fetchall())
+    finally:
+        stats.close()
+    assert total == pytest.approx(1.68, abs=1e-9)
+    assert models == {
+        "claude-opus-4-6": pytest.approx(1.05, abs=1e-9),
+        "claude-sonnet-4-6": pytest.approx(0.63, abs=1e-9)}

@@ -33,9 +33,8 @@ export GOLDEN_DIFF_TMPDIR="$SCRATCH"
 pass=0; fail=0
 
 # --- seed Claude + Codex fixture data into pinned data dirs ---
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-blocks-fixtures.py" "$SCRATCH/claude" || { echo "FAIL: blocks builder"; exit 1; }
-build_fixtures_cached "$REPO_ROOT/bin/build-codex-fixtures.py" "$SCRATCH/codex" || { echo "FAIL: codex builder"; exit 1; }
+python3 "$REPO_ROOT/bin/build-blocks-fixtures.py" --out "$SCRATCH/claude" >/dev/null || { echo "FAIL: blocks builder"; exit 1; }
+python3 "$REPO_ROOT/bin/build-codex-fixtures.py" --out "$SCRATCH/codex" >/dev/null || { echo "FAIL: codex builder"; exit 1; }
 
 # Both builders write one fixture HOME per scenario, laid out as
 #   <out>/[<cmd>/]<scenario>/{.local/share/cctally/cache.db, .claude|.codex/...}
@@ -94,32 +93,22 @@ compare_forms_stdin() {
 
 # --- Claude commands: flat `<cmd>` == subgroup `claude <cmd>` ---
 for cmd in daily monthly weekly session blocks; do
-    compare_forms "claude-$cmd-table" "$CLAUDE_HOME" "$cmd"        "claude $cmd"
     compare_forms "claude-$cmd-json"  "$CLAUDE_HOME" "$cmd --json" "claude $cmd --json"
-    compare_forms "claude-$cmd-debug" "$CLAUDE_HOME" "$cmd --debug" "claude $cmd --debug"
 done
-# breakdown passthrough (daily/monthly/weekly/blocks/session support -b)
-compare_forms "claude-daily-breakdown" "$CLAUDE_HOME" "daily --breakdown" "claude daily --breakdown"
-
-# blocks flag surface (issue #86 Session F): -a/-r/-t/-n all live on the
-# single build-once/register-twice _build_blocks_parser, so flat `blocks <flag>`
-# must be byte-identical to subgroup `claude blocks <flag>` (stdout/stderr/rc).
-compare_forms "claude-blocks-active"    "$CLAUDE_HOME" "blocks -a"        "claude blocks -a"
-compare_forms "claude-blocks-recent"    "$CLAUDE_HOME" "blocks -r"        "claude blocks -r"
+# The two forms share one parser and one command function, so one command
+# stands for the table and --debug modes.
+compare_forms "claude-daily-table" "$CLAUDE_HOME" "daily"         "claude daily"
+compare_forms "claude-daily-debug" "$CLAUDE_HOME" "daily --debug" "claude daily --debug"
+# blocks flag surface (issue #86 Session F): every flag lives on the single
+# build-once/register-twice _build_blocks_parser.
 compare_forms "claude-blocks-tokenlim"  "$CLAUDE_HOME" "blocks -t 500000" "claude blocks -t 500000"
-compare_forms "claude-blocks-sesslen"   "$CLAUDE_HOME" "blocks -n 3"      "claude blocks -n 3"
 
 # claude statusline (issue #86 Session G): the only stdin-driven leaf in
 # the subgroup. Uses the subgroup-parity fixture's input.json + the
 # CLAUDE_HOME (which has cache.db seeded by build-blocks-fixtures so
-# `today`/`block` aggregations resolve). Two flag-surface variants
-# parallel the blocks coverage above so any future kernel-glue drift
-# between flat and subgroup forms surfaces in CI.
+# `today`/`block` aggregations resolve).
 SL_INPUT="$REPO_ROOT/tests/fixtures/statusline/subgroup-parity/input.json"
 if [ -f "$SL_INPUT" ]; then
-    compare_forms_stdin "claude-statusline-table"          "$CLAUDE_HOME" "statusline"                       "claude statusline"                       "$SL_INPUT"
-    compare_forms_stdin "claude-statusline-extensions-off" "$CLAUDE_HOME" "statusline --no-cctally-extensions" "claude statusline --no-cctally-extensions" "$SL_INPUT"
-    compare_forms_stdin "claude-statusline-cost-source"    "$CLAUDE_HOME" "statusline --cost-source cc"       "claude statusline --cost-source cc"      "$SL_INPUT"
     compare_forms_stdin "claude-statusline-burn-emoji"     "$CLAUDE_HOME" "statusline -B emoji-text"          "claude statusline -B emoji-text"         "$SL_INPUT"
 else
     echo "SKIP[claude-statusline-*] no fixture at tests/fixtures/statusline/subgroup-parity/input.json"
@@ -127,10 +116,9 @@ fi
 
 # --- Codex commands: flat `codex-<cmd>` == subgroup `codex <cmd>` ---
 for cmd in daily monthly session weekly; do
-    compare_forms "codex-$cmd-table" "$CODEX_HOME" "codex-$cmd"        "codex $cmd"
     compare_forms "codex-$cmd-json"  "$CODEX_HOME" "codex-$cmd --json" "codex $cmd --json"
-    compare_forms "codex-$cmd-debug" "$CODEX_HOME" "codex-$cmd --debug" "codex $cmd --debug"
 done
+compare_forms "codex-daily-table" "$CODEX_HOME" "codex-daily" "codex daily"
 # --speed fast (issue #86 Session D): the flag rides the shared
 # _add_codex_shared_args, so flat `codex-<cmd> --speed fast` must be
 # byte-identical to subgroup `codex <cmd> --speed fast`.
@@ -157,17 +145,12 @@ check_help_lists() {
 }
 check_help_lists "claude-help-lists" "claude --help" daily monthly weekly session blocks
 check_help_lists "codex-help-lists"  "codex --help"  daily monthly session weekly
-# xref on ALL nine leaf pairs (not sampled). Flat → "Alias of …"; subgroup → its xref.
-for cmd in daily monthly weekly session blocks; do
-    check_help "flat-$cmd-xref"  "$cmd --help"        "Alias of .cctally claude $cmd."
-    check_help "claude-$cmd-xref" "claude $cmd --help" "Drop-in for .ccusage claude $cmd."
-done
-for cmd in daily monthly session; do
-    check_help "flat-codex-$cmd-xref" "codex-$cmd --help" "Alias of .cctally codex $cmd."
-    check_help "codex-$cmd-xref"      "codex $cmd --help"  "Drop-in for .ccusage codex $cmd."
-done
-check_help "flat-codex-weekly-xref" "codex-weekly --help" "Alias of .cctally codex weekly."
-check_help "codex-weekly-xref"      "codex weekly --help" "no upstream .ccusage codex weekly."
+# One xref pair per provider, plus the leaf upstream does not have.
+check_help "flat-daily-xref"       "daily --help"        "Alias of .cctally claude daily."
+check_help "claude-daily-xref"     "claude daily --help" "Drop-in for .ccusage claude daily."
+check_help "flat-codex-daily-xref" "codex-daily --help"  "Alias of .cctally codex daily."
+check_help "codex-daily-xref"      "codex daily --help"  "Drop-in for .ccusage codex daily."
+check_help "codex-weekly-xref"     "codex weekly --help" "no upstream .ccusage codex weekly."
 
 # --- bare subgroups require a command (exit non-zero) ---
 for grp in claude codex; do

@@ -2,6 +2,10 @@ import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { startSSE, isDisconnected, closeSSE, _resetForTests as _resetSSE } from '../src/store/sse';
 import { dispatch, getState, _resetForTests as _resetStore } from '../src/store/store';
 
+import {
+  makeAntigravityAlert, makeAntigravityEnvelope, type AntigravityFixtureState,
+} from '../src/test-utils/sourceEnvelope';
+
 // Minimal EventSource mock
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -387,6 +391,39 @@ describe('startSSE — INGEST_SNAPSHOT_ALERTS wiring (T15)', () => {
 // while a build is blocked), so a frame can arrive after a live `/api/doctor`
 // report and still describe an earlier check. Each case would put a wrong
 // health state on the header chip.
+// #1146 — the failure detected: the first frame that carries Antigravity's
+// alerts turns a crossing of last week into a toast.
+describe('startSSE — Antigravity alert seeding', () => {
+  const frame = (minute: number, state: AntigravityFixtureState, rows: unknown[] = []) => {
+    const slice = makeAntigravityEnvelope(state);
+    const data = slice.sources.antigravity!.data;
+    if (data) data.alerts.rows = rows as never;
+    return { ...snap(`2026-04-24T10:0${minute}:00Z`), ...slice };
+  };
+  const toasts = () => (getState().toast ? 1 : 0) + getState().alertToastQueue.length;
+
+  it('treats the first readable frame as history, and the next crossing as news', () => {
+    startSSE();
+    const stream = MockEventSource.instances[0];
+    const old = makeAntigravityAlert();
+    // The source is not built yet, then it appears with an old crossing.
+    stream.emit('update', frame(0, 'unavailable'));
+    stream.emit('update', frame(1, 'participating', [old]));
+    expect(toasts()).toBe(0);
+    stream.emit('update', frame(2, 'participating', [
+      makeAntigravityAlert({ key: 'alert:ag-90', threshold: 90 }), old]));
+    expect(toasts()).toBe(1);
+  });
+
+  it('is seeded by an empty first frame', () => {
+    startSSE();
+    const stream = MockEventSource.instances[0];
+    stream.emit('update', frame(0, 'participating'));
+    stream.emit('update', frame(1, 'participating', [makeAntigravityAlert()]));
+    expect(toasts()).toBe(1);
+  });
+});
+
 describe('startSSE — Doctor report order (#1221)', () => {
   const NO_REPORT = 'sha1:' + '0'.repeat(40);
   const block = (at: string, fail: number, over: object = {}) => ({

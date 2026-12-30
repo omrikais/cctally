@@ -4,7 +4,6 @@
 # both sets. bin/cctally-shellcheck re-discovers bin/ and fails on either a
 # missing row or a row whose file disappeared, so this list cannot shrink
 # silently.
-public bin/_lib-fixture-cache.sh
 public bin/_lib-fixture-harness.sh
 public bin/_lib-fts5-probe.sh
 public bin/_lib-golden-diff.sh
@@ -19,7 +18,6 @@ public bin/cctally-alerts
 public bin/cctally-alerts-dispatch-test
 public bin/cctally-alerts-test
 private bin/cctally-bash-interpreter-probe
-public bin/cctally-bench-test
 public bin/cctally-blocks-test
 public bin/cctally-budget
 public bin/cctally-budget-test
@@ -40,13 +38,11 @@ public bin/cctally-diff-test
 public bin/cctally-doc-lint-test
 public bin/cctally-doctor-test
 public bin/cctally-dollar-per-percent
-private bin/cctally-envelope-oracle-test
 public bin/cctally-explain
 public bin/cctally-explain-test
 public bin/cctally-five-hour-blocks
 public bin/cctally-five-hour-blocks-test
 public bin/cctally-five-hour-breakdown
-public bin/cctally-fixture-cache-test
 public bin/cctally-forecast
 public bin/cctally-forecast-test
 public bin/cctally-frontend-test
@@ -71,7 +67,6 @@ public bin/cctally-record-credit-test
 public bin/cctally-record-usage-selfheal-test
 public bin/cctally-rederive-test
 public bin/cctally-refresh-usage
-private bin/cctally-release-harness-isolation-test
 private bin/cctally-release-test
 public bin/cctally-report-test
 private bin/cctally-runner-job-env.sh
@@ -86,7 +81,6 @@ public bin/cctally-statusline
 public bin/cctally-statusline-test
 public bin/cctally-subgroup-test
 public bin/cctally-sync-week
-public bin/cctally-test-all
 public bin/cctally-transcript
 public bin/cctally-tui
 public bin/cctally-tui-test

@@ -876,10 +876,7 @@ def _would_block_prod_migration(conn: sqlite3.Connection) -> bool:
     db_dir = _conn_db_dir(conn)
     if db_dir is None:
         return False
-    try:
-        return db_dir == _cctally_core._real_prod_data_dir().resolve()
-    except OSError:
-        return False
+    return _cctally_core.is_protected_data_dir(db_dir)
 
 
 def _refuse_prod_migration_before_schema_write(
@@ -930,12 +927,10 @@ def _would_block_prod_stats(path: pathlib.Path) -> bool:
     if not _cctally_core._has_git_checkout_marker():
         return False
     try:
-        return (
-            pathlib.Path(path).resolve().parent
-            == _cctally_core._real_prod_data_dir().resolve()
-        )
+        folder = pathlib.Path(path).resolve().parent
     except OSError:
         return False
+    return _cctally_core.is_protected_data_dir(folder)
 
 
 # Known external cloud-sync / backup daemons that hold a DB file open and are the
@@ -6206,6 +6201,9 @@ ACCOUNTING_FEED_FORMAT = 2
 #: rebuild the conservative Claude fence started (an older writer's verdict
 #: deletion), which only the older-writer completion trigger may end.
 ACCOUNTING_REBUILD_ORIGINS = ("owner", "writer", "clear", "fence")
+#: The rebuild origins whose base rows are being refilled (§5.1): while one is
+#: outstanding, a reader must not take the provider's base tables as whole.
+REBUILD_ORIGINS = frozenset({"writer", "clear", "fence"})
 
 
 class AccountingFedTable(NamedTuple):
@@ -8148,11 +8146,13 @@ _CLAUDE_ATTRIBUTION_CACHE_DDL = (
 # The generation (`cache_meta`) advances whenever any of the seven objects
 # was missing when the shared helper ran (a fresh store, a re-upgrade, a
 # rebuilt table that dropped its triggers), so a reader never matches
-# revisions kept across a window in which no trigger maintained them. Every
-# body statement is an UPDATE of the revision column or an INSERT ... WHERE
-# NOT EXISTS, which no outer OR IGNORE/OR REPLACE can turn into a conflict.
-# With `recursive_triggers` off an implicit REPLACE deletion fires no delete
-# trigger, so no writer may REPLACE into either table
+# revisions kept across a window in which no trigger maintained them. The full
+# wipe of `session_entries` advances it for the same reason: it lifts the
+# delete trigger (#1254). Every body statement is an UPDATE of the revision
+# column or an INSERT ... WHERE NOT EXISTS, which no outer OR IGNORE/OR
+# REPLACE can turn into a conflict. With `recursive_triggers` off an implicit
+# REPLACE deletion fires no delete trigger, so no writer may REPLACE into
+# either table
 # (tests/test_cache_migration_055_per_migration_goldens.py refuses one).
 
 CLAUDE_ATTRIBUTION_REVISION_TABLE = "claude_attribution_revisions"
@@ -9063,6 +9063,32 @@ def claude_attribution_schema_present(conn: sqlite3.Connection) -> bool:
     return "attribution_decision_key" in columns
 
 
+def _claude_attribution_revision_generation(
+        conn: sqlite3.Connection) -> "int | None":
+    """The stored generation, or None when it is absent or not a decimal
+    integer."""
+    row = conn.execute(
+        "SELECT value FROM cache_meta WHERE key = ?",
+        (CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,)).fetchone()
+    if row is not None and isinstance(row[0], str) and row[0].isdigit():
+        return int(row[0])
+    return None
+
+
+def reset_claude_attribution_revisions(conn: sqlite3.Connection) -> None:
+    """Delete every revision row and advance the generation, which tells
+    every reader that no revision it holds is current. For a change the
+    revision triggers did not count: an install that found one missing, and
+    the full wipe of ``session_entries`` (#1254). Never commits."""
+    generation = _claude_attribution_revision_generation(conn)
+    conn.execute("DELETE FROM claude_attribution_revisions")
+    conn.execute(
+        "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,
+         str((generation or 0) + 1)))
+
+
 def _apply_claude_attribution_revisions(conn: sqlite3.Connection) -> None:
     """#862 I8k: install the cost-attribution revisions on every delivery
     path (``_apply_cache_schema`` and migration 055), atomically: the table,
@@ -9092,21 +9118,12 @@ def _apply_claude_attribution_revisions(conn: sqlite3.Connection) -> None:
         }
         complete = all(
             item in present for item in CLAUDE_ATTRIBUTION_REVISION_OBJECTS)
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key = ?",
-            (CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,)).fetchone()
-        generation = None
-        if row is not None and isinstance(row[0], str) and row[0].isdigit():
-            generation = int(row[0])
+        complete = complete and (
+            _claude_attribution_revision_generation(conn) is not None)
         for statement in _claude_attribution_revision_ddl():
             conn.execute(statement)
-        if not complete or generation is None:
-            conn.execute("DELETE FROM claude_attribution_revisions")
-            conn.execute(
-                "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY,
-                 str((generation or 0) + 1)))
+        if not complete:
+            reset_claude_attribution_revisions(conn)
     except BaseException:
         if own_transaction:
             conn.rollback()
@@ -15241,6 +15258,9 @@ def _008_recompute_weekly_cost_snapshots_dedup_fix(
                         cache_1h_tokens=cc1h, speed=speed)
                     total += _calculate_entry_cost(
                         model, usage, mode="auto", cost_usd=raw,
+                        # Unknown on purpose (#1231 spec §4.4): this released
+                        # migration keeps the amounts it has always written.
+                        request_at=None,
                     )
                 conn.execute(
                     "UPDATE weekly_cost_snapshots "
@@ -15566,6 +15586,9 @@ def _009_recompute_five_hour_blocks_dedup_fix(
                         cache_1h_tokens=cc1h, speed=speed)
                     cost = _calculate_entry_cost(
                         model, usage, mode="auto", cost_usd=raw_cost,
+                        # Unknown on purpose (#1231 spec §4.4): this released
+                        # migration keeps the amounts it has always written.
+                        request_at=None,
                     )
                     total_in += int(in_t or 0)
                     total_out += int(out_t or 0)
@@ -15838,6 +15861,9 @@ def _010_recompute_percent_milestones_dedup_fix(
                         cache_1h_tokens=cc1h, speed=speed)
                     cumulative += _calculate_entry_cost(
                         model, usage, mode="auto", cost_usd=raw,
+                        # Unknown on purpose (#1231 spec §4.4): this released
+                        # migration keeps the amounts it has always written.
+                        request_at=None,
                     )
 
                 seg_key = (week_start_date, int(reset_event_id or 0))
@@ -17503,12 +17529,13 @@ _OWNER_RECORD_RENAME_CONTENTION = frozenset({
 
 
 def _owner_record_link_unsupported(exc: OSError) -> bool:
-    """Whether the publishing link failed because the volume has no hard
-    links (#1020): ``ENOTSUP`` / ``EOPNOTSUPP`` anywhere, and ``EPERM`` on
-    Linux, where ``link(2)`` documents it for filesystems without hard links
-    (vfat, exfat). Every other errno, macOS ``EPERM`` included, is a real
-    failure."""
-    if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+    """Whether a link failed because the volume has no hard links (#1020;
+    #1048 asks it for ``db backup`` too): ``ENOTSUP`` / ``EOPNOTSUPP``
+    anywhere, ``ENOSYS`` from a FUSE filesystem that implements no link
+    (Linux before 6.15), and ``EPERM`` on Linux, where ``link(2)`` documents
+    it for filesystems without hard links (vfat, exfat). Every other errno,
+    macOS ``EPERM`` included, is a real failure."""
+    if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
         return True
     return exc.errno == errno.EPERM and sys.platform.startswith("linux")
 
@@ -18538,6 +18565,34 @@ def _cmd_db_repair_under_retention(
     return 0
 
 
+def _backup_volume_lacks_hard_links(scratch: pathlib.Path, name: str) -> bool:
+    """Whether the volume holding ``scratch`` has no hard links (#1048).
+
+    Asked in the backup's private directory before the store is copied, so a
+    large store is never copied to a volume that cannot publish it. Any other
+    link failure is left for the publishing link to report."""
+    probe = scratch / f"{name}.probe"
+    probe.touch()
+    try:
+        os.link(probe, scratch / f"{name}.probe-link")
+    except OSError as exc:
+        return _owner_record_link_unsupported(exc)
+    return False
+
+
+def _refuse_backup_destination(which: str, label: str, output: pathlib.Path) -> int:
+    """Refuse a destination volume without hard links (#1048), the only
+    publication cctally uses that never replaces a file created meanwhile."""
+    eprint(
+        f"cctally: cannot back up {label} to {output.parent.resolve()}: its filesystem "
+        "does not support hard links, which cctally needs to publish a "
+        "complete backup without overwriting another file. No backup was "
+        "created. Choose a destination on a filesystem that supports them, "
+        f"such as APFS or ext4: cctally db backup --db {which} --output <path>"
+    )
+    return 2
+
+
 def cmd_db_backup(args: argparse.Namespace) -> int:
     """Create one consistent SQLite online-backup snapshot (#314)."""
     which = args.db
@@ -18572,6 +18627,8 @@ def cmd_db_backup(args: argparse.Namespace) -> int:
             prefix=f".{output.name}.tmp-", dir=output.parent
         ) as scratch_raw:
             temp_path = pathlib.Path(scratch_raw) / output.name
+            if _backup_volume_lacks_hard_links(temp_path.parent, output.name):
+                return _refuse_backup_destination(which, label, output)
             # #386/#538: `db backup --db stats` holds this handle across the
             # entire `source.backup(destination)` loop. In rollback mode that is
             # a long-lived reader, so it participates in the replacement

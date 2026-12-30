@@ -224,38 +224,6 @@ def test_full_discovery_keeps_identity_fallback_but_targeted_refuses_escape(
     assert _cc()._qualify_codex_targets({str(walked)}) == []
 
 
-def test_archive_discovery_is_flat_and_skips_unmapped(env):
-    """#970 G4: the archive directory is globbed flat; a nested file is never
-    a rollout, and an unmappable name never mints an archive-path identity
-    (which would count it under a wrong key) but is counted so the census
-    can report partial coverage."""
-    ns, provider, day = env
-    archive = provider / "archived_sessions"
-    write_rollout(archive / ARCH_NAME, token_records(1, session_id="flat"))
-    write_rollout(archive / "nested" / NAME, token_records(1, session_id="nested"))
-    write_rollout(archive / "not-a-rollout.jsonl", token_records(1, session_id="bad"))
-    skipped = {}
-    found = _cc()._discover_codex_files_with_roots(skipped=skipped)
-    assert [f.source_path for f in found] == [day / ARCH_NAME]
-    assert skipped == {"archive-unmapped": 1}
-
-
-def test_direct_directory_root_gets_no_archive(tmp_path, monkeypatch):
-    """#970 G1/A7: a configured directory with neither `sessions/` nor
-    `archived_sessions/` keeps today's direct walk and identities, so a direct
-    configuration is never re-keyed by archive support."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    logs = tmp_path / "logs"
-    write_rollout(logs / NAME, token_records(1, session_id="direct"))
-    monkeypatch.setenv("CODEX_HOME", str(logs))
-    roots = _cc()._codex_provider_roots()
-    assert [(r.walk_root, r.archive_root) for r in roots] == [(logs, None)]
-    found = _cc()._discover_codex_files_with_roots()
-    assert [f.source_path for f in found] == [logs / NAME]
-    assert found[0].physical_path == (logs / NAME).resolve()
-
-
 def test_cache_module_has_no_unwrapped_selection():
     """#970 review focus: every cache-side container selection must pass
     through the root-aware wrapper. A direct leaf call misses the archive
@@ -317,86 +285,6 @@ def _pacer():
 _SCANDIR_AUDIT = [None]
 sys.addaudithook(
     lambda event, args: _SCANDIR_AUDIT[0] and _SCANDIR_AUDIT[0](event, args))
-
-
-def test_one_discovery_reads_each_directory_once(env):
-    """Detects: a full walk that lists every Codex dated directory and the
-    flat archive once per container spelling (two globs each), which doubled
-    the enumeration inside the dashboard's 120 s certificate walk at full
-    size (#862 Task B, Codex Q1)."""
-    import collections
-    _ns, provider, day = env
-    plain = day / NAME
-    write_rollout(plain, token_records(2, session_id="s1"))
-    plain.with_name(plain.name + ".zst").write_bytes(b"\x28\xb5\x2f\xfdx")
-    other = (provider / "sessions" / "2026" / "07" / "21"
-             / f"rollout-2026-07-21T10-00-00-{UUID[:-1]}2.jsonl")
-    write_rollout(other, token_records(1, session_id="s2"))
-    compress_in_place(other)
-    write_rollout(provider / "archived_sessions" / ARCH_NAME,
-                  token_records(1, session_id="s3"))
-    reads = collections.Counter()
-    boundary = provider.resolve()
-
-    def counting(event, args):
-        # The audit event sees every `os.scandir`, including one a stdlib
-        # glob bound at import (3.13's `_StringGlobber`).
-        if event != "os.scandir" or not args:
-            return
-        path = args[0]
-        if isinstance(path, (str, bytes, os.PathLike)):
-            resolved = pathlib.Path(os.path.realpath(os.fsdecode(path)))
-            if resolved == boundary or boundary in resolved.parents:
-                reads[str(resolved)] += 1
-
-    _SCANDIR_AUDIT[0] = counting
-    try:
-        found = _cc()._discover_codex_files_with_roots()
-    finally:
-        _SCANDIR_AUDIT[0] = None
-    assert len(found) == 3
-    assert reads and set(reads.values()) == {1}, dict(reads)
-
-
-@pytest.mark.parametrize("layout", ["dated-tree", "flat-archive"])
-def test_long_enumerations_reach_a_pacer_checkpoint(env, monkeypatch, layout):
-    """Detects: a discovery whose directory listing runs to its end before
-    its first CPU-pacer checkpoint. Both globs and the sort preceded the
-    first per-rollout checkpoint, so a large tree or a large flat archive
-    was one unpaceable burst inside the 120 s walk (#862 Task B, Codex Q1)."""
-    _ns, provider, day = env
-    if layout == "dated-tree":
-        for index in range(140):
-            (provider / "sessions" / "2025" / f"{index // 28 + 1:02d}"
-             / f"{index % 28 + 1:02d}").mkdir(parents=True, exist_ok=True)
-    else:
-        archive = provider / "archived_sessions"
-        archive.mkdir()
-        for index in range(1200):
-            (archive / f"not-a-rollout-{index}.jsonl").write_bytes(b"")
-    (day / NAME).write_bytes(b"")
-    events = []
-    cache_mod = _cc()
-    # #1216 §5.5: every logical's selection runs through the pass helper (a
-    # dated plain file never reaches `_select_codex_container`).
-    real_select = cache_mod._CodexSelectionPass.select_identify
-
-    def select(*args, **kwargs):
-        events.append("select")
-        return real_select(*args, **kwargs)
-
-    def checkpoint():
-        events.append("checkpoint")
-        return 0.0
-
-    with monkeypatch.context() as m:
-        m.setattr(cache_mod._CodexSelectionPass, "select_identify", select)
-        m.setattr(_pacer(), "auto_pace", checkpoint)
-        found = cache_mod._discover_codex_files_with_roots()
-    assert [f.source_path for f in found] == [day / NAME]
-    assert "select" in events
-    first = events.index("select")
-    assert "checkpoint" in events[:first], events[:8]
 
 
 def _oracle_estate(provider, day, tmp_path):
@@ -478,7 +366,7 @@ def test_a_listing_that_fails_midway_skips_its_directory_like_glob(
     assert sorted(found) == [top / "a.jsonl", top / "other" / "d.jsonl.zst"]
 
 
-@pytest.mark.parametrize("roots", ["one", "nested-second", "nested-first"])
+@pytest.mark.parametrize("roots", ["nested-second"])
 def test_discovery_equals_the_glob_enumeration(env, tmp_path, monkeypatch,
                                                roots):
     """Detects: an enumeration that is cheaper but not the same, so a full

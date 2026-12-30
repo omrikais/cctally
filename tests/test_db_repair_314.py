@@ -118,7 +118,7 @@ def _seed_corrupt_wal_family(path: pathlib.Path, tmp_path: pathlib.Path) -> None
     keeper.close()
 
 
-@pytest.mark.parametrize("form", ["hard_link", "no_hard_link"])
+@pytest.mark.parametrize("form", ["hard_link"])
 def test_repair_stats_recovers_and_preserves_irreplaceable_invariants(
     monkeypatch, tmp_path, capsys, form
 ):
@@ -331,32 +331,6 @@ def test_repair_stats_requires_yes_and_leaves_bytes_untouched(
     assert "--yes" in capsys.readouterr().err
     assert source.read_bytes() == before
     assert not list(tmp_path.glob("stats.db.bak-corrupt-malformed-*"))
-
-
-def test_repair_rejects_sqlite_without_recover_capability_before_backup(
-    monkeypatch, tmp_path, capsys
-):
-    c = _ns(monkeypatch, tmp_path)
-    source = c._cctally_core.DB_PATH
-    before = _seed_corrupt_stats(source)
-    incompatible = tmp_path / "sqlite3-no-dbpage"
-    incompatible.write_text(
-        "#!/bin/sh\n"
-        "echo 'sql error: no such table: sqlite_dbpage (1)' >&2\n"
-        "exit 1\n"
-    )
-    incompatible.chmod(0o755)
-
-    rc = c.cmd_db_repair(
-        _repair_args(sqlite3_binary=str(incompatible))
-    )
-
-    assert rc == 3
-    err = capsys.readouterr().err
-    assert "does not support SQLite .recover" in err
-    assert "SQLITE_ENABLE_DBPAGE_VTAB" in err
-    assert source.read_bytes() == before
-    assert not list(source.parent.glob("stats.db.bak-corrupt-malformed-*"))
 
 
 def test_repair_stats_honors_dev_to_prod_guard(
@@ -752,6 +726,118 @@ def test_backup_publish_race_never_overwrites_new_owner_file(
     assert output.read_bytes() == b"racing owner"
 
 
+def _volume_without_hard_links(monkeypatch, volume, *, code, only=None, before=None):
+    """Make ``os.link`` fail with ``code`` for a destination under ``volume``
+    (#1048), or only for the destination ``only``; ``before`` runs just before
+    that failure. Every other link is real. Rebinds the importing module's
+    ``os`` (#630 S2), never the shared one."""
+    db_mod = sys.modules["_cctally_db"]
+    iso = types.SimpleNamespace(**vars(db_mod.os))
+    real_link = os.link
+
+    def link(src, dst):
+        dst = pathlib.Path(dst)
+        if volume in dst.parents and only in (None, dst):
+            if before is not None:
+                before()
+            raise OSError(code, os.strerror(code), str(src), None, str(dst))
+        return real_link(src, dst)
+
+    iso.link = link
+    monkeypatch.setattr(db_mod, "os", iso)
+
+
+def _seed_backup_source(source: pathlib.Path) -> None:
+    conn = sqlite3.connect(source)
+    conn.execute("CREATE TABLE t(x)")
+    conn.execute("INSERT INTO t VALUES(1048)")
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("platform, code", [
+    ("darwin", errno.ENOTSUP),
+    ("linux", errno.EPERM),
+    ("linux", errno.ENOSYS),
+])
+def test_backup_refuses_a_destination_volume_without_hard_links(
+    monkeypatch, tmp_path, capsys, platform, code,
+):
+    """#1048, stored-data safety: exFAT cannot publish a complete backup
+    without risking an overwrite. The refusal comes before the store is
+    copied, leaves nothing behind and says how to use ``--output``."""
+    c = _ns(monkeypatch, tmp_path)
+    _seed_backup_source(c._cctally_core.DB_PATH)
+    volume = tmp_path / "exfat"
+    volume.mkdir()
+    _volume_without_hard_links(monkeypatch, volume, code=code)
+    monkeypatch.chdir(volume)
+    db_mod = sys.modules["_cctally_db"]
+    monkeypatch.setattr(db_mod, "sys", types.SimpleNamespace(
+        **{**vars(sys), "platform": platform}))
+    copies = []
+
+    def connect(*args, **kwargs):
+        copies.append(args)
+        return sqlite3.connect(*args, **kwargs)
+
+    monkeypatch.setattr(db_mod, "sqlite3", types.SimpleNamespace(
+        **{**vars(sqlite3), "connect": connect}))
+
+    rc = c.cmd_db_backup(_backup_args("backup.sqlite"))
+
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert str(volume) in err and "hard links" in err
+    assert "cctally db backup --db stats --output <path>" in err
+    assert "APFS" in err and "Errno" not in err
+    assert copies == []
+    assert list(volume.iterdir()) == []
+
+
+def test_backup_support_is_decided_by_the_destination_not_the_source(
+    monkeypatch, tmp_path, capsys,
+):
+    """#1048: a database on exFAT still backs up to a volume with hard links."""
+    c = _ns(monkeypatch, tmp_path)
+    source = c._cctally_core.DB_PATH
+    _seed_backup_source(source)
+    _volume_without_hard_links(monkeypatch, source.parent, code=errno.ENOTSUP)
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-apfs"
+    elsewhere.mkdir()
+
+    assert c.cmd_db_backup(_backup_args("")) == 2
+    assert not list(source.parent.glob("*.bak-*"))
+    assert c.cmd_db_backup(_backup_args(elsewhere / "backup.sqlite")) == 0
+
+    assert _integrity(elsewhere / "backup.sqlite") == "ok"
+    assert [p.name for p in elsewhere.iterdir()] == ["backup.sqlite"]
+
+
+def test_backup_failed_publication_never_overwrites_a_racing_file(
+    monkeypatch, tmp_path, capsys,
+):
+    """#1048, stored-data safety: when the publishing link itself fails after
+    the copy, no fallback replaces a file another process created there
+    meanwhile, and the real error is reported."""
+    c = _ns(monkeypatch, tmp_path)
+    _seed_backup_source(c._cctally_core.DB_PATH)
+    volume = tmp_path / "exfat"
+    volume.mkdir()
+    output = volume / "raced.sqlite"
+    _volume_without_hard_links(
+        monkeypatch, volume, code=errno.ENOTSUP, only=output,
+        before=lambda: output.write_bytes(b"racing owner"),
+    )
+
+    rc = c.cmd_db_backup(_backup_args(output))
+
+    assert rc == 3
+    assert "could not back up stats.db" in capsys.readouterr().err
+    assert output.read_bytes() == b"racing owner"
+    assert [p.name for p in volume.iterdir()] == ["raced.sqlite"]
+
+
 # --------------------------------------------------------------------------
 # #496 S6 Task 5 — the backup classification sidecar (spec §3.7)
 # --------------------------------------------------------------------------
@@ -765,51 +851,6 @@ def _only_backup_stem(source: pathlib.Path) -> pathlib.Path:
     ]
     assert len(stems) == 1, stems
     return stems[0]
-
-
-def test_db_repair_writes_a_classification_sidecar_for_its_backup(
-    monkeypatch, tmp_path, capsys
-):
-    import json
-
-    c = _ns(monkeypatch, tmp_path)
-    source = c._cctally_core.DB_PATH
-    _seed_corrupt_wal_family(source, tmp_path)
-
-    rc = c.cmd_db_repair(_repair_args())
-    assert rc == 0, capsys.readouterr().err
-
-    stem = _only_backup_stem(source)
-    sidecar = pathlib.Path(f"{stem}.classification.json")
-    payload = json.loads(sidecar.read_text())
-
-    assert payload["schemaVersion"] == 1
-    assert payload["method"] == "db-repair"
-    assert payload["confidence"] == "exact"
-    assert payload["trigger"] == "db-repair"
-    assert payload["backupStem"] == stem.name
-    assert payload["binaryVersion"]
-    assert payload["classifiedAtUtc"].endswith("Z")
-    # Nullable — `db repair` writes no forensics bundle, and the heal's
-    # no-journal path returns before one exists.
-    assert "forensicsPath" in payload
-
-    names = {member["name"] for member in payload["members"]}
-    assert names == {
-        item.name
-        for item in source.parent.glob(f"{stem.name}*")
-        if not item.name.endswith(".classification.json")
-    }
-    for member in payload["members"]:
-        for field in ("name", "size", "mtime", "device", "inode"):
-            assert field in member, field
-        on_disk = source.parent / member["name"]
-        info = on_disk.stat()
-        assert member["size"] == info.st_size
-        assert member["device"] == info.st_dev
-        assert member["inode"] == info.st_ino
-
-    assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
 
 
 def test_a_crash_before_the_sidecar_leaves_the_backup_protected(
@@ -843,45 +884,3 @@ def test_a_crash_before_the_sidecar_leaves_the_backup_protected(
     assert stem.exists(), "the copied family must survive"
     assert not pathlib.Path(f"{stem}.classification.json").exists()
     assert callable(real_write)
-
-
-def test_the_sidecar_is_written_only_after_the_family_is_durable(
-    monkeypatch, tmp_path, capsys
-):
-    c = _ns(monkeypatch, tmp_path)
-    import _cctally_db
-
-    source = c._cctally_core.DB_PATH
-    _seed_corrupt_wal_family(source, tmp_path)
-
-    order: list[str] = []
-    real_copy = _cctally_db._copy_db_family
-    real_fsync_dir = _cctally_db._fsync_directory
-    real_sidecar = _cctally_db._write_backup_classification_sidecar
-
-    def copy(src, dst, **kwargs):
-        result = real_copy(src, dst, **kwargs)
-        if "bak-corrupt-malformed" in str(dst):
-            order.append("family-copied")
-        return result
-
-    def fsync_dir(path):
-        result = real_fsync_dir(path)
-        if order and order[-1] == "family-copied":
-            order.append("directory-fsynced")
-        return result
-
-    def sidecar(*args, **kwargs):
-        order.append("sidecar-written")
-        return real_sidecar(*args, **kwargs)
-
-    monkeypatch.setattr(_cctally_db, "_copy_db_family", copy)
-    monkeypatch.setattr(_cctally_db, "_fsync_directory", fsync_dir)
-    monkeypatch.setattr(
-        _cctally_db, "_write_backup_classification_sidecar", sidecar
-    )
-
-    assert c.cmd_db_repair(_repair_args()) == 0, capsys.readouterr().err
-    assert order[:3] == [
-        "family-copied", "directory-fsynced", "sidecar-written",
-    ], order

@@ -47,7 +47,8 @@ def _usage(speed):
 
 def _cost(model: str, speed):
     return pricing._calculate_entry_cost(
-        model, _usage(speed), mode="calculate"
+        model, _usage(speed), mode="calculate",
+        request_at=None,
     )
 
 
@@ -127,10 +128,12 @@ def test_opus_46_current_standard_fallback_is_not_premium():
 def test_recorded_cost_modes_remain_authoritative():
     usage = _usage("fast")
     assert pricing._calculate_entry_cost(
-        "claude-opus-5", usage, mode="display", cost_usd=1.234
+        "claude-opus-5", usage, mode="display", cost_usd=1.234,
+        request_at=None,
     ) == 1.234
     assert pricing._calculate_entry_cost(
-        "claude-opus-5", usage, mode="auto", cost_usd=1.234
+        "claude-opus-5", usage, mode="auto", cost_usd=1.234,
+        request_at=None,
     ) == 1.234
 
 
@@ -145,10 +148,12 @@ def test_fast_rate_applies_across_full_context_window():
     )
     standard = dict(usage, speed="standard")
     fast_cost = pricing._calculate_entry_cost(
-        "claude-opus-5", usage, mode="calculate"
+        "claude-opus-5", usage, mode="calculate",
+        request_at=None,
     )
     standard_cost = pricing._calculate_entry_cost(
-        "claude-opus-5", standard, mode="calculate"
+        "claude-opus-5", standard, mode="calculate",
+        request_at=None,
     )
     assert fast_cost == pytest.approx(standard_cost * 2.0, abs=1e-12)
 
@@ -163,6 +168,7 @@ def test_cache_financials_stack_fast_rate_for_reads_and_each_write_ttl():
         pricing=pricing.CLAUDE_MODEL_PRICING,
         cache_1h_tokens=0,
         speed="standard",
+        request_at=None,
     )
     fast_5m = cache_report._compute_entry_cache_dollars(
         model,
@@ -172,6 +178,7 @@ def test_cache_financials_stack_fast_rate_for_reads_and_each_write_ttl():
         pricing=pricing.CLAUDE_MODEL_PRICING,
         cache_1h_tokens=0,
         speed="fast",
+        request_at=None,
     )
     fast_1h = cache_report._compute_entry_cache_dollars(
         model,
@@ -181,6 +188,7 @@ def test_cache_financials_stack_fast_rate_for_reads_and_each_write_ttl():
         pricing=pricing.CLAUDE_MODEL_PRICING,
         cache_1h_tokens=20,
         speed="fast",
+        request_at=None,
     )
 
     assert fast_5m[0] == pytest.approx(standard_5m[0] * 2.0, abs=1e-15)
@@ -202,6 +210,7 @@ def test_standard_cache_financials_remain_float_exact():
         pricing=pricing.CLAUDE_MODEL_PRICING,
         cache_1h_tokens=0,
         speed=None,
+        request_at=None,
     )
     after = cache_report._compute_entry_cache_dollars(
         "claude-opus-5",
@@ -211,6 +220,7 @@ def test_standard_cache_financials_remain_float_exact():
         pricing=pricing.CLAUDE_MODEL_PRICING,
         cache_1h_tokens=0,
         speed="standard",
+        request_at=None,
     )
     assert tuple(v.hex() for v in after) == tuple(v.hex() for v in before)
 
@@ -338,6 +348,7 @@ def entry_cost(e):
         mod._usage_entry_from_joined(e).usage,
         mode="auto",
         cost_usd=e.cost_usd,
+        request_at=e.timestamp,
     )
 
 live_total = sum(entry_cost(e) for e in cached)

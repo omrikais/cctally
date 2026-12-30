@@ -152,14 +152,15 @@ def _stage_cache_with_entries(cache_path, applied_at, entries):
             "VALUES ('/tmp/session1.jsonl', 100, 0, 100, ?, 's', '/tmp/p')",
             ("2026-05-22T02:00:00Z",),
         )
-        for line, ts, out in entries:
+        for line, ts, out, *usage in entries:
+            model, inp, read = usage or ("claude-opus-4-7", 0, 0)
             conn.execute(
                 "INSERT INTO session_entries "
                 "(source_path, line_offset, timestamp_utc, model, "
                 " input_tokens, output_tokens, cache_create_tokens, "
                 " cache_read_tokens, usage_extra_json) "
-                "VALUES (?, ?, ?, 'claude-opus-4-7', 0, ?, 0, 0, '{}')",
-                ("/tmp/session1.jsonl", line, ts, out),
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, '{}')",
+                ("/tmp/session1.jsonl", line, ts, model, inp, out, read),
             )
         conn.commit()
     finally:
@@ -419,3 +420,40 @@ def test_010_legacy_null_week_start_at_falls_back_to_date(
 
     # Only the in-range entry contributes — $0.025.
     assert row[0] == pytest.approx(0.025, abs=1e-9)
+
+
+def test_010_prices_long_claude_46_requests_at_the_standard_card(
+        tmp_path, monkeypatch):
+    """Detects migration 010 starting to charge the Claude 4.6 long-context
+    premium in a percent milestone (#1231 A12): a released migration keeps the
+    amount it has always written, $1.05 + $0.63, not $1.975 + $1.185."""
+    db = _load_db()
+    core = db._cctally_core
+    _setup_paths(db, core, tmp_path, monkeypatch)
+    stats_path = tmp_path / "stats.db"
+    cache_path = tmp_path / "cache.db"
+    monkeypatch.setattr(core, "CACHE_DB_PATH", cache_path)
+    stats = sqlite3.connect(stats_path)
+    try:
+        stats.executescript(_STATS_DDL)
+        stats.execute(
+            "INSERT INTO percent_milestones "
+            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
+            " week_end_at, percent_threshold, cumulative_cost_usd, "
+            " marginal_cost_usd, usage_snapshot_id, cost_snapshot_id, "
+            " reset_event_id) VALUES ('2026-03-10T10:00:00Z', '2026-03-06', "
+            " '2026-03-13', '2026-03-06T00:00:00+00:00', "
+            " '2026-03-13T00:00:00+00:00', 1, 99.0, 0.0, 1, 1, 0)")
+        stats.commit()
+        _stage_cache_with_entries(
+            cache_path, applied_at="2026-05-22T00:00:00Z", entries=[
+                (line, "2026-03-09T09:00:00Z", 10_000, model, 150_000, 100_000)
+                for line, model in enumerate(
+                    ("claude-opus-4-6", "claude-sonnet-4-6"))])
+        db._010_recompute_percent_milestones_dedup_fix(stats)
+        row = stats.execute(
+            "SELECT cumulative_cost_usd, marginal_cost_usd "
+            "FROM percent_milestones").fetchone()
+    finally:
+        stats.close()
+    assert row == (pytest.approx(1.68, abs=1e-9), pytest.approx(1.68, abs=1e-9))

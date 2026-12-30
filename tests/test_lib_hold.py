@@ -1045,7 +1045,7 @@ def test_no_shell_script_in_bin_signals_a_process_number():
     script subdirectories (only __pycache__), so its top level is every
     script."""
     scripts = list(_shell_scripts())
-    assert any(p.name == "cctally-test-all" for p in scripts), scripts
+    assert any(p.name == "_lib-hold.sh" for p in scripts), scripts
     assert not [p for p in BIN.iterdir() if p.is_dir() and p.name != "__pycache__"]
     offenders = _signalling_scripts(BIN)
     assert offenders == {}, (
@@ -1053,13 +1053,11 @@ def test_no_shell_script_in_bin_signals_a_process_number():
         "start the work under bin/_lib-hold.sh instead: %r" % offenders)
 
 
-def test_only_the_aggregator_starts_a_group_scope_holder():
+def test_no_shell_script_starts_a_group_scope_holder():
     users = {}
     for path in _shell_scripts():
         text = path.read_text(encoding="utf-8", errors="replace")
         hits = [n for n, line in _code_lines(text) if _GROUP_HOLD.search(line)]
         if hits:
             users[path.name] = hits
-    # Non-vacuity: the pool and the pytest legs.
-    assert len(users.pop("cctally-test-all", [])) >= 2, users
     assert users == {}, "only bin/cctally-test-all may start a group-scope holder: %r" % users

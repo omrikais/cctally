@@ -14,7 +14,9 @@ import { keyOf } from './periodNav';
  */
 export function dailyToPeriodRow(row: DailyPanelRow, prior?: DailyPanelRow): PeriodRow {
   const delta =
-    prior && prior.cost_usd > 0
+    // Two lower bounds say nothing about how much the cost changed.
+    prior?.cost_usd && prior.cost_usd > 0 && row.cost_usd != null
+      && !row.cost_partial && !prior.cost_partial
       ? (row.cost_usd - prior.cost_usd) / prior.cost_usd
       : null;
   return {
@@ -33,6 +35,8 @@ export function dailyToPeriodRow(row: DailyPanelRow, prior?: DailyPanelRow): Per
     models: row.models,
     cache_hit_pct: row.cache_hit_pct,
     codex_tokens: row.codex_tokens,
+    ...(row.antigravity ? { antigravity: row.antigravity } : {}),
+    ...(row.cost_partial ? { cost_partial: true } : {}),
   };
 }
 
@@ -53,6 +57,7 @@ export function decorateHistoryRows(rows: PeriodRow[], variant: HistoryVariant):
     dollar_per_pct: r.dollar_per_pct,
     delta_cost_pct: r.delta_cost_pct,
     models: r.models,
+    ...(r.antigravity ? { antigravity: r.antigravity } : {}),
     ...(r.account_labels ? { account_labels: r.account_labels } : {}),
   }));
 }

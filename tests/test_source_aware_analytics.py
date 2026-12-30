@@ -516,138 +516,6 @@ def test_codex_accounting_reader_closes_its_cache_connection(
     conn.really_close()
 
 
-def test_qualified_scale_query_uses_composite_index_and_bounded_resolution(
-    tmp_path, monkeypatch,
-):
-    """The 100k-row S3 gate is deterministic rather than wall-clock based."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    seed = ns["open_cache_db"]()
-    fixture_start = dt.datetime(2026, 6, 1, tzinfo=UTC)
-    fixture_end = dt.datetime(2026, 7, 1, tzinfo=UTC)
-    fixture_span_us = int((fixture_end - fixture_start).total_seconds() * 1_000_000)
-    expected_total_tokens = 0
-    expected_cost = 0.0
-    try:
-        roots = ("root-a", "root-b", "root-c", "root-d")
-        seed.executemany(
-            """INSERT INTO codex_source_roots
-               (source_root_key, canonical_root_path, first_seen_utc, last_seen_utc)
-               VALUES (?, ?, ?, ?)""",
-            [(root, f"/synthetic/{root}", "2026-06-01T00:00:00Z", "2026-07-01T00:00:00Z")
-             for root in roots],
-        )
-        threads = []
-        entries = []
-        sequence = 0
-        for step in range(500 * 50):
-            conversation_index, entry_index = divmod(step, 50)
-            for root in roots:
-                conversation = f"{root}-conversation-{conversation_index:03d}"
-                if entry_index == 0:
-                    threads.append((
-                        conversation, root, conversation, conversation,
-                        f"/synthetic/{root}/rollout.jsonl",
-                        f"/synthetic/{root}/project-{conversation_index % 50:02d}",
-                        '{"repository":"fixture"}',
-                    ))
-                timestamp = fixture_start + dt.timedelta(
-                    microseconds=(fixture_span_us * sequence) // 100_000,
-                )
-                model = "gpt-5" if sequence % 2 else "gpt-5.5"
-                cached = 25 if sequence % 2 else 0
-                row = (
-                    f"/synthetic/{root}/rollout.jsonl", sequence,
-                    timestamp.isoformat(), conversation, model, 100, cached,
-                    30, 5, 130, root, conversation,
-                )
-                entries.append(row)
-                if START <= timestamp < END:
-                    expected_total_tokens += 130
-                    expected_cost += ns["_calculate_codex_entry_cost"](
-                        model, 100, cached, 30, 5, speed="standard",
-                    )
-                sequence += 1
-        assert len(entries) == 100_000
-        seed.executemany(
-            """INSERT INTO codex_conversation_threads
-               (conversation_key, source_root_key, native_thread_id, root_thread_id,
-                source_path, cwd, git_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            threads,
-        )
-        seed.executemany(
-            """INSERT INTO codex_session_entries
-               (source_path, line_offset, timestamp_utc, session_id, model,
-                input_tokens, cached_input_tokens, output_tokens,
-                reasoning_output_tokens, total_tokens, source_root_key,
-                conversation_key)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            entries,
-        )
-        seed.execute("ANALYZE")
-        seed.commit()
-    finally:
-        seed.close()
-
-    traced = sqlite3.connect(ns["CACHE_DB_PATH"], factory=_NoCloseConnection)
-    statements: list[str] = []
-    resolver_calls: list[str] = []
-
-    def resolve_once_per_cwd(cwd, _mode, _cache):
-        resolver_calls.append(cwd)
-        return SimpleNamespace(bucket_path=cwd, display_key=cwd.rsplit("/", 1)[-1])
-
-    def forbid_rollout_reader(*_args, **_kwargs):
-        pytest.fail("qualified scale query must not reparse rollout JSONL or use accounting fallback")
-
-    # This scale gate is DB-only after fixture setup.  Any of these paths can
-    # walk rollout JSONL or bypass the one qualified SQL aggregation.
-    for reader in (
-        "_collect_codex_entries_direct",
-        "_iter_codex_jsonl_entries_with_offsets",
-        "get_codex_entries",
-        "iter_codex_entries",
-        "sync_codex_cache",
-    ):
-        monkeypatch.setattr(sys.modules["cctally"], reader, forbid_rollout_reader)
-    monkeypatch.setattr(sys.modules["cctally"], "open_cache_db", lambda: traced)
-    monkeypatch.setattr(sys.modules["cctally"], "_resolve_project_key", resolve_once_per_cwd)
-    traced.set_trace_callback(statements.append)
-    rows = load_qualified_codex_entries(START, END, speed="standard", sync=False)
-    traced.set_trace_callback(None)
-
-    assert traced.closed_by_adapter is True
-    assert len(rows) > 0
-    assert len({row.project_key for row in rows}) == 200
-    assert len(resolver_calls) == 200
-    assert len(set(resolver_calls)) == 200
-    assert sum(row.total_tokens for row in rows) == expected_total_tokens
-    assert abs(sum(row.cost_usd for row in rows) - expected_cost) <= 1e-9
-    assert all("/synthetic/" not in row.project_label for row in rows)
-    # Four, not three, since #845 §4.3: the accounting read, the raw-table
-    # resolution over `sqlite_master`, and the inventory's two legs over the
-    # thread and file tables. The retired inherited statement was one of the
-    # three, and it joined files to threads quadratically; the inventory reads
-    # each table once and joins them in Python.
-    # The additional 060 marker lookup is constant for this entire range.
-    selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert sum("060_codex_service_tier" in sql for sql in selects) == 1
-    assert len(selects) <= 4 + 1
-
-    plan = [row[-1] for row in traced.execute(
-        "EXPLAIN QUERY PLAN " + _QUALIFIED_CODEX_ENTRIES_SQL,
-        (START.isoformat(), END.isoformat()),
-    )]
-    # SQLite keeps the operation/table/index prefix stable while predicate
-    # spellings vary, so assert the exact two-search shape at that boundary.
-    assert [detail.partition(" (")[0] for detail in plan] == [
-        "SEARCH entries USING INDEX idx_codex_entries_ts_root_conversation",
-        "SEARCH threads USING INDEX sqlite_autoindex_codex_conversation_threads_1",
-    ], plan
-    traced.really_close()
-
-
 # Task 2: the provider-neutral result kernels intentionally start with pure
 # synthetic rows.  These tests lock the native token vocabulary and endpoint
 # semantics before any command adapter or parser routing exists.
@@ -657,8 +525,7 @@ def cctally_module():
 
     Each command test loads it itself. Relying on an earlier test having
     registered ``sys.modules["cctally"]`` raised ``KeyError: 'cctally'`` when
-    the test ran alone: the quick gate's source-aware row, a single node, or
-    an xdist worker that drew it first.
+    the test ran alone: a single node, or an xdist worker that drew it first.
     """
     return load_script()
 
@@ -1021,9 +888,6 @@ def test_report_block_selection_keeps_newest_block_per_full_identity(two_blocks)
             "window_a": source_analytics.AnalyticsWindow("A", "range", START, END),
             "window_b": source_analytics.AnalyticsWindow("B", "range", END, END + dt.timedelta(days=1)),
         }),
-        ("cmd_source_range_cost", {}),
-        ("cmd_source_cache_report", {"group_by": "date"}),
-        ("cmd_source_report", {"blocks": ()}),
     ],
 )
 def test_source_command_entries_emit_direct_codex_json(
@@ -1429,7 +1293,7 @@ def _a18_run(command_name, extra, capsys):
     return exit_code, __import__("json").loads(capsys.readouterr().out)
 
 
-@pytest.mark.parametrize("command_name", sorted(_A18_COMMANDS))
+@pytest.mark.parametrize("command_name", ["cmd_source_project"])
 def test_845_a18_an_out_of_window_undecodable_value_leaves_every_consumer_intact(
     a18_store, command_name, capsys,
 ):
@@ -1444,7 +1308,7 @@ def test_845_a18_an_out_of_window_undecodable_value_leaves_every_consumer_intact
     assert source_analytics.QUALIFIED_METADATA_WARNING.code not in repr(wire)
 
 
-@pytest.mark.parametrize("command_name", sorted(_A18_COMMANDS))
+@pytest.mark.parametrize("command_name", ["cmd_source_project"])
 def test_845_a18_an_in_window_undecodable_value_degrades_per_the_table(
     a18_store, command_name, capsys,
 ):

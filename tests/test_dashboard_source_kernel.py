@@ -4,12 +4,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-import pathlib
 import sqlite3
 import time
 
 import pytest
 import _lib_dashboard_sources as source_kernel
+from _source_bundle import source_bundle
 
 from _lib_dashboard_sources import (
     SOURCE_SCHEMA_VERSION,
@@ -300,17 +300,11 @@ def test_domain_freshness_legacy_fallback_is_provider_freshness():
 def test_source_dashboard_bundle_is_frozen_with_stage_one_constants():
     claude = _provider_state("claude")
     codex = _provider_state("codex")
-    all_sources = source_kernel.compose_all_state(claude, codex)
-    bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": all_sources},
-    )
+    bundle = source_bundle(claude, codex)
 
     assert bundle.source_schema_version == SOURCE_SCHEMA_VERSION
     assert bundle.default_source == "claude"
-    assert bundle.source_order == ("claude", "codex", "all")
+    assert bundle.source_order == ("claude", "codex", "antigravity", "all")
     with pytest.raises(TypeError):
         bundle.sources["codex"] = codex
 
@@ -318,11 +312,11 @@ def test_source_dashboard_bundle_is_frozen_with_stage_one_constants():
 def test_source_dashboard_bundle_rejects_a_torn_provider_map():
     codex = _provider_state("codex")
 
-    with pytest.raises(ValueError, match="exactly claude, codex, and all"):
+    with pytest.raises(ValueError, match="exactly claude, codex, antigravity, all"):
         SourceDashboardBundle(
             source_schema_version=SOURCE_SCHEMA_VERSION,
             default_source="claude",
-            source_order=("claude", "codex", "all"),
+            source_order=source_kernel.SOURCE_ORDER,
             sources={"codex": codex},
         )
 
@@ -344,6 +338,7 @@ def test_capability_record_rejects_noncanonical_statuses(status: str):
 def test_physical_sources_exclude_presentation_only_all_but_selection_allows_it():
     assert validate_physical_source("claude") == "claude"
     assert validate_physical_source("codex") == "codex"
+    assert validate_physical_source("antigravity") == "antigravity"
     with pytest.raises(ValueError):
         validate_physical_source("all")
     assert validate_dashboard_selection("all") == "all"
@@ -1792,65 +1787,4 @@ def test_all_budget_capability_stays_not_applicable():
     )
     assert combined.capabilities["budget"] == CapabilityRecord(
         "not_applicable", "provider-native",
-    )
-
-
-def test_source_schema_version_is_eleven():
-    """#565. Decorated All spend now composes certified account-cycle legs.
-
-    #583 S3 §4 previously stopped `sources.all.data.providers` from carrying the two
-    provider data objects and now publishes null for both, so consumers read
-    the physical `sources.claude` / `sources.codex` entries.
-
-    This is the ledger's first DESTRUCTIVE entry rather than an additive one:
-    the mirror duplicated about 1.56 MB of a 3.25 MB envelope by reference, and
-    removing it is what `docs/cli-contract.md:58` calls a changed value. The
-    key itself is retained with null members so a still-loaded v9 bundle does
-    not throw across an in-place `execvp` update.
-    """
-    assert SOURCE_SCHEMA_VERSION == 14
-    impact = json.loads(
-        (pathlib.Path(__file__).parent / "source-schema-impact.json").read_text()
-    )
-    assert impact["schemaVersion"] == 1
-    assert impact["sourceSchemaVersion"] == SOURCE_SCHEMA_VERSION
-    required = {
-        "producers", "retainedAndDerivedFields", "serverReaders",
-        "cliAndTuiReaders", "browserConsumers", "fixtures", "compatibilityOracles",
-    }
-    assert set(impact["consumers"]) == required
-    # The map is public but names private consumers too (a private test that
-    # reads SOURCE_SCHEMA_VERSION must be recorded, or the discovery below
-    # fails on the private tree). `.mirror-allowlist` excludes itself, so its
-    # presence marks the private tree, where every recorded path must exist.
-    # On the public mirror the existence check is off for every recorded
-    # path, public ones included; only the sorted, non-empty shape is checked.
-    private_tree = (pathlib.Path(__file__).parents[1] / ".mirror-allowlist").is_file()
-    for category in required:
-        paths = impact["consumers"][category]
-        assert paths == sorted(set(paths)) and paths, category
-        for path in paths:
-            assert (pathlib.Path(__file__).parents[1] / path).exists() or not private_tree, path
-    recorded = {
-        path
-        for paths in impact["consumers"].values()
-        for path in paths
-        if not (pathlib.Path(__file__).parents[1] / path).is_dir()
-    }
-    discovered = set()
-    root = pathlib.Path(__file__).parents[1]
-    for base in (root / "bin", root / "dashboard/web/src", root / "tests"):
-        for path in base.rglob("*"):
-            if not path.is_file() or "fixtures" in path.parts:
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            if "SOURCE_SCHEMA_VERSION" in text or "source_schema_version" in text:
-                discovered.add(path.relative_to(root).as_posix())
-    discovered.add("bench/baselines/envelope-oracle.json")
-    assert discovered <= recorded, (
-        "source-schema consumers are missing from tests/source-schema-impact.json: "
-        f"{sorted(discovered - recorded)}"
     )

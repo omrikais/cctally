@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { SourceStatusChip } from './SourceStatusChip';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
-import { makeSourceEnvelope } from '../test-utils/sourceEnvelope';
+import { makeAntigravityEnvelope, makeSourceEnvelope } from '../test-utils/sourceEnvelope';
 import type { Envelope } from '../types/envelope';
 
 beforeEach(() => {
@@ -321,5 +321,52 @@ describe('SourceStatusChip (§6.8)', () => {
     dispatch({ type: 'SET_VIEW', view: 'conversations' });
     const { container } = render(<SourceStatusChip />);
     expect(container.querySelector('.source-status-chip')).toBeNull();
+  });
+
+  // #1146 — unpriced calls are ordinary for anyone who uses a Claude model in
+  // Antigravity. A check that failed is not.
+  it.each(['antigravity', 'all'] as const)('shows %s as fresh when only unpriced calls qualify it', (source) => {
+    updateSnapshot(makeAntigravityEnvelope('partial') as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    render(<SourceStatusChip />);
+    const chip = screen.getByTestId('source-status-chip');
+    expect(chip).toHaveTextContent('fresh');
+    expect(chip).not.toHaveClass('is-degraded');
+    expect(chip).toHaveAttribute('title', expect.stringContaining('no price'));
+  });
+
+  it('keeps a Codex problem visible under All beside unpriced Antigravity calls', () => {
+    const slice = makeAntigravityEnvelope('partial');
+    const warning = { code: 'codex_metadata_incomplete', domain: 'projects', message: 'Some Codex projects are missing.' };
+    slice.sources.codex = { ...slice.sources.codex, availability: 'partial', warnings: [warning] };
+    slice.sources.all.warnings = [...slice.sources.antigravity!.warnings, warning];
+    updateSnapshot(slice as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' });
+    render(<SourceStatusChip />);
+    expect(screen.getByTestId('source-status-chip')).toHaveClass('is-degraded');
+    expect(screen.getByTestId('source-status-chip')).toHaveTextContent('Projects partial');
+  });
+
+  it('marks Antigravity degraded when its last check failed', () => {
+    updateSnapshot(makeAntigravityEnvelope('partial', {
+      freshness: 'stale',
+      warnings: [{ code: 'source_ingest_failed', domain: 'ingest', message: 'The last check failed.' }],
+    }) as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    render(<SourceStatusChip />);
+    const chip = screen.getByTestId('source-status-chip');
+    expect(chip).toHaveClass('is-degraded');
+    expect(chip).toHaveAttribute('title', 'The last check failed.');
+  });
+
+  // A failed Claude panel says nothing about Antigravity.
+  it('does not carry a failed Claude read onto the Antigravity tab', () => {
+    updateSnapshot({
+      ...makeAntigravityEnvelope(),
+      panel_read_failures: { claude: { legacy: ['forecast', 'current-week'], source: ['sessions'] } },
+    } as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    render(<SourceStatusChip />);
+    expect(screen.getByTestId('source-status-chip')).toHaveTextContent('fresh');
   });
 });

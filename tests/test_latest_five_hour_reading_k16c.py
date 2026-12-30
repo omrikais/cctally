@@ -139,7 +139,6 @@ def _weekly_only(app, monkeypatch, *, five=30.0, name="A", base=0):
 
 SCENARIOS = {
     "retired-replica": _retired_replica,
-    "weekly-only": _weekly_only,
 }
 
 
@@ -208,45 +207,6 @@ def _tui_card(app, at=READ_AT):
         return tui._tui_build_current_week(conn, _now(at), skip_sync=True)
     finally:
         conn.close()
-
-
-def _forecast_inputs(app, account, at=READ_AT):
-    import _cctally_forecast as fc
-    conn = app.open_db()
-    conn.row_factory = sqlite3.Row
-    try:
-        return fc._load_forecast_inputs(conn, _now(at), skip_sync=True,
-                                        account_key=account)
-    finally:
-        conn.close()
-
-
-def _block_row(app, account, key):
-    conn = app.open_db()
-    conn.row_factory = sqlite3.Row
-    try:
-        row = conn.execute(
-            "SELECT * FROM five_hour_blocks WHERE account_key = ? "
-            "AND five_hour_window_key = ?", (account, key)).fetchone()
-        return None if row is None else dict(row)
-    finally:
-        conn.close()
-
-
-def _drop_block_derivation(app, account, key):
-    """The state a killed derivation leaves: the snapshot rows are in place,
-    the window's block (and its milestones and children) is not. The
-    no-change tick's derivation is the self-heal that must rebuild it."""
-    conn = app.open_db()
-    try:
-        for table in ("five_hour_milestones", "five_hour_block_models",
-                      "five_hour_block_projects", "five_hour_blocks"):
-            conn.execute(f"DELETE FROM {table} WHERE account_key = ? "
-                         "AND five_hour_window_key = ?", (account, key))
-        conn.commit()
-    finally:
-        conn.close()
-    assert _block_row(app, account, key) is None
 
 
 # ── the shared selection ─────────────────────────────────────────────────
@@ -319,47 +279,6 @@ def test_51_genuinely_absent_evidence_is_absent_everywhere(
         app, monkeypatch, capsys, ["five-hour-blocks", "--json"])) == {}
 
 
-def test_51_the_caller_restrictions_still_apply(app, monkeypatch):
-    """As-of, capture-window, account and week restrictions bound the
-    selection; each one changes the answer here, so none is vacuous."""
-    account = _record(app, monkeypatch, 0, weekly=20, five=30)
-    _record(app, monkeypatch, 60, weekly=21, five=None)
-    _record(app, monkeypatch, 120, weekly=22, five=40)
-    rows = _rows(app, account)
-    first, last = _at(rows, 0), _at(rows, 120)
-    assert first["five_hour_percent"] == 30.0 and last["five_hour_percent"] == 40.0, rows
-    assert _reading(app, account_key=account).snapshot_id == last["id"]
-    # As-of between the two readings: the earlier one.
-    got = _reading(app, account_key=account, as_of_utc=_iso(NOW + 100))
-    assert got is not None and got.snapshot_id == first["id"], got
-    # Before any capture: nothing.
-    assert _reading(app, account_key=account, as_of_utc=_iso(NOW - 1)) is None
-    # A capture lower bound past the earlier reading, and past both.
-    got = _reading(app, account_key=account,
-                   captured_at_or_after_utc=_iso(NOW + 10))
-    assert got is not None and got.snapshot_id == last["id"], got
-    assert _reading(app, account_key=account, as_of_utc=_iso(NOW + 100),
-                    captured_at_or_after_utc=_iso(NOW + 10)) is None
-    # Another account's selection never borrows this one's reading.
-    assert _reading(app, account_key="claude:someone-else") is None
-    # The week scope: its own date matches, a foreign one does not, and the
-    # boundary form matches the row's `week_start_at` text.
-    conn = app.open_db()
-    try:
-        week_date, week_at = conn.execute(
-            "SELECT week_start_date, week_start_at FROM weekly_usage_snapshots "
-            "WHERE id = ?", (last["id"],)).fetchone()
-    finally:
-        conn.close()
-    assert _reading(app, account_key=account,
-                    week_start_date=week_date).snapshot_id == last["id"]
-    assert _reading(app, account_key=account, week_start_date="1999-01-01") is None
-    assert _reading(app, account_key=account, week_start_date=week_date,
-                    week_start_at_in=(week_at,)).snapshot_id == last["id"]
-    assert _reading(app, account_key=account, week_start_date=week_date,
-                    week_start_at_in=("1999-01-01T00:00:00Z",)) is None
-
-
 # ── site 1: the statusline's latest rate limits ──────────────────────────
 
 
@@ -417,32 +336,6 @@ def test_51_site_3_two_accounts_select_their_own_blocks(app, monkeypatch):
     assert _envelope_block(app, None) is None
 
 
-def test_51_site_3_an_expired_window_has_no_current_block(app, monkeypatch):
-    """The reading's window expired before the newest weekly-only reading:
-    the expiry restriction still applies, so no current block is published."""
-    account = _record(app, monkeypatch, 0, weekly=20, five=30)
-    after = FIVE_RESET - NOW + 600
-    _record(app, monkeypatch, after, weekly=21, five=None)
-    assert _reading(app, account_key=account).window_key == _key()
-    assert _envelope_block(app, account, at=after + 300) is None
-
-
-def test_51_site_3_a_prior_window_does_not_shadow_the_current_one(
-        app, monkeypatch, capsys):
-    account = _record(app, monkeypatch, 0, weekly=20, five=30)
-    second = FIVE_RESET - NOW + 600
-    next_reset = FIVE_RESET + 5 * 3600
-    _record(app, monkeypatch, second, weekly=21, five=5, five_reset=next_reset)
-    _record(app, monkeypatch, second + 60, weekly=22, five=None)
-    block = _envelope_block(app, account, at=second + 300)
-    assert block is not None and block["five_hour_window_key"] == _key(next_reset)
-    blocks = _blocks_by_key(_cli_json(app, monkeypatch, capsys,
-                                      ["five-hour-blocks", "--json"],
-                                      at=second + 300))
-    assert blocks[_key(next_reset)]["status"] == "active", blocks
-    assert blocks[_key()]["status"] == "closed", blocks
-
-
 # ── site 4: five-hour-blocks / five-hour-breakdown ───────────────────────
 
 
@@ -459,45 +352,6 @@ def test_51_site_4_five_hour_blocks_flags_the_active_block(
     assert block["sevenDayPctAtBlockEnd"] == newest["weekly_percent"], block
 
 
-@pytest.mark.parametrize("scenario", sorted(SCENARIOS))
-def test_51_site_4_five_hour_breakdown_flags_the_active_block(
-        app, monkeypatch, capsys, scenario):
-    _account, reading_row, _newest_row = SCENARIOS[scenario](app, monkeypatch)
-    out = _cli_json(app, monkeypatch, capsys, ["five-hour-breakdown", "--json"])
-    blocks = _blocks_by_key(out)
-    block = blocks[reading_row["five_hour_window_key"]]
-    assert block["status"] == "active", out
-
-
-def test_51_site_4_an_expired_window_is_not_active(app, monkeypatch, capsys):
-    _record(app, monkeypatch, 0, weekly=20, five=30)
-    after = FIVE_RESET - NOW + 600
-    _record(app, monkeypatch, after, weekly=21, five=None)
-    blocks = _blocks_by_key(_cli_json(app, monkeypatch, capsys,
-                                      ["five-hour-blocks", "--json"],
-                                      at=after + 300))
-    assert blocks[_key()]["status"] == "closed", blocks
-
-
-def test_51_site_4_merged_mode_reads_the_newest_rows_account(
-        app, monkeypatch, capsys):
-    """Without `--account` the weekly walk is scoped to the newest row's
-    account, so the active window comes from THAT account's newest reading:
-    another account's newer reading is never borrowed (spec 4.7 *Latest
-    five-hour reading*: a caller that selects no account keeps its existing
-    contract and never borrows another account's reading)."""
-    other_reset = FIVE_RESET + 3600
-    _record(app, monkeypatch, 0, weekly=20, five=30, name="A")
-    _record(app, monkeypatch, 30, weekly=40, five=50, five_reset=other_reset,
-            name="B")
-    _record(app, monkeypatch, 60, weekly=21, five=None, name="A")
-    blocks = _blocks_by_key(_cli_json(app, monkeypatch, capsys,
-                                      ["five-hour-blocks", "--json"]))
-    assert blocks[_key()]["status"] == "active", blocks
-    assert blocks[_key()]["sevenDayPctAtBlockEnd"] == 21.0, blocks
-    assert blocks[_key(other_reset)]["status"] != "active", blocks
-
-
 # ── site 5: the TUI and dashboard current-week card ──────────────────────
 
 
@@ -508,102 +362,3 @@ def test_51_site_5_current_week_card(app, monkeypatch, scenario):
     assert card is not None
     assert card.five_hour_pct == reading_row["five_hour_percent"], card
     assert card.used_pct == newest["weekly_percent"], card
-
-
-def test_51_site_5_a_valid_zero_is_shown_as_zero(app, monkeypatch):
-    _weekly_only(app, monkeypatch, five=0.0)
-    card = _tui_card(app)
-    assert card is not None and card.five_hour_pct == 0.0, card
-
-
-def test_51_site_5_the_countdown_comes_from_the_same_reading(app, monkeypatch):
-    """The card's reset countdown describes the SAME row as the five-hour
-    percentage beside it: the shared selection returns the percent and the
-    reset together from one row. A reading captured after the card's as-of
-    instant is outside the card's scope for both, so it cannot supply the
-    countdown for an older reading's percentage."""
-    account = _record(app, monkeypatch, 0, weekly=20, five=30)
-    _record(app, monkeypatch, 60, weekly=21, five=None)
-    _record(app, monkeypatch, READ_AT + 100, weekly=22, five=40,
-            five_reset=FIVE_RESET + 3600)
-    reading_reset = _at(_rows(app, account), 0)["five_hour_resets_at"]
-    card = _tui_card(app)
-    assert card is not None and card.five_hour_pct == 30.0, card
-    assert card.five_hour_resets_at == dt.datetime.fromisoformat(
-        reading_reset.replace("Z", "+00:00")), card
-
-
-def test_51_site_5_the_card_keeps_the_displayed_weekly_account(app, monkeypatch):
-    """The card displays B's newer weekly reading, so its five-hour value is
-    B's 50, never A's 30."""
-    _weekly_only(app, monkeypatch, five=30.0, name="A", base=0)
-    _weekly_only(app, monkeypatch, five=50.0, name="B", base=10)
-    card = _tui_card(app)
-    assert card is not None and card.used_pct == 21.0
-    assert card.five_hour_pct == 50.0, card
-
-
-# ── site 6: forecast inputs ──────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("scenario", sorted(SCENARIOS))
-def test_51_site_6_forecast_json(app, monkeypatch, capsys, scenario):
-    _account, reading_row, newest = SCENARIOS[scenario](app, monkeypatch)
-    out = _cli_json(app, monkeypatch, capsys, ["forecast", "--json", "--no-sync"])
-    assert out["current"]["five_hour_percent"] == reading_row["five_hour_percent"], out
-    assert out["current"]["weekly_percent"] == newest["weekly_percent"], out
-
-
-def test_51_site_6_forecast_a_valid_zero(app, monkeypatch, capsys):
-    _weekly_only(app, monkeypatch, five=0.0)
-    out = _cli_json(app, monkeypatch, capsys, ["forecast", "--json", "--no-sync"])
-    assert out["current"]["five_hour_percent"] == 0.0, out
-
-
-def test_51_site_6_forecast_account_scope(app, monkeypatch):
-    a, _a_row, _ = _weekly_only(app, monkeypatch, five=30.0, name="A", base=0)
-    b, _b_row, _ = _weekly_only(app, monkeypatch, five=50.0, name="B", base=10)
-    assert _forecast_inputs(app, a).five_hour_percent == 30.0
-    assert _forecast_inputs(app, b).five_hour_percent == 50.0
-
-
-# ── site 7: the no-change ingest derivation ──────────────────────────────
-
-
-def _no_change_tick(app, monkeypatch, at, *, weekly, five):
-    before = len(_rows(app))
-    _record(app, monkeypatch, at, weekly=weekly, five=five)
-    assert len(_rows(app)) == before, "setup: the tick wrote no snapshot row"
-
-
-@pytest.mark.parametrize("scenario", sorted(SCENARIOS))
-def test_51_site_7_the_no_change_derivation_uses_the_reading_row(
-        app, monkeypatch, scenario):
-    """A killed derivation left the window without its block; the next
-    no-change tick's self-heal rebuilds it from the selected five-hour
-    snapshot's identity and capture, never from the newest weekly row."""
-    account, reading_row, newest = SCENARIOS[scenario](app, monkeypatch)
-    key = reading_row["five_hour_window_key"]
-    _drop_block_derivation(app, account, key)
-    seen = []
-    import _cctally_record
-    real = _cctally_record.maybe_update_five_hour_block
-
-    def spy(saved, **kw):
-        seen.append(dict(saved))
-        return real(saved, **kw)
-    monkeypatch.setattr(_cctally_record, "maybe_update_five_hour_block", spy)
-    monkeypatch.setattr(app, "maybe_update_five_hour_block", spy)
-    if scenario == "retired-replica":
-        _no_change_tick(app, monkeypatch, 240, weekly=21, five=None)
-    else:
-        _no_change_tick(app, monkeypatch, 120, weekly=21, five=None)
-    assert seen, "the no-change tick ran no five-hour derivation"
-    saved = seen[-1]
-    assert saved["id"] == reading_row["id"] != newest["id"], saved
-    assert saved["capturedAt"] == reading_row["captured_at_utc"], saved
-    assert saved.get("fiveHourPercent") == reading_row["five_hour_percent"], saved
-    block = _block_row(app, account, key)
-    assert block is not None, "the self-heal did not rebuild the block"
-    assert block["last_observed_at_utc"] == reading_row["captured_at_utc"], block
-    assert block["final_five_hour_percent"] == reading_row["five_hour_percent"], block

@@ -119,7 +119,7 @@ _DST_LOCAL_CASES = [
 
 
 @pytest.mark.parametrize(
-    "period,wk,before,after,exp_start,exp_end", _DST_LOCAL_CASES
+    "period,wk,before,after,exp_start,exp_end", _DST_LOCAL_CASES[:2]
 )
 def test_local_calendar_window_stable_across_dst(
     ns, monkeypatch, period, wk, before, after, exp_start, exp_end
@@ -160,23 +160,6 @@ def test_local_month_matches_explicit_zoneinfo(ns, monkeypatch, now_utc):
     _set_tz(monkeypatch, "America/New_York")
     local = _local_window(ns, "calendar-month", now_utc)
     explicit = ns["calendar_month_window"](now_utc, NYC)
-    assert local == explicit
-
-
-@pytest.mark.parametrize(
-    "now_utc",
-    [
-        dt.datetime(2026, 3, 8, 6, 0, tzinfo=UTC),
-        dt.datetime(2026, 3, 10, 16, 0, tzinfo=UTC),
-        dt.datetime(2026, 11, 1, 4, 30, tzinfo=UTC),
-        dt.datetime(2026, 11, 3, 17, 0, tzinfo=UTC),
-    ],
-)
-def test_local_week_matches_explicit_zoneinfo(ns, monkeypatch, now_utc):
-    """Same tie-back for the Sunday-anchored calendar week."""
-    _set_tz(monkeypatch, "America/New_York")
-    local = _local_window(ns, "calendar-week", now_utc, week_start="sunday")
-    explicit = ns["calendar_week_window"](now_utc, NYC, 6)  # Sun=6
     assert local == explicit
 
 

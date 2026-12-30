@@ -10,7 +10,7 @@
 // `settled_warnings` on the queued path, and a user must not see one outcome
 // treated as a failure and the other as a success.
 
-import type { Envelope, SyncActivity } from '../types/envelope';
+import type { AntigravitySync, Envelope, SyncActivity } from '../types/envelope';
 
 export const SYNC_ERROR_FLOOR_MS = 3000;
 // Affirmative success indicator on the chip after a clean /api/sync.
@@ -38,10 +38,21 @@ export const SYNC_SPINNER_MIN_MS = 300;
 //   refresh_skipped_no_sync — the documented `--no-sync` freeze. The rebuild
 //                             ran; only the OAuth leg was skipped, by the
 //                             operator's own launch flag.
+//   antigravity_sync_skipped_no_sync — the same freeze on the Antigravity leg.
+//                             It says that NOTHING was read there, which
+//                             `triggerSync` reports as its own result.
+export const ANTIGRAVITY_SYNC_SKIPPED = 'antigravity_sync_skipped_no_sync';
 export const NON_FATAL_SYNC_WARNINGS: ReadonlySet<string> = new Set([
   'rate_limited',
   'refresh_skipped_no_sync',
+  ANTIGRAVITY_SYNC_SKIPPED,
 ]);
+
+/** What a click on the Antigravity tab came to; `skipped` never ran. */
+export type AntigravitySyncOutcome = NonNullable<AntigravitySync['status']> | 'skipped';
+// It names an outcome and the time of the last quota reading, so it needs
+// longer to read than the plain success flash.
+export const ANTIGRAVITY_SYNC_RESULT_MS = 4000;
 
 // `sync_busy` means NOTHING happened: the `--no-sync` bounded lock acquire
 // expired, so neither a refresh nor a rebuild ran. It is neither a success nor

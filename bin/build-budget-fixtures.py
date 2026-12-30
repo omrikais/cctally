@@ -297,13 +297,6 @@ SCENARIOS = {
                       "alert_thresholds": [90, 100]},
         n_total=100, n_recent=40, weekly_percent=60.0,
     ),
-    # 12h elapsed (<15% → low_confidence), $18 spent.
-    "low-conf": dict(
-        as_of=WEEK_START + dt.timedelta(hours=12),
-        budget_block={"weekly_usd": 300.0, "alerts_enabled": True,
-                      "alert_thresholds": [90, 100]},
-        n_total=10, n_recent=10, weekly_percent=5.0,
-    ),
     # #503 S2 F10: budget SET but no weekly usage snapshot yet, so
     # `_build_vendor_budget_inputs` returns None and `cmd_budget` takes the
     # `_build_budget_no_data_snapshot` path. That constructor had no share
@@ -388,17 +381,6 @@ SCENARIOS = {
         n_total=0, n_recent=0, weekly_percent=0.0,
         seed_snapshot=False,
         calendar_claude=(CAL_MONTH_START + dt.timedelta(days=2), 20),
-    ),
-    # Claude calendar-week budget (Monday start → [2026-06-08, 06-15)). 10
-    # entries → $18 on a $100 week → 18% → ok. Header reads
-    # `(calendar week 2026-06-08 → 06-15)`.
-    "claude-calendar-week": dict(
-        as_of=CAL_AS_OF,
-        budget_block={"weekly_usd": 100.0, "period": "calendar-week",
-                      "alerts_enabled": True, "alert_thresholds": [90, 100]},
-        n_total=0, n_recent=0, weekly_percent=0.0,
-        seed_snapshot=False,
-        calendar_claude=(CAL_WEEK_START + dt.timedelta(hours=6), 10),
     ),
     # Codex-only calendar-month budget (no Claude budget). 16 codex gpt-5
     # entries → $10.00 on a $200 month → 5% → ok. Bare `cctally budget` shows

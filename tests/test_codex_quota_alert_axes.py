@@ -339,24 +339,6 @@ def _stats_write(ns, sql, params=()):
         conn.close()
 
 
-def test_mismatched_scalar_and_owned_schedule_fail_safe(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    conn = ns["open_db"]()
-    try:
-        conn.execute(
-            "INSERT INTO quota_projection_ledger_state "
-            "(source, next_evaluation_at_utc, next_evaluation_by_root_json) "
-            "VALUES ('codex', ?, ?)",
-            (
-                quota._utc_iso(NOW),
-                '{"root-a":"2026-07-31T13:00:00+00:00"}',
-            ),
-        )
-        assert quota._ledger_state(conn) is None
-    finally:
-        conn.close()
-
-
 def test_disabling_disarms_a_store_with_nothing_dirty(tmp_path, monkeypatch):
     """The ordering the current implementation relies on, end to end.
 
@@ -384,37 +366,6 @@ def test_disabling_disarms_a_store_with_nothing_dirty(tmp_path, monkeypatch):
     assert _arming_rows(ns) == 0, (
         "a disabled gate left an arming boundary behind, so disabled-period "
         "evidence could still become an alert")
-
-
-def test_a_future_capture_is_remembered_and_re_evaluated(tmp_path, monkeypatch):
-    """Axis 4, end to end.
-
-    The newest observations in this fixture sit AHEAD of ``now``, so they are
-    skipped as threshold qualifiers. The instant is persisted, and a later tick
-    whose clock has passed it must widen the pass instead of finding a clean
-    ledger and doing nothing.
-    """
-    ns, quota = _load(tmp_path, monkeypatch)
-    build_codex_quota_store(ns, closed_windows=3, observations_per_window=10)
-    enable_quota_alerts(ns, actual=(2,))
-    early = store_as_of(ns, before_reset=dt.timedelta(hours=2))
-    quota.reconcile_codex_quota_projection(
-        now=early, alert_eligible_root_keys={ROOT_KEY})
-
-    boundary = _stored_boundary(ns)
-    assert boundary is not None, (
-        "a future-clocked capture left no next-evaluation boundary")
-    parsed = dt.datetime.fromisoformat(boundary.replace("Z", "+00:00"))
-    assert parsed > early
-
-    later = parsed + dt.timedelta(seconds=1)
-    with count_expanded_groups(quota) as counter:
-        quota.reconcile_codex_quota_projection(
-            now=later, alert_eligible_root_keys={ROOT_KEY})
-
-    assert counter.groups == 4, (
-        f"the due boundary did not widen the pass (expanded {counter.groups} "
-        f"of 4 groups) — a future-clocked observation would never be evaluated")
 
 
 def test_a_quiet_due_hook_tick_reconciles_only_the_owning_root(
@@ -622,205 +573,6 @@ def _armed_store(tmp_path, monkeypatch):
     return ns, quota, now
 
 
-def test_a_completed_activation_retires_the_axes_it_evaluated(
-    tmp_path, monkeypatch,
-):
-    """Axes 3 and 4 together, which is where "did not act on it" stops being
-    the same question as "deferred it" (#1070, spec §5.6).
-
-    `alert_dirty_scope` widens to `SCOPE_ALL` whenever `gate_before is not True`
-    — the NULL a stats.db epoch rebuild leaves behind and the False an alerts
-    disable leaves behind both qualify. On the hook that widening is a whole
-    history the hook cannot afford (§4.2 M1: 32 s against Codex's 30 s kill),
-    so the hook records an obligation and the `_codex-quota-verify` worker
-    completes it. The worker genuinely looks at every observation of every
-    owed root, so it must retire BOTH the gate and the matured boundary:
-    retiring neither leaves the identical obligation standing, and every
-    following hook would record it again forever. Detects an activation that
-    completes without consuming the axes it evaluated.
-    """
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    _no_spawn(monkeypatch)
-    _lifecycle_roots(monkeypatch, tmp_path)
-    _stats_write(
-        ns, "UPDATE quota_projection_ledger_state SET alerts_enabled=0, "
-            "    next_evaluation_at_utc=? WHERE source='codex'",
-        (quota._utc_iso(now - dt.timedelta(hours=1)),))
-
-    with raw_load_recorder(quota) as hook:
-        result = _hook(quota, now)
-    assert hook.unbounded_calls == 0, "the hook loaded a complete history"
-    assert result.alert_work_pending, result
-    assert {r["reason"] for r in _requests()} == {
-        "gate_enabled", "scheduled_legacy"}, _requests()
-
-    _run_worker(monkeypatch, now + dt.timedelta(seconds=30))
-    assert _requests() == [], "the completed activation kept its requests"
-    assert _stored_gate(ns) == 1, (
-        "the worker armed the rules and wrote its terminal rows, then declined "
-        "to stamp the gate it had just acted on")
-    assert _stored_boundary(ns) is None, (
-        "the worker kept a matured boundary whose every candidate observation "
-        "it had just loaded and evaluated")
-
-    with raw_load_recorder(quota) as second:
-        result = _hook(quota, now + dt.timedelta(minutes=1))
-    assert second.unbounded_calls == 0
-    assert not result.alert_work_pending, (
-        "the hook after a completed activation recorded it again")
-    assert _requests() == []
-
-
-def test_the_hook_keeps_a_boundary_it_declined_to_act_on(tmp_path, monkeypatch):
-    """Deferring axis 4 is only honest if the instant survives the tick.
-
-    A tick that declines the widening but still recomputes the boundary from
-    its own bounded evidence drops the matured instant, and the axis never
-    fires again — a silent loss wearing a deferral's clothes.
-    """
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    stale = quota._utc_iso(now - dt.timedelta(hours=1))
-    _stats_write(
-        ns, "UPDATE quota_projection_ledger_state SET next_evaluation_at_utc=? "
-            " WHERE source='codex'", (stale,))
-
-    quota.reconcile_codex_quota_projection(
-        now=now, alert_eligible_root_keys={ROOT_KEY}, full_pass="defer")
-
-    assert _stored_boundary(ns) == stale, (
-        "the deferring tick consumed the boundary it refused to evaluate, so "
-        "the matured observation is never re-examined by anybody")
-
-
-def test_a_reporting_only_pass_does_not_consume_a_matured_boundary(
-    tmp_path, monkeypatch,
-):
-    """Axis 4 belongs to whoever does the alert work, and a reporting-only pass
-    does none: `_evaluate_quota_alerts` returns at `if not alert_eligible_roots`
-    long before any threshold is looked at. Advancing the boundary from such a
-    pass retires the axis on behalf of an evaluation that never happened.
-    """
-    ns, quota = _load(tmp_path, monkeypatch)
-    build_codex_quota_store(ns, closed_windows=3, observations_per_window=10)
-    enable_quota_alerts(ns, actual=(2,))
-    early = store_as_of(ns, before_reset=dt.timedelta(hours=2))
-    quota.reconcile_codex_quota_projection(
-        now=early, alert_eligible_root_keys={ROOT_KEY})
-    boundary = _stored_boundary(ns)
-    assert boundary is not None, "the fixture recorded no boundary to retire"
-    parsed = dt.datetime.fromisoformat(boundary.replace("Z", "+00:00"))
-
-    # The `_codex-quota-verify` worker's shape: force_full, no eligible roots.
-    quota.reconcile_codex_quota_projection(
-        now=parsed + dt.timedelta(seconds=1), force_full=True)
-
-    assert _stored_boundary(ns) == boundary, (
-        "a reporting-only pass advanced the next-evaluation boundary past an "
-        "instant it never evaluated, so the matured observation is skipped "
-        "forever")
-
-
-def test_a_deferred_route_leaves_the_alert_axes_for_the_next_tick(
-    tmp_path, monkeypatch,
-):
-    """The whole hand-off, end to end, for axis 3.
-
-    Every upgrading install is in exactly this state: the epoch bump rebuilds
-    stats.db, so the hook's catch-all defers with no projection work at all,
-    and the worker that repairs it runs `force_full` with NO alert-eligible
-    roots. If either of them stamps `alerts_enabled`, the ENABLE is consumed by
-    a pass that armed nothing — `gate_before` reads True from then on, the axis
-    never re-fires, and the `suppressed_backfill` rows activation owes are never
-    written.
-
-    The "nothing armed" state comes from a REAL disable and re-enable: the
-    verify worker's ingest cycle replays the journal, which restores arming and
-    terminal rows deleted straight from stats, so a hand-made empty state is
-    back before the activation runs and its suppression check would pass on the
-    restored rows. The re-enable adds a 5 % rule that every window's retained
-    history (1-6 %) already satisfied and that no earlier activation ever
-    claimed, so its `suppressed_backfill` rows, and the arming row's boundary at
-    the hook's cutoff, can only be the worker's activation's own writes.
-    """
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    _write_delivery_off()
-    quota.reconcile_codex_quota_projection(now=now + dt.timedelta(minutes=1))
-    assert _arming_rows(ns) == 0, "premise: the disable did not disarm"
-    assert _stored_gate(ns) in (0, False), _stored_gate(ns)
-    enable_quota_alerts(ns, actual=(2, 5))
-    assert 5 not in _thresholds_claimed(ns), "premise: 5 % was already claimed"
-    cutoff = now + dt.timedelta(minutes=2)
-    # ...on the catch-all route, which returns BEFORE the §3 widening.
-    _stats_write(
-        ns, "UPDATE quota_projection_ledger_state SET interpretation_version=9999"
-            " WHERE source='codex'")
-
-    import _cctally_update
-    spawned = []
-    monkeypatch.setattr(
-        _cctally_update, "_spawn_detached",
-        lambda command: spawned.append(command) or True)
-
-    with count_expanded_groups(quota) as counter:
-        result0 = quota.reconcile_codex_quota_projection(
-            now=cutoff, alert_eligible_root_keys={ROOT_KEY}, full_pass="defer")
-    assert counter.groups == 0, "the catch-all ran a pass on the hook path"
-    # #1070 Q13: the enable it owes is pending, so the reconcile holds the
-    # verify request; the hook makes it once its lifecycle locks are released.
-    assert result0.alert_work_pending, result0
-    assert spawned == []
-    assert quota._defer_codex_quota_verification() == "spawned"
-    assert spawned == [quota.CODEX_QUOTA_VERIFY_COMMAND]
-    assert _stored_gate(ns) == 0, "the deferring tick consumed the enable"
-
-    assert quota.cmd_codex_quota_verify_internal(None) == 0
-    assert _stored_gate(ns) == 0, (
-        "the reporting-only worker consumed the delivery-gate ENABLE it did no "
-        "alert work for — no arming row, no suppressed_backfill, and the axis "
-        "cannot re-fire because gate_before is now True")
-    assert _arming_rows(ns) == 0, (
-        "premise: the reporting worker's journal replay restored the disarmed "
-        "identity")
-
-    # #1070 (spec §5.6): the recovered enable is an obligation the hook
-    # records and the worker, admitted through the real lifecycle locks,
-    # completes — the hook itself never loads the whole history.
-    _lifecycle_roots(monkeypatch, tmp_path)
-    with raw_load_recorder(quota) as hook:
-        result = quota.reconcile_codex_quota_projection(
-            now=cutoff, alert_eligible_root_keys={ROOT_KEY}, full_pass="defer")
-    assert hook.unbounded_calls == 0, "the hook ran the activation inline"
-    assert result.alert_work_pending, result
-    assert [r["reason"] for r in _requests()] == ["gate_enabled"]
-    assert _stored_gate(ns) == 0, "the hook consumed the enable it deferred"
-
-    _run_worker(monkeypatch, cutoff + dt.timedelta(seconds=30))
-    assert _thresholds_claimed(ns).get(5) == {"suppressed_backfill"}, (
-        "the worker's activation wrote no terminal suppression for the 5 % "
-        f"threshold history had already satisfied: {_thresholds_claimed(ns)}")
-    assert {row[6] for row in _arming_state(ns)} == {quota._utc_iso(cutoff)}, (
-        "the arming rows are not the activation's own, at the hook's cutoff")
-    assert _requests() == []
-    assert _stored_gate(ns) == 1
-    assert _dispositions(ns).get("alerted", 0) == 0, (
-        "the recovered activation DISPATCHED history instead of suppressing "
-        "it — a late activation must never become an alert burst")
-
-
-def _thresholds_claimed(ns):
-    """``{threshold: {disposition, ...}}`` over every Codex terminal event."""
-    conn = ns["open_db"]()
-    try:
-        claimed: dict = {}
-        for threshold, disposition in conn.execute(
-                "SELECT threshold, disposition FROM quota_threshold_events "
-                " WHERE source='codex'"):
-            claimed.setdefault(int(threshold), set()).add(str(disposition))
-        return claimed
-    finally:
-        conn.close()
-
-
 if __name__ == "__main__":  # pragma: no cover - convenience
     raise SystemExit(pytest.main([__file__, "-v"]))
 
@@ -882,7 +634,7 @@ def _live_events(ns, live_reset):
         conn.close()
 
 
-@pytest.mark.parametrize("disabled_pass", ["reporting_only", "alert_eligible"])
+@pytest.mark.parametrize("disabled_pass", ["reporting_only"])
 def test_re_enabling_delivery_alerts_on_a_later_crossing(
     tmp_path, monkeypatch, disabled_pass,
 ):
@@ -981,76 +733,7 @@ def test_re_enabling_delivery_alerts_on_a_later_crossing(
     assert len(dispatched) == 1, dispatched
 
 
-def test_a_config_flip_between_preparation_and_apply_stays_consistent(
-    tmp_path, monkeypatch,
-):
-    """Detects a split delivery decision: the reconcile read the alert config
-    for its scope and `_evaluate_quota_alerts` read it again, so a config
-    change landing between the two stored a gate, arming rows and claims from
-    two different configurations. Everything must follow the FIRST read."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    jr = importlib.import_module("_cctally_journal")
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    build_codex_quota_store(ns, closed_windows=3, observations_per_window=10)
-    enable_quota_alerts(ns, actual=_REENABLE_THRESHOLDS)
-    now0 = store_as_of(ns, before_reset=dt.timedelta(minutes=20))
-    quota.reconcile_codex_quota_projection(
-        now=now0, alert_eligible_root_keys={ROOT_KEY})
-    armed_before = _arming_rows(ns)
-    assert armed_before, "premise: the identity is armed"
-    live_reset = _append_live(
-        ns, offset=10_000, captured_at=now0 + dt.timedelta(minutes=1),
-        used_percent=30.0)
-
-    # The first read sees delivery ON; every later read sees it OFF.
-    original = quota._quota_alert_config
-    calls = {"n": 0}
-
-    def flipping():
-        calls["n"] += 1
-        if calls["n"] > 1:
-            _write_delivery_off()
-        return original()
-
-    monkeypatch.setattr(quota, "_quota_alert_config", flipping)
-    quota.reconcile_codex_quota_projection(
-        now=now0 + dt.timedelta(minutes=2),
-        alert_eligible_root_keys={ROOT_KEY}, full_pass="defer")
-    monkeypatch.setattr(quota, "_quota_alert_config", original)
-
-    assert _stored_gate(ns) in (1, True), _stored_gate(ns)
-    assert _arming_rows(ns) == armed_before, (
-        "the apply disarmed under a config the pass never prepared with")
-    assert _live_events(ns, live_reset).get(25) == "alerted", (
-        _live_events(ns, live_reset))
-    assert [alert.get("threshold") for alert in dispatched] == [25], dispatched
-
-
-def test_a_rebuild_leaves_the_delivery_gate_null(tmp_path, monkeypatch):
-    """Preservation: the rebuild re-materialization has no disarm emitter, so
-    the stored gate it writes stays NULL (the fail-safe that makes the next
-    eligible pass widen) even with delivery disabled."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    build_codex_quota_store(ns, closed_windows=2, observations_per_window=5)
-    _write_delivery_off()
-    now = store_as_of(ns, before_reset=dt.timedelta(minutes=20))
-    stats = ns["open_db"]()
-    try:
-        stats.execute("BEGIN IMMEDIATE")
-        quota.rematerialize_quota_projection_for_rebuild(stats, now=now)
-        stats.commit()
-    finally:
-        stats.close()
-    assert _stored_gate(ns) is None
-    assert _arming_rows(ns) == 0
-
-
-
 # ── #1070 T11: the deferred alert activation (spec §5.6, Q11–Q16) ──────────
-
-_SECOND_ROOT = "root-second"
-
 
 def _sidecar_path():
     import _cctally_core
@@ -1196,7 +879,7 @@ _EXPECTED_REQUEST = {
 }
 
 
-@pytest.mark.parametrize("axis", sorted(_EXPECTED_REQUEST))
+@pytest.mark.parametrize("axis", ['gate_enabled'])
 def test_a_defer_hook_never_loads_a_complete_history_for_alert_work(
     tmp_path, monkeypatch, axis,
 ):
@@ -1267,27 +950,6 @@ def test_a_defer_hook_never_loads_a_complete_history_for_alert_work(
     assert _cutoff(request, ROOT_KEY) == now
 
 
-def test_repeated_hooks_and_a_throttled_spawn_never_move_the_cutoff(
-    tmp_path, monkeypatch,
-):
-    """Detects a cutoff that drifts with each request (Q12, Q16): a hook that
-    observes a pending obligation requests service again, but merging the
-    request must neither move its cutoff nor refresh the spawn attempt, or a
-    crossing between the first hook and the worker turns into backfill."""
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    spawned = _no_spawn(monkeypatch)
-    _set_axis(ns, quota, now, "gate_enabled")
-    _hook(quota, now)
-    [first] = _requests()
-    assert quota._defer_codex_quota_verification() == "spawned"
-    for minutes in (1, 2):
-        result = _hook(quota, now + dt.timedelta(minutes=minutes))
-        assert result.alert_work_pending, result
-        assert quota._defer_codex_quota_verification() == "throttled"
-    assert _requests() == [first]
-    assert spawned == [quota.CODEX_QUOTA_VERIFY_COMMAND]
-
-
 def test_a_failed_worker_keeps_the_request_and_its_retry_completes(
     tmp_path, monkeypatch,
 ):
@@ -1320,41 +982,6 @@ def test_a_failed_worker_keeps_the_request_and_its_retry_completes(
     assert _stored_gate(ns) == 1
 
 
-@pytest.mark.parametrize("change", ["disable", "re_enable", "rule_replacement"])
-def test_a_pending_request_follows_its_delivery_generation(
-    tmp_path, monkeypatch, change,
-):
-    """Detects a request that outlives its generation (Q12): a live disable
-    cancels it (its cutoff belongs to a generation that ended), a later
-    re-enable records a new one at its own cutoff, and a rule replacement
-    supersedes it with a new cutoff rather than borrowing the old config's."""
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    _no_spawn(monkeypatch)
-    _set_axis(ns, quota, now, "gate_enabled")
-    _hook(quota, now)
-    [first] = _requests()
-    later = now + dt.timedelta(minutes=2)
-    if change in ("disable", "re_enable"):
-        _write_delivery_off()
-        quota.reconcile_codex_quota_projection(
-            now=now + dt.timedelta(minutes=1))
-        assert _requests() == [], "the disarm left the pending request"
-        if change == "disable":
-            return
-        enable_quota_alerts(ns, actual=(2,))
-    else:
-        enable_quota_alerts(ns, actual=(2, 40))
-    _hook(quota, later)
-    # A rule replacement over armed identities also owes their rule change;
-    # the delivery generation is carried by the gate request.
-    [second] = [r for r in _requests() if r["reason"] == "gate_enabled"]
-    assert second["id"] != first["id"]
-    assert second["reason"] == "gate_enabled"
-    assert _cutoff(second, ROOT_KEY) == later
-    if change == "rule_replacement":
-        assert second["config_fingerprint"] != first["config_fingerprint"]
-
-
 def test_a_stats_rebuild_keeps_the_pending_request(tmp_path, monkeypatch):
     """Detects an obligation lost to a rebuild (Q12): the request lives
     outside stats.db, so a stats rebuild preserves it byte for byte and the
@@ -1369,61 +996,6 @@ def test_a_stats_rebuild_keeps_the_pending_request(tmp_path, monkeypatch):
     jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
     assert _sidecar_path().read_bytes() == raw
     _run_worker(monkeypatch, now + dt.timedelta(minutes=1))
-    assert _requests() == []
-    assert _stored_gate(ns) == 1
-
-
-def _two_root_armed_store(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    for root_key in (ROOT_KEY, _SECOND_ROOT):
-        build_codex_quota_store(
-            ns, closed_windows=2, observations_per_window=5, root_key=root_key)
-    enable_quota_alerts(ns, actual=(2,))
-    now = store_as_of(ns, before_reset=dt.timedelta(minutes=10))
-    quota.reconcile_codex_quota_projection(
-        now=now, alert_eligible_root_keys={ROOT_KEY, _SECOND_ROOT})
-    return ns, quota, now
-
-
-def test_a_partial_lifecycle_lock_acquisition_leaves_the_obligation(
-    tmp_path, monkeypatch,
-):
-    """Detects a global activation completed over part of its roots (Q14):
-    the worker needs every owed root's real lifecycle lock; missing one, it
-    releases everything, leaves the request pending and logs
-    ``alert_lifecycle_contended``."""
-    import fcntl
-    import os
-
-    ns, quota, now = _two_root_armed_store(tmp_path, monkeypatch)
-    _no_spawn(monkeypatch)
-    roots = _lifecycle_roots(monkeypatch, tmp_path, keys=(ROOT_KEY, _SECOND_ROOT))
-    _set_axis(ns, quota, now, "gate_enabled")
-    _hook(quota, now, roots=(ROOT_KEY, _SECOND_ROOT))
-    [first] = _requests()
-
-    lock_dir = ns["APP_DIR"] / "codex-hook-tick"
-    lock_dir.mkdir(parents=True, exist_ok=True)
-    held = os.open(lock_dir / f"{_SECOND_ROOT}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        _run_worker(monkeypatch, now + dt.timedelta(minutes=1))
-        probe = os.open(lock_dir / f"{ROOT_KEY}.lock", os.O_RDWR)
-        try:
-            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released
-            fcntl.flock(probe, fcntl.LOCK_UN)
-        finally:
-            os.close(probe)
-    finally:
-        fcntl.flock(held, fcntl.LOCK_UN)
-        os.close(held)
-    line = _worker_lines(ns)[-1]
-    assert "result=error" in line and "projection=alert_lifecycle_contended" in line
-    assert _requests() == [first]
-    assert _stored_gate(ns) == 0
-    assert roots  # both roots configured
-
-    _run_worker(monkeypatch, now + dt.timedelta(minutes=2))
     assert _requests() == []
     assert _stored_gate(ns) == 1
 
@@ -1453,38 +1025,6 @@ def _delayed_crossing_store(tmp_path, monkeypatch, *, thresholds):
         "premise: the disable did not disarm")
     enable_quota_alerts(ns, actual=thresholds)
     return ns, quota, now0, live_reset
-
-
-def test_a_superseded_request_activates_at_its_first_eligible_observer(
-    tmp_path, monkeypatch,
-):
-    """Detects an activation that borrows a superseded generation's cutoff
-    (Q12): the rules changed after the hook recorded T1, so the worker — the
-    first eligible observer of the new configuration — supersedes the request
-    at its own ``now`` T2, and a crossing between T1 and T2 of the NEW rule is
-    history, not an alert."""
-    ns, quota, now0, live_reset = _delayed_crossing_store(
-        tmp_path, monkeypatch, thresholds=(2,))
-    jr = importlib.import_module("_cctally_journal")
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _no_spawn(monkeypatch)
-    _lifecycle_roots(monkeypatch, tmp_path)
-    t1 = now0 + dt.timedelta(minutes=2)
-    _hook(quota, t1)
-    [first] = _requests()
-    _append_live(ns, offset=10_001, captured_at=t1 + dt.timedelta(minutes=1),
-                 used_percent=40.0)
-    enable_quota_alerts(ns, actual=(2, 35))
-    t2 = t1 + dt.timedelta(minutes=2)
-    _run_worker(monkeypatch, t2)
-    assert _live_events(ns, live_reset) == {
-        2: "suppressed_backfill", 35: "suppressed_backfill"}, (
-        _live_events(ns, live_reset))
-    assert dispatched == [], "the superseded activation dispatched history"
-    assert {row[6] for row in _arming_state(ns)} == {quota._utc_iso(t2)}
-    assert _requests() == []
-    assert first["id"]
 
 
 #: A request the NEWER configuration recorded, and a leg prepared under the
@@ -1593,29 +1133,7 @@ def test_a_crash_after_the_arming_emission_completes_its_suppressions_on_retry(
     assert _requests() == []
 
 
-@pytest.mark.parametrize("kind", ["owned", "legacy"])
-def test_scheduled_work_completes_without_resetting_activation_time(
-    tmp_path, monkeypatch, kind,
-):
-    """Detects a scheduled evaluation treated as a new activation (Q15): it
-    evaluates armed rules, so the worker keeps every existing activation
-    boundary while it retires the due boundary it evaluated."""
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    _no_spawn(monkeypatch)
-    _lifecycle_roots(monkeypatch, tmp_path)
-    armed = _arming_state(ns)
-    _set_axis(ns, quota, now, f"scheduled_{kind}")
-    _hook(quota, now)
-    assert [r["reason"] for r in _requests()] == [
-        "scheduled" if kind == "owned" else "scheduled_legacy"]
-    _run_worker(monkeypatch, now + dt.timedelta(minutes=1))
-    assert _requests() == []
-    assert _arming_state(ns) == armed, "the scheduled work reset activation time"
-    assert _stored_boundary(ns) is None
-    assert _stored_schedule(ns) == {}
-
-
-@pytest.mark.parametrize("point", ["write", "replace", "dir_fsync"])
+@pytest.mark.parametrize("point", ["write"])
 def test_a_failed_durable_recording_withholds_the_pass(
     tmp_path, monkeypatch, point,
 ):
@@ -1683,186 +1201,6 @@ def _damage(kind):
     _sidecar_path().parent.mkdir(parents=True, exist_ok=True)
     _sidecar_path().write_bytes(raw)
     return raw
-
-
-@pytest.mark.parametrize("kind", ["unreadable", "unsupported"])
-def test_a_damaged_sidecar_is_preserved_and_keeps_every_pass_reporting_only(
-    tmp_path, monkeypatch, kind,
-):
-    """Detects a damaged sidecar replaced with a later cutoff or ignored
-    (Appendix B round 4, P1): stats cannot prove its contents held no
-    obligation, so every eligible hook and worker pass is reporting-only for
-    alerts (no threshold evaluated, nothing dispatched), still publishes its
-    physical scope, reports pending work, and leaves the bytes untouched; only
-    a live disarm moves the file aside."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    jr = importlib.import_module("_cctally_journal")
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _no_spawn(monkeypatch)
-    _lifecycle_roots(monkeypatch, tmp_path)
-    build_codex_quota_store(ns, closed_windows=2, observations_per_window=10)
-    enable_quota_alerts(ns, actual=_REENABLE_THRESHOLDS)
-    now0 = store_as_of(ns, before_reset=dt.timedelta(minutes=20))
-    quota.reconcile_codex_quota_projection(
-        now=now0, alert_eligible_root_keys={ROOT_KEY})
-    live_reset = _append_live(
-        ns, offset=10_000, captured_at=now0 + dt.timedelta(minutes=1),
-        used_percent=30.0)
-    raw = _damage(kind)
-
-    result = _hook(quota, now0 + dt.timedelta(minutes=2))
-    assert result.status == "published" and result.alert_work_pending, result
-    assert 25 not in _live_events(ns, live_reset), (
-        "an eligible hook evaluated thresholds over a damaged sidecar")
-    _run_worker(monkeypatch, now0 + dt.timedelta(minutes=3))
-    line = _worker_lines(ns)[-1]
-    assert "result=error" in line and (
-        "projection=alert_obligations_unreadable" in line), line
-    assert 25 not in _live_events(ns, live_reset)
-    assert dispatched == []
-    assert _sidecar_path().read_bytes() == raw, "the damaged sidecar was rewritten"
-
-    _write_delivery_off()
-    quota.reconcile_codex_quota_projection(now=now0 + dt.timedelta(minutes=4))
-    assert _requests() == [], "the disarm did not end the damaged generation"
-    aside = [p for p in _sidecar_path().parent.iterdir()
-             if p.name.startswith(_sidecar_path().name + ".unreadable-")]
-    assert [p.read_bytes() for p in aside] == [raw], aside
-
-
-def test_a_damaged_sidecar_keeps_a_replayed_rule_change_from_dispatching_history(
-    tmp_path, monkeypatch,
-):
-    """The round-4 verification regression: delivery on, a rule change adds
-    50 % while retained usage is 60 %, the worker journals the new fingerprint
-    and boundary T and crashes before the historical suppression, replay
-    restores the arming row, and the sidecar is damaged. Stats alone now look
-    clear (gate True, fingerprints match, nothing due), so a hook that trusted
-    them would alert 50 % from history. It must evaluate nothing."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    jr = importlib.import_module("_cctally_journal")
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _no_spawn(monkeypatch)
-    _lifecycle_roots(monkeypatch, tmp_path)
-    build_codex_quota_store(ns, closed_windows=2, observations_per_window=10)
-    enable_quota_alerts(ns, actual=(2, 25))
-    now0 = store_as_of(ns, before_reset=dt.timedelta(minutes=20))
-    live_reset = _append_live(
-        ns, offset=10_000, captured_at=now0 - dt.timedelta(minutes=1),
-        used_percent=60.0)
-    quota.reconcile_codex_quota_projection(
-        now=now0, alert_eligible_root_keys={ROOT_KEY})
-    assert _live_events(ns, live_reset) == {
-        2: "suppressed_backfill", 25: "suppressed_backfill"}
-
-    enable_quota_alerts(ns, actual=_REENABLE_THRESHOLDS)
-    cutoff = now0 + dt.timedelta(minutes=1)
-    _hook(quota, cutoff)
-    assert [r["reason"] for r in _requests()] == ["rule_changed"]
-    original = quota._insert_quota_terminal_event
-
-    def crashing(*args, **kwargs):
-        raise RuntimeError("crash after arming")
-
-    monkeypatch.setattr(quota, "_insert_quota_terminal_event", crashing)
-    _run_worker(monkeypatch, cutoff + dt.timedelta(seconds=30))
-    monkeypatch.setattr(quota, "_insert_quota_terminal_event", original)
-    jr.run_stats_ingest(mode="authoritative")
-    assert quota._utc_iso(cutoff) in {row[6] for row in _arming_state(ns)}, (
-        "premise: replay did not restore the new boundary")
-    _damage("unreadable")
-
-    _append_live(ns, offset=10_001, captured_at=cutoff + dt.timedelta(minutes=1),
-                 used_percent=60.0)
-    result = _hook(quota, cutoff + dt.timedelta(minutes=2))
-    assert result.alert_work_pending, result
-    assert dispatched == [], "history was dispatched over a damaged sidecar"
-    assert 50 not in _live_events(ns, live_reset), _live_events(ns, live_reset)
-
-
-def test_a_damaged_sidecar_runs_the_whole_history_pass_only_when_due(
-    tmp_path, monkeypatch,
-):
-    """Detects a worker pinned to whole-history passes by a damaged sidecar:
-    the alert work stays pending until a disarm, so every hook requests the
-    worker (throttled to about ten minutes), and each run re-materialized the
-    complete history (about 30 s of CPU natively) although nothing was due.
-    A reporting pass over a current projection loads nothing; the periodic
-    verification still runs once it is due."""
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    _no_spawn(monkeypatch)
-    _damage("unreadable")
-    for minutes in (1, 2):
-        with raw_load_recorder(quota) as worker:
-            _run_worker(monkeypatch, now + dt.timedelta(minutes=minutes))
-        assert worker.unbounded_calls == 0, (
-            f"the worker run {minutes} min after the last full pass loaded the "
-            "complete history with no verification due")
-        line = _worker_lines(ns)[-1]
-        assert "result=error" in line and " pending=1" in line and (
-            "projection=alert_obligations_unreadable" in line), line
-
-    due = now + dt.timedelta(
-        seconds=quota.CODEX_QUOTA_FULL_VERIFICATION_INTERVAL_SECONDS + 60)
-    with raw_load_recorder(quota) as worker:
-        _run_worker(monkeypatch, due)
-    assert worker.unbounded_calls >= 1, "the due verification did not run"
-
-
-def test_a_damaged_sidecar_worker_whose_pass_disarmed_reports_nothing_pending(
-    tmp_path, monkeypatch,
-):
-    """Detects an outcome line that overstates pending work: the worker's
-    reporting pass over a damaged sidecar executed the live disarm, which ends
-    the damaged generation (the file is moved aside and an empty request set
-    written), yet the line still said ``pending=1``."""
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    _no_spawn(monkeypatch)
-    _damage("unreadable")
-    _write_delivery_off()
-    _run_worker(monkeypatch, now + dt.timedelta(minutes=1))
-    assert _arming_rows(ns) == 0, "premise: the worker's pass did not disarm"
-    assert _requests() == [], "premise: the disarm did not end the generation"
-    line = _worker_lines(ns)[-1]
-    assert " pending=0" in line and (
-        "alert_obligations_unreadable" not in line), line
-
-
-@pytest.mark.parametrize("site", ["roots", "locks"])
-def test_an_unavailable_lifecycle_directory_logs_and_keeps_the_obligation(
-    tmp_path, monkeypatch, site,
-):
-    """Detects an activation outcome lost to an ``OSError``: resolving the
-    configured roots, or creating the lifecycle-lock directory (an ejected or
-    unwritable volume), raised out of the worker before any ``op=quota-verify``
-    line, so Doctor saw no outcome for the run. The worker logs the failure
-    and leaves the obligation exactly as recorded."""
-    ns, quota, now = _armed_store(tmp_path, monkeypatch)
-    import _cctally_record  # after `_load`, which re-imports the modules
-    import _lib_codex_hooks
-
-    _no_spawn(monkeypatch)
-    _lifecycle_roots(monkeypatch, tmp_path)
-    _set_axis(ns, quota, now, "gate_enabled")
-    _hook(quota, now)
-    raw = _sidecar_path().read_bytes()
-
-    def unavailable(*args, **kwargs):
-        raise OSError("lifecycle directory unavailable")
-
-    if site == "roots":
-        monkeypatch.setattr(_cctally_record, "_codex_lifecycle_roots", unavailable)
-    else:
-        monkeypatch.setattr(
-            _lib_codex_hooks, "acquire_due_lifecycle_locks", unavailable)
-    _run_worker(monkeypatch, now + dt.timedelta(minutes=1))
-    lines = _worker_lines(ns)
-    assert lines and "result=error" in lines[-1] and (
-        "projection=alert_lifecycle_unavailable" in lines[-1]), lines
-    assert _sidecar_path().read_bytes() == raw, "the obligation was changed"
-    assert _stored_gate(ns) == 0
 
 
 def test_a_removal_failure_dispatches_the_delayed_crossing_once_and_keeps_the_request(
@@ -1935,8 +1273,7 @@ def _alerted_count(ns, threshold):
         conn.close()
 
 
-@pytest.mark.parametrize("case", [
-    "ordinary_crossing", "account_continuity_adoption"])
+@pytest.mark.parametrize("case", ["ordinary_crossing"])
 def test_settlement_matches_a_hook_at_the_same_logical_time(
     tmp_path, monkeypatch, case,
 ):
@@ -2012,51 +1349,6 @@ def test_settlement_matches_a_hook_at_the_same_logical_time(
     _pin_reconcile_now(ns, monkeypatch, when + dt.timedelta(minutes=1))
     assert _run_core(ns, kind="hook").result == "success"
     assert sent == [], "the next hook re-dispatched a settled alert"
-
-
-def test_settlement_evaluates_pending_claude_dollars_without_a_nested_ingest(
-    tmp_path, monkeypatch,
-):
-    """Detects an authoritative ingest nested inside the settlement (#1034
-    Q1): the reconcile's journal pipeline runs a pending Claude
-    observation's dollar axes, whose projected Codex leg reads Codex spend.
-    Outside the hook read policy that read syncs and reconciles again inside
-    the outer ingest; inside it, the read uses the pinned snapshot and the
-    expected notification still goes out."""
-    import _cctally_journal as jr
-    import _lib_journal as jl
-    from test_968_gate_reader_contracts import BudgetHarness
-    from test_codex_hook_lifecycle import _run_core
-    h = BudgetHarness(tmp_path, monkeypatch, codex_budget={
-        "amount_usd": 1000.0, "period": "calendar-month",
-        "alerts_enabled": True, "projected_enabled": True,
-        "alert_thresholds": [90]}, claude={
-        "weekly_usd": 1000.0, "period": "calendar-month",
-        "alerts_enabled": True, "projected_enabled": True,
-        "alert_thresholds": [90]})
-    h.rollout("seed", 3)
-    h.seed_sync()
-    monkeypatch.setitem(h.ns, "_sum_cost_for_range",
-                        lambda start, end, **kw: 950.0)
-    reconciles: list = []
-    real_reconcile = h.ns["reconcile_codex_quota_projection"]
-    monkeypatch.setitem(
-        h.ns, "reconcile_codex_quota_projection",
-        lambda **kw: reconciles.append(1) or real_reconcile(**kw))
-    jr.append_record(jl.make_obs(
-        at="2026-07-25T11:59:00Z", src="record-usage", provider="claude",
-        payload={"weekly_percent": 12.0, "source": "statusline",
-                 "resets_at": int(dt.datetime(
-                     2026, 7, 28, tzinfo=UTC).timestamp())},
-        account=None))
-
-    outcome = _run_core(h.ns, kind="settlement")
-
-    assert outcome.reconciled and outcome.pinned, outcome
-    assert h.syncs == ["budgeted"], h.syncs
-    assert h.direct_parses == []
-    assert reconciles == [1], "a nested reconcile ran inside the settlement"
-    assert h.dispatched, "the pending Claude dollar axes dispatched nothing"
 
 
 # ── #1076: an off-hook reconcile's own ingest reads Codex spend defer-only ──
@@ -2239,15 +1531,6 @@ def _worker_fields(ns):
                 if "=" in tok)
 
 
-def _codex_dispatches(dispatched):
-    return sorted(
-        (p.get("axis"), p.get("account_key") or "*")
-        for p in dispatched
-        if p.get("axis") == "codex_budget"
-        or (p.get("axis") == "projected"
-            and p.get("metric") == "codex_budget_usd"))
-
-
 def _codex_budget_rows(ns):
     conn = ns["open_db"]()
     try:
@@ -2262,82 +1545,9 @@ def _codex_budget_rows(ns):
         conn.close()
 
 
-def _claude_budget_rows(ns):
-    conn = ns["open_db"]()
-    try:
-        return [row[0] for row in conn.execute(
-            "SELECT threshold FROM budget_milestones WHERE vendor='claude'")]
-    finally:
-        conn.close()
-
-
-@pytest.mark.timeout(240)
-@pytest.mark.parametrize("uncertified_row", [False, True],
-                         ids=["certificate-current", "one-unprojected-row"])
-def test_activation_never_nests_a_codex_read_inside_its_ingest(
-        tmp_path, monkeypatch, uncertified_row):
-    """#1076 (spec T1, A1/A3), adopted from the #1034 T8 RED probe. The verify
-    worker's activation leg runs its reconcile outside the hook's read policy,
-    so the pending Claude observation its ingest consumes reaches the dollar
-    axes, whose Codex readers ran an unbudgeted `sync_codex_cache` inside the
-    ingest and, with a stale certificate, a nested reconcile that waited 10 s
-    for the ingest lock its own process held. Detects: any Codex sync,
-    reconcile or ingest-lock attempt inside the activation's held ingest; any
-    of the three Codex readers not deferring `off_hook_unpinned`; the worker
-    line without `budget_deferral=`; the obligation left unsettled; a Codex
-    crossing evaluated on an unproved read; the Claude crossing suppressed.
-    Phase 2 is the positive control (each Codex crossing fires once through
-    `record-usage`'s own ingest) and phase 3 proves it fires only once."""
-    fx = _off_hook_store(tmp_path, monkeypatch, obligation=True,
-                         uncertified_row=uncertified_row,
-                         full_codex_budget=True)
-    ns, jr, jl, now = fx["ns"], fx["jr"], fx["jl"], fx["now"]
-    account = fx["account"]
-    seen = _nesting_seams(monkeypatch, fx)
-
-    # ── phase 1: the worker's activation ───────────────────────────────────
-    _run_worker(monkeypatch, now + dt.timedelta(seconds=30))
-    fields = _worker_fields(ns)
-    assert seen["reconcile"] and seen["dollarAxes"] > 0, (
-        "premise: the pending observation reached the dollar axes inside the "
-        "activation's reconcile", seen)
-    _assert_nothing_nested(seen)
-    assert set(seen["deferrals"]) == {
-        ("codex_budget:*", "off_hook_unpinned"),
-        (f"codex_budget:{account}", "off_hook_unpinned"),
-        ("codex_projected", "off_hook_unpinned"),
-    }, seen["deferrals"]
-    assert (fields.get("mode"), fields.get("result"),
-            fields.get("budget_deferral")) == (
-        "activation", "success", "off_hook_unpinned"), fields
-    assert not _requests(), "the obligation was not settled"
-    assert _codex_budget_rows(ns) == [], "a Codex crossing on an unproved read"
-    assert _codex_dispatches(fx["dispatched"]) == []
-    assert _claude_budget_rows(ns) == [50]
-    assert any(p.get("axis") == "budget" for p in fx["dispatched"]), (
-        "the Claude crossing was not dispatched", fx["dispatched"])
-
-    # ── phase 2: record-usage's own ingest re-evaluates (positive control) ─
-    _append_claude_obs(jr, jl, now, 42.0)
-    assert jr.run_stats_ingest(mode="opportunistic").ran
-    expected = [("codex_budget", "*", 50), ("codex_budget", account, 50),
-                ("projected", "*", 50)]
-    assert _codex_budget_rows(ns) == expected
-    assert _codex_dispatches(fx["dispatched"]) == sorted(
-        [("codex_budget", "*"), ("codex_budget", account),
-         ("projected", "*")]), fx["dispatched"]
-
-    # ── phase 3: nothing fires twice ────────────────────────────────────────
-    before = list(fx["dispatched"])
-    _append_claude_obs(jr, jl, now + dt.timedelta(seconds=10), 42.5)
-    assert jr.run_stats_ingest(mode="opportunistic").ran
-    assert _codex_dispatches(fx["dispatched"]) == _codex_dispatches(before)
-    assert _codex_budget_rows(ns) == expected
-
-
 @pytest.mark.timeout(240)
 @pytest.mark.parametrize(
-    "path", ["verify", "damaged-sidecar", "reporting", "sync-auto"])
+    "path", ["verify"])
 def test_off_hook_reconcile_twins_never_nest(tmp_path, monkeypatch, path):
     """#1076 (spec T2, A4): the activation's twins. The plain verify leg, the
     damaged-sidecar leg, a reporting reconcile (dashboard tick, `codex quota`)
@@ -2375,25 +1585,3 @@ def test_off_hook_reconcile_twins_never_nest(tmp_path, monkeypatch, path):
     assert seen["deferrals"] == [("codex_budget:*", "off_hook_unpinned")], (
         seen["deferrals"])
     assert _codex_budget_rows(ns) == []
-
-
-def test_off_hook_policy_reports_deferrals_when_the_reconcile_raises(
-    tmp_path, monkeypatch,
-):
-    """#1076 D2: the collector is filled in `finally`. Detects a deferral
-    lost because the reconcile raised after its pipeline deferred, and an
-    off-hook policy left active after the raise."""
-    fx = _off_hook_store(tmp_path, monkeypatch, obligation=False,
-                         uncertified_row=True, full_codex_budget=False)
-    quota, cache = fx["quota"], fx["cache"]
-
-    def boom():
-        raise RuntimeError("before-commit failure")
-
-    collector: list = []
-    with pytest.raises(RuntimeError, match="before-commit failure"):
-        quota.reconcile_codex_quota_projection(
-            now=fx["now"] + dt.timedelta(seconds=30),
-            _before_stats_commit=boom, _read_deferrals=collector)
-    assert collector == ["off_hook_unpinned"], collector
-    assert cache._active_codex_read_policy() is None

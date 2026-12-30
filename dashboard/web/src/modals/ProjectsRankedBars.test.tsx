@@ -22,6 +22,10 @@ describe('ProjectsRankedBars', () => {
     expect(row.querySelector('.rk-label')!.textContent).toBe('cctally-dev');
     expect(row.getAttribute('title')).toBe('/repos/cctally-dev');
   });
+  it('takes shares of the whole window when the rows are only its largest projects', () => {
+    const { container } = render(<ProjectsRankedBars series={series} total={200} />);
+    expect(container.querySelector('[data-series-key="cctally-dev"] .rk-val')?.textContent).toBe('$92.00 · 46%');
+  });
   it('drills a real project on click but not (other)', () => {
     const onSel = vi.fn();
     const { container } = render(<ProjectsRankedBars series={series} onProjectSelect={onSel} />);

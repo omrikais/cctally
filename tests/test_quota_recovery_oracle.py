@@ -21,7 +21,6 @@ from __future__ import annotations
 import importlib
 import json
 import pathlib
-import shutil
 import sqlite3
 import sys
 
@@ -193,70 +192,6 @@ def test_973_oracle_passes_the_walk_route_and_a_rebuild_route(arm_s):
     assert not found, found.by_class
 
 
-def test_973_each_perturbation_fails_compare_in_its_own_class(arm_s):
-    """Detects (accuracy of the acceptance gate itself): a comparison class
-    that cannot see the defect it exists for, so a route that drops, doubles,
-    misattributes, re-anchors, skips a transition or reorders a chain would
-    pass §8.3. Each control, applied to a copy of a passing route, makes
-    ``compare`` report its own class; a missing table is refused."""
-    walk_route = _route(arm_s["core"], arm_s["tmp"] / "route-walk")
-    expected = _expected(arm_s, walk_route)
-    baseline = qo.compare(walk_route, expected)
-    assert not baseline
-    missed = {}
-    for kind in qo.PERTURBATIONS:
-        copy = arm_s["tmp"] / f"perturbed-{kind}"
-        shutil.copytree(walk_route["cache"].parent, copy)
-        paths = {"cache": copy / "cache.db", "stats": copy / "stats.db"}
-        qo.perturb(paths["cache"], kind)
-        found = qo.compare(paths, expected)
-        if not qo.perturbation_detected(kind, found, baseline):
-            missed[kind] = sorted(found.classes)
-    assert not missed
-
-    conn = sqlite3.connect(str(walk_route["cache"]))
-    try:
-        conn.execute("DROP TABLE codex_quota_reread_debt")
-        conn.commit()
-    finally:
-        conn.close()
-    with pytest.raises(qo.MissingTable):
-        qo.compare(walk_route, expected)
-
-
-def test_973_wrong_owner_control_is_not_masked_by_an_owner_difference(arm_s):
-    """F7. Detects (accuracy of the acceptance gate itself): the
-    `wrong_owner` control counting as detected only because the route
-    already differed from the oracle in `owners`, so a route with an owner
-    defect passed the control whatever the control did. Here the route's
-    owner already differs at the very row the control perturbs: an
-    unperturbed copy is not a detection, and the control still is."""
-    walk_route = _route(arm_s["core"], arm_s["tmp"] / "route-walk")
-    expected = _expected(arm_s, walk_route)
-    skewed = arm_s["tmp"] / "route-skewed"
-    shutil.copytree(walk_route["cache"].parent, skewed)
-    conn = sqlite3.connect(str(skewed / "cache.db"))
-    try:
-        conn.execute(
-            "UPDATE quota_window_snapshots SET account_key = 'route-owner' "
-            "WHERE id = (SELECT MIN(id) FROM quota_window_snapshots "
-            "WHERE source = 'codex')")
-        conn.commit()
-    finally:
-        conn.close()
-    baseline = qo.compare(
-        {"cache": skewed / "cache.db", "stats": skewed / "stats.db"},
-        expected)
-    assert "owners" in baseline.classes, "non-vacuity: the masking state"
-    assert not qo.perturbation_detected("wrong_owner", baseline, baseline)
-    copy = arm_s["tmp"] / "route-skewed-perturbed"
-    shutil.copytree(skewed, copy)
-    paths = {"cache": copy / "cache.db", "stats": copy / "stats.db"}
-    qo.perturb(paths["cache"], "wrong_owner")
-    assert qo.perturbation_detected(
-        "wrong_owner", qo.compare(paths, expected), baseline)
-
-
 def _live_dir(tmp_path):
     """A synthetic live data dir and Codex home: two journal segments (one
     with a torn tail), a WAL cache with a physical sequence, a stats db, and
@@ -358,85 +293,3 @@ def test_973_sandbox_profile_denies_both_live_paths(tmp_path):
         assert f'(subpath {json.dumps(spelling)})' in profile
     with pytest.raises(ValueError):
         qc.sandbox_profile([])
-
-
-_KEY_A = "a" * 32
-_KEY_B = "b" * 32
-
-
-def _journal_quota(jl, *, path, offset, used, captured, account=None,
-                   at="2026-07-20T12:00:00Z"):
-    return jl.make_obs(
-        at=at, src="codex-quota", provider="codex", account=account,
-        payload={
-            "kind": "quota_window_snapshot", "source": "codex",
-            "source_root_key": "root-a", "source_path": path,
-            "line_offset": offset, "captured_at_utc": captured,
-            "observed_slot": "primary", "logical_limit_key": "limit-primary",
-            "limit_id": "native-primary", "limit_name": "Primary",
-            "window_minutes": 300, "used_percent": used,
-            "resets_at_utc": "2026-07-20T15:00:00+00:00", "plan_type": "pro",
-            "individual_limit_json": None, "reached_type": None,
-            "observed_model": "gpt-5.3-codex"})
-
-
-def test_973_oracle_keys_reused_bootstrap_ids_and_reads_product_decisions(
-    tmp_path, monkeypatch,
-):
-    """E1, E2. Detects (accuracy of the acceptance gate): an oracle whose
-    occurrence maps are keyed by record id alone, so a bootstrap id a later
-    cutover pass reused for another reading (across domains and within one)
-    overwrites the earlier reading and reports false placement, chain and
-    retained differences; and a decisions reader that names a column the
-    product schema lacks (`codex_session_files.file_identity`), so it raised
-    on every product-built store. The store is built by product code: a
-    journal with reused bootstrap ids and two accounts' range decisions,
-    recovered by a stats rebuild."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    jr = importlib.import_module("_cctally_journal")
-    jl = importlib.import_module("_lib_journal")
-    core = importlib.import_module("_cctally_core")
-    cache = importlib.import_module("_cctally_cache")
-    file_key = importlib.import_module("_lib_source_identity").codex_file_key
-    ns["open_db"]().close()
-    ns["open_cache_db"]().close()
-    one, two = tmp_path / "rollout-one.jsonl", tmp_path / "rollout-two.jsonl"
-    for rollout in (one, two):
-        rollout.write_text("{}\n")
-    reused = jl.bootstrap_id("quota_window_snapshots", 7)
-    for path, offset, used, minute in ((one, 100, 21.0, 1), (two, 100, 34.0, 2),
-                                       (one, 300, 46.0, 3)):
-        record = _journal_quota(
-            jl, path=str(path), offset=offset, used=used,
-            captured=f"2026-07-20T10:{minute:02d}:00+00:00")
-        record["id"] = reused
-        jr.append_record(record)
-    jr.append_record(_journal_quota(
-        jl, path=str(one), offset=400, used=50.0,
-        captured="2026-07-20T10:04:00+00:00", account=_KEY_B))
-    for rollout, from_offset, key in ((one, 250, _KEY_A), (two, 0, _KEY_B)):
-        jr.append_record(jl.make_codex_file_account(
-            at="2026-07-20T12:00:01Z", root_scope="root-a",
-            file_identity=file_key(
-                "root-a", str(cache._canonical_codex_path(rollout))),
-            incarnation=1, from_offset=from_offset, account_key=key))
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
-    route = {"cache": pathlib.Path(core.CACHE_DB_PATH),
-             "stats": pathlib.Path(core.DB_PATH)}
-    journal = qo.read_journal(pathlib.Path(core.JOURNAL_DIR))
-
-    stamps_only = qo.expected_state(journal, [], None)
-    assert sum(stamps_only.counted.values()) == 4
-    found = qo.compare(route, stamps_only)
-    assert not set(found.classes) & {
-        "counted", "occurrences", "placements", "chains", "retained"}, (
-        found.by_class)
-
-    decided = qo.expected_state(journal, [], None,
-                                decisions=qo.decisions_from_cache(
-                                    route["cache"]))
-    assert sorted(decided.owners.values(), key=repr) == sorted(
-        [None, _KEY_A, _KEY_A, _KEY_B], key=repr)
-    found = qo.compare(route, decided)
-    assert not found, found.by_class

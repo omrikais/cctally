@@ -99,14 +99,14 @@ makes the figure swing by hundreds of points between prompts. A displayed
 100 is different: it means `[99, +inf)`, has no point estimate at all, and
 renders `→ right censored` at any point in the week.
 
-`Δrate` appears while the **merged** active metering regime has a confirmed
+`Δrate` appears while the active metering regime has a confirmed
 predecessor — that is, while the provider's rate change is the one currently
 in force. It clears on its own when that regime closes. An absent,
 unreadable, malformed or quarantined calibration renders no marker and
 nothing else changes; the status line cannot tell those four apart without
 scanning quarantine sidecars, and it does not scan them.
 
-**The marker is account-blind, and on a decorated multi-account install that matters.** The read resolves the merged calibration bucket rather than the focused account's, exactly as [`doctor`](doctor.md)'s `quota.meter_drift` check does and for the same reason: the marker is one glyph on a per-prompt line with no account context to carry. So on an install with more than one real Claude account the marker states that *a* metering rate changed, not that the account you are currently billing to changed. Note the consequence inside one `forecast.quota` object on the dashboard, which shares this read: the projection half is account-scoped and the `rate_change` half is not. Use [`cctally quota`](quota.md), which is account-scoped, when you need to know whose rate moved.
+**With more than one Claude account, the marker belongs to the account you are signed in to**, which is also the account the line records its percentages for. It is hidden when that account cannot be identified, or has no calibration of its own yet: run [`cctally quota`](quota.md) to calibrate every account. Another account's rate change is never shown. With one account nothing changes. [`doctor`](doctor.md)'s `quota.meter_drift` check lists every account's result by name.
 
 A closed 7d window renders no projection. When the stored reset instant has already passed — a stale fallback row, or a long-idle machine — the slot prints the reading and its countdown and no `→` token at all, the same way an unknown reset does, because there is no open window to project over.
 
@@ -241,12 +241,15 @@ doesn't need to maintain its own polling. The source-priority chain:
 
 1. **Stdin `rate_limits`** (freshest). Both `five_hour` and `seven_day`
    sub-blocks are independently optional.
-2. **DB-latest fallback** when stdin lacks `rate_limits` entirely:
-   `SELECT five_hour_percent, weekly_percent, five_hour_window_key,
-   week_end_at FROM weekly_usage_snapshots ORDER BY captured_at_utc
-   DESC LIMIT 1`.
+2. **DB-latest fallback** when stdin lacks `rate_limits` entirely: the
+   newest stored five-hour reading and the newest stored weekly reading.
 3. **HWM monotonic clamp** within window: percentages monotonic-up only.
    Reads the same SQL chokepoint `record-usage` writes to.
+
+   With more than one Claude account, steps 2 and 3 use only the readings
+   of the account you are signed in to, unless that account cannot be
+   identified at that moment, and step 2 skips a reading whose window has
+   already reset.
 4. **Suppress segment 5** when the chain produces nothing.
 
 Color bands (fixed for v1):
@@ -299,6 +302,8 @@ cctally config get statusline.cost_source
 | 0 | Success. The rendered line is on stdout. Every absent stdin field degrades gracefully (e.g. `model` absent → `🤖 Unknown model`; `transcript_path` absent → `🧠 N/A`). |
 | 1 | Stdin is not parseable JSON, OR the root is not a JSON object (e.g. `[]`, `42`, `"x"`). The error message is on stderr; stdout is empty. |
 | 2 | argparse rejected a flag (e.g. `--cost-source ccusage`), OR `--config PATH` is missing / unreadable / non-object JSON. |
+
+When cctally's data folder cannot be used, for example because its disk is disconnected or `cctally data-dir move` is running, the line shows only what Claude Code sent: the model, the session cost, the context share and the 5-hour and 7-day usage. Today's cost, the block cost and the burn rate are left out, because they come from that folder. It records nothing, prints no error and exits 0. `cctally data-dir` shows the cause. See [data-dir.md](data-dir.md).
 
 ## Usage persistence
 

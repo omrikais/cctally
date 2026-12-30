@@ -5104,10 +5104,10 @@
      ]
     }
    ],
-   "new_bytes": 163562,
-   "new_sha256": "2c32e3e257f1abed448ba3686b6a5bdd573456a50f5fc9b3017e4697dbd86e87",
-   "old_bytes": 163502,
-   "old_sha256": "58c190bbc23d281a4751d96402494340f0b6b35172522aad6a28af32558e7659"
+   "new_bytes": 173553,
+   "new_sha256": "2e3e0f05602457de294ff79c096e17e2c9d8211ace56400ee65271edf98847c8",
+   "old_bytes": 173493,
+   "old_sha256": "35dbf144ee3a76d3eee44087796fba134c9743dfed793d7f5a7d5e37161b5a72"
   },
   "tests/fixtures/dashboard/all-combined-account-unresolved/golden-data.json": {
    "moves": [
@@ -5196,10 +5196,10 @@
      ]
     }
    ],
-   "new_bytes": 141920,
-   "new_sha256": "00248618e7e025d54cc6f1c92c5e3e530ff68c32910d675a47a381d16dbe3250",
-   "old_bytes": 141940,
-   "old_sha256": "6abdd7d1674abc599d55a1aeaeca7b4eb064fc195d8bb036e7ab56328694960e"
+   "new_bytes": 151911,
+   "new_sha256": "fd8ae9f223bb5d89760d3b6d6992347a938f588bce1fb1d0e545792eaffc699b",
+   "old_bytes": 151931,
+   "old_sha256": "56473c94363da1e08664daa7ddf922478da0fc8c4725e3aaf3afc8bab2774848"
   },
   "tests/fixtures/dashboard/all-combined-decorated/golden-data.json": {
    "moves": [
@@ -5288,10 +5288,10 @@
      ]
     }
    ],
-   "new_bytes": 143584,
-   "new_sha256": "286d7186241495b4b62756d60638a3db1e72487916331862791106b02f0786f6",
-   "old_bytes": 143604,
-   "old_sha256": "53fa612a692f8633a5683cb06a2be0a7ce080dd8bb2ead87fde6f465bd6a7959"
+   "new_bytes": 153575,
+   "new_sha256": "764bf2c628064d678526db27a092d6d76e5a49cb1a0b0a4a17029989d9acaaab",
+   "old_bytes": 153595,
+   "old_sha256": "c3266e10736a327f55ca1b3896d655bc8e63a1ea2fe17bfa36098458a51244ee"
   },
   "tests/fixtures/dashboard/all-combined/golden-data.json": {
    "moves": [
@@ -5380,10 +5380,10 @@
      ]
     }
    ],
-   "new_bytes": 138390,
-   "new_sha256": "81a6c46080d14e53c3b206e33fd28da978f235bb02f89142a79ebc289baec430",
-   "old_bytes": 138410,
-   "old_sha256": "c4f06f1b67ae73591ffc9380b076a43b936a3f2e37f0aee31e4b7c94a3dbff8c"
+   "new_bytes": 148381,
+   "new_sha256": "9b3b0f44a293350dde7893add54bd50b20d4657cb362ba42ca24358f07ce6311",
+   "old_bytes": 148401,
+   "old_sha256": "bb0cdc8fbb84ee892ac345aaef693330c4ec8e5833da972ce183ee0c87cb3b94"
   },
   "tests/fixtures/dashboard/all-decorated-both/golden-data.json": {
    "moves": [
@@ -5558,10 +5558,10 @@
      ]
     }
    ],
-   "new_bytes": 174284,
-   "new_sha256": "af436781e685c121343418233629c90e918b722f76869f516ef0462799fe6e9d",
-   "old_bytes": 174224,
-   "old_sha256": "b1c2bf3d91185b54b7b77245cdc6b22c3781866cd9e785446c48e0537bcf164a"
+   "new_bytes": 184275,
+   "new_sha256": "cc5814bc9647dd2058e30c20fda6cdb66b406a509356bfbfe9b3023c33a04621",
+   "old_bytes": 184215,
+   "old_sha256": "b88581fbb2d59b6e44fed122b440450e93c16686d793bbbdf730c41d9d890c3e"
   },
   "tests/fixtures/dashboard/all-decorated-live/golden-data.json": {
    "moves": [
@@ -5872,10 +5872,10 @@
      ]
     }
    ],
-   "new_bytes": 255876,
-   "new_sha256": "ce5e078fee48c3f4eaf7b2cd36b226d25123e1251e14d7fe880f380018c05a34",
-   "old_bytes": 255800,
-   "old_sha256": "ab4e7835f5b7a8e8084190d6cacf0702f14598bf8ad1dac4b3ce966812666456"
+   "new_bytes": 265867,
+   "new_sha256": "0e8f74d7c93f82b950ab87a20ddce13a38ad1baa49ad993bc0fa29a9df5ffe89",
+   "old_bytes": 265791,
+   "old_sha256": "a9701081849b7b9820d24a7473cdd1180114448bb424f12c85d57f4c154e54a4"
   },
   "tests/fixtures/dashboard/block-week-straddle/golden-data.json": {
    "moves": [
@@ -6112,10 +6112,10 @@
      ]
     }
    ],
-   "new_bytes": 89231,
-   "new_sha256": "a0c6c527249d1ad6f10a01568ef81103ae1e36f73fb4ce8721286e1e52834773",
-   "old_bytes": 89387,
-   "old_sha256": "e364cfe67f86c5716418742c08e73eade7d670851187f8dee154ab53e428c8ee"
+   "new_bytes": 99222,
+   "new_sha256": "c82c02c2e8fe15db74c7db8246db3b10cd9e5501609140e0748c45de807f22b0",
+   "old_bytes": 99378,
+   "old_sha256": "eabcaf8fa3f077fb7d53c894fe97d14c296122b5699773d6b12dedc94ec14a1e"
   },
   "tests/fixtures/dashboard/codex-account-fallback/golden-data.json": {
    "moves": [
@@ -6206,10 +6206,10 @@
      ]
     }
    ],
-   "new_bytes": 82258,
-   "new_sha256": "147f2138739e70cc62ea4825eab629f70bddc8821bf6caab3eec9fc3f19a7482",
-   "old_bytes": 82306,
-   "old_sha256": "3519e1570823ce6eca2e9f8d99e7dfe9866fcdf7645167aa3870b1edf462edd9"
+   "new_bytes": 92248,
+   "new_sha256": "ddd819d5cc3ef1704266a1a4520e5d59f5e6fadf4b0068b26682506376b07173",
+   "old_bytes": 92296,
+   "old_sha256": "1312a07c0afc99f0364a2ca076c1d0749a4da72d02a3c9bbff196f7e22fba94e"
   },
   "tests/fixtures/dashboard/codex-cache-idle/golden-data.json": {
    "moves": [
@@ -6426,10 +6426,10 @@
      ]
     }
    ],
-   "new_bytes": 50954,
-   "new_sha256": "3226ffe76cdf03a1c6502ba09f0cb74d2788d4a5e161d2fc95020def375b2102",
-   "old_bytes": 50863,
-   "old_sha256": "52812a150228f65c9472d05c16ad1e013e0fd2805fd75686ba8294899df0b6d8"
+   "new_bytes": 60944,
+   "new_sha256": "18af0cd0298c4392723630ef1d605b24fd430b26d9bd4ab09c85fe742c1e2080",
+   "old_bytes": 60853,
+   "old_sha256": "dc3ce4173bf28d995560e7d7bb3aeb39b879fb10172f079a4e1b7287c448371b"
   },
   "tests/fixtures/dashboard/codex-partial-metadata/golden-data.json": {
    "moves": [
@@ -6670,10 +6670,10 @@
      ]
     }
    ],
-   "new_bytes": 106249,
-   "new_sha256": "279ec4d2736c73dcdb5444a56c3c02bbea1cab53c42f6c4575abdd7c0c8e9be2",
-   "old_bytes": 106366,
-   "old_sha256": "5ec92cd1bb4e6422435535911cda1c189a4d341fe03e3657b44c0db9024b0a67"
+   "new_bytes": 116240,
+   "new_sha256": "a65ff6dfdb1bf5098c46c9aa5947c10d7faa296e51eafc7bba57603c808a99e3",
+   "old_bytes": 116357,
+   "old_sha256": "775547f2e37483970dd5fb6f24cb848a15bdc144de1fa6a0e9362cf49b0b9e4e"
   },
   "tests/fixtures/dashboard/credited-week-same-day/golden-data.json": {
    "moves": [
@@ -6962,10 +6962,10 @@
      ]
     }
    ],
-   "new_bytes": 114588,
-   "new_sha256": "0e180d5e94712e83ab92afd0f36898e133d1df5c6722d2fc63bee450dc5e5a03",
-   "old_bytes": 114778,
-   "old_sha256": "655f80492552b3465ac397d51147c4b949f518d507e4aea183ed374da5363732"
+   "new_bytes": 124579,
+   "new_sha256": "be52bda0b7b35d57886661058b3b240bac81b941853f55c18953e620c6a1158b",
+   "old_bytes": 124769,
+   "old_sha256": "31a0eb2de39a95f35de266636b49f7668393066086a7ff3867fde79cd8f91d79"
   },
   "tests/fixtures/dashboard/credited-week/golden-data.json": {
    "moves": [
@@ -7147,10 +7147,10 @@
      ]
     }
    ],
-   "new_bytes": 108744,
-   "new_sha256": "a34610245950a0141c0c31a4268bf3e1d4fb9e8926cd0c7ea097948f48664a89",
-   "old_bytes": 108782,
-   "old_sha256": "e22b89efeb18f10c3bd36580a3e7dfea30ab9d34658671428765527d1a44a279"
+   "new_bytes": 118735,
+   "new_sha256": "91c215fb60ee0eee14e2f7c4ab909953101eaafc537285dcbad8bf485201991d",
+   "old_bytes": 118773,
+   "old_sha256": "f0a7a2d0f8f05e3044bd1db77e315de47205dce127e2b4ef25736cfda304882e"
   },
   "tests/fixtures/dashboard/non-monday-anchor/golden-data.json": {
    "moves": [
@@ -9662,10 +9662,10 @@
      ]
     }
    ],
-   "new_bytes": 127999,
-   "new_sha256": "ca842fb76f1ce0b26e4f5552128d47fe7f8a424ceb1d2276d3f74886c736c912",
-   "old_bytes": 128462,
-   "old_sha256": "2a56861af64de8ca4509514a10cbcc8fb2d5d874a1ab9c38a37b1b716f334510"
+   "new_bytes": 137990,
+   "new_sha256": "f5bc274276714405d0a88dd03147bd6790d2fe985f3a350e88ca8bfad081893c",
+   "old_bytes": 138453,
+   "old_sha256": "601a62563f887bb603699e84c42678856e24ac150f46e7b4de17817181087ae5"
   },
   "tests/fixtures/dashboard/ok/golden-data.json": {
    "moves": [
@@ -10245,8 +10245,8 @@
     {
      "class": "derived",
      "expr": "(a-b)/b",
-     "new": "0.10217787419070475",
-     "old": "0.10217787419070458",
+     "new": "-0.20548526229474756",
+     "old": "-0.20548526229474767",
      "operands": [
       [
        "monthly",
@@ -10541,7 +10541,7 @@
        "projects",
        "trend",
        "projects",
-       1,
+       0,
        "weekly_pct",
        8
       ],
@@ -10734,7 +10734,7 @@
        "projects",
        "trend",
        "projects",
-       0,
+       1,
        "weekly_cost",
        8
       ],
@@ -10757,7 +10757,7 @@
       "projects",
       "trend",
       "projects",
-      0,
+      1,
       "weekly_pct",
       8
      ]
@@ -10785,7 +10785,7 @@
       "projects",
       "trend",
       "projects",
-      1,
+      0,
       "weekly_cost",
       8
      ]
@@ -10800,7 +10800,7 @@
        "projects",
        "trend",
        "projects",
-       1,
+       0,
        "weekly_cost",
        8
       ],
@@ -10823,7 +10823,7 @@
       "projects",
       "trend",
       "projects",
-      1,
+      0,
       "weekly_pct",
       8
      ]
@@ -12207,8 +12207,8 @@
     {
      "class": "derived",
      "expr": "(a-b)/b",
-     "new": "0.10217787419070475",
-     "old": "0.10217787419070458",
+     "new": "-0.20548526229474756",
+     "old": "-0.20548526229474767",
      "operands": [
       [
        "sources",
@@ -13469,87 +13469,6 @@
        "projects",
        "trend",
        "projects",
-       0,
-       "weekly_cost",
-       8
-      ],
-      [
-       "sources",
-       "claude",
-       "data",
-       "projects",
-       "trend",
-       "weeks",
-       8,
-       "total_cost_usd"
-      ],
-      [
-       "sources",
-       "claude",
-       "data",
-       "projects",
-       "trend",
-       "weeks",
-       8,
-       "total_pct"
-      ]
-     ],
-     "path": [
-      "sources",
-      "claude",
-      "data",
-      "projects",
-      "trend",
-      "projects",
-      0,
-      "weekly_pct",
-      8
-     ]
-    },
-    {
-     "class": "exact",
-     "fold": "leftfold",
-     "members": [
-      "0.6599999999999999",
-      "0.42000000000000004",
-      "0.6599999999999999",
-      "0.42000000000000004",
-      "0.6599999999999999",
-      "0.42000000000000004",
-      "0.6599999999999999",
-      "0.42000000000000004",
-      "0.6599999999999999",
-      "0.42000000000000004",
-      "0.6599999999999999",
-      "0.42000000000000004"
-     ],
-     "new": "6.4799999999999995",
-     "old": "6.48",
-     "path": [
-      "sources",
-      "claude",
-      "data",
-      "projects",
-      "trend",
-      "projects",
-      1,
-      "weekly_cost",
-      8
-     ]
-    },
-    {
-     "class": "derived",
-     "expr": "a/b*c",
-     "new": "5.26783818733883",
-     "old": "5.267838187338829",
-     "operands": [
-      [
-       "sources",
-       "claude",
-       "data",
-       "projects",
-       "trend",
-       "projects",
        1,
        "weekly_cost",
        8
@@ -13583,6 +13502,87 @@
       "trend",
       "projects",
       1,
+      "weekly_pct",
+      8
+     ]
+    },
+    {
+     "class": "exact",
+     "fold": "leftfold",
+     "members": [
+      "0.6599999999999999",
+      "0.42000000000000004",
+      "0.6599999999999999",
+      "0.42000000000000004",
+      "0.6599999999999999",
+      "0.42000000000000004",
+      "0.6599999999999999",
+      "0.42000000000000004",
+      "0.6599999999999999",
+      "0.42000000000000004",
+      "0.6599999999999999",
+      "0.42000000000000004"
+     ],
+     "new": "6.4799999999999995",
+     "old": "6.48",
+     "path": [
+      "sources",
+      "claude",
+      "data",
+      "projects",
+      "trend",
+      "projects",
+      0,
+      "weekly_cost",
+      8
+     ]
+    },
+    {
+     "class": "derived",
+     "expr": "a/b*c",
+     "new": "5.26783818733883",
+     "old": "5.267838187338829",
+     "operands": [
+      [
+       "sources",
+       "claude",
+       "data",
+       "projects",
+       "trend",
+       "projects",
+       0,
+       "weekly_cost",
+       8
+      ],
+      [
+       "sources",
+       "claude",
+       "data",
+       "projects",
+       "trend",
+       "weeks",
+       8,
+       "total_cost_usd"
+      ],
+      [
+       "sources",
+       "claude",
+       "data",
+       "projects",
+       "trend",
+       "weeks",
+       8,
+       "total_pct"
+      ]
+     ],
+     "path": [
+      "sources",
+      "claude",
+      "data",
+      "projects",
+      "trend",
+      "projects",
+      0,
       "weekly_pct",
       8
      ]
@@ -14405,10 +14405,10 @@
      ]
     }
    ],
-   "new_bytes": 236019,
-   "new_sha256": "561eadf23e5fe3ffd97d38cad92793d33523e79553a105a5a337553d0220ffc0",
-   "old_bytes": 236246,
-   "old_sha256": "11cdb4cd894662ce184b59663fc8985ab5f42426e0e175bff65dc5c36e5b3b6f"
+   "new_bytes": 245994,
+   "new_sha256": "72eed2291ba67d7674eb6ecb7d97edd05efcad7491b1b4db50b8d8031d4d6cee",
+   "old_bytes": 246221,
+   "old_sha256": "638c574e5ff9801242f54a4501638131f3311e0f468892911d95fcf89f2ede0b"
   },
   "tests/fixtures/dashboard/over/golden-data.json": {
    "moves": [
@@ -16045,10 +16045,10 @@
      ]
     }
    ],
-   "new_bytes": 233301,
-   "new_sha256": "cfb482fb258427985af6cb895446062f861518f7b6e2320b9f78aed713775079",
-   "old_bytes": 233407,
-   "old_sha256": "dba5f4091e318789850adcdec87c0f940aa964d7a19b2f4725cf078303e1fe5c"
+   "new_bytes": 243292,
+   "new_sha256": "c34742ba5a090a7a39fae1ad94a3d89f80593c13bb329929acd84bac8422675c",
+   "old_bytes": 243398,
+   "old_sha256": "eb7e609bec3fc5178cb99ce45a9cdde0847a8c0d76666b19a8caaa76b0febb12"
   },
   "tests/fixtures/dashboard/reset-week/golden-data.json": {
    "moves": [
@@ -17046,10 +17046,10 @@
      ]
     }
    ],
-   "new_bytes": 122613,
-   "new_sha256": "777ceee339a8488c9c85122470ae8f6556515eb16d290cbdd800906e90978bd6",
-   "old_bytes": 122815,
-   "old_sha256": "0646206d5421c56bb60f7848cf4a6649c087300fa461a974dc4c2af201ca012a"
+   "new_bytes": 132604,
+   "new_sha256": "d486e09e793185b24836dd773cdc747cfa7b29f6d50b70181419272bd5444b0f",
+   "old_bytes": 132806,
+   "old_sha256": "79818ad3b9494f82ac4683ee85c359f55792164a590af8b82818bfdefbdc9419"
   },
   "tests/fixtures/dashboard/warn/golden-data.json": {
    "moves": [
@@ -17293,8 +17293,8 @@
     {
      "class": "derived",
      "expr": "(a-b)/b",
-     "new": "-0.1979166666666667",
-     "old": "-0.19791666666666644",
+     "new": "-0.41666666666666674",
+     "old": "-0.4166666666666665",
      "operands": [
       [
        "monthly",
@@ -17416,40 +17416,6 @@
      ]
     },
     {
-     "class": "exact",
-     "fold": "leftfold",
-     "members": [
-      "2.575",
-      "3.575",
-      "2.575",
-      "2.575",
-      "2.575",
-      "2.575",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002"
-     ],
-     "new": "190.3",
-     "old": "190.30000000000004",
-     "path": [
-      "monthly",
-      "total_cost_usd"
-     ]
-    },
-    {
      "class": "derived",
      "expr": "a/b",
      "new": "20.551567398119122",
@@ -17517,7 +17483,7 @@
        "projects",
        "trend",
        "projects",
-       2,
+       1,
        "weekly_pct",
        6
       ],
@@ -17641,6 +17607,44 @@
        "projects",
        "trend",
        "projects",
+       2,
+       "weekly_cost",
+       6
+      ],
+      [
+       "projects",
+       "trend",
+       "weeks",
+       6,
+       "total_cost_usd"
+      ],
+      [
+       "projects",
+       "trend",
+       "weeks",
+       6,
+       "total_pct"
+      ]
+     ],
+     "path": [
+      "projects",
+      "trend",
+      "projects",
+      2,
+      "weekly_pct",
+      6
+     ]
+    },
+    {
+     "class": "derived",
+     "expr": "a/b*c",
+     "new": "20.551567398119122",
+     "old": "20.55156739811912",
+     "operands": [
+      [
+       "projects",
+       "trend",
+       "projects",
        0,
        "weekly_cost",
        6
@@ -17672,8 +17676,8 @@
     {
      "class": "derived",
      "expr": "a/b*c",
-     "new": "20.551567398119122",
-     "old": "20.55156739811912",
+     "new": "18.388244514106585",
+     "old": "18.38824451410658",
      "operands": [
       [
        "projects",
@@ -17703,44 +17707,6 @@
       "trend",
       "projects",
       1,
-      "weekly_pct",
-      6
-     ]
-    },
-    {
-     "class": "derived",
-     "expr": "a/b*c",
-     "new": "18.388244514106585",
-     "old": "18.38824451410658",
-     "operands": [
-      [
-       "projects",
-       "trend",
-       "projects",
-       2,
-       "weekly_cost",
-       6
-      ],
-      [
-       "projects",
-       "trend",
-       "weeks",
-       6,
-       "total_cost_usd"
-      ],
-      [
-       "projects",
-       "trend",
-       "weeks",
-       6,
-       "total_pct"
-      ]
-     ],
-     "path": [
-      "projects",
-      "trend",
-      "projects",
-      2,
       "weekly_pct",
       6
      ]
@@ -18339,8 +18305,8 @@
     {
      "class": "derived",
      "expr": "(a-b)/b",
-     "new": "-0.1979166666666667",
-     "old": "-0.19791666666666644",
+     "new": "-0.41666666666666674",
+     "old": "-0.4166666666666665",
      "operands": [
       [
        "sources",
@@ -18499,44 +18465,6 @@
       "models",
       1,
       "cost_pct"
-     ]
-    },
-    {
-     "class": "exact",
-     "fold": "leftfold",
-     "members": [
-      "2.575",
-      "3.575",
-      "2.575",
-      "2.575",
-      "2.575",
-      "2.575",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "1.545",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002",
-      "26.400000000000002"
-     ],
-     "new": "190.3",
-     "old": "190.30000000000004",
-     "path": [
-      "sources",
-      "claude",
-      "data",
-      "periods",
-      "monthly",
-      "total_cost_usd"
      ]
     },
     {
@@ -18789,6 +18717,29 @@
       "models",
       1,
       "cost_pct"
+     ]
+    },
+    {
+     "class": "exact",
+     "fold": "fsum-tree",
+     "members": [
+      "31.9",
+      "26.400000000000002",
+      "26.400000000000002",
+      "26.400000000000002",
+      "26.400000000000002",
+      "46.2",
+      "46.2"
+     ],
+     "new": "229.9",
+     "old": "229.90000000000003",
+     "path": [
+      "sources",
+      "claude",
+      "data",
+      "periods",
+      "weekly",
+      "total_cost_usd"
      ]
     },
     {
@@ -19296,6 +19247,56 @@
        "projects",
        "trend",
        "projects",
+       2,
+       "weekly_cost",
+       6
+      ],
+      [
+       "sources",
+       "claude",
+       "data",
+       "projects",
+       "trend",
+       "weeks",
+       6,
+       "total_cost_usd"
+      ],
+      [
+       "sources",
+       "claude",
+       "data",
+       "projects",
+       "trend",
+       "weeks",
+       6,
+       "total_pct"
+      ]
+     ],
+     "path": [
+      "sources",
+      "claude",
+      "data",
+      "projects",
+      "trend",
+      "projects",
+      2,
+      "weekly_pct",
+      6
+     ]
+    },
+    {
+     "class": "derived",
+     "expr": "a/b*c",
+     "new": "20.551567398119122",
+     "old": "20.55156739811912",
+     "operands": [
+      [
+       "sources",
+       "claude",
+       "data",
+       "projects",
+       "trend",
+       "projects",
        0,
        "weekly_cost",
        6
@@ -19336,8 +19337,8 @@
     {
      "class": "derived",
      "expr": "a/b*c",
-     "new": "20.551567398119122",
-     "old": "20.55156739811912",
+     "new": "18.388244514106585",
+     "old": "18.38824451410658",
      "operands": [
       [
        "sources",
@@ -19379,56 +19380,6 @@
       "trend",
       "projects",
       1,
-      "weekly_pct",
-      6
-     ]
-    },
-    {
-     "class": "derived",
-     "expr": "a/b*c",
-     "new": "18.388244514106585",
-     "old": "18.38824451410658",
-     "operands": [
-      [
-       "sources",
-       "claude",
-       "data",
-       "projects",
-       "trend",
-       "projects",
-       2,
-       "weekly_cost",
-       6
-      ],
-      [
-       "sources",
-       "claude",
-       "data",
-       "projects",
-       "trend",
-       "weeks",
-       6,
-       "total_cost_usd"
-      ],
-      [
-       "sources",
-       "claude",
-       "data",
-       "projects",
-       "trend",
-       "weeks",
-       6,
-       "total_pct"
-      ]
-     ],
-     "path": [
-      "sources",
-      "claude",
-      "data",
-      "projects",
-      "trend",
-      "projects",
-      2,
       "weekly_pct",
       6
      ]
@@ -19833,12 +19784,31 @@
       1,
       "cost_pct"
      ]
+    },
+    {
+     "class": "exact",
+     "fold": "fsum-tree",
+     "members": [
+      "31.9",
+      "26.400000000000002",
+      "26.400000000000002",
+      "26.400000000000002",
+      "26.400000000000002",
+      "46.2",
+      "46.2"
+     ],
+     "new": "229.9",
+     "old": "229.90000000000003",
+     "path": [
+      "weekly",
+      "total_cost_usd"
+     ]
     }
    ],
-   "new_bytes": 214710,
-   "new_sha256": "3e3a776a00b2d147080480d8937839364c103e853d4d95f99deb984f3bdd8b64",
-   "old_bytes": 215090,
-   "old_sha256": "c102e6cf1f0596f0e72285a4f3ffa243cf7f8008d56ccd295c5fe0e4ecbe74df"
+   "new_bytes": 224539,
+   "new_sha256": "600b1b9a003732e1debcdbf8894750ae0b22d7a6f283d1cc53064aafd3f5ca98",
+   "old_bytes": 224915,
+   "old_sha256": "73feade7b6726ef94d087034d0c248c98dc2a512a6ce27908dca0118a73b30b4"
   }
  }
 }

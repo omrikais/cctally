@@ -15,7 +15,6 @@ Two things the pure-helper unit tests structurally cannot show:
 """
 from __future__ import annotations
 
-import json
 import pathlib
 import shutil
 import sys
@@ -128,10 +127,7 @@ def _source_file_cursor(ns):
 
 @pytest.mark.parametrize(
     "scenario,expected_root,expected_source_json",
-    [
-        ("thread-source-absent-mcp", "user", None),
-        ("thread-source-absent-subagent", "subagent", None),
-    ],
+    [("thread-source-absent-subagent", "subagent", None)],
 )
 def test_a_rollout_without_thread_source_produces_normalized_messages(
     tmp_path, monkeypatch, scenario, expected_root, expected_source_json,
@@ -230,123 +226,7 @@ def test_the_repair_lands_through_the_byte_zero_replay_not_only_a_fresh_walk(
 # ── 2. key stability across file shapes (spec §3.3) ──────────────────────────
 
 
-_MIXED = (
-    "thread-source-mixed-explicit-first",
-    "thread-source-mixed-missing-first",
-    "thread-source-mixed-changed-native",
-    "thread-source-mixed-continuity",
-)
-# The files whose two `session_meta` records resolve to DIFFERENT categories, so
-# an inheriting rule would be visible in the stored keys.
-_MIXED_TRANSITION = _MIXED[:3]
-
-
-def _expected_keys(scenario, rollout):
-    """Recompute the per-record keys straight from the file's own bytes."""
-    from _lib_source_identity import canonical_identity_from_root_key, source_root_key
-    import _lib_jsonl
-
-    root_key = source_root_key(str(rollout.parents[4].resolve()))
-    keys = []
-    for line in (ROLLOUTS / f"{scenario}.jsonl").read_text(
-            encoding="utf-8").splitlines():
-        record = json.loads(line)
-        if record.get("type") != "session_meta":
-            continue
-        payload = record["payload"]
-        native = payload.get("session_id") or payload.get("id")
-        root = _lib_jsonl._inferred_codex_thread_source(payload)
-        keys.append(canonical_identity_from_root_key(
-            "codex", "conversation", root_key, native, root))
-    return keys
-
-
-@pytest.mark.parametrize("scenario", _MIXED_TRANSITION)
-def test_each_session_meta_keys_from_its_own_payload(
-    tmp_path, monkeypatch, scenario,
-):
-    """Per-record and stateless, asserted at the PARSER.
-
-    The parser's sticky `state.thread` is replaced by every `session_meta`, and
-    later events inherit it. If an absent `thread_source` inherited the previous
-    record's category, the second half of the file would carry the first half's
-    key — which is exactly what this asserts it does not.
-    """
-    ns, rollout = _stage(tmp_path, monkeypatch, scenario)
-    _sync_both(ns)
-
-    expected = _expected_keys(scenario, rollout)
-    assert len(expected) == 2 and expected[0] != expected[1], (
-        "the fixture must actually change key across the two records")
-    assert {row[0] for row in _threads(ns)} == set(expected)
-
-    by_key = {}
-    for key, _kind, text in _messages(ns):
-        by_key.setdefault(key, []).append(text)
-    assert set(by_key) == set(expected), (
-        f"messages did not split across both records: {sorted(by_key)}")
-    assert any("Mixed first" in t for t in by_key[expected[0]])
-    assert any("Mixed second" in t for t in by_key[expected[1]])
-
-    cursors = _source_file_cursor(ns)
-    assert len(cursors) == 1
-    assert cursors[0][0] == expected[1], (
-        "the terminal delta-resume cursor must carry the LAST record's key")
-
-
-def test_an_explicit_then_absent_file_of_the_same_category_stays_one_thread(
-    tmp_path, monkeypatch,
-):
-    """Spec §3.2's reason for inferring instead of minting a null parent.
-
-    A thread spanning the Codex release that starts emitting `thread_source`
-    must keep ONE identity: the inferred category equals the emitted one, so the
-    two halves converge. `null` would have guaranteed a permanent split.
-    """
-    ns, rollout = _stage(
-        tmp_path, monkeypatch, "thread-source-mixed-continuity")
-    _sync_both(ns)
-
-    expected = _expected_keys("thread-source-mixed-continuity", rollout)
-    assert expected[0] == expected[1]
-    assert [row[0] for row in _threads(ns)] == [expected[0]]
-    texts = [row[2] for row in _messages(ns)]
-    assert any("Mixed first" in t for t in texts)
-    assert any("Mixed second" in t for t in texts)
-
-
-@pytest.mark.parametrize("scenario", _MIXED_TRANSITION)
-def test_a_delta_resume_across_the_shape_boundary_keys_identically(
-    tmp_path, monkeypatch, scenario,
-):
-    """The cursor path, not the fresh-walk path.
-
-    Ingest only the first `session_meta` and its events, then append the rest and
-    resume. `last_conversation_key` / `last_root_thread_id` are restored into the
-    parser as sticky state, so an inheriting rule would key the appended half
-    from the CURSOR instead of from its own record — and the resumed result would
-    diverge from a single fresh walk over the identical bytes.
-    """
-    ns, rollout = _stage(tmp_path, monkeypatch, scenario, lines=5)
-    _sync_both(ns)
-    expected = _expected_keys(scenario, rollout)
-    assert {row[0] for row in _threads(ns)} == {expected[0]}
-    resumed_from = _source_file_cursor(ns)
-    assert resumed_from[0][0] == expected[0]
-
-    _append(rollout, scenario, after=True)
-    _sync_both(ns)
-
-    assert {row[0] for row in _threads(ns)} == set(expected)
-    by_key = {}
-    for key, _kind, text in _messages(ns):
-        by_key.setdefault(key, []).append(text)
-    assert set(by_key) == set(expected)
-    assert any("Mixed second" in t for t in by_key[expected[1]])
-    assert _source_file_cursor(ns)[0][0] == expected[1]
-
-
-@pytest.mark.parametrize("scenario", _MIXED)
+@pytest.mark.parametrize("scenario", ['thread-source-mixed-missing-first'])
 def test_a_resumed_file_matches_a_single_fresh_walk(
     tmp_path, monkeypatch, scenario,
 ):

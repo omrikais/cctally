@@ -113,7 +113,8 @@ def inert_startup_heap_freeze(monkeypatch, dash):
 
     class _InertStartupHeapFreeze(real):
         def __init__(self, **_kwargs):
-            super().__init__(collect=lambda *a, **k: 0, freeze=lambda: None)
+            super().__init__(collect=lambda *a, **k: 0, freeze=lambda: None,
+                             thaw=lambda: None)
 
     monkeypatch.setattr(dash, "_StartupHeapFreeze", _InertStartupHeapFreeze)
 

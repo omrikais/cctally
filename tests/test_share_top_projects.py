@@ -204,7 +204,7 @@ def test_top_projects_helper_streams_real_cache_without_materializing(
     class PricingBoom(Exception):
         pass
 
-    def boom(*_a, **_k):
+    def boom(*_a, request_at, **_k):
         raise PricingBoom()
 
     share = sys.modules["_cctally_dashboard_share"]

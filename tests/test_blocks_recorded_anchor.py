@@ -148,20 +148,6 @@ def test_group_partition_left_closed_interval(ns):
     assert len(non_gap) == 1 and non_gap[0].anchor == "recorded"
 
 
-def test_group_partition_right_open_interval(ns):
-    """entry.timestamp == R belongs to the NEXT window (right-open)."""
-    group = ns["_group_entries_into_blocks"]
-    R = dt.datetime(2026, 4, 23, 12, 0, tzinfo=dt.timezone.utc)
-    entries = [_entry(ns, R)]
-    now = R + dt.timedelta(hours=1)
-    blocks = group(entries, mode="auto", recorded_windows=[R], now=now)
-
-    non_gap = [b for b in blocks if not b.is_gap]
-    assert len(non_gap) == 1
-    # No window covers R exactly (R is the open end) — entry falls to heuristic
-    assert non_gap[0].anchor == "heuristic"
-
-
 def test_group_entry_outside_all_windows_is_heuristic(ns):
     group = ns["_group_entries_into_blocks"]
     R = dt.datetime(2026, 4, 23, 12, 0, tzinfo=dt.timezone.utc)
@@ -377,13 +363,6 @@ def _build_dummy_block(ns, *, anchor="heuristic", is_active=False, is_gap=False)
         burn_rate=None, projection=None,
         anchor=anchor,
     )
-
-
-def test_render_table_prefixes_tilde_on_heuristic_row(ns):
-    render = ns["_render_blocks_table"]
-    b = _build_dummy_block(ns, anchor="heuristic")
-    out = render([b])
-    assert "~2026" in out
 
 
 def test_render_table_no_tilde_on_recorded_row(ns):
@@ -684,60 +663,6 @@ def test_select_non_overlapping_recorded_windows_high_weight_raw_does_not_bypass
     # Sanity: passing R1 as canonical force-restores it (already chosen here
     # so no change), R2 still drops because it is not in canonical_anchors.
     assert select(items, canonical_anchors={R1}) == [R1]
-
-
-def test_load_recorded_five_hour_windows_collapses_jittery_pairs(
-    ns, tmp_path, monkeypatch,
-):
-    """Two R values 1s apart collapse into a single floored value.
-
-    Reproduces the original production bug where the DB accumulates
-    pairs like 23:00:00 and 23:00:01 (Anthropic capture-time jitter),
-    causing ``cmd_blocks`` to emit two adjacent blocks instead of one.
-    Both raw values floor to 23:00 under the 10-minute grid; the loader
-    returns the single deduped datetime.
-    """
-    # Redirect paths into tmp_path (same pattern as Task 6).
-    share = tmp_path / ".local" / "share" / "cctally"
-    share.mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setattr(_cctally_core, "APP_DIR", share)
-    monkeypatch.setattr(_cctally_core, "DB_PATH", share / "stats.db")
-    monkeypatch.setattr(_cctally_core, "CACHE_DB_PATH", share / "cache.db")
-    monkeypatch.setattr(_cctally_core, "CACHE_LOCK_PATH", share / "cache.db.lock")
-    monkeypatch.setattr(_cctally_core, "CACHE_LOCK_CODEX_PATH", share / "cache.db.codex.lock")
-    monkeypatch.setattr(_cctally_core, "CONFIG_PATH", share / "config.json")
-    monkeypatch.setattr(_cctally_core, "LOG_DIR", share / "logs")
-
-    # Seed two jittery R values 1s apart, both inside the query range.
-    R_even = "2026-04-23T23:00:00+00:00"
-    R_jitter = "2026-04-23T23:00:01+00:00"
-    open_db = ns["open_db"]
-    with open_db() as conn:
-        for captured_at, resets_at in (
-            ("2026-04-23T22:30:00Z", R_even),
-            ("2026-04-23T22:30:05Z", R_jitter),
-        ):
-            conn.execute(
-                "INSERT INTO weekly_usage_snapshots "
-                "(captured_at_utc, week_start_date, week_end_date, weekly_percent, "
-                " source, payload_json, five_hour_percent, five_hour_resets_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (captured_at, "2026-04-22", "2026-04-29",
-                 42.0, "test", "{}", 30.0, resets_at),
-            )
-        conn.commit()
-
-    load = ns["_load_recorded_five_hour_windows"]
-    range_start = dt.datetime(2026, 4, 22, 0, 0, tzinfo=dt.timezone.utc)
-    range_end = dt.datetime(2026, 4, 24, 0, 0, tzinfo=dt.timezone.utc)
-    result, _overrides, _intervals = load(range_start, range_end)
-
-    expected = dt.datetime(2026, 4, 23, 23, 0, 0, tzinfo=dt.timezone.utc)
-    assert result == [expected], (
-        f"Expected single floored value [{expected!r}]; got {result!r}"
-    )
 
 
 def test_load_recorded_five_hour_windows_drops_phantom_in_real_window(

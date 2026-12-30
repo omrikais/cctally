@@ -705,6 +705,7 @@ def cmd_range_cost(args: argparse.Namespace) -> int:
     for entry in entries_list:
         cost = c._calculate_entry_cost(
             entry.model, entry.usage, mode=args.mode, cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         )
         total_cost += cost
         matched_entries += 1

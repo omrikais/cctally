@@ -11,20 +11,20 @@ import {
   providerIsDecorated,
   resolveViewAccountFocus,
   sourceAccounts,
+  type AccountProvider,
 } from './accountFocus';
 import type { Binding } from './keymap';
-import type { DashboardSelection, SourceEntry, SourceName } from '../types/envelope';
+import { SELECTIONS } from '../lib/providers';
+import type { SourceEntry } from '../types/envelope';
 
-// #294 S5 — the `v` cycle order for the global source selector. Dashboard-view
+// #294 S5 — `v` cycles the global source selector's own order. Dashboard-view
 // scoped; the Conversations `v` (cycle focus mode) is view:'conversations' and
 // unaffected. Guarded by `_globalKeyGuard` (inert under any modal / input mode /
 // chrome overlay).
-const SOURCE_CYCLE: readonly DashboardSelection[] = ['claude', 'codex', 'all'];
 
 export function cycleActiveSource(): void {
   const cur = getState().activeSource;
-  const idx = SOURCE_CYCLE.indexOf(cur);
-  const next = SOURCE_CYCLE[(idx + 1) % SOURCE_CYCLE.length];
+  const next = SELECTIONS[(SELECTIONS.indexOf(cur) + 1) % SELECTIONS.length];
   dispatch({ type: 'SET_ACTIVE_SOURCE', source: next });
 }
 
@@ -39,7 +39,7 @@ export function cycleActiveSource(): void {
 export function cycleActiveAccount(): void {
   const s = getState();
   const selection = s.activeSource;
-  const provider: SourceName | null = selection === 'all'
+  const provider: AccountProvider | null = selection === 'antigravity' ? null : selection === 'all'
     ? (providerIsDecorated(s.snapshot, 'codex')
       ? 'codex'
       : providerIsDecorated(s.snapshot, 'claude') ? 'claude' : null)
@@ -130,7 +130,7 @@ export function buildGlobalKeyBindings(): Binding[] {
     // `_globalKeyGuard` blocks it while update/doctor modals are open.
     { key: '0', scope: 'global', when: _globalKeyGuard, action: () => openPanelByPosition(10) },
     { key: 'r', scope: 'global', when: _globalKeyGuard, action: () => triggerSync() },
-    // #294 S5 — cycle the global source (Claude → Codex → All → Claude). Same
+    // #294 S5 — cycle the global source, in the selector's order. Same
     // modal/input guard as the other dashboard globals. Dashboard-view default
     // (the Conversations `v` cycles focus mode and is view-scoped).
     { key: 'v', scope: 'global', when: _globalKeyGuard, action: cycleActiveSource },

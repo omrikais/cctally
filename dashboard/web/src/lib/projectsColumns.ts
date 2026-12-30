@@ -10,7 +10,8 @@ export interface ProjectsTableRow {
   sessionsCount: number;
   firstSeenAt: string | null;
   lastSeenAt: string | null;
-  windowCost: number;
+  // Null when no call of an Antigravity project has a price (#1146).
+  windowCost: number | null;
   windowPct: number | null;
   // % of weekly cost — `windowCost / total_window_cost` (0–100, NOT 0–1
   // so `fmt.pct0` renders directly). Replaces the v1 `dollarsPerPct`
@@ -71,7 +72,8 @@ export const PROJECTS_COLUMNS: TableColumn<ProjectsTableRow>[] = [
     label: 'Cost',
     defaultDirection: 'desc',
     numeric: true,
-    compare: (a, b) => a.windowCost - b.windowCost,
+    nullKey: (r) => r.windowCost,
+    compare: (a, b) => a.windowCost! - b.windowCost!,
   },
   {
     // #620 S1 D2 (F7) — the header states what the figure IS. `Used pp` alone

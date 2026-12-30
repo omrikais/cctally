@@ -94,9 +94,7 @@ _golden_require_str () {
     # reviewed vocabulary, and `could` and `materialize` are not. Both lines
     # below read as `FAIL [REDACTED: unclassified detail]` in an aggregated
     # export before this rewording, which is the one report anybody reads after
-    # a remote run. `tests/test_harness_scrub_vocabulary.py` derives these lines
-    # from this file and drives the real scrub over each, so the next line added
-    # here is checked rather than trusted.
+    # a remote run.
     tmp=$(mktemp "$dir/golden-require.XXXXXX") || {
         echo "FAIL ${name:-?}: $label diverged (mktemp failed under $dir)"
         return 1

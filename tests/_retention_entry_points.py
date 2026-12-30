@@ -20,8 +20,8 @@ import counts) or a `sys.path` extension; none may sit at module level, every
 one sits textually after the first assignment, and a function holding the
 assignment, a loader call or a `sys.path` extension assigns before every load
 point it holds; nothing clears the switch. A parent that sourced the preamble
-never satisfies a builder, bin/cctally-test-all or serve.sh: each assigns the
-switch itself.
+never satisfies a builder or serve.sh: each assigns the switch itself.
+bin/cctally-test-all is Python; tests/test_test_all.py checks what it passes on.
 """
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ BIN = REPO_ROOT / "bin"
 SWITCH = "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF"
 #: The standalone transcript builders of spec 4.3: T7b's population.
 TRANSCRIPT_BUILDERS = ("build-bench-fixtures.py", "build-codex-reader-fixtures.py")
-AGGREGATOR = BIN / "cctally-test-all"
 SERVE = REPO_ROOT / "dashboard" / "web" / "e2e" / "serve.sh"
 FIXTURE_LIB = BIN / "_lib-fixture-harness.sh"
 PREAMBLE = BIN / "_lib-harness-env.sh"
@@ -48,7 +47,6 @@ _PATH_VAR_RE = re.compile(
 _ASSIGN_ONLY_RE = re.compile(r"^\s*(?:local\s+|readonly\s+|export\s+)?[A-Za-z_]\w*=\S*\s*$")
 _SOURCE_RE = re.compile(r"^\s*(?:\.|source)\s+.*_lib-(?:harness-env|fixture-harness)\.sh")
 _OWN_EXPORT_RE = re.compile(r"^\s*export\s+" + SWITCH + r'=(?:1|"1")\s*$')
-_AGGREGATOR_LAUNCH_RE = re.compile(r"-m\s+pytest|\bxargs\s+-P")
 _CLEARED_RE = re.compile(
     r"(?:^|[\s;&|(`])(?:/usr/bin/)?env\s+(?:-[A-Za-z]*i\b|-(?=\s)|--ignore-environment\b)")
 _CLEAR_RES = (
@@ -320,19 +318,18 @@ def cleared_env_launches(text: str) -> list[ClearedLaunch]:
 def shell_entry_points() -> list[tuple[pathlib.Path, str]]:
     points = [(p, "harness") for p in sorted(BIN.glob("cctally-*-test")) if p.is_file()]
     points += [(PREAMBLE, "preamble"), (FIXTURE_LIB, "harness"),
-               (AGGREGATOR, "aggregator"), (SERVE, "serve")]
+               (SERVE, "serve")]
     return points
 
 
 #: Entry points that must assign the switch with their own `export`, whether or
 #: not they launch anything: sourcing never satisfies them.
-_OWN_EXPORT_KINDS = ("preamble", "aggregator", "serve")
+_OWN_EXPORT_KINDS = ("preamble", "serve")
 
 
 def shell_violations(text: str, *, name: str, kind: str) -> list[str]:
     """``kind``: "harness", "preamble" (bin/_lib-harness-env.sh, which a harness
-    relies on when it sources it), "aggregator" (bin/cctally-test-all) or
-    "serve"."""
+    relies on when it sources it) or "serve"."""
     logical = _logical(_code_lines(text))
     path_vars = {m.group(1) for _, line in logical if (m := _PATH_VAR_RE.match(line))}
     var_re = (re.compile(r"\$\{?(?:" + "|".join(map(re.escape, sorted(path_vars)))
@@ -344,8 +341,7 @@ def shell_violations(text: str, *, name: str, kind: str) -> list[str]:
                                  or (kind == "harness" and _SOURCE_RE.match(line))):
             assigned = start
         if launch is None and not _ASSIGN_ONLY_RE.match(line) and (
-                _PROGRAM_RE.search(line) or (var_re and var_re.search(line))
-                or (kind == "aggregator" and _AGGREGATOR_LAUNCH_RE.search(line))):
+                _PROGRAM_RE.search(line) or (var_re and var_re.search(line))):
             launch = start
         if assigned is not None and start > assigned and any(
                 pattern.search(line) for pattern in _CLEAR_RES):

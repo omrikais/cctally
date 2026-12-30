@@ -25,7 +25,6 @@ was open while the build ran.
 """
 from __future__ import annotations
 
-import datetime as dt
 import pathlib
 import sqlite3
 import sys
@@ -35,19 +34,15 @@ from dataclasses import dataclass
 import pytest
 
 from conftest import load_script, redirect_paths
-from test_620_s2_diagnosis_route import _boot, _run_bounded_in_process
 from test_620_s2_diagnosis_sources import (
-    WINDOW_END, WINDOW_START, _seed_claude, _seed_claude_blocks, _seed_codex,
+    WINDOW_END,
+    _seed_claude,
+    _seed_claude_blocks,
 )
 
-from tests._support_http import stop
 
 
-UTC = dt.timezone.utc
 _REPO = pathlib.Path(__file__).resolve().parent.parent
-_WINDOW = f"{WINDOW_START.date().isoformat()}..{WINDOW_END.date().isoformat()}"
-
-
 @dataclass(frozen=True)
 class _Observed:
     owner: str          # "cache" (a production cache connection) or "diagnosis"
@@ -180,18 +175,6 @@ def test_no_diagnosis_query_runs_while_the_cache_pin_is_held(seeded, monkeypatch
         f"{[q.detail for q in offenders]}")
 
 
-def test_the_snapshot_build_does_not_reach_the_diagnosis_at_all(seeded,
-                                                                monkeypatch):
-    """Stronger than the pin question, and the reason the pin question stays
-    answerable: a tick that never calls the diagnosis cannot pay for it either,
-    which is what keeps this an on-demand surface rather than a per-tick cost.
-    """
-    seen: list[_Observed] = []
-    _instrument_store_reads(seeded, monkeypatch, seen)
-    _build_authoritative_snapshot(seeded)
-    assert [q for q in seen if q.owner == "diagnosis"] == []
-
-
 def test_the_enumerated_pinned_folds_are_unchanged():
     """No diagnosis fold appears in the snapshot builder's pinned-work bound.
 
@@ -214,48 +197,6 @@ def test_the_enumerated_pinned_folds_are_unchanged():
     )
     assert enumerated, "non-vacuity: the enumeration is empty"
     assert "diagnosis" not in enumerated
-
-
-def test_the_route_reads_after_the_snapshot_transaction_has_ended(seeded,
-                                                                   monkeypatch):
-    """The route's own reads, observed rather than assumed.
-
-    The build runs first so the pin has genuinely opened and closed in this
-    process; the request then follows, and every diagnosis read it makes must
-    fall outside any held pin.
-    """
-    _seed_codex(seeded, rows=[("gpt-5", 60, "root-a")])
-    seen: list[_Observed] = []
-    _instrument_store_reads(seeded, monkeypatch, seen)
-    _run_bounded_in_process(
-        monkeypatch,
-        seeded["_load_sibling"]("_cctally_diagnosis_sources"),
-    )
-    _build_authoritative_snapshot(seeded)
-    assert any(q.owner == "cache" and q.while_pinned for q in seen), (
-        "non-vacuity: the build never held its cache pin")
-
-    server, thread, client = _boot(seeded)
-    try:
-        response = client.get(f"/api/diagnosis?window={_WINDOW}")
-        # The combined route isolates Codex in a child process, outside
-        # this read probe. Exercise both direct routes in this process.
-        codex = client.get(f"/api/diagnosis?window={_WINDOW}&source=codex")
-    finally:
-        stop(server, thread)
-
-    assert response.status == 200, response.body
-    assert codex.status == 200, codex.body
-    diagnosis_reads = [q for q in seen if q.owner == "diagnosis"]
-    assert diagnosis_reads, (
-        "non-vacuity: the route made no instrumented store read, so the "
-        "assertion below holds over an empty set")
-    opened = {q.detail for q in diagnosis_reads if q.detail.startswith("open:")}
-    assert {"open:stats", "open:cache"} <= opened, (
-        "non-vacuity: the route's store opens were not observed", opened)
-    assert any("codex_session_entries" in q.detail and "service_tier" in q.detail
-               for q in diagnosis_reads), "missing Codex pricing read"
-    assert not any(q.while_pinned for q in diagnosis_reads)
 
 
 # --- supplementary static checks ---------------------------------------

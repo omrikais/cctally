@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import {
   loadManifest, openConversation, settleScroller, scrollerMetrics,
-  turnVisibleInReader, READER_BODY, AT_BOTTOM_SLACK,
+  turnVisibleInReader, appendLiveTurn, READER_BODY, AT_BOTTOM_SLACK,
 } from './utils';
 
 // Scenario 1 (spec §4.1 + §5) — the #217/#285 open-position contract, restored by
@@ -51,4 +51,68 @@ test('open-position contract: multi-page opens at the bottom, single-page opens 
   // …and the FIRST turn is visible in the viewport (reads from the start).
   expect(await turnVisibleInReader(page, m.single_first_uuid),
     'single-page: the first turn is visible at the top').toBe(true);
+});
+
+const VIEWPORTS = [{ width: 1440, height: 900 }, { width: 390, height: 844 }];
+
+// #1194 — a turn that arrives WHILE a short live conversation opens. The first
+// detail response is held until the server already serves the new turn, so the
+// reader's post-load tail poll is what delivers it. That poll then answers with a
+// simulated network latency that lands it inside the opening layout: after
+// react-virtuoso's first at-bottom report (~50 ms), before its opening scroll is
+// over (~150 ms). RED on the pre-#1194 bundle: that append was followed to the end.
+const POLL_LATENCY_MS = 80;
+
+for (const viewport of VIEWPORTS) {
+  test(`a single-page live conversation stays at the top when a turn arrives during the open at ${viewport.width}px (#1194)`, async ({ browser, baseURL }) => {
+    const context = await browser.newContext({ viewport, baseURL });
+    const page = await context.newPage();
+    let opened = 0;
+    await page.route(`**/api/conversation/${m.live_session_id}?tail=1*`, async (route) => {
+      const stale = await route.fetch();
+      const uuid = appendLiveTurn(m);
+      await expect.poll(async () => (await page.request.get(route.request().url())).text(), { timeout: 12_000 })
+        .toContain(uuid);
+      opened = Date.now();
+      await route.fulfill({ response: stale });
+    });
+    await page.route(`**/api/conversation/${m.live_session_id}?limit=*&after=*`, async (route) => {
+      const response = await route.fetch();
+      await new Promise((resolve) => { setTimeout(resolve, opened + POLL_LATENCY_MS - Date.now()); });
+      await route.fulfill({ response });
+    });
+    await openConversation(page, m.live_session_id);
+    // The pill proves the turn arrived after the first response, not inside it.
+    await expect(page.locator('.conv-new-pill')).toBeVisible({ timeout: 12_000 });
+    await settleScroller(page);
+    expect((await scrollerMetrics(page)).top, 'still at the top').toBeLessThanOrEqual(4);
+    await context.close();
+  });
+}
+
+// #1194 — a saved reading position whose turn no longer exists opens where a
+// plain open does. RED on the pre-#1194 bundle: the long conversation ended up in
+// the middle of its history, and both showed "The linked message was not found."
+test('a missing saved turn falls back to the documented open position (#1194)', async ({ browser, baseURL }) => {
+  for (const viewport of VIEWPORTS) {
+    for (const sessionId of [m.long_session_id, m.single_page_session_id]) {
+      const context = await browser.newContext({ viewport, baseURL });
+      await context.addInitScript((id) => {
+        localStorage.setItem('cctally.conv.readingPos', JSON.stringify({ [id]: { uuid: 'e2e-turn-that-is-gone', ts: Date.now() } }));
+      }, sessionId);
+      const page = await context.newPage();
+      await openConversation(page, sessionId);
+      await expect(page.locator(`${READER_BODY} [data-uuid]`).first()).toBeVisible();
+      await settleScroller(page);
+      const at = await scrollerMetrics(page);
+      if (sessionId === m.long_session_id) {
+        expect(at.gap, `${viewport.width}px: long conversation at its newest turns`).toBeLessThan(AT_BOTTOM_SLACK);
+        expect(await turnVisibleInReader(page, m.long_last_uuid)).toBe(true);
+      } else {
+        expect(at.top, `${viewport.width}px: single page at the top`).toBeLessThanOrEqual(4);
+      }
+      await expect(page.getByTestId('conv-jump-unresolved')).toHaveCount(0);
+      await context.close();
+    }
+  }
 });

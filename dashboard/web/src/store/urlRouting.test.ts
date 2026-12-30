@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { _resetForTests, dispatch } from './store';
 import { installUrlRouting, runConversationEntry, parseHash, formatHash, permalinkUrl } from './urlRouting';

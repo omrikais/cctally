@@ -5,6 +5,58 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.129.0] - 2026-12-30
+
+### Added
+- `cctally dashboard` has an `Antigravity` tab with cost, tokens, sessions, projects, cache use and budget from local history, plus model quota once it is captured.
+- The All view of `cctally dashboard` now includes Antigravity in its totals, panels, alerts and shared reports, and says when part of its cost or tokens is unknown.
+- `Settings` in `cctally dashboard` can turn Antigravity budget alerts on and off, once `cctally budget set <amount> --vendor antigravity` has set an amount.
+- `cctally dashboard` now refuses to start when the cctally data directory is inside an Antigravity data directory, instead of reading its own files as Antigravity history.
+- Antigravity cost reports now price Gemini Helium (`gemini-helium` and `gemini-4-helium`) at Google's published rates instead of excluding its calls from Cost and Total Tokens.
+- Antigravity cost reports now price tiered Gemini 4 Hydrogen calls (`gemini-4-hydrogen-tiered-high` and its other effort variants) at Google's published Gemini 4 Hydrogen rates instead of excluding them from Cost and Total Tokens.
+- `cctally antigravity percent-breakdown` shows per-percent cumulative and marginal API-equivalent Gemini cost milestones and 5-hour correlation for a quota cycle, with `--sync` for live `agy usage --json` capture.
+- `cctally setup --antigravity-hooks` installs an opt-in global `~/.gemini/config/hooks.json` hook so Antigravity App and IDE turns capture quota via throttled background `agy usage --json` calls.
+- `cctally setup --data-dir <folder>` keeps the data of a new installation in a folder you choose, for example on another disk.
+- `cctally data-dir move <folder>` moves an existing installation to another folder or disk. It shows a preview first, checks every copied byte, and keeps the original on the old disk until you remove it.
+- `cctally data-dir`, `cctally setup --status` and the new `Data folder` check in `cctally doctor` show where cctally keeps its data and how that folder was chosen.
+- Installed copies now download new model prices in the background, and an open `cctally dashboard` restarts to use them and says so. To turn this off, run `cctally config set pricing.auto_update false`.
+
+### Changed
+- On a first visit, `cctally dashboard` opens on the first provider that has data: Claude, then Codex, then Antigravity. A tab you chose earlier stays chosen.
+- `cctally --version` prints the data folder on a second line. The first line is unchanged.
+- `cctally doctor` no longer reads your whole transcript store by default, so it finishes much sooner on a large one, and its `Integrity` row says so. Run `cctally doctor --deep` to check all of `conversations.db` for damage.
+
+### Fixed
+- `cctally cache-sync --rebuild` clears a large Claude or Codex history in seconds and with far less temporary disk space, so other cctally commands fail with `database is locked` less often while it runs.
+- Running `cctally cache-sync --rebuild`, or syncing after a Claude transcript has shrunk, no longer keeps other cctally commands waiting for half a minute while it restores which account each cost belongs to.
+- Antigravity budget alerts count the budget period in the configured `display.tz`, as `cctally budget --vendor antigravity` does, instead of this machine's time zone.
+- When the disk that holds the data folder is disconnected, cctally commands now name the missing folder and exit `3`. Hooks do nothing, and `cctally statusline` shows what Claude Code reports.
+- `cctally doctor` no longer shows `quick_check ok` for a transcript store it could not read, for example while `cctally db vacuum --db conversations` runs. The `Integrity` row now warns that it could not be read.
+- `cctally antigravity daily -b` and other Antigravity reports now work when the cctally data directory is a symlink to an existing directory.
+- On an exFAT drive, `cctally db backup` now explains that it cannot save a backup there and how to use `--output` to save it on another drive, such as one formatted as APFS. It exits `2` instead of `3`.
+- With more than one Claude account, `Δrate` in `cctally statusline` and `Δ rate` in the `Forecast` panel now show only the displayed account's rate change, and `cctally doctor` names each account's result.
+- With more than one Claude account, the 5-hour percentage in `cctally statusline` no longer rises to another account's value, and stored readings come from the account you are signed in to.
+- After the latest 5-hour block closes, the `Current Cycle` details in `cctally dashboard` still show its start and end times instead of `— → —`, for Claude and Codex.
+- In the `Current Cycle` details of `cctally dashboard`, the Codex arrow buttons, and `Retry` when a cycle fails to load, are now orange and readable, instead of plain white, or grey with no visible arrow.
+- In the `Current Cycle` details of `cctally dashboard`, an older Codex cycle no longer shows the current cycle's percentage, cost and crossings while it loads or refreshes, or after it fails to load.
+- In the `Projects` details of `cctally dashboard`, the bars under Codex and All now show each project's share of all projects, as the table does, instead of its share of the six largest.
+- When Claude threshold alerts are off, the empty alerts card in `cctally dashboard` now says so, instead of saying that they fire at 90% / 95%.
+- In the All view of `cctally dashboard`, opening a `Blocks` row now shows the block that was listed, or says that it changed, instead of "Block not found" or another block's cost.
+- Cost reports, `statusline` and the dashboard price a Claude Opus 4.6 or Sonnet 4.6 request with over 200,000 prompt tokens at Anthropic's long-context rates if it was made before they ended on 13 March 2026. Recorded amounts are kept.
+- `cctally explain` no longer says that a Claude model was priced by a fallback when only its name carries an `anthropic/` or `anthropic.` prefix and the model has its own price.
+- In `cctally dashboard`, a short conversation that is still active now opens at its first message and stays there, instead of jumping to the end when a new message arrives while it loads.
+- In `cctally dashboard`, a long conversation whose last-read message no longer exists now opens at its newest messages instead of in the middle of its history.
+- In `cctally dashboard`, a short conversation returns to its first message, not its end, after a temporary "unavailable" notice clears.
+- In `cctally dashboard`, a time zone saved in Settings while stats maintenance is running now shows within seconds, not only after it ends. With `--no-sync`, the page also refreshes by itself once it ends.
+- In `cctally percent-breakdown`, `cctally tui` and the `Current Cycle` details of `cctally dashboard`, a 5-hour percentage that a later 5-hour credit retired is now marked `retired reading`, with the effective percentage when known.
+- With `cctally dashboard --no-sync`, `Dashboard disk writes` in `Doctor` and two disk-write rows of `cctally dashboard-perf` now say `not measured in --no-sync mode` instead of `no samples yet`.
+- After an upgrade, a Codex sync now saves its work in small steps and keeps its temporary `cache.db-wal` file small, instead of letting it grow by hundreds of megabytes and blocking other cctally commands with `database is locked`.
+- After a restart or a restored Codex home, checking many compressed rollouts again, or a Codex quota reading that corrects a reset time, no longer locks `cache.db` for seconds and makes other cctally commands fail with `database is locked`.
+- When `agy` reports slightly more than a full quota, as after a Google credit, `cctally antigravity quota` now reads it as 0% used instead of showing an old percentage and withholding the forecast.
+- After Google gives Antigravity quota back inside a window, both `cctally antigravity` percent breakdowns and the milestone lists in `cctally dashboard` now mark the credit and show the percentages reached again.
+- With a large history, `cctally dashboard` no longer freezes for up to two seconds at a time while it starts or rebuilds its data.
+- When cctally recognises that Google gave Antigravity quota back inside a window, `cctally antigravity quota forecast` now measures the pace from that credit, so the projection is no longer too low because of it.
+
 ## [1.128.3] - 2026-12-27
 
 ### Fixed

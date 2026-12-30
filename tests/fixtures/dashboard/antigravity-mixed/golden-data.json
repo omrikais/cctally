@@ -1,0 +1,5809 @@
+{
+  "alerts": [],
+  "alerts_settings": {
+    "antigravity_budget_alerts_enabled": true,
+    "antigravity_budget_configured": true,
+    "budget_enabled": false,
+    "budget_thresholds": [
+      90,
+      100
+    ],
+    "codex_budget_alerts_enabled": false,
+    "codex_budget_configured": false,
+    "codex_projected_enabled": false,
+    "command_configured": false,
+    "enabled": false,
+    "five_hour_thresholds": [
+      90,
+      95
+    ],
+    "notifier": "auto",
+    "project_alerts_enabled": false,
+    "projected_budget_enabled": false,
+    "projected_weekly_enabled": false,
+    "rate_change_enabled": false,
+    "weekly_thresholds": [
+      90,
+      95
+    ],
+    "weekly_usd": null
+  },
+  "blocks": {
+    "rows": [
+      {
+        "anchor": "heuristic",
+        "cost_usd": 0.525,
+        "end_at": "2026-12-17T19:00:00+00:00",
+        "is_active": true,
+        "label": "14:00 Dec 17 UTC",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.525,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "start_at": "2026-12-17T14:00:00+00:00"
+      },
+      {
+        "anchor": "heuristic",
+        "cost_usd": 0.324,
+        "end_at": "2026-12-17T14:00:00+00:00",
+        "is_active": false,
+        "label": "09:00 Dec 17 UTC",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.324,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "start_at": "2026-12-17T09:00:00+00:00"
+      },
+      {
+        "anchor": "heuristic",
+        "cost_usd": 0.6375,
+        "end_at": "2026-12-15T19:00:00+00:00",
+        "is_active": false,
+        "label": "14:00 Dec 15 UTC",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.6375,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "start_at": "2026-12-15T14:00:00+00:00"
+      },
+      {
+        "anchor": "heuristic",
+        "cost_usd": 0.93,
+        "end_at": "2026-12-14T23:00:00+00:00",
+        "is_active": false,
+        "label": "18:00 Dec 14 UTC",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.93,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "start_at": "2026-12-14T18:00:00+00:00"
+      }
+    ],
+    "total_cost_usd": 2.4165,
+    "total_tokens": 597000
+  },
+  "cache_report": {
+    "anomaly_threshold_pp": 15,
+    "anomaly_window_days": 14,
+    "by_model": [
+      {
+        "cache_hit_percent": 5.33462657613967,
+        "key": "claude-sonnet-4-6",
+        "net_usd": 0.11850000000000001
+      }
+    ],
+    "by_project": [
+      {
+        "cache_hit_percent": 6.666666666666667,
+        "key": "/fake/repos/all-combined-claude",
+        "net_usd": 0.11850000000000001
+      },
+      {
+        "cache_hit_percent": 0.0,
+        "key": "/fake/repos/allcomb-preweek",
+        "net_usd": 0.0
+      },
+      {
+        "cache_hit_percent": 0.0,
+        "key": "/fake/forks/allcomb-twin/twin",
+        "net_usd": 0.0
+      },
+      {
+        "cache_hit_percent": 0.0,
+        "key": "/fake/repos/allcomb-twin/twin",
+        "net_usd": 0.0
+      },
+      {
+        "cache_hit_percent": 0.0,
+        "key": "/fake/repos/allcomb-at-now",
+        "net_usd": 0.0
+      }
+    ],
+    "days": [
+      {
+        "anomaly_reasons": [],
+        "anomaly_triggered": false,
+        "anomaly_unevaluated": [
+          "cache_drop"
+        ],
+        "cache_creation_tokens": 0,
+        "cache_hit_percent": 24.390243902439025,
+        "cache_read_tokens": 30000,
+        "date": "2026-12-17",
+        "input_tokens": 93000,
+        "net_usd": 0.081,
+        "observed": true,
+        "output_tokens": 13000,
+        "saved_usd": 0.081,
+        "wasted_usd": 0.0
+      },
+      {
+        "anomaly_reasons": [],
+        "anomaly_triggered": false,
+        "anomaly_unevaluated": [
+          "cache_drop"
+        ],
+        "cache_creation_tokens": 40000,
+        "cache_hit_percent": 16.129032258064516,
+        "cache_read_tokens": 25000,
+        "date": "2026-12-15",
+        "input_tokens": 90000,
+        "net_usd": 0.037500000000000006,
+        "observed": true,
+        "output_tokens": 14000,
+        "saved_usd": 0.0675,
+        "wasted_usd": 0.030000000000000002
+      },
+      {
+        "anomaly_reasons": [],
+        "anomaly_triggered": false,
+        "anomaly_unevaluated": [
+          "net_negative",
+          "cache_drop"
+        ],
+        "cache_creation_tokens": 0,
+        "cache_hit_percent": 0.0,
+        "cache_read_tokens": 0,
+        "date": "2026-12-14",
+        "input_tokens": 580000,
+        "net_usd": 0.0,
+        "observed": true,
+        "output_tokens": 86000,
+        "saved_usd": 0.0,
+        "wasted_usd": 0.0
+      },
+      {
+        "anomaly_reasons": [],
+        "anomaly_triggered": false,
+        "anomaly_unevaluated": [
+          "net_negative",
+          "cache_drop"
+        ],
+        "cache_creation_tokens": 0,
+        "cache_hit_percent": 0.0,
+        "cache_read_tokens": 0,
+        "date": "2026-12-12",
+        "input_tokens": 88000,
+        "net_usd": 0.0,
+        "observed": true,
+        "output_tokens": 12000,
+        "saved_usd": 0.0,
+        "wasted_usd": 0.0
+      },
+      {
+        "anomaly_reasons": [],
+        "anomaly_triggered": false,
+        "anomaly_unevaluated": [
+          "net_negative",
+          "cache_drop"
+        ],
+        "cache_creation_tokens": 0,
+        "cache_hit_percent": 0.0,
+        "cache_read_tokens": 0,
+        "date": "2026-12-11",
+        "input_tokens": 85000,
+        "net_usd": 0.0,
+        "observed": true,
+        "output_tokens": 11000,
+        "saved_usd": 0.0,
+        "wasted_usd": 0.0
+      }
+    ],
+    "fourteen_day_counterfactual_usd": 0.14850000000000002,
+    "fourteen_day_efficiency_ratio": 0.8319327731092437,
+    "is_empty": false,
+    "seven_day_anomaly_count": 0,
+    "seven_day_net_usd": 0.11850000000000001,
+    "today": {
+      "anomaly_reasons": [],
+      "anomaly_triggered": false,
+      "anomaly_unevaluated": [
+        "cache_drop"
+      ],
+      "baseline_daily_row_count": 4,
+      "baseline_median_percent": null,
+      "cache_hit_percent": 24.390243902439025,
+      "date": "2026-12-17",
+      "delta_pp": null,
+      "net_usd": 0.081,
+      "observed": true,
+      "saved_usd": 0.081,
+      "wasted_usd": 0.0
+    },
+    "window_days": 14
+  },
+  "current_week": {
+    "dollar_per_pct": 0.0612089552238806,
+    "five_hour_block": null,
+    "five_hour_milestones": [],
+    "five_hour_pct": null,
+    "five_hour_resets_in_sec": null,
+    "freshness": {
+      "age_seconds": 0,
+      "captured_at": "2026-12-17T13:50:00Z",
+      "label": "__LABEL__"
+    },
+    "last_snapshot_age_sec": 0,
+    "milestones": [],
+    "reset_at_utc": "2026-12-21T14:00:00Z",
+    "reset_in_sec": 0,
+    "spent_usd": 2.0505,
+    "total_tokens": 511000,
+    "used_pct": 34.0,
+    "week_index": [
+      {
+        "block_count": 0,
+        "detail_stamp": "ecff38c1d8c08203",
+        "end_at_utc": "2026-12-21T14:00:00Z",
+        "has_observation_gap": false,
+        "is_current": true,
+        "key": "milestone_cycle:08nxc-2j7X3vzjxCaPm0W6fNlvlSyqkmTtHDHZlRus8",
+        "label": "Dec 14\u2013Dec 21",
+        "milestone_count": 0,
+        "segment_count": 0,
+        "start_at_utc": "2026-12-14T14:00:00Z"
+      }
+    ],
+    "week_start_at": "2026-12-14T14:00:00Z"
+  },
+  "daily": {
+    "peak": {
+      "cost_usd": 3.0300000000000002,
+      "date": "2026-12-14"
+    },
+    "quantile_thresholds": [
+      0.261,
+      0.42000000000000004,
+      0.444,
+      0.483,
+      0.6375
+    ],
+    "rows": [
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": 24.390243902439025,
+        "cache_read_tokens": 30000,
+        "cost_usd": 0.483,
+        "date": "2026-12-17",
+        "input_tokens": 93000,
+        "intensity_bucket": 4,
+        "is_today": true,
+        "label": "12-17",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.483,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 13000,
+        "total_tokens": 136000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-16",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-16",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 40000,
+        "cache_hit_pct": 16.129032258064516,
+        "cache_read_tokens": 25000,
+        "cost_usd": 0.6375,
+        "date": "2026-12-15",
+        "input_tokens": 90000,
+        "intensity_bucket": 5,
+        "is_today": false,
+        "label": "12-15",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.6375,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 14000,
+        "total_tokens": 169000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "cache_read_tokens": 0,
+        "cost_usd": 3.0300000000000002,
+        "date": "2026-12-14",
+        "input_tokens": 580000,
+        "intensity_bucket": 5,
+        "is_today": false,
+        "label": "12-14",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 3.0300000000000002,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 86000,
+        "total_tokens": 666000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-13",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-13",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.444,
+        "date": "2026-12-12",
+        "input_tokens": 88000,
+        "intensity_bucket": 3,
+        "is_today": false,
+        "label": "12-12",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.444,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 12000,
+        "total_tokens": 100000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.42000000000000004,
+        "date": "2026-12-11",
+        "input_tokens": 85000,
+        "intensity_bucket": 2,
+        "is_today": false,
+        "label": "12-11",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.42000000000000004,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 11000,
+        "total_tokens": 96000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-10",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-10",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-09",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-09",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-08",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-08",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-07",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-07",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-06",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-06",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-05",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-05",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-04",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-04",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-03",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-03",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-02",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-02",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-12-01",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "12-01",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-30",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-30",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-29",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-29",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-28",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-28",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-27",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-27",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-26",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-26",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-25",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-25",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-24",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-24",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-23",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-23",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-22",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-22",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-21",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-21",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-20",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-20",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": null,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.0,
+        "date": "2026-11-19",
+        "input_tokens": 0,
+        "intensity_bucket": 0,
+        "is_today": false,
+        "label": "11-19",
+        "models": [],
+        "output_tokens": 0,
+        "total_tokens": 0
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_hit_pct": 0.0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.261,
+        "date": "2026-11-18",
+        "input_tokens": 52000,
+        "intensity_bucket": 1,
+        "is_today": false,
+        "label": "11-18",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.261,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 7000,
+        "total_tokens": 59000
+      }
+    ],
+    "total_cost_usd": 5.2755,
+    "total_tokens": 1226000
+  },
+  "dashboard_prefs": {
+    "cache_failure_markers": true,
+    "lan_auth": true,
+    "live_tail": true
+  },
+  "data_version": "__VER__",
+  "default_source": "claude",
+  "display": {
+    "offset_label": "UTC",
+    "offset_seconds": 0,
+    "resolved_tz": "Etc/UTC",
+    "tz": "local"
+  },
+  "doctor": "__DOCTOR_BLOCK__",
+  "envelope_version": 2,
+  "forecast": {
+    "budget_100_per_day_usd": 1.0175988805970149,
+    "budget_90_per_day_usd": 0.8645764925373134,
+    "confidence": "high",
+    "confidence_score": 7,
+    "explain": {
+      "budget": [
+        {
+          "dollars_per_day": 1.017599,
+          "pct_headroom": 66.5,
+          "percent_per_day": 16.625,
+          "target_percent": 100
+        },
+        {
+          "dollars_per_day": 0.864576,
+          "pct_headroom": 56.5,
+          "percent_per_day": 14.125,
+          "target_percent": 90
+        }
+      ],
+      "current": {
+        "five_hour_percent": null,
+        "latest_snapshot_at": "2026-12-17T13:50:00Z",
+        "snapshot_count": 4,
+        "spent_usd": 2.0505,
+        "weekly_percent": 34.0,
+        "weekly_percent_corrected": 33.5,
+        "weekly_percent_interval": [
+          33.0,
+          34.0
+        ]
+      },
+      "forecast": {
+        "already_capped": false,
+        "calibration_code": "unavailable",
+        "cap_at": null,
+        "confidence": "high",
+        "final_percent_high": 78.167,
+        "final_percent_low": 60.167,
+        "low_confidence_reasons": [],
+        "projected_cap": false,
+        "projection_basis": "corrected-meter",
+        "projection_code": null,
+        "right_censored": false,
+        "week_avg_projection_pct": 78.167
+      },
+      "meta": {
+        "generated_at": "2026-12-17T14:00:00Z",
+        "tool_version": "forecast-v1"
+      },
+      "rates": {
+        "dollars_per_percent": 0.061209,
+        "dollars_per_percent_source": "this_week",
+        "recent_24h_pct_per_hour": 0.277778,
+        "week_average_pct_per_hour": 0.465278
+      },
+      "week": {
+        "elapsed_fraction": 0.4286,
+        "elapsed_hours": 72.0,
+        "end_at": "2026-12-21T14:00:00Z",
+        "remaining_days": 4.0,
+        "remaining_hours": 96.0,
+        "start_at": "2026-12-14T14:00:00Z"
+      }
+    },
+    "quota": {
+      "basis": "corrected-meter",
+      "basis_presentation": {
+        "code": "corrected-meter",
+        "long": "corrected meter",
+        "short": "meter"
+      },
+      "calibrated_consumption_interval": null,
+      "calibrated_consumption_pct": null,
+      "calibrated_headroom_pct": null,
+      "calibration_code": "unavailable",
+      "calibration_code_presentation": {
+        "code": "unavailable",
+        "long": "no usable calibration could be read for this account",
+        "short": "unavailable"
+      },
+      "code": null,
+      "code_presentation": null,
+      "corrected_interval": {
+        "hi": 34.0,
+        "lo": 33.0
+      },
+      "observed_minus_modelled_pct": null,
+      "projection_pct": 78.16666666666667,
+      "rate_change": null,
+      "right_censored": false
+    },
+    "recent_24h_projection_pct": 60.16666666666667,
+    "verdict": "ok",
+    "week_avg_projection_pct": 78.16666666666667
+  },
+  "generated_at": "__NOW__",
+  "header": {
+    "dollar_per_pct": 0.0612089552238806,
+    "five_hour_pct": null,
+    "forecast_pct": 78.16666666666667,
+    "forecast_verdict": "ok",
+    "used_pct": 34.0,
+    "vs_last_week_delta": null,
+    "week_label": "Dec 14\u2013Dec 21"
+  },
+  "hydrating": false,
+  "last_sync_at": null,
+  "last_sync_error": null,
+  "meter_rate_changes": [],
+  "monthly": {
+    "rows": [
+      {
+        "cache_creation_tokens": 40000,
+        "cache_read_tokens": 55000,
+        "cost_usd": 5.0145,
+        "delta_cost_pct": 7.8909574468085095,
+        "input_tokens": 936000,
+        "is_current": true,
+        "label": "2026-12",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 5.0145,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 136000,
+        "total_tokens": 1167000
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.5640000000000001,
+        "delta_cost_pct": null,
+        "input_tokens": 113000,
+        "is_current": false,
+        "label": "2026-11",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.5640000000000001,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 15000,
+        "total_tokens": 128000
+      }
+    ],
+    "total_cost_usd": 5.5785,
+    "total_tokens": 1295000
+  },
+  "projects": {
+    "current_week": {
+      "rows": [
+        {
+          "attributed_pct": 26.613283674736188,
+          "bucket_path": "/fake/repos/all-combined-claude",
+          "cost_usd": 1.8915,
+          "key": "all-combined-claude",
+          "sessions_count": 2
+        },
+        {
+          "attributed_pct": 5.149596523898199,
+          "bucket_path": "/fake/repos/allcomb-at-end",
+          "cost_usd": 0.366,
+          "key": "allcomb-at-end",
+          "sessions_count": 1
+        },
+        {
+          "attributed_pct": 2.2371198013656115,
+          "bucket_path": "/fake/repos/allcomb-at-now",
+          "cost_usd": 0.159,
+          "key": "allcomb-at-now",
+          "sessions_count": 1
+        }
+      ],
+      "total_cost_usd": 2.4165,
+      "week_label": "Dec 14",
+      "week_start_at": "2026-12-14T14:00:00Z",
+      "week_start_date": "2026-12-14"
+    },
+    "trend": {
+      "projects": [
+        {
+          "bucket_path": "/fake/repos/all-combined-claude",
+          "first_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-14T08:00:00Z",
+            "2026-12-14T18:00:00Z"
+          ],
+          "key": "all-combined-claude",
+          "last_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-14T08:00:00Z",
+            "2026-12-17T09:00:00Z"
+          ],
+          "session_counts_by_window": {
+            "1": 2,
+            "12": 3,
+            "4": 3,
+            "8": 3
+          },
+          "sessions_per_week": [
+            0,
+            0,
+            0,
+            1,
+            2
+          ],
+          "weekly_cost": [
+            0.0,
+            0.0,
+            0.0,
+            2.1,
+            1.8915
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            26.613283674736188
+          ]
+        },
+        {
+          "bucket_path": "/fake/repos/allcomb-preweek",
+          "first_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-11T14:00:00Z",
+            null
+          ],
+          "key": "allcomb-preweek",
+          "last_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-11T14:00:00Z",
+            null
+          ],
+          "session_counts_by_window": {
+            "1": 0,
+            "12": 1,
+            "4": 1,
+            "8": 1
+          },
+          "sessions_per_week": [
+            0,
+            0,
+            0,
+            1,
+            0
+          ],
+          "weekly_cost": [
+            0.0,
+            0.0,
+            0.0,
+            0.42000000000000004,
+            0.0
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        {
+          "bucket_path": "/fake/repos/allcomb-at-end",
+          "first_seen_per_week": [
+            null,
+            null,
+            null,
+            null,
+            "2026-12-17T14:00:00Z"
+          ],
+          "key": "allcomb-at-end",
+          "last_seen_per_week": [
+            null,
+            null,
+            null,
+            null,
+            "2026-12-17T14:00:00Z"
+          ],
+          "session_counts_by_window": {
+            "1": 1,
+            "12": 1,
+            "4": 1,
+            "8": 1
+          },
+          "sessions_per_week": [
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "weekly_cost": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.366
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            5.149596523898199
+          ]
+        },
+        {
+          "bucket_path": "/fake/repos/allcomb-before-start",
+          "first_seen_per_week": [
+            "2026-11-17T23:59:59Z",
+            null,
+            null,
+            null,
+            null
+          ],
+          "key": "allcomb-before-start",
+          "last_seen_per_week": [
+            "2026-11-17T23:59:59Z",
+            null,
+            null,
+            null,
+            null
+          ],
+          "session_counts_by_window": {
+            "1": 0,
+            "12": 1,
+            "4": 0,
+            "8": 1
+          },
+          "sessions_per_week": [
+            1,
+            0,
+            0,
+            0,
+            0
+          ],
+          "weekly_cost": [
+            0.303,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        {
+          "bucket_path": "/fake/repos/allcomb-at-start",
+          "first_seen_per_week": [
+            "2026-11-18T00:00:00Z",
+            null,
+            null,
+            null,
+            null
+          ],
+          "key": "allcomb-at-start",
+          "last_seen_per_week": [
+            "2026-11-18T00:00:00Z",
+            null,
+            null,
+            null,
+            null
+          ],
+          "session_counts_by_window": {
+            "1": 0,
+            "12": 1,
+            "4": 0,
+            "8": 1
+          },
+          "sessions_per_week": [
+            1,
+            0,
+            0,
+            0,
+            0
+          ],
+          "weekly_cost": [
+            0.261,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        {
+          "bucket_path": "/fake/forks/allcomb-twin/twin",
+          "first_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-12T14:00:00Z",
+            null
+          ],
+          "key": "twin (forks/allcomb-twin)",
+          "last_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-12T14:00:00Z",
+            null
+          ],
+          "session_counts_by_window": {
+            "1": 0,
+            "12": 1,
+            "4": 1,
+            "8": 1
+          },
+          "sessions_per_week": [
+            0,
+            0,
+            0,
+            1,
+            0
+          ],
+          "weekly_cost": [
+            0.0,
+            0.0,
+            0.0,
+            0.222,
+            0.0
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        {
+          "bucket_path": "/fake/repos/allcomb-twin/twin",
+          "first_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-12T14:00:00Z",
+            null
+          ],
+          "key": "twin (repos/allcomb-twin)",
+          "last_seen_per_week": [
+            null,
+            null,
+            null,
+            "2026-12-12T14:00:00Z",
+            null
+          ],
+          "session_counts_by_window": {
+            "1": 0,
+            "12": 1,
+            "4": 1,
+            "8": 1
+          },
+          "sessions_per_week": [
+            0,
+            0,
+            0,
+            1,
+            0
+          ],
+          "weekly_cost": [
+            0.0,
+            0.0,
+            0.0,
+            0.222,
+            0.0
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            null
+          ]
+        },
+        {
+          "bucket_path": "/fake/repos/allcomb-at-now",
+          "first_seen_per_week": [
+            null,
+            null,
+            null,
+            null,
+            "2026-12-17T14:00:00Z"
+          ],
+          "key": "allcomb-at-now",
+          "last_seen_per_week": [
+            null,
+            null,
+            null,
+            null,
+            "2026-12-17T14:00:00Z"
+          ],
+          "session_counts_by_window": {
+            "1": 1,
+            "12": 1,
+            "4": 1,
+            "8": 1
+          },
+          "sessions_per_week": [
+            0,
+            0,
+            0,
+            0,
+            1
+          ],
+          "weekly_cost": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.159
+          ],
+          "weekly_pct": [
+            null,
+            null,
+            null,
+            null,
+            2.2371198013656115
+          ]
+        }
+      ],
+      "weeks": [
+        {
+          "total_cost_usd": 0.5640000000000001,
+          "total_pct": null,
+          "week_label": "Nov 16",
+          "week_start_at": "2026-11-16T14:00:00Z",
+          "week_start_date": "2026-11-16"
+        },
+        {
+          "total_cost_usd": 0.0,
+          "total_pct": null,
+          "week_label": "Nov 23",
+          "week_start_at": "2026-11-23T14:00:00Z",
+          "week_start_date": "2026-11-23"
+        },
+        {
+          "total_cost_usd": 0.0,
+          "total_pct": null,
+          "week_label": "Nov 30",
+          "week_start_at": "2026-11-30T14:00:00Z",
+          "week_start_date": "2026-11-30"
+        },
+        {
+          "total_cost_usd": 2.964,
+          "total_pct": null,
+          "week_label": "Dec 07",
+          "week_start_at": "2026-12-07T14:00:00Z",
+          "week_start_date": "2026-12-07"
+        },
+        {
+          "total_cost_usd": 2.4165,
+          "total_pct": 34.0,
+          "week_label": "Dec 14",
+          "week_start_at": "2026-12-14T14:00:00Z",
+          "week_start_date": "2026-12-14"
+        }
+      ],
+      "window_weeks": 5
+    }
+  },
+  "sessions": {
+    "rows": [
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.159,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "allcomb-at-now",
+        "project_key": "allcomb-at-now",
+        "session_id": "allcomb-range-at-now-0000-0000-0000-000",
+        "started_utc": "2026-12-17T14:00:00Z"
+      },
+      {
+        "cache_hit_pct": 22.4,
+        "cost_usd": 0.9615,
+        "duration_min": 2580,
+        "model": "claude-sonnet-4-6",
+        "project": "all-combined-claude",
+        "project_key": "all-combined-claude",
+        "session_id": "allcomb-claude-overlap-0000-0000-0000-0",
+        "started_utc": "2026-12-15T14:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.93,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "all-combined-claude",
+        "project_key": "all-combined-claude",
+        "session_id": "allcomb-claude-prefix-0000-0000-0000-00",
+        "started_utc": "2026-12-14T18:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 2.1,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "all-combined-claude",
+        "project_key": "all-combined-claude",
+        "session_id": "allcomb-claude-before-week-0000-0000-0000",
+        "started_utc": "2026-12-14T08:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.222,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "twin",
+        "project_key": "twin (repos/allcomb-twin)",
+        "session_id": "allcomb-range-twin-repos-0000-0000-0000",
+        "started_utc": "2026-12-12T14:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.222,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "twin",
+        "project_key": "twin (forks/allcomb-twin)",
+        "session_id": "allcomb-range-twin-forks-0000-0000-0000",
+        "started_utc": "2026-12-12T14:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.42,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "allcomb-preweek",
+        "project_key": "allcomb-preweek",
+        "session_id": "allcomb-range-preweek-0000-0000-0000-00",
+        "started_utc": "2026-12-11T14:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.261,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "allcomb-at-start",
+        "project_key": "allcomb-at-start",
+        "session_id": "allcomb-range-at-start-0000-0000-0000-0",
+        "started_utc": "2026-11-18T00:00:00Z"
+      },
+      {
+        "cache_hit_pct": 0.0,
+        "cost_usd": 0.303,
+        "duration_min": 0,
+        "model": "claude-sonnet-4-6",
+        "project": "allcomb-before-start",
+        "project_key": "allcomb-before-start",
+        "session_id": "allcomb-range-before-start-0000-0000-000",
+        "started_utc": "2026-11-17T23:59:59Z"
+      }
+    ],
+    "sort_key": "started_desc",
+    "total": 9
+  },
+  "source_order": [
+    "claude",
+    "codex",
+    "antigravity",
+    "all"
+  ],
+  "source_schema_version": 15,
+  "sources": {
+    "all": {
+      "availability": "partial",
+      "capabilities": {
+        "alerts": {
+          "semantics": "provider-native-union",
+          "status": "derived"
+        },
+        "budget": {
+          "semantics": "provider-native",
+          "status": "not_applicable"
+        },
+        "hero": {
+          "semantics": "compatible-provider-totals",
+          "status": "derived"
+        },
+        "quota": {
+          "semantics": "provider-native",
+          "status": "not_applicable"
+        }
+      },
+      "data": {
+        "alerts": {
+          "rows": []
+        },
+        "combined": null,
+        "combined_unavailable": {
+          "causes": [],
+          "code": "client_reload_required",
+          "message": "Reload this page to include Antigravity."
+        },
+        "composed": {
+          "aggregates": {
+            "daily": {
+              "qualifications": [
+                {
+                  "code": "antigravity_local_lower_bound",
+                  "provider": "antigravity"
+                },
+                {
+                  "code": "antigravity_priced_subset",
+                  "provider": "antigravity"
+                },
+                {
+                  "code": "antigravity_tokens_unavailable",
+                  "provider": "antigravity"
+                },
+                {
+                  "code": "antigravity_verified_subset",
+                  "provider": "antigravity"
+                }
+              ],
+              "state": "available"
+            },
+            "projects": {
+              "qualifications": [
+                {
+                  "code": "antigravity_local_lower_bound",
+                  "provider": "antigravity"
+                },
+                {
+                  "code": "antigravity_priced_subset",
+                  "provider": "antigravity"
+                },
+                {
+                  "code": "antigravity_tokens_unavailable",
+                  "provider": "antigravity"
+                },
+                {
+                  "code": "antigravity_verified_subset",
+                  "provider": "antigravity"
+                }
+              ],
+              "state": "available"
+            },
+            "range": {
+              "end_at": "2026-12-17T14:00:00Z",
+              "kind": "absolute_range",
+              "label": "Shared range",
+              "start_at": "2026-11-18T00:00:00Z"
+            }
+          },
+          "alerts": {
+            "rows": [
+              {
+                "alerted_at": "2026-12-17T11:10:00Z",
+                "axis": "antigravity_budget",
+                "budget_usd": 0.01,
+                "created_at": "2026-12-17T11:10:00Z",
+                "id": "bm:*:antigravity:2026-12-14T00:00:00+00:00:calendar-week:50",
+                "key": "alert:ksbYVMfeDdnn4t15ca1H-cKx8Q-Grlve7ZBGlOvLy2Q",
+                "period": "calendar-week",
+                "period_start_at": "2026-12-14T00:00:00+00:00",
+                "source": "antigravity",
+                "spent_usd": 0.0062,
+                "threshold": 50,
+                "value": 62.0
+              }
+            ]
+          },
+          "combined": {
+            "cost_usd": 2.473615,
+            "legs": {
+              "antigravity": {
+                "cost_usd": 0.01224,
+                "period": {
+                  "end_at": "2026-12-21T00:00:00Z",
+                  "kind": "calendar_week",
+                  "label": "Antigravity calendar week",
+                  "start_at": "2026-12-14T00:00:00Z"
+                },
+                "scope": "calendar_week",
+                "state": "current",
+                "total_tokens": 5700
+              },
+              "claude": {
+                "cost_usd": 2.0505,
+                "period": {
+                  "end_at": "2026-12-21T14:00:00Z",
+                  "kind": "subscription_week",
+                  "label": "Claude subscription week",
+                  "start_at": "2026-12-14T14:00:00Z"
+                },
+                "scope": "provider_cycle",
+                "state": "current",
+                "total_tokens": 511000
+              },
+              "codex": {
+                "cost_usd": 0.410875,
+                "period": {
+                  "end_at": "2026-12-22T08:00:00Z",
+                  "kind": "native_7_day_cycle",
+                  "label": "Codex native 7-day cycle",
+                  "start_at": "2026-12-15T08:00:00Z"
+                },
+                "scope": "provider_cycle",
+                "state": "current",
+                "total_tokens": 268100
+              }
+            },
+            "qualifications": [
+              {
+                "code": "antigravity_local_lower_bound",
+                "message": "Antigravity counts only local history, so its share is a lower bound.",
+                "provider": "antigravity"
+              },
+              {
+                "code": "antigravity_priced_subset",
+                "message": "Some Antigravity calls have no price and are not in the total.",
+                "provider": "antigravity"
+              },
+              {
+                "code": "antigravity_tokens_unavailable",
+                "message": "Some Antigravity calls have unverified token counts, so a combined token total is withheld.",
+                "provider": "antigravity"
+              },
+              {
+                "code": "antigravity_verified_subset",
+                "message": "Antigravity's own token count covers only its verified calls.",
+                "provider": "antigravity"
+              }
+            ],
+            "total_tokens": null
+          }
+        },
+        "providers": {
+          "claude": null,
+          "codex": null
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "stale",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-12-17T14:00:00Z",
+      "metadata_health": null,
+      "warnings": [
+        {
+          "code": "antigravity_priced_subset",
+          "domain": "accounting",
+          "message": "Some Antigravity calls have no price and are not in the cost."
+        },
+        {
+          "code": "antigravity_verified_subset",
+          "domain": "accounting",
+          "message": "Some Antigravity calls have unverified token counts and are not in the token total."
+        }
+      ]
+    },
+    "antigravity": {
+      "availability": "partial",
+      "capabilities": {
+        "alerts": {
+          "semantics": "budget-only",
+          "status": "supported"
+        },
+        "blocks": {
+          "semantics": "quota-pool-cycles",
+          "status": "derived"
+        },
+        "budget": {
+          "semantics": "calendar-period",
+          "status": "supported"
+        },
+        "conversations": {
+          "semantics": "not-supported-yet",
+          "status": "deferred"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "diagnosis": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        },
+        "forecast": {
+          "semantics": "quota-pool-windows",
+          "status": "derived"
+        },
+        "forensics": {
+          "semantics": "cache-read-share",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "git-root",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "quota-pools",
+          "status": "derived"
+        },
+        "sessions": {
+          "semantics": "conversations",
+          "status": "supported"
+        },
+        "trend": {
+          "semantics": "spend-not-attributed-to-quota",
+          "status": "unavailable"
+        },
+        "weekly": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        }
+      },
+      "data": {
+        "alerts": {
+          "actual_thresholds": [
+            50,
+            100
+          ],
+          "projected_thresholds": [],
+          "rows": [
+            {
+              "alerted_at": "2026-12-17T11:10:00Z",
+              "axis": "antigravity_budget",
+              "budget_usd": 0.01,
+              "created_at": "2026-12-17T11:10:00Z",
+              "id": "bm:*:antigravity:2026-12-14T00:00:00+00:00:calendar-week:50",
+              "key": "alert:ksbYVMfeDdnn4t15ca1H-cKx8Q-Grlve7ZBGlOvLy2Q",
+              "period": "calendar-week",
+              "period_start_at": "2026-12-14T00:00:00+00:00",
+              "source": "antigravity",
+              "spent_usd": 0.0062,
+              "threshold": 50,
+              "value": 62.0
+            }
+          ]
+        },
+        "budget": {
+          "not_configured": false,
+          "status": {
+            "alert_thresholds": [
+              50,
+              100
+            ],
+            "alerts_enabled": true,
+            "alerts_latched": [
+              50
+            ],
+            "amount_usd": 0.01,
+            "as_of": "2026-12-17T14:00:00Z",
+            "consumption_pct": 122.39999999999999,
+            "coverage": {
+              "reason": "unpriced calls",
+              "state": "partial"
+            },
+            "not_applicable": [
+              "trailing_24h",
+              "pace",
+              "projection"
+            ],
+            "period": "calendar-week",
+            "period_end_at": "2026-12-21T00:00:00Z",
+            "period_start_at": "2026-12-14T00:00:00Z",
+            "priced_lower_bound_usd": 0.01224,
+            "verdict": "over"
+          },
+          "status_unavailable": false
+        },
+        "cache_report": {
+          "not_applicable": [
+            "cacheHitPercent",
+            "cacheWritePremiumUsd",
+            "netCacheUsd",
+            "cacheEfficiency",
+            "cachePredicates",
+            "cachedInputPercent",
+            "cachedInputTokens"
+          ],
+          "rows": [
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 400,
+              "calls": 1,
+              "cost_usd": null,
+              "date": "2026-12-08",
+              "input_tokens": 1200,
+              "measures": {
+                "cache_creation_tokens": null,
+                "cache_read_percent": null,
+                "cache_read_savings_priced_calls": 0,
+                "cache_read_savings_unpriced_calls": 0,
+                "cache_read_savings_usd": null,
+                "cache_read_tokens": 0,
+                "input_tokens": 0,
+                "verified_calls": 0
+              },
+              "output_tokens": 300,
+              "priced_calls": 0,
+              "thinking_tokens": 80,
+              "total_tokens": null,
+              "unpriced_calls": 1,
+              "unverified_calls": 1,
+              "visible_output_tokens": 220
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 400,
+              "calls": 1,
+              "cost_usd": 0.00408,
+              "date": "2026-12-16",
+              "input_tokens": 1200,
+              "measures": {
+                "cache_creation_tokens": null,
+                "cache_read_percent": 25.0,
+                "cache_read_savings_priced_calls": 1,
+                "cache_read_savings_unpriced_calls": 0,
+                "cache_read_savings_usd": 0.00057,
+                "cache_read_tokens": 400,
+                "input_tokens": 1200,
+                "verified_calls": 1
+              },
+              "output_tokens": 300,
+              "priced_calls": 1,
+              "thinking_tokens": 80,
+              "total_tokens": 1900,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": 220
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 1200,
+              "calls": 3,
+              "cost_usd": 0.00816,
+              "date": "2026-12-17",
+              "input_tokens": 3600,
+              "measures": {
+                "cache_creation_tokens": null,
+                "cache_read_percent": 25.0,
+                "cache_read_savings_priced_calls": 2,
+                "cache_read_savings_unpriced_calls": 0,
+                "cache_read_savings_usd": 0.00114,
+                "cache_read_tokens": 800,
+                "input_tokens": 2400,
+                "verified_calls": 2
+              },
+              "output_tokens": 900,
+              "priced_calls": 2,
+              "thinking_tokens": 240,
+              "total_tokens": 3800,
+              "unpriced_calls": 1,
+              "unverified_calls": 1,
+              "visible_output_tokens": 660
+            }
+          ],
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": 2000,
+            "calls": 5,
+            "cost_usd": 0.01224,
+            "input_tokens": 6000,
+            "measures": {
+              "cache_creation_tokens": null,
+              "cache_read_percent": 25.0,
+              "cache_read_savings_priced_calls": 3,
+              "cache_read_savings_unpriced_calls": 0,
+              "cache_read_savings_usd": 0.00171,
+              "cache_read_tokens": 1200,
+              "input_tokens": 3600,
+              "verified_calls": 3
+            },
+            "output_tokens": 1500,
+            "priced_calls": 3,
+            "thinking_tokens": 400,
+            "total_tokens": 5700,
+            "unpriced_calls": 2,
+            "unverified_calls": 2,
+            "visible_output_tokens": 1100
+          }
+        },
+        "coverage": {
+          "complete": true,
+          "cost_complete": false,
+          "last_sync_utc": "2026-12-17T14:00:00Z",
+          "ledger_loss": {
+            "before_date": null,
+            "lost_calls": 0,
+            "state": "none"
+          },
+          "lineage_warnings": [],
+          "lower_bound": true,
+          "notes": [],
+          "observations": {},
+          "price_basis": "api-equivalent-list-price",
+          "pricing_snapshot_date": "__PRICING_DATE__",
+          "reasons": [],
+          "retained_without_source": 0,
+          "state": "partial",
+          "stores": {
+            "changed_during_sync": 0,
+            "discovered": 3,
+            "not_reached": 0,
+            "read": 0,
+            "skipped_unchanged": 0,
+            "unreadable": {},
+            "unstable": 0,
+            "unsupported": {}
+          },
+          "total_tokens_complete": false,
+          "undated_observations": {},
+          "unfinished_other_roots": 0,
+          "unresolved_calls": 0,
+          "warnings": []
+        },
+        "hero": {
+          "cache_creation_tokens": null,
+          "cache_read_tokens": 1600,
+          "calls": 4,
+          "cost_usd": 0.01224,
+          "coverage": {
+            "complete": true,
+            "cost_complete": false,
+            "last_sync_utc": "2026-12-17T14:00:00Z",
+            "ledger_loss": {
+              "before_date": null,
+              "lost_calls": 0,
+              "state": "none"
+            },
+            "lineage_warnings": [],
+            "lower_bound": true,
+            "notes": [],
+            "observations": {},
+            "price_basis": "api-equivalent-list-price",
+            "pricing_snapshot_date": "__PRICING_DATE__",
+            "reasons": [],
+            "retained_without_source": 0,
+            "state": "partial",
+            "stores": {
+              "changed_during_sync": 0,
+              "discovered": 3,
+              "not_reached": 0,
+              "read": 0,
+              "skipped_unchanged": 0,
+              "unreadable": {},
+              "unstable": 0,
+              "unsupported": {}
+            },
+            "total_tokens_complete": false,
+            "undated_observations": {},
+            "unfinished_other_roots": 0,
+            "unresolved_calls": 0,
+            "warnings": []
+          },
+          "input_tokens": 4800,
+          "models": [
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 400,
+              "calls": 1,
+              "cost_usd": null,
+              "input_tokens": 1200,
+              "model": "claude-sonnet-4-6",
+              "output_tokens": 300,
+              "priced_calls": 0,
+              "thinking_tokens": 80,
+              "total_tokens": null,
+              "unpriced_calls": 1,
+              "unpriced_reason": "third_party_token_relation_unverified",
+              "unverified_calls": 1,
+              "visible_output_tokens": 220
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 1200,
+              "calls": 3,
+              "cost_usd": 0.01224,
+              "input_tokens": 3600,
+              "model": "gemini-4-hydrogen",
+              "output_tokens": 900,
+              "priced_calls": 3,
+              "thinking_tokens": 240,
+              "total_tokens": 5700,
+              "unpriced_calls": 0,
+              "unpriced_reason": null,
+              "unverified_calls": 0,
+              "visible_output_tokens": 660
+            }
+          ],
+          "output_tokens": 1200,
+          "period": {
+            "end_at": "2026-12-21T00:00:00Z",
+            "kind": "calendar_week",
+            "label": "Antigravity calendar week",
+            "start_at": "2026-12-14T00:00:00Z"
+          },
+          "priced_calls": 3,
+          "thinking_tokens": 320,
+          "total_tokens": 5700,
+          "unpriced_calls": 1,
+          "unverified_calls": 1,
+          "visible_output_tokens": 880
+        },
+        "periods": {
+          "daily": {
+            "rows": [
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 400,
+                "calls": 1,
+                "cost_usd": null,
+                "input_tokens": 1200,
+                "label": "2026-12-08",
+                "models": [
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 400,
+                    "calls": 1,
+                    "cost_usd": null,
+                    "input_tokens": 1200,
+                    "model": "claude-sonnet-4-6",
+                    "output_tokens": 300,
+                    "priced_calls": 0,
+                    "thinking_tokens": 80,
+                    "total_tokens": null,
+                    "unpriced_calls": 1,
+                    "unpriced_reason": "third_party_token_relation_unverified",
+                    "unverified_calls": 1,
+                    "visible_output_tokens": 220
+                  }
+                ],
+                "output_tokens": 300,
+                "priced_calls": 0,
+                "thinking_tokens": 80,
+                "total_tokens": null,
+                "unpriced_calls": 1,
+                "unverified_calls": 1,
+                "visible_output_tokens": 220
+              },
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 400,
+                "calls": 1,
+                "cost_usd": 0.00408,
+                "input_tokens": 1200,
+                "label": "2026-12-16",
+                "models": [
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 400,
+                    "calls": 1,
+                    "cost_usd": 0.00408,
+                    "input_tokens": 1200,
+                    "model": "gemini-4-hydrogen",
+                    "output_tokens": 300,
+                    "priced_calls": 1,
+                    "thinking_tokens": 80,
+                    "total_tokens": 1900,
+                    "unpriced_calls": 0,
+                    "unpriced_reason": null,
+                    "unverified_calls": 0,
+                    "visible_output_tokens": 220
+                  }
+                ],
+                "output_tokens": 300,
+                "priced_calls": 1,
+                "thinking_tokens": 80,
+                "total_tokens": 1900,
+                "unpriced_calls": 0,
+                "unverified_calls": 0,
+                "visible_output_tokens": 220
+              },
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 1200,
+                "calls": 3,
+                "cost_usd": 0.00816,
+                "input_tokens": 3600,
+                "label": "2026-12-17",
+                "models": [
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 400,
+                    "calls": 1,
+                    "cost_usd": null,
+                    "input_tokens": 1200,
+                    "model": "claude-sonnet-4-6",
+                    "output_tokens": 300,
+                    "priced_calls": 0,
+                    "thinking_tokens": 80,
+                    "total_tokens": null,
+                    "unpriced_calls": 1,
+                    "unpriced_reason": "third_party_token_relation_unverified",
+                    "unverified_calls": 1,
+                    "visible_output_tokens": 220
+                  },
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 800,
+                    "calls": 2,
+                    "cost_usd": 0.00816,
+                    "input_tokens": 2400,
+                    "model": "gemini-4-hydrogen",
+                    "output_tokens": 600,
+                    "priced_calls": 2,
+                    "thinking_tokens": 160,
+                    "total_tokens": 3800,
+                    "unpriced_calls": 0,
+                    "unpriced_reason": null,
+                    "unverified_calls": 0,
+                    "visible_output_tokens": 440
+                  }
+                ],
+                "output_tokens": 900,
+                "priced_calls": 2,
+                "thinking_tokens": 240,
+                "total_tokens": 3800,
+                "unpriced_calls": 1,
+                "unverified_calls": 1,
+                "visible_output_tokens": 660
+              }
+            ],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 2000,
+              "calls": 5,
+              "cost_usd": 0.01224,
+              "input_tokens": 6000,
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 800,
+                  "calls": 2,
+                  "cost_usd": null,
+                  "input_tokens": 2400,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 600,
+                  "priced_calls": 0,
+                  "thinking_tokens": 160,
+                  "total_tokens": null,
+                  "unpriced_calls": 2,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 2,
+                  "visible_output_tokens": 440
+                },
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 1200,
+                  "calls": 3,
+                  "cost_usd": 0.01224,
+                  "input_tokens": 3600,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 900,
+                  "priced_calls": 3,
+                  "thinking_tokens": 240,
+                  "total_tokens": 5700,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 660
+                }
+              ],
+              "output_tokens": 1500,
+              "priced_calls": 3,
+              "thinking_tokens": 400,
+              "total_tokens": 5700,
+              "unpriced_calls": 2,
+              "unverified_calls": 2,
+              "visible_output_tokens": 1100
+            }
+          },
+          "monthly": {
+            "rows": [
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 2000,
+                "calls": 5,
+                "cost_usd": 0.01224,
+                "input_tokens": 6000,
+                "label": "2026-12",
+                "models": [
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 800,
+                    "calls": 2,
+                    "cost_usd": null,
+                    "input_tokens": 2400,
+                    "model": "claude-sonnet-4-6",
+                    "output_tokens": 600,
+                    "priced_calls": 0,
+                    "thinking_tokens": 160,
+                    "total_tokens": null,
+                    "unpriced_calls": 2,
+                    "unpriced_reason": "third_party_token_relation_unverified",
+                    "unverified_calls": 2,
+                    "visible_output_tokens": 440
+                  },
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 1200,
+                    "calls": 3,
+                    "cost_usd": 0.01224,
+                    "input_tokens": 3600,
+                    "model": "gemini-4-hydrogen",
+                    "output_tokens": 900,
+                    "priced_calls": 3,
+                    "thinking_tokens": 240,
+                    "total_tokens": 5700,
+                    "unpriced_calls": 0,
+                    "unpriced_reason": null,
+                    "unverified_calls": 0,
+                    "visible_output_tokens": 660
+                  }
+                ],
+                "output_tokens": 1500,
+                "priced_calls": 3,
+                "thinking_tokens": 400,
+                "total_tokens": 5700,
+                "unpriced_calls": 2,
+                "unverified_calls": 2,
+                "visible_output_tokens": 1100
+              }
+            ],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 2000,
+              "calls": 5,
+              "cost_usd": 0.01224,
+              "input_tokens": 6000,
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 800,
+                  "calls": 2,
+                  "cost_usd": null,
+                  "input_tokens": 2400,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 600,
+                  "priced_calls": 0,
+                  "thinking_tokens": 160,
+                  "total_tokens": null,
+                  "unpriced_calls": 2,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 2,
+                  "visible_output_tokens": 440
+                },
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 1200,
+                  "calls": 3,
+                  "cost_usd": 0.01224,
+                  "input_tokens": 3600,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 900,
+                  "priced_calls": 3,
+                  "thinking_tokens": 240,
+                  "total_tokens": 5700,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 660
+                }
+              ],
+              "output_tokens": 1500,
+              "priced_calls": 3,
+              "thinking_tokens": 400,
+              "total_tokens": 5700,
+              "unpriced_calls": 2,
+              "unverified_calls": 2,
+              "visible_output_tokens": 1100
+            }
+          },
+          "weekly": {
+            "rows": [
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 400,
+                "calls": 1,
+                "cost_usd": null,
+                "input_tokens": 1200,
+                "label": "2026-12-07",
+                "models": [
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 400,
+                    "calls": 1,
+                    "cost_usd": null,
+                    "input_tokens": 1200,
+                    "model": "claude-sonnet-4-6",
+                    "output_tokens": 300,
+                    "priced_calls": 0,
+                    "thinking_tokens": 80,
+                    "total_tokens": null,
+                    "unpriced_calls": 1,
+                    "unpriced_reason": "third_party_token_relation_unverified",
+                    "unverified_calls": 1,
+                    "visible_output_tokens": 220
+                  }
+                ],
+                "output_tokens": 300,
+                "priced_calls": 0,
+                "thinking_tokens": 80,
+                "total_tokens": null,
+                "unpriced_calls": 1,
+                "unverified_calls": 1,
+                "visible_output_tokens": 220
+              },
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 1600,
+                "calls": 4,
+                "cost_usd": 0.01224,
+                "input_tokens": 4800,
+                "label": "2026-12-14",
+                "models": [
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 400,
+                    "calls": 1,
+                    "cost_usd": null,
+                    "input_tokens": 1200,
+                    "model": "claude-sonnet-4-6",
+                    "output_tokens": 300,
+                    "priced_calls": 0,
+                    "thinking_tokens": 80,
+                    "total_tokens": null,
+                    "unpriced_calls": 1,
+                    "unpriced_reason": "third_party_token_relation_unverified",
+                    "unverified_calls": 1,
+                    "visible_output_tokens": 220
+                  },
+                  {
+                    "cache_creation_tokens": null,
+                    "cache_read_tokens": 1200,
+                    "calls": 3,
+                    "cost_usd": 0.01224,
+                    "input_tokens": 3600,
+                    "model": "gemini-4-hydrogen",
+                    "output_tokens": 900,
+                    "priced_calls": 3,
+                    "thinking_tokens": 240,
+                    "total_tokens": 5700,
+                    "unpriced_calls": 0,
+                    "unpriced_reason": null,
+                    "unverified_calls": 0,
+                    "visible_output_tokens": 660
+                  }
+                ],
+                "output_tokens": 1200,
+                "priced_calls": 3,
+                "thinking_tokens": 320,
+                "total_tokens": 5700,
+                "unpriced_calls": 1,
+                "unverified_calls": 1,
+                "visible_output_tokens": 880
+              }
+            ],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 2000,
+              "calls": 5,
+              "cost_usd": 0.01224,
+              "input_tokens": 6000,
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 800,
+                  "calls": 2,
+                  "cost_usd": null,
+                  "input_tokens": 2400,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 600,
+                  "priced_calls": 0,
+                  "thinking_tokens": 160,
+                  "total_tokens": null,
+                  "unpriced_calls": 2,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 2,
+                  "visible_output_tokens": 440
+                },
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 1200,
+                  "calls": 3,
+                  "cost_usd": 0.01224,
+                  "input_tokens": 3600,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 900,
+                  "priced_calls": 3,
+                  "thinking_tokens": 240,
+                  "total_tokens": 5700,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 660
+                }
+              ],
+              "output_tokens": 1500,
+              "priced_calls": 3,
+              "thinking_tokens": 400,
+              "total_tokens": 5700,
+              "unpriced_calls": 2,
+              "unverified_calls": 2,
+              "visible_output_tokens": 1100
+            }
+          }
+        },
+        "projects": {
+          "rows": [
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 1200,
+              "calls": 3,
+              "cost_usd": 0.01224,
+              "first_seen": "2026-12-16T12:00:00.000000Z",
+              "input_tokens": 3600,
+              "key": "project:0a16a247bbb4b482c8f0f8b6",
+              "label": "alpha",
+              "last_seen": "2026-12-17T12:00:00.000000Z",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 1200,
+                  "calls": 3,
+                  "cost_usd": 0.01224,
+                  "input_tokens": 3600,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 900,
+                  "priced_calls": 3,
+                  "thinking_tokens": 240,
+                  "total_tokens": 5700,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 660
+                }
+              ],
+              "output_tokens": 900,
+              "priced_calls": 3,
+              "session_count": 2,
+              "source": "antigravity",
+              "thinking_tokens": 240,
+              "total_tokens": 5700,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": 660
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 800,
+              "calls": 2,
+              "cost_usd": null,
+              "first_seen": "2026-12-08T14:00:00.000000Z",
+              "input_tokens": 2400,
+              "key": "project:2f7b7262996dd0e8243bbe30",
+              "label": "beta",
+              "last_seen": "2026-12-17T09:00:00.000000Z",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 800,
+                  "calls": 2,
+                  "cost_usd": null,
+                  "input_tokens": 2400,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 600,
+                  "priced_calls": 0,
+                  "thinking_tokens": 160,
+                  "total_tokens": null,
+                  "unpriced_calls": 2,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 2,
+                  "visible_output_tokens": 440
+                }
+              ],
+              "output_tokens": 600,
+              "priced_calls": 0,
+              "session_count": 1,
+              "source": "antigravity",
+              "thinking_tokens": 160,
+              "total_tokens": null,
+              "unpriced_calls": 2,
+              "unverified_calls": 2,
+              "visible_output_tokens": 440
+            }
+          ],
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": 2000,
+            "calls": 5,
+            "cost_usd": 0.01224,
+            "input_tokens": 6000,
+            "models": [
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 800,
+                "calls": 2,
+                "cost_usd": null,
+                "input_tokens": 2400,
+                "model": "claude-sonnet-4-6",
+                "output_tokens": 600,
+                "priced_calls": 0,
+                "thinking_tokens": 160,
+                "total_tokens": null,
+                "unpriced_calls": 2,
+                "unpriced_reason": "third_party_token_relation_unverified",
+                "unverified_calls": 2,
+                "visible_output_tokens": 440
+              },
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 1200,
+                "calls": 3,
+                "cost_usd": 0.01224,
+                "input_tokens": 3600,
+                "model": "gemini-4-hydrogen",
+                "output_tokens": 900,
+                "priced_calls": 3,
+                "thinking_tokens": 240,
+                "total_tokens": 5700,
+                "unpriced_calls": 0,
+                "unpriced_reason": null,
+                "unverified_calls": 0,
+                "visible_output_tokens": 660
+              }
+            ],
+            "output_tokens": 1500,
+            "priced_calls": 3,
+            "thinking_tokens": 400,
+            "total_tokens": 5700,
+            "unpriced_calls": 2,
+            "unverified_calls": 2,
+            "visible_output_tokens": 1100
+          }
+        },
+        "quota": {
+          "blocks": {
+            "rows": [
+              {
+                "bucket_id": "gemini-5h",
+                "current_percent": 27.500000000000004,
+                "ends_at": "2026-12-17T16:30:00Z",
+                "first_observed_at": "2026-12-17T12:30:00Z",
+                "first_percent": 10.999999999999998,
+                "key": "block:jx5861wV4K3xz6S80MsI-6JddCL1T3HnSqGiafZHJvg",
+                "label": "Gemini 5h",
+                "last_observed_at": "2026-12-17T13:55:00Z",
+                "nominal_start_at": "2026-12-17T11:30:00Z",
+                "pool_id": "gemini",
+                "profile_key": "97b65239402595c5545d3b6dde879083",
+                "reset_at": "2026-12-17T16:30:00Z",
+                "source": "antigravity",
+                "window_minutes": 300
+              },
+              {
+                "bucket_id": "3p-5h",
+                "current_percent": 40.0,
+                "ends_at": "2026-12-17T15:00:00Z",
+                "first_observed_at": "2026-12-17T12:30:00Z",
+                "first_percent": 40.0,
+                "key": "block:YlA8aLU6g2u6_vlL263NxT4YkUEcs5Z7jnxrQBPy0WY",
+                "label": "Third-party 5h",
+                "last_observed_at": "2026-12-17T12:30:00Z",
+                "nominal_start_at": "2026-12-17T10:00:00Z",
+                "pool_id": "third-party",
+                "profile_key": "97b65239402595c5545d3b6dde879083",
+                "reset_at": "2026-12-17T15:00:00Z",
+                "source": "antigravity",
+                "window_minutes": 300
+              }
+            ],
+            "total": 2,
+            "withheld": []
+          },
+          "forecasts": [
+            {
+              "bucket_id": "gemini-5h",
+              "confidence": null,
+              "current_percent": 27.500000000000004,
+              "key": "quota:6vc-aIDF9kEqOyXtXNlu-oUHtoiBcHxEO4TuwDsrBus",
+              "label": "Gemini 5h",
+              "pool_id": "gemini",
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "projected_percent": null,
+              "rate_percent_per_hour": null,
+              "reason": null,
+              "remaining_seconds": 9000,
+              "resets_at": "2026-12-17T16:30:00Z",
+              "sample_count": 0,
+              "sample_span_seconds": 0,
+              "status": "insufficient-history",
+              "window_minutes": 300
+            },
+            {
+              "bucket_id": "gemini-weekly",
+              "confidence": "medium",
+              "current_percent": 6.000000000000005,
+              "key": "quota:4EdSQvauxAzIDc94ss6tlSS1vo5Cj69dB-rsy44LHiI",
+              "label": "Gemini weekly",
+              "pool_id": "gemini",
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "projected_percent": 8.54237288135594,
+              "rate_percent_per_hour": 0.05084745762711869,
+              "reason": null,
+              "remaining_seconds": 180000,
+              "resets_at": "2026-12-19T16:00:00Z",
+              "sample_count": 2,
+              "sample_span_seconds": 424800,
+              "status": "ok",
+              "window_minutes": 10080
+            },
+            {
+              "bucket_id": "3p-5h",
+              "confidence": null,
+              "current_percent": null,
+              "key": "quota:nt7VK51XNldTjv8hKKglJ6qItgndHUubqQzKzDE_F5U",
+              "label": "Third-party 5h",
+              "pool_id": "third-party",
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "projected_percent": null,
+              "rate_percent_per_hour": null,
+              "reason": "absent",
+              "remaining_seconds": null,
+              "resets_at": null,
+              "sample_count": 0,
+              "sample_span_seconds": 0,
+              "status": "withheld",
+              "window_minutes": 300
+            },
+            {
+              "bucket_id": "3p-weekly",
+              "confidence": null,
+              "current_percent": null,
+              "key": "quota:LyXNlJPOE8p7LAsW7R_MWwdTFaljEFmEitWzhGFuGdc",
+              "label": "Third-party weekly",
+              "pool_id": "third-party",
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "projected_percent": null,
+              "rate_percent_per_hour": null,
+              "reason": "absent",
+              "remaining_seconds": null,
+              "resets_at": null,
+              "sample_count": 0,
+              "sample_span_seconds": 0,
+              "status": "withheld",
+              "window_minutes": 10080
+            }
+          ],
+          "installation_state": "current",
+          "last_reading_at": "2026-12-17T13:55:00Z",
+          "message": null,
+          "milestones": [
+            {
+              "bucket_id": "gemini-weekly",
+              "cycle": {
+                "ends_at": "2026-12-19T16:00:00Z",
+                "nominal_start_at": "2026-12-12T16:00:00Z",
+                "reset_at": "2026-12-19T16:00:00Z"
+              },
+              "key": "milestones:UdPSAN8Kgj-lkWa_rAeVjMyFU7CcOWM3AGpYVjuzxhQ",
+              "label": "Gemini weekly",
+              "milestones": [
+                {
+                  "captured_at": "2026-12-17T12:30:00Z",
+                  "percent": 1,
+                  "used_percent": 3.0000000000000027
+                },
+                {
+                  "captured_at": "2026-12-17T12:30:00Z",
+                  "percent": 2,
+                  "used_percent": 3.0000000000000027
+                },
+                {
+                  "captured_at": "2026-12-17T12:30:00Z",
+                  "percent": 3,
+                  "used_percent": 3.0000000000000027
+                },
+                {
+                  "captured_at": "2026-12-17T13:20:00Z",
+                  "percent": 4,
+                  "used_percent": 5.000000000000004
+                },
+                {
+                  "captured_at": "2026-12-17T13:20:00Z",
+                  "percent": 5,
+                  "used_percent": 5.000000000000004
+                },
+                {
+                  "captured_at": "2026-12-17T13:55:00Z",
+                  "percent": 6,
+                  "used_percent": 6.000000000000005
+                }
+              ],
+              "pool_id": "gemini",
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "window_minutes": 10080
+            }
+          ],
+          "sets": [
+            {
+              "key": "quota_set:Yx70s4vEWn8npyFk0q5m6vpGC6BoE_GGvj03pZ7rWaI",
+              "label": null,
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "windows": [
+                {
+                  "bucket_id": "gemini-5h",
+                  "current": true,
+                  "freshness": {
+                    "captured_at": "2026-12-17T13:55:00Z",
+                    "stale_after_seconds": 1800,
+                    "state": "fresh"
+                  },
+                  "key": "quota:6vc-aIDF9kEqOyXtXNlu-oUHtoiBcHxEO4TuwDsrBus",
+                  "label": "Gemini 5h",
+                  "pool_id": "gemini",
+                  "profile_key": "97b65239402595c5545d3b6dde879083",
+                  "reading": {
+                    "captured_at": "2026-12-17T13:55:00Z",
+                    "resets_at": "2026-12-17T16:30:00Z",
+                    "used_percent": 27.500000000000004
+                  },
+                  "reason": null,
+                  "resets_at": "2026-12-17T16:30:00Z",
+                  "state": "usable",
+                  "used_percent": 27.500000000000004,
+                  "window_minutes": 300
+                },
+                {
+                  "bucket_id": "gemini-weekly",
+                  "current": true,
+                  "freshness": {
+                    "captured_at": "2026-12-17T13:55:00Z",
+                    "stale_after_seconds": 3600,
+                    "state": "fresh"
+                  },
+                  "key": "quota:4EdSQvauxAzIDc94ss6tlSS1vo5Cj69dB-rsy44LHiI",
+                  "label": "Gemini weekly",
+                  "pool_id": "gemini",
+                  "profile_key": "97b65239402595c5545d3b6dde879083",
+                  "reading": {
+                    "captured_at": "2026-12-17T13:55:00Z",
+                    "resets_at": "2026-12-19T16:00:00Z",
+                    "used_percent": 6.000000000000005
+                  },
+                  "reason": null,
+                  "resets_at": "2026-12-19T16:00:00Z",
+                  "state": "usable",
+                  "used_percent": 6.000000000000005,
+                  "window_minutes": 10080
+                },
+                {
+                  "bucket_id": "3p-5h",
+                  "current": true,
+                  "freshness": {
+                    "captured_at": "2026-12-17T13:20:00Z",
+                    "stale_after_seconds": 1800,
+                    "state": "stale"
+                  },
+                  "key": "quota:nt7VK51XNldTjv8hKKglJ6qItgndHUubqQzKzDE_F5U",
+                  "label": "Third-party 5h",
+                  "pool_id": "third-party",
+                  "profile_key": "97b65239402595c5545d3b6dde879083",
+                  "reading": {
+                    "captured_at": "2026-12-17T13:20:00Z",
+                    "resets_at": "2026-12-17T15:00:00Z",
+                    "used_percent": 40.0
+                  },
+                  "reason": null,
+                  "resets_at": "2026-12-17T15:00:00Z",
+                  "state": "absent",
+                  "used_percent": 40.0,
+                  "window_minutes": 300
+                },
+                {
+                  "bucket_id": "3p-weekly",
+                  "current": false,
+                  "freshness": {
+                    "captured_at": null,
+                    "stale_after_seconds": null,
+                    "state": "unavailable"
+                  },
+                  "key": "quota:LyXNlJPOE8p7LAsW7R_MWwdTFaljEFmEitWzhGFuGdc",
+                  "label": "Third-party weekly",
+                  "pool_id": "third-party",
+                  "profile_key": "97b65239402595c5545d3b6dde879083",
+                  "reading": null,
+                  "reason": null,
+                  "resets_at": null,
+                  "state": "absent",
+                  "used_percent": null,
+                  "window_minutes": 10080
+                }
+              ]
+            }
+          ]
+        },
+        "sessions": {
+          "rows": [
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 400,
+              "calls": 1,
+              "cost_usd": 0.00408,
+              "duration_min": 0,
+              "input_tokens": 1200,
+              "key": "session:VMbGhkawzQR2w-xCXrF6VqHgjUX9m2nQ1jRFLorXQsc",
+              "last_activity": "2026-12-17T12:00:00.000000Z",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 400,
+                  "calls": 1,
+                  "cost_usd": 0.00408,
+                  "input_tokens": 1200,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 300,
+                  "priced_calls": 1,
+                  "thinking_tokens": 80,
+                  "total_tokens": 1900,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 220
+                }
+              ],
+              "output_tokens": 300,
+              "priced_calls": 1,
+              "project": "alpha",
+              "project_key": "project:0a16a247bbb4b482c8f0f8b6",
+              "source": "antigravity",
+              "started_at": "2026-12-17T12:00:00.000000Z",
+              "thinking_tokens": 80,
+              "total_tokens": 1900,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": 220
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 800,
+              "calls": 2,
+              "cost_usd": 0.00816,
+              "duration_min": 1380,
+              "input_tokens": 2400,
+              "key": "session:Opj5_S8-JmZp-J_dE5RSndAgc_IYj5ETSk_1PJ7_imE",
+              "last_activity": "2026-12-17T11:00:00.000000Z",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 800,
+                  "calls": 2,
+                  "cost_usd": 0.00816,
+                  "input_tokens": 2400,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 600,
+                  "priced_calls": 2,
+                  "thinking_tokens": 160,
+                  "total_tokens": 3800,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 440
+                }
+              ],
+              "output_tokens": 600,
+              "priced_calls": 2,
+              "project": "alpha",
+              "project_key": "project:0a16a247bbb4b482c8f0f8b6",
+              "source": "antigravity",
+              "started_at": "2026-12-16T12:00:00.000000Z",
+              "thinking_tokens": 160,
+              "total_tokens": 3800,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": 440
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 800,
+              "calls": 2,
+              "cost_usd": null,
+              "duration_min": 12660,
+              "input_tokens": 2400,
+              "key": "session:Agj1TpqrcEJ8U_p5SY0FsXX-awzqgAP4jB2YrWsjE1w",
+              "last_activity": "2026-12-17T09:00:00.000000Z",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 800,
+                  "calls": 2,
+                  "cost_usd": null,
+                  "input_tokens": 2400,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 600,
+                  "priced_calls": 0,
+                  "thinking_tokens": 160,
+                  "total_tokens": null,
+                  "unpriced_calls": 2,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 2,
+                  "visible_output_tokens": 440
+                }
+              ],
+              "output_tokens": 600,
+              "priced_calls": 0,
+              "project": "beta",
+              "project_key": "project:2f7b7262996dd0e8243bbe30",
+              "source": "antigravity",
+              "started_at": "2026-12-08T14:00:00.000000Z",
+              "thinking_tokens": 160,
+              "total_tokens": null,
+              "unpriced_calls": 2,
+              "unverified_calls": 2,
+              "visible_output_tokens": 440
+            }
+          ],
+          "total_sessions": 3,
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": 2000,
+            "calls": 5,
+            "cost_usd": 0.01224,
+            "input_tokens": 6000,
+            "models": [
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 800,
+                "calls": 2,
+                "cost_usd": null,
+                "input_tokens": 2400,
+                "model": "claude-sonnet-4-6",
+                "output_tokens": 600,
+                "priced_calls": 0,
+                "thinking_tokens": 160,
+                "total_tokens": null,
+                "unpriced_calls": 2,
+                "unpriced_reason": "third_party_token_relation_unverified",
+                "unverified_calls": 2,
+                "visible_output_tokens": 440
+              },
+              {
+                "cache_creation_tokens": null,
+                "cache_read_tokens": 1200,
+                "calls": 3,
+                "cost_usd": 0.01224,
+                "input_tokens": 3600,
+                "model": "gemini-4-hydrogen",
+                "output_tokens": 900,
+                "priced_calls": 3,
+                "thinking_tokens": 240,
+                "total_tokens": 5700,
+                "unpriced_calls": 0,
+                "unpriced_reason": null,
+                "unverified_calls": 0,
+                "visible_output_tokens": 660
+              }
+            ],
+            "output_tokens": 1500,
+            "priced_calls": 3,
+            "thinking_tokens": 400,
+            "total_tokens": 5700,
+            "unpriced_calls": 2,
+            "unverified_calls": 2,
+            "visible_output_tokens": 1100
+          }
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "fresh",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-12-17T14:00:00Z",
+      "metadata_health": null,
+      "sync": {
+        "finished_id": 0,
+        "status": null,
+        "warnings": []
+      },
+      "warnings": [
+        {
+          "code": "antigravity_priced_subset",
+          "domain": "accounting",
+          "message": "Some Antigravity calls have no price and are not in the cost."
+        },
+        {
+          "code": "antigravity_verified_subset",
+          "domain": "accounting",
+          "message": "Some Antigravity calls have unverified token counts and are not in the token total."
+        }
+      ]
+    },
+    "claude": {
+      "availability": "ok",
+      "capabilities": {
+        "alerts": {
+          "semantics": "provider-native",
+          "status": "supported"
+        },
+        "budget": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "forensics": {
+          "semantics": "legacy-projection",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "legacy-projection",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        },
+        "sessions": {
+          "semantics": "legacy-session-rollup",
+          "status": "supported"
+        },
+        "weekly": {
+          "semantics": "subscription-week",
+          "status": "supported"
+        }
+      },
+      "data": {
+        "alerts": {
+          "rows": []
+        },
+        "budget": {
+          "forecast": {
+            "budget_100_per_day_usd": 1.0175988805970149,
+            "budget_90_per_day_usd": 0.8645764925373134,
+            "confidence": "high",
+            "confidence_score": 7,
+            "explain": {
+              "budget": [
+                {
+                  "dollars_per_day": 1.017599,
+                  "pct_headroom": 66.5,
+                  "percent_per_day": 16.625,
+                  "target_percent": 100
+                },
+                {
+                  "dollars_per_day": 0.864576,
+                  "pct_headroom": 56.5,
+                  "percent_per_day": 14.125,
+                  "target_percent": 90
+                }
+              ],
+              "current": {
+                "five_hour_percent": null,
+                "latest_snapshot_at": "2026-12-17T13:50:00Z",
+                "snapshot_count": 4,
+                "spent_usd": 2.0505,
+                "weekly_percent": 34.0,
+                "weekly_percent_corrected": 33.5,
+                "weekly_percent_interval": [
+                  33.0,
+                  34.0
+                ]
+              },
+              "forecast": {
+                "already_capped": false,
+                "calibration_code": "unavailable",
+                "cap_at": null,
+                "confidence": "high",
+                "final_percent_high": 78.167,
+                "final_percent_low": 60.167,
+                "low_confidence_reasons": [],
+                "projected_cap": false,
+                "projection_basis": "corrected-meter",
+                "projection_code": null,
+                "right_censored": false,
+                "week_avg_projection_pct": 78.167
+              },
+              "meta": {
+                "generated_at": "2026-12-17T14:00:00Z",
+                "tool_version": "forecast-v1"
+              },
+              "rates": {
+                "dollars_per_percent": 0.061209,
+                "dollars_per_percent_source": "this_week",
+                "recent_24h_pct_per_hour": 0.277778,
+                "week_average_pct_per_hour": 0.465278
+              },
+              "week": {
+                "elapsed_fraction": 0.4286,
+                "elapsed_hours": 72.0,
+                "end_at": "2026-12-21T14:00:00Z",
+                "remaining_days": 4.0,
+                "remaining_hours": 96.0,
+                "start_at": "2026-12-14T14:00:00Z"
+              }
+            },
+            "quota": {
+              "basis": "corrected-meter",
+              "basis_presentation": {
+                "code": "corrected-meter",
+                "long": "corrected meter",
+                "short": "meter"
+              },
+              "calibrated_consumption_interval": null,
+              "calibrated_consumption_pct": null,
+              "calibrated_headroom_pct": null,
+              "calibration_code": "unavailable",
+              "calibration_code_presentation": {
+                "code": "unavailable",
+                "long": "no usable calibration could be read for this account",
+                "short": "unavailable"
+              },
+              "code": null,
+              "code_presentation": null,
+              "corrected_interval": {
+                "hi": 34.0,
+                "lo": 33.0
+              },
+              "observed_minus_modelled_pct": null,
+              "projection_pct": 78.16666666666667,
+              "rate_change": null,
+              "right_censored": false
+            },
+            "recent_24h_projection_pct": 60.16666666666667,
+            "verdict": "ok",
+            "week_avg_projection_pct": 78.16666666666667
+          },
+          "settings": {
+            "budget_enabled": false,
+            "budget_thresholds": [
+              90,
+              100
+            ],
+            "command_configured": false,
+            "enabled": false,
+            "five_hour_thresholds": [
+              90,
+              95
+            ],
+            "notifier": "auto",
+            "project_alerts_enabled": false,
+            "projected_budget_enabled": false,
+            "projected_weekly_enabled": false,
+            "rate_change_enabled": false,
+            "weekly_thresholds": [
+              90,
+              95
+            ],
+            "weekly_usd": null
+          }
+        },
+        "hero": {
+          "cost_usd": 2.0505,
+          "current_week": {
+            "dollar_per_pct": 0.0612089552238806,
+            "five_hour_block": null,
+            "five_hour_milestones": [],
+            "five_hour_pct": null,
+            "five_hour_resets_in_sec": null,
+            "freshness": {
+              "age_seconds": 600,
+              "captured_at": "2026-12-17T13:50:00Z",
+              "label": "stale"
+            },
+            "last_snapshot_age_sec": 600,
+            "milestones": [],
+            "reset_at_utc": "2026-12-21T14:00:00Z",
+            "reset_in_sec": 345600,
+            "spent_usd": 2.0505,
+            "total_tokens": 511000,
+            "used_pct": 34.0,
+            "week_index": [
+              {
+                "block_count": 0,
+                "detail_stamp": "ecff38c1d8c08203",
+                "end_at_utc": "2026-12-21T14:00:00Z",
+                "has_observation_gap": false,
+                "is_current": true,
+                "key": "milestone_cycle:08nxc-2j7X3vzjxCaPm0W6fNlvlSyqkmTtHDHZlRus8",
+                "label": "Dec 14\u2013Dec 21",
+                "milestone_count": 0,
+                "segment_count": 0,
+                "start_at_utc": "2026-12-14T14:00:00Z"
+              }
+            ],
+            "week_start_at": "2026-12-14T14:00:00Z"
+          },
+          "forecast": {
+            "budget_100_per_day_usd": 1.0175988805970149,
+            "budget_90_per_day_usd": 0.8645764925373134,
+            "confidence": "high",
+            "confidence_score": 7,
+            "explain": {
+              "budget": [
+                {
+                  "dollars_per_day": 1.017599,
+                  "pct_headroom": 66.5,
+                  "percent_per_day": 16.625,
+                  "target_percent": 100
+                },
+                {
+                  "dollars_per_day": 0.864576,
+                  "pct_headroom": 56.5,
+                  "percent_per_day": 14.125,
+                  "target_percent": 90
+                }
+              ],
+              "current": {
+                "five_hour_percent": null,
+                "latest_snapshot_at": "2026-12-17T13:50:00Z",
+                "snapshot_count": 4,
+                "spent_usd": 2.0505,
+                "weekly_percent": 34.0,
+                "weekly_percent_corrected": 33.5,
+                "weekly_percent_interval": [
+                  33.0,
+                  34.0
+                ]
+              },
+              "forecast": {
+                "already_capped": false,
+                "calibration_code": "unavailable",
+                "cap_at": null,
+                "confidence": "high",
+                "final_percent_high": 78.167,
+                "final_percent_low": 60.167,
+                "low_confidence_reasons": [],
+                "projected_cap": false,
+                "projection_basis": "corrected-meter",
+                "projection_code": null,
+                "right_censored": false,
+                "week_avg_projection_pct": 78.167
+              },
+              "meta": {
+                "generated_at": "2026-12-17T14:00:00Z",
+                "tool_version": "forecast-v1"
+              },
+              "rates": {
+                "dollars_per_percent": 0.061209,
+                "dollars_per_percent_source": "this_week",
+                "recent_24h_pct_per_hour": 0.277778,
+                "week_average_pct_per_hour": 0.465278
+              },
+              "week": {
+                "elapsed_fraction": 0.4286,
+                "elapsed_hours": 72.0,
+                "end_at": "2026-12-21T14:00:00Z",
+                "remaining_days": 4.0,
+                "remaining_hours": 96.0,
+                "start_at": "2026-12-14T14:00:00Z"
+              }
+            },
+            "quota": {
+              "basis": "corrected-meter",
+              "basis_presentation": {
+                "code": "corrected-meter",
+                "long": "corrected meter",
+                "short": "meter"
+              },
+              "calibrated_consumption_interval": null,
+              "calibrated_consumption_pct": null,
+              "calibrated_headroom_pct": null,
+              "calibration_code": "unavailable",
+              "calibration_code_presentation": {
+                "code": "unavailable",
+                "long": "no usable calibration could be read for this account",
+                "short": "unavailable"
+              },
+              "code": null,
+              "code_presentation": null,
+              "corrected_interval": {
+                "hi": 34.0,
+                "lo": 33.0
+              },
+              "observed_minus_modelled_pct": null,
+              "projection_pct": 78.16666666666667,
+              "rate_change": null,
+              "right_censored": false
+            },
+            "recent_24h_projection_pct": 60.16666666666667,
+            "verdict": "ok",
+            "week_avg_projection_pct": 78.16666666666667
+          },
+          "header": {
+            "dollar_per_pct": 0.0612089552238806,
+            "five_hour_pct": null,
+            "forecast_pct": 78.16666666666667,
+            "forecast_verdict": "ok",
+            "used_pct": 34.0,
+            "vs_last_week_delta": null,
+            "week_label": "Dec 14\u2013Dec 21"
+          },
+          "total_tokens": 511000,
+          "trend": {
+            "avg_dollars_per_pct": null,
+            "history": [
+              {
+                "cost_usd": null,
+                "delta": null,
+                "dollar_per_pct": null,
+                "is_current": true,
+                "label": "Dec 14",
+                "used_pct": 34.0,
+                "week_start_at": "2026-12-14T14:00:00Z"
+              }
+            ],
+            "history_median_dpp": null,
+            "spark_heights": [
+              1
+            ],
+            "weeks": [
+              {
+                "cost_usd": null,
+                "delta": null,
+                "dollar_per_pct": null,
+                "is_current": true,
+                "label": "Dec 14",
+                "used_pct": 34.0,
+                "week_start_at": "2026-12-14T14:00:00Z"
+              }
+            ]
+          }
+        },
+        "periods": {
+          "daily": {
+            "peak": {
+              "cost_usd": 3.0300000000000002,
+              "date": "2026-12-14"
+            },
+            "quantile_thresholds": [
+              0.261,
+              0.42000000000000004,
+              0.444,
+              0.483,
+              0.6375
+            ],
+            "rows": [
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 24.390243902439025,
+                "cache_read_tokens": 30000,
+                "cost_usd": 0.483,
+                "date": "2026-12-17",
+                "input_tokens": 93000,
+                "intensity_bucket": 4,
+                "is_today": true,
+                "label": "12-17",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.483,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 13000,
+                "total_tokens": 136000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-16",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-16",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 40000,
+                "cache_hit_pct": 16.129032258064516,
+                "cache_read_tokens": 25000,
+                "cost_usd": 0.6375,
+                "date": "2026-12-15",
+                "input_tokens": 90000,
+                "intensity_bucket": 5,
+                "is_today": false,
+                "label": "12-15",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.6375,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 14000,
+                "total_tokens": 169000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 3.0300000000000002,
+                "date": "2026-12-14",
+                "input_tokens": 580000,
+                "intensity_bucket": 5,
+                "is_today": false,
+                "label": "12-14",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 3.0300000000000002,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 86000,
+                "total_tokens": 666000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-13",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-13",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.444,
+                "date": "2026-12-12",
+                "input_tokens": 88000,
+                "intensity_bucket": 3,
+                "is_today": false,
+                "label": "12-12",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.444,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 12000,
+                "total_tokens": 100000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.42000000000000004,
+                "date": "2026-12-11",
+                "input_tokens": 85000,
+                "intensity_bucket": 2,
+                "is_today": false,
+                "label": "12-11",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.42000000000000004,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 11000,
+                "total_tokens": 96000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-10",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-10",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-09",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-09",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-08",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-08",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-07",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-07",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-06",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-06",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-05",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-05",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-04",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-04",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-03",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-03",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-02",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-02",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-01",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-01",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-30",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-30",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-29",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-29",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-28",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-28",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-27",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-27",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-26",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-26",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-25",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-25",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-24",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-24",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-23",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-23",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-22",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-22",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-21",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-21",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-20",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-20",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-19",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-19",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.261,
+                "date": "2026-11-18",
+                "input_tokens": 52000,
+                "intensity_bucket": 1,
+                "is_today": false,
+                "label": "11-18",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.261,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 7000,
+                "total_tokens": 59000
+              }
+            ],
+            "total_cost_usd": 5.2755,
+            "total_tokens": 1226000
+          },
+          "daily_aggregate": {
+            "rows": [
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 24.390243902439025,
+                "cache_read_tokens": 30000,
+                "cost_usd": 0.483,
+                "date": "2026-12-17",
+                "input_tokens": 93000,
+                "intensity_bucket": 4,
+                "is_today": true,
+                "label": "12-17",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.483,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 13000,
+                "total_tokens": 136000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-16",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-16",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 40000,
+                "cache_hit_pct": 16.129032258064516,
+                "cache_read_tokens": 25000,
+                "cost_usd": 0.6375,
+                "date": "2026-12-15",
+                "input_tokens": 90000,
+                "intensity_bucket": 5,
+                "is_today": false,
+                "label": "12-15",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.6375,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 14000,
+                "total_tokens": 169000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 3.0300000000000002,
+                "date": "2026-12-14",
+                "input_tokens": 580000,
+                "intensity_bucket": 5,
+                "is_today": false,
+                "label": "12-14",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 3.0300000000000002,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 86000,
+                "total_tokens": 666000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-13",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-13",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.444,
+                "date": "2026-12-12",
+                "input_tokens": 88000,
+                "intensity_bucket": 3,
+                "is_today": false,
+                "label": "12-12",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.444,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 12000,
+                "total_tokens": 100000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.42000000000000004,
+                "date": "2026-12-11",
+                "input_tokens": 85000,
+                "intensity_bucket": 2,
+                "is_today": false,
+                "label": "12-11",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.42000000000000004,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 11000,
+                "total_tokens": 96000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-10",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-10",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-09",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-09",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-08",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-08",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-07",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-07",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-06",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-06",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-05",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-05",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-04",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-04",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-03",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-03",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-02",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-02",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-12-01",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "12-01",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-30",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-30",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-29",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-29",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-28",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-28",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-27",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-27",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-26",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-26",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-25",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-25",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-24",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-24",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-23",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-23",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-22",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-22",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-21",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-21",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-20",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-20",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": null,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.0,
+                "date": "2026-11-19",
+                "input_tokens": 0,
+                "intensity_bucket": 0,
+                "is_today": false,
+                "label": "11-19",
+                "models": [],
+                "output_tokens": 0,
+                "total_tokens": 0
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.261,
+                "date": "2026-11-18",
+                "input_tokens": 52000,
+                "intensity_bucket": 1,
+                "is_today": false,
+                "label": "11-18",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.261,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 7000,
+                "total_tokens": 59000
+              }
+            ]
+          },
+          "monthly": {
+            "rows": [
+              {
+                "cache_creation_tokens": 40000,
+                "cache_read_tokens": 55000,
+                "cost_usd": 5.0145,
+                "delta_cost_pct": 7.8909574468085095,
+                "input_tokens": 936000,
+                "is_current": true,
+                "label": "2026-12",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 5.0145,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 136000,
+                "total_tokens": 1167000
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.5640000000000001,
+                "delta_cost_pct": null,
+                "input_tokens": 113000,
+                "is_current": false,
+                "label": "2026-11",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.5640000000000001,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 15000,
+                "total_tokens": 128000
+              }
+            ],
+            "total_cost_usd": 5.5785,
+            "total_tokens": 1295000
+          },
+          "weekly": {
+            "rows": [
+              {
+                "cache_creation_tokens": 40000,
+                "cache_read_tokens": 55000,
+                "cost_usd": 2.0505,
+                "delta_cost_pct": -0.3081983805668016,
+                "dollar_per_pct": 0.06030882352941176,
+                "input_tokens": 363000,
+                "is_current": true,
+                "label": "12-14",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 2.0505,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 53000,
+                "total_tokens": 511000,
+                "used_pct": 34.0,
+                "week_end_at": "2026-12-21T14:00:00Z",
+                "week_start_at": "2026-12-14T14:00:00Z"
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_read_tokens": 0,
+                "cost_usd": 2.964,
+                "delta_cost_pct": 4.255319148936169,
+                "dollar_per_pct": null,
+                "input_tokens": 573000,
+                "is_current": false,
+                "label": "12-07",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 2.964,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 83000,
+                "total_tokens": 656000,
+                "used_pct": null,
+                "week_end_at": "2026-12-14T14:00:00+00:00",
+                "week_start_at": "2026-12-07T14:00:00+00:00"
+              },
+              {
+                "cache_creation_tokens": 0,
+                "cache_read_tokens": 0,
+                "cost_usd": 0.5640000000000001,
+                "delta_cost_pct": null,
+                "dollar_per_pct": null,
+                "input_tokens": 113000,
+                "is_current": false,
+                "label": "11-16",
+                "models": [
+                  {
+                    "chip": "sonnet",
+                    "cost_pct": 100.0,
+                    "cost_usd": 0.5640000000000001,
+                    "display": "sonnet-4-6",
+                    "model": "claude-sonnet-4-6"
+                  }
+                ],
+                "output_tokens": 15000,
+                "total_tokens": 128000,
+                "used_pct": null,
+                "week_end_at": "2026-11-23T14:00:00+00:00",
+                "week_start_at": "2026-11-16T14:00:00+00:00"
+              }
+            ],
+            "total_cost_usd": 5.5785,
+            "total_tokens": 1295000
+          }
+        },
+        "projects": {
+          "aggregate": {
+            "rows": [
+              {
+                "cost_usd": 3.9915000000000003,
+                "drillable": true,
+                "key": "project:NQdKxXp6-vtBXGwSDcKmY6qoTm_0RapcN2HFBygzTls",
+                "label": "all-combined-claude",
+                "sessions_count": 3,
+                "source": "claude"
+              },
+              {
+                "cost_usd": 0.42000000000000004,
+                "drillable": true,
+                "key": "project:YaWDnCitbaPHQC-5lVOpsisJFBXEY1XRqrBq2Ihu2_w",
+                "label": "allcomb-preweek",
+                "sessions_count": 1,
+                "source": "claude"
+              },
+              {
+                "cost_usd": 0.261,
+                "drillable": true,
+                "key": "project:BmLbhDoRmXJnJyUBu0X4LG13gjwhcSK6EgnCu04HrPo",
+                "label": "allcomb-at-start",
+                "sessions_count": 1,
+                "source": "claude"
+              },
+              {
+                "cost_usd": 0.222,
+                "drillable": true,
+                "key": "project:b_cpP6iiGWTiELkoW8A-gZTFEh2C969V4gC9DAc2F6o",
+                "label": "twin (forks/allcomb-twin)",
+                "sessions_count": 1,
+                "source": "claude"
+              },
+              {
+                "cost_usd": 0.222,
+                "drillable": true,
+                "key": "project:Jd8LvybKp4FqJLYiSwj2PR60FBbejCvyYj3ALpMd1cE",
+                "label": "twin (repos/allcomb-twin)",
+                "sessions_count": 1,
+                "source": "claude"
+              },
+              {
+                "cost_usd": 0.159,
+                "drillable": true,
+                "key": "project:EOfQpM-wWNwYOQD_cHJ7SceBP1y6ZoDvtHpwwbYB998",
+                "label": "allcomb-at-now",
+                "sessions_count": 1,
+                "source": "claude"
+              }
+            ]
+          },
+          "current_week": {
+            "rows": [
+              {
+                "attributed_pct": 26.613283674736188,
+                "cost_usd": 1.8915,
+                "key": "project:NQdKxXp6-vtBXGwSDcKmY6qoTm_0RapcN2HFBygzTls",
+                "sessions_count": 2,
+                "source": "claude"
+              },
+              {
+                "attributed_pct": 5.149596523898199,
+                "cost_usd": 0.366,
+                "key": "project:mHNIgiLcwjKWaA8l7jGhdIpLPYJ40C-jPnv87thQpv4",
+                "sessions_count": 1,
+                "source": "claude"
+              },
+              {
+                "attributed_pct": 2.2371198013656115,
+                "cost_usd": 0.159,
+                "key": "project:EOfQpM-wWNwYOQD_cHJ7SceBP1y6ZoDvtHpwwbYB998",
+                "sessions_count": 1,
+                "source": "claude"
+              }
+            ],
+            "total_cost_usd": 2.4165,
+            "week_label": "Dec 14",
+            "week_start_at": "2026-12-14T14:00:00Z",
+            "week_start_date": "2026-12-14"
+          },
+          "rows": [
+            {
+              "attributed_pct": 26.613283674736188,
+              "cost_usd": 1.8915,
+              "key": "project:NQdKxXp6-vtBXGwSDcKmY6qoTm_0RapcN2HFBygzTls",
+              "sessions_count": 2,
+              "source": "claude"
+            },
+            {
+              "attributed_pct": 5.149596523898199,
+              "cost_usd": 0.366,
+              "key": "project:mHNIgiLcwjKWaA8l7jGhdIpLPYJ40C-jPnv87thQpv4",
+              "sessions_count": 1,
+              "source": "claude"
+            },
+            {
+              "attributed_pct": 2.2371198013656115,
+              "cost_usd": 0.159,
+              "key": "project:EOfQpM-wWNwYOQD_cHJ7SceBP1y6ZoDvtHpwwbYB998",
+              "sessions_count": 1,
+              "source": "claude"
+            }
+          ],
+          "trend": {
+            "projects": [
+              {
+                "first_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-14T08:00:00Z",
+                  "2026-12-14T18:00:00Z"
+                ],
+                "key": "project:NQdKxXp6-vtBXGwSDcKmY6qoTm_0RapcN2HFBygzTls",
+                "last_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-14T08:00:00Z",
+                  "2026-12-17T09:00:00Z"
+                ],
+                "session_counts_by_window": {
+                  "1": 2,
+                  "12": 3,
+                  "4": 3,
+                  "8": 3
+                },
+                "sessions_per_week": [
+                  0,
+                  0,
+                  0,
+                  1,
+                  2
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  2.1,
+                  1.8915
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  26.613283674736188
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-11T14:00:00Z",
+                  null
+                ],
+                "key": "project:YaWDnCitbaPHQC-5lVOpsisJFBXEY1XRqrBq2Ihu2_w",
+                "last_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-11T14:00:00Z",
+                  null
+                ],
+                "session_counts_by_window": {
+                  "1": 0,
+                  "12": 1,
+                  "4": 1,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  0,
+                  0,
+                  0,
+                  1,
+                  0
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.42000000000000004,
+                  0.0
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  null
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  "2026-12-17T14:00:00Z"
+                ],
+                "key": "project:mHNIgiLcwjKWaA8l7jGhdIpLPYJ40C-jPnv87thQpv4",
+                "last_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  "2026-12-17T14:00:00Z"
+                ],
+                "session_counts_by_window": {
+                  "1": 1,
+                  "12": 1,
+                  "4": 1,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  1
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.366
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  5.149596523898199
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  "2026-11-17T23:59:59Z",
+                  null,
+                  null,
+                  null,
+                  null
+                ],
+                "key": "project:O6SsL9mkATKQP2ivEO6MeGj7irnYO_pFghnhWqY5dC8",
+                "last_seen_per_week": [
+                  "2026-11-17T23:59:59Z",
+                  null,
+                  null,
+                  null,
+                  null
+                ],
+                "session_counts_by_window": {
+                  "1": 0,
+                  "12": 1,
+                  "4": 0,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.303,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  null
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  "2026-11-18T00:00:00Z",
+                  null,
+                  null,
+                  null,
+                  null
+                ],
+                "key": "project:BmLbhDoRmXJnJyUBu0X4LG13gjwhcSK6EgnCu04HrPo",
+                "last_seen_per_week": [
+                  "2026-11-18T00:00:00Z",
+                  null,
+                  null,
+                  null,
+                  null
+                ],
+                "session_counts_by_window": {
+                  "1": 0,
+                  "12": 1,
+                  "4": 0,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  1,
+                  0,
+                  0,
+                  0,
+                  0
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.261,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  null
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-12T14:00:00Z",
+                  null
+                ],
+                "key": "project:b_cpP6iiGWTiELkoW8A-gZTFEh2C969V4gC9DAc2F6o",
+                "last_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-12T14:00:00Z",
+                  null
+                ],
+                "session_counts_by_window": {
+                  "1": 0,
+                  "12": 1,
+                  "4": 1,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  0,
+                  0,
+                  0,
+                  1,
+                  0
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.222,
+                  0.0
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  null
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-12T14:00:00Z",
+                  null
+                ],
+                "key": "project:Jd8LvybKp4FqJLYiSwj2PR60FBbejCvyYj3ALpMd1cE",
+                "last_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  "2026-12-12T14:00:00Z",
+                  null
+                ],
+                "session_counts_by_window": {
+                  "1": 0,
+                  "12": 1,
+                  "4": 1,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  0,
+                  0,
+                  0,
+                  1,
+                  0
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.222,
+                  0.0
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  null
+                ]
+              },
+              {
+                "first_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  "2026-12-17T14:00:00Z"
+                ],
+                "key": "project:EOfQpM-wWNwYOQD_cHJ7SceBP1y6ZoDvtHpwwbYB998",
+                "last_seen_per_week": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  "2026-12-17T14:00:00Z"
+                ],
+                "session_counts_by_window": {
+                  "1": 1,
+                  "12": 1,
+                  "4": 1,
+                  "8": 1
+                },
+                "sessions_per_week": [
+                  0,
+                  0,
+                  0,
+                  0,
+                  1
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.159
+                ],
+                "weekly_pct": [
+                  null,
+                  null,
+                  null,
+                  null,
+                  2.2371198013656115
+                ]
+              }
+            ],
+            "weeks": [
+              {
+                "total_cost_usd": 0.5640000000000001,
+                "total_pct": null,
+                "week_label": "Nov 16",
+                "week_start_at": "2026-11-16T14:00:00Z",
+                "week_start_date": "2026-11-16"
+              },
+              {
+                "total_cost_usd": 0.0,
+                "total_pct": null,
+                "week_label": "Nov 23",
+                "week_start_at": "2026-11-23T14:00:00Z",
+                "week_start_date": "2026-11-23"
+              },
+              {
+                "total_cost_usd": 0.0,
+                "total_pct": null,
+                "week_label": "Nov 30",
+                "week_start_at": "2026-11-30T14:00:00Z",
+                "week_start_date": "2026-11-30"
+              },
+              {
+                "total_cost_usd": 2.964,
+                "total_pct": null,
+                "week_label": "Dec 07",
+                "week_start_at": "2026-12-07T14:00:00Z",
+                "week_start_date": "2026-12-07"
+              },
+              {
+                "total_cost_usd": 2.4165,
+                "total_pct": 34.0,
+                "week_label": "Dec 14",
+                "week_start_at": "2026-12-14T14:00:00Z",
+                "week_start_date": "2026-12-14"
+              }
+            ],
+            "window_weeks": 5
+          }
+        },
+        "quota": {
+          "blocks": [
+            {
+              "anchor": "heuristic",
+              "cost_usd": 0.525,
+              "end_at": "2026-12-17T19:00:00+00:00",
+              "is_active": true,
+              "key": "block:Z5pzmf4T_loJzAsEElZg2RfjyNfxnrpRio1wUr8ELlg",
+              "label": "14:00 Dec 17 UTC",
+              "models": [
+                {
+                  "chip": "sonnet",
+                  "cost_pct": 100.0,
+                  "cost_usd": 0.525,
+                  "display": "sonnet-4-6",
+                  "model": "claude-sonnet-4-6"
+                }
+              ],
+              "source": "claude",
+              "start_at": "2026-12-17T14:00:00+00:00"
+            },
+            {
+              "anchor": "heuristic",
+              "cost_usd": 0.324,
+              "end_at": "2026-12-17T14:00:00+00:00",
+              "is_active": false,
+              "key": "block:o6BxVeYArLPQR02hQ2-s8AmFrYlL1cHgU9sUQDHx_nU",
+              "label": "09:00 Dec 17 UTC",
+              "models": [
+                {
+                  "chip": "sonnet",
+                  "cost_pct": 100.0,
+                  "cost_usd": 0.324,
+                  "display": "sonnet-4-6",
+                  "model": "claude-sonnet-4-6"
+                }
+              ],
+              "source": "claude",
+              "start_at": "2026-12-17T09:00:00+00:00"
+            },
+            {
+              "anchor": "heuristic",
+              "cost_usd": 0.6375,
+              "end_at": "2026-12-15T19:00:00+00:00",
+              "is_active": false,
+              "key": "block:iyO6YbvSggzFfVqrdpZuB8Ky43nrsGQX0Dzto_k0Dww",
+              "label": "14:00 Dec 15 UTC",
+              "models": [
+                {
+                  "chip": "sonnet",
+                  "cost_pct": 100.0,
+                  "cost_usd": 0.6375,
+                  "display": "sonnet-4-6",
+                  "model": "claude-sonnet-4-6"
+                }
+              ],
+              "source": "claude",
+              "start_at": "2026-12-15T14:00:00+00:00"
+            },
+            {
+              "anchor": "heuristic",
+              "cost_usd": 0.93,
+              "end_at": "2026-12-14T23:00:00+00:00",
+              "is_active": false,
+              "key": "block:MC0_K1zNyCVcepmUlfN-r0V551zluyq-wyvLJMM09ZQ",
+              "label": "18:00 Dec 14 UTC",
+              "models": [
+                {
+                  "chip": "sonnet",
+                  "cost_pct": 100.0,
+                  "cost_usd": 0.93,
+                  "display": "sonnet-4-6",
+                  "model": "claude-sonnet-4-6"
+                }
+              ],
+              "source": "claude",
+              "start_at": "2026-12-14T18:00:00+00:00"
+            }
+          ],
+          "current_week": {
+            "dollar_per_pct": 0.0612089552238806,
+            "five_hour_block": null,
+            "five_hour_pct": null,
+            "five_hour_resets_in_sec": null,
+            "freshness": {
+              "age_seconds": 600,
+              "captured_at": "2026-12-17T13:50:00Z",
+              "label": "stale"
+            },
+            "last_snapshot_age_sec": 600,
+            "reset_at_utc": "2026-12-21T14:00:00Z",
+            "reset_in_sec": 345600,
+            "spent_usd": 2.0505,
+            "total_tokens": 511000,
+            "used_pct": 34.0,
+            "week_index": [
+              {
+                "block_count": 0,
+                "detail_stamp": "ecff38c1d8c08203",
+                "end_at_utc": "2026-12-21T14:00:00Z",
+                "has_observation_gap": false,
+                "is_current": true,
+                "key": "milestone_cycle:08nxc-2j7X3vzjxCaPm0W6fNlvlSyqkmTtHDHZlRus8",
+                "label": "Dec 14\u2013Dec 21",
+                "milestone_count": 0,
+                "segment_count": 0,
+                "start_at_utc": "2026-12-14T14:00:00Z"
+              }
+            ],
+            "week_start_at": "2026-12-14T14:00:00Z"
+          },
+          "five_hour_milestones": [],
+          "milestones": []
+        },
+        "sessions": {
+          "rows": [
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.159,
+              "duration_min": 0,
+              "key": "session:5q4PbwkhUL3ywxLd9m2Wq_l5i6mWo5AqKQLKER7ablM",
+              "model": "claude-sonnet-4-6",
+              "project": "allcomb-at-now",
+              "source": "claude",
+              "started_utc": "2026-12-17T14:00:00Z"
+            },
+            {
+              "cache_hit_pct": 22.4,
+              "cost_usd": 0.9615,
+              "duration_min": 2580,
+              "key": "session:gvtZgUJuoBg7qmqFfP8LPX24tTa-Gseyq8DHrXurlHA",
+              "model": "claude-sonnet-4-6",
+              "project": "all-combined-claude",
+              "source": "claude",
+              "started_utc": "2026-12-15T14:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.93,
+              "duration_min": 0,
+              "key": "session:vjAvUoZdtFTLFO2XXGTm-439xqLdctBaGScQ6xxlt8g",
+              "model": "claude-sonnet-4-6",
+              "project": "all-combined-claude",
+              "source": "claude",
+              "started_utc": "2026-12-14T18:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 2.1,
+              "duration_min": 0,
+              "key": "session:IQpolgiDPtaW5tnJNIV2Tr30dsRz5g4P75Xcds_BRkI",
+              "model": "claude-sonnet-4-6",
+              "project": "all-combined-claude",
+              "source": "claude",
+              "started_utc": "2026-12-14T08:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.222,
+              "duration_min": 0,
+              "key": "session:t3B_DMajWUxbYZyzqtrUOlY1znUlAaUp9-OGLZoJzek",
+              "model": "claude-sonnet-4-6",
+              "project": "twin",
+              "source": "claude",
+              "started_utc": "2026-12-12T14:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.222,
+              "duration_min": 0,
+              "key": "session:LIPv4HEI4O8P6WBo_nmuUGAoGxZu9xD5Ej19gU7wnaA",
+              "model": "claude-sonnet-4-6",
+              "project": "twin",
+              "source": "claude",
+              "started_utc": "2026-12-12T14:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.42,
+              "duration_min": 0,
+              "key": "session:HCMHqYjU1DDR4va4jvm1zSMUtQ8_-qPYcZlRTii002Q",
+              "model": "claude-sonnet-4-6",
+              "project": "allcomb-preweek",
+              "source": "claude",
+              "started_utc": "2026-12-11T14:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.261,
+              "duration_min": 0,
+              "key": "session:U0uyZXT8yhon-3-qqQAWeccWVvMQXP5FSLufttJKyP4",
+              "model": "claude-sonnet-4-6",
+              "project": "allcomb-at-start",
+              "source": "claude",
+              "started_utc": "2026-11-18T00:00:00Z"
+            },
+            {
+              "cache_hit_pct": 0.0,
+              "cost_usd": 0.303,
+              "duration_min": 0,
+              "key": "session:CpyPHj_j-jy62OxYMz_xy777-THntrYOwmfpomVLDKc",
+              "model": "claude-sonnet-4-6",
+              "project": "allcomb-before-start",
+              "source": "claude",
+              "started_utc": "2026-11-17T23:59:59Z"
+            }
+          ],
+          "sort_key": "started_desc",
+          "total": 9
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "stale",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-12-17T14:00:00Z",
+      "metadata_health": null,
+      "warnings": []
+    },
+    "codex": {
+      "availability": "ok",
+      "capabilities": {
+        "alerts": {
+          "semantics": "provider-native",
+          "status": "supported"
+        },
+        "budget": {
+          "semantics": "calendar-period",
+          "status": "supported"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "forensics": {
+          "semantics": "inclusive-input-token-reuse",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "native-reset-cycle",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "qualified-attribution",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "native-windows",
+          "status": "derived"
+        },
+        "sessions": {
+          "semantics": "inclusive-input-tokens",
+          "status": "supported"
+        },
+        "weekly": {
+          "semantics": "native-reset-cycles",
+          "status": "derived"
+        }
+      },
+      "data": {
+        "alerts": {
+          "actual_thresholds": [
+            90,
+            95
+          ],
+          "projected_thresholds": [],
+          "rows": []
+        },
+        "budget": {
+          "milestones": [],
+          "projected": [],
+          "status": null
+        },
+        "cache_report": {
+          "anomaly_predicates": [
+            "cache_drop"
+          ],
+          "anomaly_threshold_pp": 15,
+          "anomaly_window_days": 14,
+          "by_model": [
+            {
+              "cached_input_percent": 37.45519713261648,
+              "key": "gpt-5",
+              "net_usd": 0.23512500000000003
+            }
+          ],
+          "by_project": [
+            {
+              "cached_input_percent": 37.45519713261648,
+              "key": "all-combined-codex",
+              "net_usd": 0.23512500000000003
+            }
+          ],
+          "days": [
+            {
+              "anomaly_reasons": [],
+              "anomaly_triggered": false,
+              "anomaly_unevaluated": [
+                "cache_drop"
+              ],
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 34000,
+              "cached_input_percent": 31.48148148148148,
+              "date": "2026-12-17",
+              "input_tokens": 74000,
+              "net_usd": 0.038250000000000006,
+              "observed": true,
+              "output_tokens": 9100,
+              "saved_usd": 0.038250000000000006,
+              "wasted_usd": null
+            },
+            {
+              "anomaly_reasons": [],
+              "anomaly_triggered": false,
+              "anomaly_unevaluated": [
+                "cache_drop"
+              ],
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 55000,
+              "cached_input_percent": 39.285714285714285,
+              "date": "2026-12-15",
+              "input_tokens": 85000,
+              "net_usd": 0.061875000000000006,
+              "observed": true,
+              "output_tokens": 11000,
+              "saved_usd": 0.061875000000000006,
+              "wasted_usd": null
+            },
+            {
+              "anomaly_reasons": [],
+              "anomaly_triggered": false,
+              "anomaly_unevaluated": [
+                "cache_drop"
+              ],
+              "cache_creation_tokens": 0,
+              "cache_read_tokens": 120000,
+              "cached_input_percent": 38.70967741935484,
+              "date": "2026-12-14",
+              "input_tokens": 190000,
+              "net_usd": 0.135,
+              "observed": true,
+              "output_tokens": 24000,
+              "saved_usd": 0.135,
+              "wasted_usd": null
+            }
+          ],
+          "fourteen_day_counterfactual_usd": 0.23512500000000003,
+          "fourteen_day_efficiency_ratio": null,
+          "is_empty": false,
+          "not_applicable": {
+            "fourteen_day_efficiency_ratio": "Efficiency compares saved against wasted, and Codex has no wasted-cache figure.",
+            "wasted_usd": "OpenAI charges no cache-write premium, so Codex has no wasted-cache figure."
+          },
+          "seven_day_anomaly_count": 0,
+          "seven_day_net_usd": 0.23512500000000003,
+          "today": {
+            "anomaly_reasons": [],
+            "anomaly_triggered": false,
+            "anomaly_unevaluated": [
+              "cache_drop"
+            ],
+            "baseline_daily_row_count": 2,
+            "baseline_median_percent": null,
+            "cached_input_percent": 31.48148148148148,
+            "date": "2026-12-17",
+            "delta_pp": null,
+            "net_usd": 0.038250000000000006,
+            "observed": true,
+            "saved_usd": 0.038250000000000006,
+            "wasted_usd": null
+          },
+          "window_days": 14
+        },
+        "hero": {
+          "alerts": {
+            "count": 0
+          },
+          "budget": null,
+          "cached_input_tokens": 89000,
+          "cost_usd": 0.410875,
+          "cycle": {
+            "resets_at": "2026-12-22T08:00:00+00:00",
+            "start_at": "2026-12-15T08:00:00+00:00",
+            "window_minutes": 10080
+          },
+          "cycle_freshness": "stale",
+          "input_tokens": 248000,
+          "output_tokens": 20100,
+          "quota": {
+            "active": [
+              {
+                "captured_at": "2026-12-17T12:59:59+00:00",
+                "current_percent": 41.0,
+                "freshness": "stale",
+                "key": "quota:fA5f1nHm_Y6X_JGKFje-69fip80sEv20UzAkvP7ONnw",
+                "resets_at": "2026-12-22T08:00:00+00:00",
+                "stale_after_seconds": 3600
+              }
+            ],
+            "active_window_count": 1,
+            "freshness": "stale",
+            "latest_percent": 41.0,
+            "window_count": 1
+          },
+          "reasoning_output_tokens": 4250,
+          "total_tokens": 268100
+        },
+        "periods": {
+          "daily": {
+            "display_tz": "Etc/UTC",
+            "rows": [
+              {
+                "cached_input_tokens": 6000,
+                "cost_usd": 0.037500000000000006,
+                "input_tokens": 21000,
+                "label": "2026-11-18",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 6000,
+                    "cost": 0.037500000000000006,
+                    "inputTokens": 21000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 1800,
+                    "reasoningOutputTokens": 400,
+                    "totalTokens": 22800
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 1800,
+                "reasoning_output_tokens": 400,
+                "total_tokens": 22800
+              },
+              {
+                "cached_input_tokens": 120000,
+                "cost_usd": 0.49250000000000005,
+                "input_tokens": 310000,
+                "label": "2026-12-14",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 120000,
+                    "cost": 0.49250000000000005,
+                    "inputTokens": 310000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 24000,
+                    "reasoningOutputTokens": 6000,
+                    "totalTokens": 334000
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 24000,
+                "reasoning_output_tokens": 6000,
+                "total_tokens": 334000
+              },
+              {
+                "cached_input_tokens": 55000,
+                "cost_usd": 0.22312500000000002,
+                "input_tokens": 140000,
+                "label": "2026-12-15",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 55000,
+                    "cost": 0.22312500000000002,
+                    "inputTokens": 140000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 11000,
+                    "reasoningOutputTokens": 2500,
+                    "totalTokens": 151000
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 11000,
+                "reasoning_output_tokens": 2500,
+                "total_tokens": 151000
+              },
+              {
+                "cached_input_tokens": 34000,
+                "cost_usd": 0.18775,
+                "input_tokens": 108000,
+                "label": "2026-12-17",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 34000,
+                    "cost": 0.18775,
+                    "inputTokens": 108000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 9100,
+                    "reasoningOutputTokens": 1750,
+                    "totalTokens": 117100
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 9100,
+                "reasoning_output_tokens": 1750,
+                "total_tokens": 117100
+              }
+            ],
+            "total_cost_usd": 0.9408750000000001,
+            "total_tokens": 624900
+          },
+          "monthly": {
+            "display_tz": "Etc/UTC",
+            "rows": [
+              {
+                "cached_input_tokens": 6000,
+                "cost_usd": 0.037500000000000006,
+                "input_tokens": 21000,
+                "label": "2026-11",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 6000,
+                    "cost": 0.037500000000000006,
+                    "inputTokens": 21000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 1800,
+                    "reasoningOutputTokens": 400,
+                    "totalTokens": 22800
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 1800,
+                "reasoning_output_tokens": 400,
+                "total_tokens": 22800
+              },
+              {
+                "cached_input_tokens": 209000,
+                "cost_usd": 0.903375,
+                "input_tokens": 558000,
+                "label": "2026-12",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 209000,
+                    "cost": 0.903375,
+                    "inputTokens": 558000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 44100,
+                    "reasoningOutputTokens": 10250,
+                    "totalTokens": 602100
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 44100,
+                "reasoning_output_tokens": 10250,
+                "total_tokens": 602100
+              }
+            ],
+            "total_cost_usd": 0.940875,
+            "total_tokens": 624900
+          },
+          "weekly": {
+            "display_tz": "Etc/UTC",
+            "rows": [
+              {
+                "cached_input_tokens": 89000,
+                "cost_usd": 0.41087500000000005,
+                "dollar_per_pct": 0.010021341463414636,
+                "end_at": "2026-12-22T08:00:00+00:00",
+                "input_tokens": 248000,
+                "label": "12-15 08:00",
+                "model_breakdowns": [
+                  {
+                    "cachedInputTokens": 89000,
+                    "cost": 0.41087500000000005,
+                    "inputTokens": 248000,
+                    "isFallback": false,
+                    "modelName": "gpt-5",
+                    "outputTokens": 20100,
+                    "reasoningOutputTokens": 4250,
+                    "totalTokens": 268100
+                  }
+                ],
+                "models": [
+                  "gpt-5"
+                ],
+                "output_tokens": 20100,
+                "reasoning_output_tokens": 4250,
+                "start_at": "2026-12-15T08:00:00+00:00",
+                "total_tokens": 268100,
+                "used_pct": 41.0
+              }
+            ],
+            "total_cost_usd": 0.41087500000000005,
+            "total_tokens": 268100
+          }
+        },
+        "projects": {
+          "rows": [
+            {
+              "cached_input_tokens": 215000,
+              "cost_usd": 0.9408750000000001,
+              "first_seen": "2026-11-18T00:00:00+00:00",
+              "input_tokens": 579000,
+              "key": "project:j9T_NGR_pELjF3ch4k89ROol9veZWQqwC63wJenQnJ0",
+              "label": "all-combined-codex",
+              "last_seen": "2026-12-17T14:00:00+00:00",
+              "output_tokens": 45900,
+              "reasoning_output_tokens": 10650,
+              "session_count": 1,
+              "source": "codex",
+              "total_tokens": 624900
+            }
+          ],
+          "total_cost_usd": 0.9408750000000001,
+          "total_tokens": 624900
+        },
+        "quota": {
+          "blocks": [],
+          "cycle_index": [
+            {
+              "block_count": 0,
+              "detail_stamp": "3d709afc83fa678b",
+              "end_at_utc": "2026-12-22T08:00:00Z",
+              "is_current": true,
+              "key": "milestone_cycle:p3BDhx294Os5tgJ0fmr2kvlH3CCY4FzUidBQ1XVz8rQ",
+              "label": "Dec 15\u2013Dec 22",
+              "milestone_count": 0,
+              "resets_at_utc": "2026-12-22T08:00:00Z",
+              "start_at_utc": "2026-12-15T08:00:00Z"
+            }
+          ],
+          "histories": [
+            {
+              "captured_at": "2026-12-17T12:59:59+00:00",
+              "current_percent": 41.0,
+              "forecast": {
+                "confidence": null,
+                "current_percent": 41.0,
+                "projected_percent": null,
+                "rate_percent_per_hour": null,
+                "remaining_seconds": 410400,
+                "resets_at": "2026-12-22T08:00:00+00:00",
+                "sample_count": 0,
+                "sample_span_seconds": 0,
+                "status": "stale"
+              },
+              "freshness": "stale",
+              "key": "quota:fA5f1nHm_Y6X_JGKFje-69fip80sEv20UzAkvP7ONnw",
+              "label": "Fixture weekly quota",
+              "observed_slot": "primary",
+              "source": "codex",
+              "stale_after_seconds": 3600,
+              "window_minutes": 10080
+            }
+          ],
+          "milestones": [],
+          "summary": {
+            "active": [
+              {
+                "captured_at": "2026-12-17T12:59:59+00:00",
+                "current_percent": 41.0,
+                "freshness": "stale",
+                "key": "quota:fA5f1nHm_Y6X_JGKFje-69fip80sEv20UzAkvP7ONnw",
+                "resets_at": "2026-12-22T08:00:00+00:00",
+                "stale_after_seconds": 3600
+              }
+            ],
+            "active_window_count": 1,
+            "freshness": "stale",
+            "latest_percent": 41.0,
+            "window_count": 1
+          }
+        },
+        "sessions": {
+          "rows": [
+            {
+              "cached_input_tokens": 215000,
+              "cost_usd": 0.9408750000000001,
+              "duration_min": 42600,
+              "input_tokens": 579000,
+              "key": "session:WuVVhn87AWc0TT6cv6HxBcNJlwNXZLIkehcS2MJHJmY",
+              "last_activity": "2026-12-17T14:00:00+00:00",
+              "model_breakdowns": [
+                {
+                  "cachedInputTokens": 215000,
+                  "cost": 0.9408750000000001,
+                  "inputTokens": 579000,
+                  "isFallback": false,
+                  "modelName": "gpt-5",
+                  "outputTokens": 45900,
+                  "reasoningOutputTokens": 10650,
+                  "totalTokens": 624900
+                }
+              ],
+              "models": [
+                "gpt-5"
+              ],
+              "output_tokens": 45900,
+              "project": "all-combined-codex",
+              "project_key": "project:2a7f0df122a3a42e6b13dbfe",
+              "reasoning_output_tokens": 10650,
+              "source": "codex",
+              "started_at": "2026-11-18T00:00:00+00:00",
+              "total_tokens": 624900
+            }
+          ],
+          "total_cost_usd": 0.9408750000000001,
+          "total_sessions": 1,
+          "total_tokens": 624900
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "stale",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-12-17T14:00:00Z",
+      "metadata_health": {
+        "incomplete_rows": 0,
+        "retryable": false,
+        "state": "healthy"
+      },
+      "warnings": []
+    }
+  },
+  "sync_activity": {
+    "rebuilding": false,
+    "requested_id": 0,
+    "server_epoch": "__EPOCH__",
+    "settled_id": 0,
+    "settled_status": null,
+    "settled_warnings": [],
+    "started_id": 0
+  },
+  "sync_age_s": null,
+  "sync_failure": null,
+  "transcriptsEnabled": true,
+  "trend": {
+    "avg_dollars_per_pct": null,
+    "history": [
+      {
+        "cost_usd": null,
+        "delta": null,
+        "dollar_per_pct": null,
+        "is_current": true,
+        "label": "Dec 14",
+        "used_pct": 34.0,
+        "week_start_at": "2026-12-14T14:00:00Z"
+      }
+    ],
+    "history_median_dpp": null,
+    "spark_heights": [
+      1
+    ],
+    "weeks": [
+      {
+        "cost_usd": null,
+        "delta": null,
+        "dollar_per_pct": null,
+        "is_current": true,
+        "label": "Dec 14",
+        "used_pct": 34.0,
+        "week_start_at": "2026-12-14T14:00:00Z"
+      }
+    ]
+  },
+  "update": "__UPDATE_BLOCK__",
+  "weekly": {
+    "rows": [
+      {
+        "cache_creation_tokens": 40000,
+        "cache_read_tokens": 55000,
+        "cost_usd": 2.0505,
+        "delta_cost_pct": -0.3081983805668016,
+        "dollar_per_pct": 0.06030882352941176,
+        "input_tokens": 363000,
+        "is_current": true,
+        "label": "12-14",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 2.0505,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 53000,
+        "total_tokens": 511000,
+        "used_pct": 34.0,
+        "week_end_at": "2026-12-21T14:00:00Z",
+        "week_start_at": "2026-12-14T14:00:00Z"
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "cost_usd": 2.964,
+        "delta_cost_pct": 4.255319148936169,
+        "dollar_per_pct": null,
+        "input_tokens": 573000,
+        "is_current": false,
+        "label": "12-07",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 2.964,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 83000,
+        "total_tokens": 656000,
+        "used_pct": null,
+        "week_end_at": "2026-12-14T14:00:00+00:00",
+        "week_start_at": "2026-12-07T14:00:00+00:00"
+      },
+      {
+        "cache_creation_tokens": 0,
+        "cache_read_tokens": 0,
+        "cost_usd": 0.5640000000000001,
+        "delta_cost_pct": null,
+        "dollar_per_pct": null,
+        "input_tokens": 113000,
+        "is_current": false,
+        "label": "11-16",
+        "models": [
+          {
+            "chip": "sonnet",
+            "cost_pct": 100.0,
+            "cost_usd": 0.5640000000000001,
+            "display": "sonnet-4-6",
+            "model": "claude-sonnet-4-6"
+          }
+        ],
+        "output_tokens": 15000,
+        "total_tokens": 128000,
+        "used_pct": null,
+        "week_end_at": "2026-11-23T14:00:00+00:00",
+        "week_start_at": "2026-11-16T14:00:00+00:00"
+      }
+    ],
+    "total_cost_usd": 5.5785,
+    "total_tokens": 1295000
+  }
+}

@@ -341,6 +341,45 @@ def test_forecast_confidence_boundaries_and_exact_rate_vectors(
     assert result.confidence == expected_confidence
 
 
+@pytest.mark.parametrize(
+    ("start_seconds", "expected_span", "expected_confidence"),
+    (
+        (1800, 1800, "high"),
+        (1799, 1799, "medium"),
+        (720, 720, "medium"),
+        (719, 719, "low"),
+        (3600, None, None),
+        (5400, None, None),
+    ),
+)
+def test_forecast_pace_start_measures_rate_and_confidence_from_it(
+    start_seconds: int, expected_span: int | None, expected_confidence: str | None,
+):
+    """Detects a projection or a confidence word computed over the wrong
+    period; a start at or before the window's own start changes nothing."""
+    first = AS_OF - dt.timedelta(minutes=30)
+    observations = tuple(
+        _observation(captured_at=first + dt.timedelta(seconds=450 * index),
+                     used_percent=float(index + 1),
+                     resets_at=AS_OF + dt.timedelta(hours=1), line_offset=index)
+        for index in range(5)
+    )
+
+    result = quota.forecast_quota(
+        observations, AS_OF, pace_start=AS_OF - dt.timedelta(seconds=start_seconds))
+
+    if expected_span is None:
+        assert result == quota.forecast_quota(observations, AS_OF)
+        return
+    rate = 5 / (expected_span / 3600)
+    assert result.status == "ok"
+    assert result.rate_percent_per_hour == pytest.approx(rate)
+    assert result.projected_percent == pytest.approx(5 + rate)
+    assert result.sample_count == 4
+    assert result.sample_span_seconds == expected_span
+    assert result.confidence == expected_confidence
+
+
 def test_forecast_uses_native_cycle_elapsed_time_instead_of_activity_burst_time():
     identity = _identity(window_minutes=10_080)
     cycle_start = AS_OF - dt.timedelta(hours=28)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import bisect
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -24,7 +25,7 @@ from typing import Any, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
 import _cctally_quota
-from _cctally_core import get_week_start_name
+from _cctally_core import get_week_start_name, without_tracebacks
 from _cctally_cache import (
     _require_codex_service_tier, codex_root_scope_identity, codex_root_withheld,
 )
@@ -916,6 +917,10 @@ class SourceCapabilityUnavailable(ValueError):
 
 class SourceResourceNotFound(LookupError):
     """A valid opaque resource key has no row in its provider state."""
+
+
+class SourceResourceStale(LookupError):
+    """A listed resource can no longer be shown as its listing states it."""
 
 
 @dataclass(frozen=True)
@@ -2184,6 +2189,21 @@ def source_detail_lookup(
     return _public_copy(key_matches[0])  # type: ignore[return-value]
 
 
+def source_rows_for_key(
+    bundle: object, source: str, resource: str, key: str,
+) -> "tuple[Mapping[str, object], ...]":
+    """Every published row of ``source``'s primary ``resource`` collection
+    that carries ``key``: none when the bundle or the collection is missing,
+    and more than one when rows share a key."""
+    try:
+        data = bundle.sources[source].data
+    except (AttributeError, KeyError, TypeError):
+        return ()
+    return tuple(
+        row for row in _rows_at(data, _RESOURCE_ROWS[resource])
+        if isinstance(row, Mapping) and row.get("key") == key)
+
+
 def codex_projection_coherence(
     context: DashboardReadContext,
 ) -> ProjectionCoherence:
@@ -3376,7 +3396,8 @@ def _codex_cache_report_wire(
             display_tz=display_tz,
             pricing=c.CODEX_MODEL_PRICING,
             cost_calculator=(
-                lambda _model, _usage, _mode, cost: float(cost or 0.0)
+                lambda _model, _usage, _mode, cost, *, request_at: float(
+                    cost or 0.0)
             ),
         )
         if not rows:
@@ -3610,7 +3631,8 @@ def _codex_cache_report_wire(
             anomaly_window_days=window_days,
             display_tz=display_tz,
             pricing=c.CODEX_MODEL_PRICING,
-            cost_calculator=lambda _model, _usage, _mode, cost: float(cost or 0.0),
+            cost_calculator=lambda _model, _usage, _mode, cost, *, request_at: (
+                float(cost or 0.0)),
         )
     else:
         result = crk.classify_and_summarize(
@@ -4094,7 +4116,8 @@ class _TitledCodexMetadata(Mapping):
 
     def session_lookup(self) -> "_CodexSessionMetadataLookup":
         if self._session_lookup is None:
-            self._session_lookup = _CodexSessionMetadataLookup(self)
+            # The map itself, not this holder of the lookup (#1104).
+            self._session_lookup = _CodexSessionMetadataLookup(self._metadata)
         return self._session_lookup
 
     def __getitem__(self, key):
@@ -4265,7 +4288,8 @@ def _codex_conversation_metadata(
                 "started_at": started_at or (inherited or {}).get("started_at"),
             }
     except sqlite3.Error as exc:
-        return _CodexConversationMetadataRead({}, {}, exc)
+        return _CodexConversationMetadataRead(
+            {}, {}, without_tracebacks(exc))
     by_identity: dict[tuple[str, str, str], dict[str, object]] = {}
     if build_identity_map and identity_map is not None:
         by_identity = {key: dict(value) for key, value in identity_map.items()}
@@ -4274,7 +4298,8 @@ def _codex_conversation_metadata(
             by_identity = _codex_identity_map(
                 cache_conn, accounting_entries, inventory)
         except sqlite3.Error as exc:
-            return _CodexConversationMetadataRead({}, {}, exc)
+            return _CodexConversationMetadataRead(
+                {}, {}, without_tracebacks(exc))
     return _CodexConversationMetadataRead(metadata, by_identity, None)
 
 
@@ -10208,7 +10233,8 @@ def _probe_codex_detail_metadata_health_leg(
             root_scope=context.codex_root_scope,
         )
     except (sqlite3.Error, RuntimeError) as exc:
-        return build_metadata_health("transient_read_failure"), exc
+        return (build_metadata_health("transient_read_failure"),
+                without_tracebacks(exc))
     if probe.incomplete_rows > 0:
         return build_metadata_health(
             "malformed_row_partial", incomplete_rows=probe.incomplete_rows,
@@ -10843,7 +10869,7 @@ def _capture_codex_accounting(
     path_scope: object,
     incomplete_rows: int,
     failed_legs: tuple[str, ...] = (),
-    leg_errors: "list[tuple[str, BaseException]] | None" = None,
+    leg_errors: "list[tuple[str, str]] | None" = None,
     inventory: "CodexThreadMetadataInventory | None" = None,
 ) -> _CodexAccountingCapture:
     """Read the incremental accounting carrier without folding public views.
@@ -10907,7 +10933,7 @@ def _capture_codex_accounting(
             metadata_read_failed = True
             failed_legs = (*failed_legs, "fallback_accounting")
             if leg_errors is not None:
-                leg_errors.append(("fallback_accounting", exc))
+                leg_errors.append(("fallback_accounting", type(exc).__name__))
             return ()
     # §4.6 rule 1: the qualified read is skipped when a leg before it has
     # already failed. Its result could not be published anyway, and issuing it
@@ -10993,7 +11019,7 @@ def _capture_codex_accounting(
             if metadata_read_failed:
                 failed_legs = (*failed_legs, "qualified_accounting")
                 if leg_errors is not None:
-                    leg_errors.append(("qualified_accounting", exc))
+                    leg_errors.append(("qualified_accounting", type(exc).__name__))
             prepare_fallback()
             entries = fallback_entries()
             dirty_accounts = tuple(sorted({
@@ -11150,7 +11176,8 @@ def read_account_registry(stats_conn, provider: str) -> AccountRegistryReading:
             count=int(_cctally_account.real_account_count(stats_conn, provider)),
         )
     except (ImportError, sqlite3.Error) as exc:
-        return AccountRegistryReading(count=None, error=exc)
+        return AccountRegistryReading(
+            count=None, error=without_tracebacks(exc))
 
 
 @dataclass(frozen=True)
@@ -11344,7 +11371,7 @@ def capture_codex_source_state(
             else:
                 accounting_start = min(accounting_start, budget_start)
         with _lib_perf.phase("source.accounting"):
-            leg_errors: "list[tuple[str, BaseException]]" = []
+            leg_errors: "list[tuple[str, str]]" = []
             failed_legs: tuple[str, ...] = ()
             inventory = None
             # #862 T10: with a matching Codex cut the whole capture reads the
@@ -11400,7 +11427,7 @@ def capture_codex_source_state(
                     )
                 except sqlite3.Error as exc:
                     failed_legs = (*failed_legs, "accounting_health")
-                    leg_errors.append(("accounting_health", exc))
+                    leg_errors.append(("accounting_health", type(exc).__name__))
                     health = CodexProjectMetadataHealth(
                         total_rows=0, qualified_rows=0,
                         missing_conversation_key_rows=0,
@@ -11412,7 +11439,8 @@ def capture_codex_source_state(
                         context, inventory, accounting_start, accounting_end))
                 if probe_error is not None:
                     failed_legs = (*failed_legs, "detail_probe")
-                    leg_errors.append(("detail_probe", probe_error))
+                    leg_errors.append(
+                        ("detail_probe", type(probe_error).__name__))
                 accounting = _capture_codex_accounting(
                     context,
                     accounting_start=accounting_start,
@@ -11434,7 +11462,7 @@ def capture_codex_source_state(
             # cannot resolve a native cycle. Capture the fault beside the
             # value, then defer it until the build knows that branch is live.
             accounting_exists = False
-            accounting_exists_error = exc
+            accounting_exists_error = without_tracebacks(exc)
         conversation_metadata = _codex_conversation_metadata(
             context.cache_conn,
             inventory=inventory,
@@ -11457,7 +11485,8 @@ def capture_codex_source_state(
                 failed_legs=(*accounting.failed_legs, "conversation_metadata"),
             )
             leg_errors.append(
-                ("conversation_metadata", conversation_metadata.error))
+                ("conversation_metadata",
+                 type(conversation_metadata.error).__name__))
         # #888 S2 item 2b: a cold fallback consumes only now, once its
         # metadata and identity map are known to have succeeded.
         accounting = _finalize_codex_fallback_consumption(
@@ -11470,7 +11499,7 @@ def capture_codex_source_state(
                 "Codex metadata legs failed (%s); publishing a retryable "
                 "transient health result for this generation",
                 ", ".join(
-                    f"{leg}:{type(error).__name__}"
+                    f"{leg}:{error}"
                     for leg, error in sorted(leg_errors, key=lambda pair: pair[0])
                 ),
             )
@@ -11784,7 +11813,7 @@ def _build_codex_source_state(
             _warn_codex_budget_window_once("accounting_range")
         else:
             accounting_start = min(accounting_start, budget_start)
-    builder_leg_errors: "list[tuple[str, BaseException]]" = []
+    builder_leg_errors: "list[tuple[str, str]]" = []
     builder_failed_legs: tuple[str, ...] = ()
     builder_inventory: "CodexThreadMetadataInventory | None" = None
     if capture is not None:
@@ -11803,7 +11832,7 @@ def _build_codex_source_state(
             )
         except sqlite3.Error as exc:
             builder_failed_legs = (*builder_failed_legs, "accounting_health")
-            builder_leg_errors.append(("accounting_health", exc))
+            builder_leg_errors.append(("accounting_health", type(exc).__name__))
             health = CodexProjectMetadataHealth(
                 total_rows=0, qualified_rows=0,
                 missing_conversation_key_rows=0, missing_thread_join_rows=0,
@@ -11814,7 +11843,8 @@ def _build_codex_source_state(
                 context, builder_inventory, accounting_start, accounting_end))
         if builder_probe_error is not None:
             builder_failed_legs = (*builder_failed_legs, "detail_probe")
-            builder_leg_errors.append(("detail_probe", builder_probe_error))
+            builder_leg_errors.append(
+                ("detail_probe", type(builder_probe_error).__name__))
         accounting_capture = _capture_codex_accounting(
             context,
             accounting_start=accounting_start,
@@ -11893,7 +11923,8 @@ def _build_codex_source_state(
     ):
         codex_failed_legs = (*codex_failed_legs, "conversation_metadata")
         builder_leg_errors.append(
-            ("conversation_metadata", conversation_metadata_read.error))
+            ("conversation_metadata",
+             type(conversation_metadata_read.error).__name__))
     if capture is None and codex_failed_legs:
         # The capture path emits this line itself; on the direct builder path
         # it is emitted here, once, naming the sorted failed legs and their
@@ -11902,7 +11933,7 @@ def _build_codex_source_state(
             "Codex metadata legs failed (%s); publishing a retryable "
             "transient health result for this generation",
             ", ".join(
-                f"{leg}:{type(error).__name__}"
+                f"{leg}:{error}"
                 for leg, error in sorted(
                     builder_leg_errors, key=lambda pair: pair[0])
             ) or ", ".join(sorted(codex_failed_legs)),
@@ -11966,7 +11997,9 @@ def _build_codex_source_state(
         cycle = None
     if cycle is None and capture is not None:
         if capture.accounting_exists_error is not None:
-            raise capture.accounting_exists_error
+            # A copy: the frames it crosses hold the capture (#1104).
+            raise copy.copy(capture.accounting_exists_error) \
+                from capture.accounting_exists_error
         accounting_exists = capture.accounting_exists
     elif cycle is None:
         accounting_exists = has_cached_codex_accounting_entries(

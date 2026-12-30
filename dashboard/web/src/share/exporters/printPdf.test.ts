@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Spec §11.2 — printPdf mounts the HTML body in a hidden iframe and
 // calls the browser's native print() dialog. We can't drive a real
 // print dialog in jsdom, but we can assert the iframe lifecycle:

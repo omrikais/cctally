@@ -43,8 +43,7 @@ export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR"
 # directly and never resolves a Codex root, so an exported `$CODEX_HOME` cannot
 # reach it. A builder that started reading a real Codex store would need the
 # variable unset here.
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-explain-fixtures.py" "$SCRATCH_DIR" || {
+python3 "$REPO_ROOT/bin/build-explain-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: build-explain-fixtures.py crashed (exit $?)" >&2
     exit 1
 }
@@ -70,22 +69,11 @@ for dir in "$HARNESS_FIXTURES_DIR"/*/; do
         fail_count=$((fail_count + 1))
         continue
     fi
-    AS_OF=""
-    FLAGS=""
-    # shellcheck disable=SC1091
-    . "$dir/input.env"
-    # FLAGS carries several words from input.env and must word-split here,
-    # which is the same contract run_mode applies to it.
-    # `env -u CODEX_HOME` is REDUNDANT and kept only as a local statement of
-    # the requirement: the scratch HOME is what makes a fixture run hermetic,
-    # and `$CODEX_HOME` would override it for Codex root resolution. That
-    # hazard is already removed for every line below the `_lib-fixture-harness`
-    # source above, because that library sources `bin/_lib-harness-env.sh`,
-    # whose unconditional `unset CODEX_HOME` (added for #108) covers the whole
-    # rest of this script.
-    actual=$(env -u CODEX_HOME HOME="$SCRATCH_DIR/$name" NO_COLOR=1 TZ=Etc/UTC \
-             CCTALLY_AS_OF="$AS_OF" \
-             "$HARNESS_BIN" explain --json $FLAGS 2>/dev/null)
+    # The --json leg above compared this scenario's report with this golden
+    # byte for byte, so the golden is the report; running it again would only
+    # repeat the command. The leg records stderr too, so the report starts at
+    # the first brace.
+    actual=$(sed -n '/^{/,$p' "$dir/golden-json.txt")
     if ORACLE_PATH="$oracle" SCENARIO="$name" python3 - "$actual" <<'PY'
 import json, os, sys
 

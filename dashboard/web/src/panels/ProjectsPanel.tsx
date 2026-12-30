@@ -42,22 +42,31 @@ import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
 import { openShareModal } from '../store/shareSlice';
 import { cardRegionClick } from '../lib/cardRegion';
+import { CostFigure } from '../components/AntigravityFigures';
+import { emptyCopy } from '../lib/antigravity';
 import { fmt } from '../lib/fmt';
 import {
   panelReadState,
   presentationProjects,
   presentationProviders,
+  type ProjectPresentationRow,
 } from '../lib/dashboardPresentation';
 import { formatSpan } from '../lib/projectWindow';
 import { withheldMessage } from '../lib/withheldCopy';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { warningForDomain } from '../lib/sourceGating';
+import { compositionText } from '../lib/allComposition';
+import type { SourceName } from '../lib/providers';
 import { providerIsDecorated } from '../store/accountFocus';
 import { PROJECTS_MERGED_ACCOUNTS_NOTE } from '../lib/projectsColumns';
 import { DegradedChip } from './sourcePanel';
 import { ProjectLabel } from '../components/ProjectLabel';
 
 const TOP_N = 5;
+
+// Some of the row's calls are not in its cost.
+const isPartial = (row: ProjectPresentationRow) =>
+  row.cost == null || (row.antigravity?.unpriced_calls ?? 0) > 0;
 
 // #846 M2. The one new dashboard string, carried as the client's own copy.
 // The server keeps the whole warning-code vocabulary; this panel keys on the
@@ -103,7 +112,8 @@ export function ProjectsPanel() {
   // §4.2 — one legend for the percentage slot, on EVERY tab. The
   // recomputation was never All-specific: the Codex tab already showed a
   // share of cost in the slot the Claude tab uses for a share of quota.
-  const metricName = activeSource === 'claude' ? 'share of quota' : 'share of cost';
+  const metricName = activeSource === 'claude' ? 'share of quota'
+    : rows.some(isPartial) ? 'share of known cost' : 'share of cost';
   // #278 §1.4: during the cheap first-paint seed the projects envelope is
   // still null / empty; show a loading skeleton instead of the "restart the
   // dashboard" / "no activity" copy, which would wrongly imply a broken instance.
@@ -255,7 +265,7 @@ export function ProjectsPanel() {
             />
           ) : (
             <div className="panel-empty">
-              Projects data unavailable — restart the dashboard.
+              {emptyCopy(env, activeSource, 'Projects data unavailable — restart the dashboard.')}
             </div>
           )}
         </div>
@@ -265,7 +275,8 @@ export function ProjectsPanel() {
 
   const top = rows.slice(0, TOP_N);
   const tail = rows.slice(TOP_N);
-  const tailCost = tail.reduce((s, r) => s + r.cost, 0);
+  const tailCost = tail.some((r) => r.cost != null)
+    ? tail.reduce((s, r) => s + (r.cost ?? 0), 0) : null;
   // tailPctRaw treats null attributed_pct as 0 — fine for "+N more"
   // rollup semantics where the sum represents the visible share of
   // attributed_pct (null rows by definition contribute no attribution).
@@ -281,6 +292,7 @@ export function ProjectsPanel() {
   const noteParts = [
     rangeSpan,
     activeSource === 'all' ? 'by provider' : null,
+    activeSource === 'all' ? compositionText(env).missing : null,
   ].filter((part): part is string => part != null);
   const rangeNote = activeSource === 'claude' || noteParts.length === 0
     ? null
@@ -298,7 +310,7 @@ export function ProjectsPanel() {
   // Codex tab ranks Codex projects — so on that tab it would describe a
   // population the figures beneath it are not computed over. Under All the
   // ranking does fold every Claude account into one row set, so it stays.
-  const mergedNote = activeSource !== 'codex' && providerIsDecorated(env, 'claude')
+  const mergedNote = (activeSource === 'claude' || activeSource === 'all') && providerIsDecorated(env, 'claude')
     ? (
       <div className="panel-range-note projects-merged-note">
         {PROJECTS_MERGED_ACCOUNTS_NOTE}
@@ -310,14 +322,14 @@ export function ProjectsPanel() {
     dispatch({ type: 'OPEN_MODAL', kind: 'projects' });
   };
 
-  const openRow = (source: 'claude' | 'codex', key: string) => {
+  const openRow = (source: SourceName, key: string) => {
     if (source === 'claude' && activeSource === 'claude') {
       dispatch({ type: 'OPEN_MODAL', kind: 'projects', projectKey: key });
     } else {
       dispatch({ type: 'OPEN_SOURCE_DETAIL', source, resource: 'project', key });
     }
   };
-  const onRowClick = (source: 'claude' | 'codex', key: string) => (e: MouseEvent) => {
+  const onRowClick = (source: SourceName, key: string) => (e: MouseEvent) => {
     e.stopPropagation();
     openRow(source, key);
   };
@@ -326,7 +338,8 @@ export function ProjectsPanel() {
   // comment on the cost bar used to assert the row already named them; it did
   // not, and the bar is the only other thing in the row that could have.
   const rowAccessibleName = (r: (typeof rows)[number]): string => {
-    const figures = `${fmt.usd2(r.cost)}, ${
+    const figures = `${r.cost == null ? 'no known cost'
+      : `${isPartial(r) ? 'at least ' : ''}${fmt.usd2(r.cost)}`}, ${
       r.pct == null ? `no ${metricName}` : `${fmt.pct0(r.pct)} ${metricName}`
     }`;
     return activeSource === 'claude'
@@ -363,9 +376,9 @@ export function ProjectsPanel() {
                 ? CODEX_METADATA_RETRY_NOTE
                 : activeSource === 'claude'
                   ? 'No project activity yet this week.'
-                  : rangeSpan == null
+                  : emptyCopy(env, activeSource, rangeSpan == null
                     ? 'No project activity in this window.'
-                    : `No project activity in ${rangeSpan}.`}
+                    : `No project activity in ${rangeSpan}.`)}
             </div>
           )
         ) : (
@@ -383,7 +396,7 @@ export function ProjectsPanel() {
             ) : null}
             <div className="projects-legend" data-card-region-ignore>% = {metricName}</div>
             {top.map((r) => {
-              const widthPct = (r.cost / leaderCost) * 100;
+              const widthPct = ((r.cost ?? 0) / leaderCost) * 100;
               const barStyle = { '--w': `${widthPct}%` } as CSSProperties;
               const body = (
                 <>
@@ -400,7 +413,7 @@ export function ProjectsPanel() {
                       NOT the project's usage %, so a progressbar valuenow
                       would mislead. */}
                   <div className="lb-bar" style={barStyle} aria-hidden="true" />
-                  <span className="cost">{fmt.usd2(r.cost)}</span>
+                  <span className="cost"><CostFigure cost={r.cost} antigravity={r.antigravity} /></span>
                   <span className="pct">
                     <span className="pct-value">
                       {r.pct == null ? '—' : fmt.pct0(r.pct)}
@@ -482,10 +495,12 @@ export function ProjectsPanel() {
                 <span className="name muted">+{tail.length} more</span>
                 <div
                   className="lb-bar muted"
-                  style={{ '--w': `${(tailCost / leaderCost) * 100}%` } as CSSProperties}
+                  style={{ '--w': `${((tailCost ?? 0) / leaderCost) * 100}%` } as CSSProperties}
                   aria-hidden="true"
                 />
-                <span className="cost muted">{fmt.usd2(tailCost)}</span>
+                <span className="cost muted">
+                  {tailCost != null && tail.some(isPartial) ? '≥' : ''}{fmt.usd2(tailCost)}
+                </span>
                 <span className="pct muted">
                   {tailPctRaw === 0 ? '—' : fmt.pct0(tailPctRaw)}
                 </span>

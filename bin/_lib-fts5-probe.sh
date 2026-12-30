@@ -32,8 +32,8 @@
 # connection, so there is nothing to clean up and no `mktemp` template to get
 # wrong.
 #
-# Sourced by bin/_lib-test-contract.sh and executable for a workflow step, which
-# cannot source a library in one step and call a function from another.
+# Executable, because bin/cctally-test-all is Python and a workflow step cannot
+# source a library in one step and call a function from another.
 #
 # PUBLIC: published to the mirror by the `bin/_lib-*` glob, deliberately. It
 # carries no host-specific path and no maintainer-local assumption.

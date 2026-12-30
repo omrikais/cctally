@@ -5,6 +5,7 @@ import { PanelSkeleton } from '../components/PanelSkeleton';
 import { PanelReadFailure, PanelReadFailures } from '../components/PanelReadFailure';
 import { ShareIcon } from '../components/ShareIcon';
 import { ExpandButton } from '../components/ExpandButton';
+import { CostFigure, UnpricedModels } from '../components/AntigravityFigures';
 import { ModelLegend } from '../components/ModelLegend';
 import { fmt } from '../lib/fmt';
 import { dispatch, getState, subscribeStore } from '../store/store';
@@ -15,15 +16,19 @@ import { BoardModeContext } from '../lib/boardModeContext';
 import { summarize } from '../lib/summaryWindow';
 import { cardRegionClick } from '../lib/cardRegion';
 import {
+  compositionSources,
   failedSources,
   panelReadState,
   presentationPeriodRows,
   presentationProviders,
 } from '../lib/dashboardPresentation';
 import type { PeriodRow } from '../types/envelope';
+import { emptyCopy } from '../lib/antigravity';
 import { modelChipStyle } from '../lib/model';
+import { PROVIDER_LABEL } from '../lib/providers';
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
-import { providerLegs, weeklySpan } from '../lib/periodFooter';
+import { unreadProviders } from '../lib/allComposition';
+import { costIsPartial, knownCost, legCost, providerLegs, weeklySpan } from '../lib/periodFooter';
 import { formatSpan } from '../lib/projectWindow';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 
@@ -51,7 +56,7 @@ function Row({ r, isFirstMount, reduced }: { r: PeriodRow; isFirstMount: boolean
           {r.is_current && <span className="pill-current">Now</span>}
         </span>
         <span className="right">
-          <span className="cost">{fmt.usd2(r.cost_usd)}</span>
+          <span className="cost"><CostFigure cost={r.cost_usd} antigravity={r.antigravity} /></span>
           <span className={`delta ${deltaCls}`}>{fmt.deltaPct(r.delta_cost_pct)}</span>
         </span>
       </div>
@@ -66,6 +71,7 @@ function Row({ r, isFirstMount, reduced }: { r: PeriodRow; isFirstMount: boolean
         ))}
       </div>
       <ModelLegend models={r.models} />
+      <UnpricedModels row={r.antigravity} />
     </div>
   );
 }
@@ -80,9 +86,10 @@ export function WeeklyPanel() {
   const { accountKey } = useAccountScope(activeSource, scopeProviderFor(activeSource));
   const reads = panelReadState(env, activeSource, 'weekly', accountKey);
   const failed = failedSources(reads);
+  const unread = activeSource === 'all' ? unreadProviders(env) : [];
   const mode = useContext(BoardModeContext);
   const providerGroups = activeSource === 'all'
-    ? (['claude', 'codex'] as const).map((source) => {
+    ? compositionSources(env, 'all').map((source) => {
         const rows = allRows.filter((row) => row.source === source);
         return {
           source, rows, read: reads.find((read) => read.source === source)!, ...summarize(rows, mode),
@@ -93,13 +100,15 @@ export function WeeklyPanel() {
   const visible = providerGroups?.flatMap((group) => group.visible) ?? singleSummary.visible;
   const hiddenCount = providerGroups?.reduce((sum, group) => sum + group.hiddenCount, 0)
     ?? singleSummary.hiddenCount;
-  const total = allRows.reduce((sum, row) => sum + row.cost_usd, 0);
+  const total = knownCost(allRows);
   // A row is a BILLING CYCLE, not a calendar week. An Anthropic quota credit
   // ends one cycle and begins another inside the same week, so a credited
   // week supplies two rows and "12w total" would name twelve weeks over a
   // span of nine. Claude therefore counts in the same noun Codex already
   // used, and the footer spells the count out rather than abbreviating it.
-  const rowNoun = activeSource === 'all' ? 'provider periods' : 'cycles';
+  // An Antigravity row is a calendar week.
+  const rowNoun = (activeSource === 'all' ? 'provider period'
+    : activeSource === 'antigravity' ? 'week' : 'cycle') + (allRows.length === 1 ? '' : 's');
   const totalLabel = `${allRows.length} ${rowNoun}`;
   const hydrating = presentationProviders(env, activeSource).hydrating;
   const reduced = useReducedMotion();
@@ -107,9 +116,10 @@ export function WeeklyPanel() {
   // §5.2 — the combined figure keeps its place and gains the two things that
   // make it readable: the span it covers (exact dates, from the per-row bounds
   // both providers already carry) and the provider split it is made of.
-  const legs = activeSource === 'all' ? providerLegs(allRows, failed) : null;
-  // A failed provider without rows leaves the sum short of a combined cost.
-  const partial = legs?.some((leg) => leg.cost == null) ?? false;
+  const legs = activeSource === 'all' ? providerLegs(allRows, compositionSources(env, 'all'), failed, unread) : null;
+  // A failed provider without rows, or a call without a price, leaves the sum
+  // short of the whole cost.
+  const partial = (legs?.some((leg) => leg.partial) ?? false) || allRows.some(costIsPartial);
   // The end is CLAMPED to the snapshot instant. The current row's
   // `week_end_at` is its reset, so the unclamped span named the coming
   // Sunday — a date that has not happened — beside a combined cost.
@@ -184,7 +194,7 @@ export function WeeklyPanel() {
           hydrating || reads.some((read) => read.status === 'loading') ? (
             <PanelSkeleton />
           ) : (
-            <div className="panel-empty">No usage history yet.</div>
+            <div className="panel-empty">{emptyCopy(env, activeSource, 'No usage history yet.')}</div>
           )
         ) : providerGroups ? (
           <div className="source-all-sections provider-composition provider-composition--panel">
@@ -201,15 +211,17 @@ export function WeeklyPanel() {
                       absolutely positioned, so it is out of flow and the head's
                       flex `gap` does not grow. */}
                   <h3 className="sr-only" id={`weekly-panel-${group.source}-heading`}>
-                    {group.source === 'claude' ? 'Claude' : 'Codex'} weekly quota history
+                    {PROVIDER_LABEL[group.source]} {group.source === 'antigravity' ? 'weekly usage' : 'weekly quota history'}
                   </h3>
                   <span className={`source-chip source-chip--${group.source}`}>
-                    {group.source === 'claude' ? 'Claude' : 'Codex'}
+                    {PROVIDER_LABEL[group.source]}
                   </span>
                   <span className="provider-summary-label">
-                    {group.rows.length === 0 && group.read.status !== 'ok'
-                      ? group.read.status === 'failed' ? 'unavailable' : 'loading'
-                      : `${group.rows.length} cycles`}
+                    {group.rows.length === 0 && (group.read.status !== 'ok' || unread.includes(group.source))
+                      ? group.read.status === 'failed' ? 'unavailable'
+                        : group.read.status === 'ok' ? 'not read' : 'loading'
+                      : `${group.rows.length} ${group.source === 'antigravity' ? 'week' : 'cycle'}${
+                        group.rows.length === 1 ? '' : 's'}`}
                   </span>
                 </div>
                 {group.read.status === 'failed' && (
@@ -224,7 +236,9 @@ export function WeeklyPanel() {
                 {group.visible.length === 0 ? (
                   group.read.status === 'failed' ? null
                     : group.read.status === 'loading' ? <PanelSkeleton lines={2} />
-                      : <div className="panel-source-empty">No quota history yet.</div>
+                      : <div className="panel-source-empty">
+                        {group.source === 'antigravity' ? 'No calls in this range.' : 'No quota history yet.'}
+                      </div>
                 ) : group.visible.map((r) => (
                   <Row
                     key={keyOf(r, 'week')}
@@ -290,7 +304,7 @@ export function WeeklyPanel() {
               {legs.map((leg, index) => (
                 <span key={leg.source} className="period-foot-leg">
                   {index > 0 && <span className="sep" aria-hidden="true"> · </span>}
-                  {leg.label} {leg.cost == null ? 'unavailable' : fmt.usd2(leg.cost)}
+                  {leg.label} {legCost(leg)}
                 </span>
               ))}
             </span>

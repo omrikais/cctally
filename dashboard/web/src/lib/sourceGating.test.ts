@@ -15,6 +15,7 @@ import {
   makeCodexSourceEntry,
   makeEmptyCombinedLeg,
   makeHydratingEntry,
+  makeParticipatingAllEntry,
   makeSourceEnvelope,
 } from '../test-utils/sourceEnvelope';
 import type {
@@ -374,11 +375,34 @@ describe('combinedPresentation', () => {
   });
 });
 
+// #1146 — a tab that knows `composed` must read it. The older keys then say
+// "reload this page", which would be false here.
+describe('the All composition with Antigravity', () => {
+  it('reads the three-provider total and never the reload notice', () => {
+    const result = combinedPresentation(makeParticipatingAllEntry());
+    expect(result.contributors).toEqual(['claude', 'codex', 'antigravity']);
+    expect(result.value?.costUsd).toBeCloseTo(makeAllSourceEntry().data!.combined!.cost_usd + 2.5, 9);
+    expect(result.unavailable).toBeNull();
+  });
+
+  it('states the composed reason when the total is withheld', () => {
+    const entry = makeParticipatingAllEntry(undefined, {
+      combined: null,
+      combined_unavailable: { code: 'antigravity_cost_unavailable', message: 'No price.', causes: [] },
+    });
+    expect(combinedPresentation(entry).unavailable).toEqual({
+      code: 'antigravity_cost_unavailable', message: 'No price.',
+    });
+  });
+});
+
 describe('combinedHeading', () => {
   it.each([
     [['claude', 'codex'], 'COMBINED · CURRENT CYCLES'],
     [['claude'], 'CLAUDE · CURRENT CYCLE'],
     [['codex'], 'CODEX · CURRENT CYCLE'],
+    [['antigravity'], 'ANTIGRAVITY · THIS WEEK'],
+    [['claude', 'codex', 'antigravity'], 'COMBINED · CURRENT CYCLES'],
     [[], 'CURRENT CYCLES · NO DATA'],
   ] as const)('names its actual contributors: %s', (contributors, expected) => {
     expect(combinedHeading([...contributors])).toBe(expected);

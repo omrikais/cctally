@@ -206,7 +206,8 @@ export function scopeToAccount(
   const entry = provider == null
     ? null
     : ((env?.sources?.[provider] ?? null) as SourceEntry<unknown> | null);
-  const parent = (entry?.data ?? null) as CodexSourceData | null;
+  // Antigravity's data has another shape and no accounts to scope by.
+  const parent = (provider === 'antigravity' ? null : entry?.data ?? null) as CodexSourceData | null;
   const scopes = provider === SCOPED_SOURCE ? accountScopesOf(entry) : null;
   const supported = scopes != null;
   const key = provider == null ? null : resolveAccountFocus(env, provider, stored);

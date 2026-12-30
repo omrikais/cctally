@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ALL_ACCOUNTS } from './accountFocus';
 import type { Action, UIState } from './store';

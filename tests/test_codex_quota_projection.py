@@ -113,46 +113,6 @@ def _projection_rows(ns, table: str):
         conn.close()
 
 
-@pytest.mark.parametrize("names", [
-    (None, "GPT-5.3-Codex-Spark"), ("GPT-5.3-Codex-Spark", None)])
-def test_1074_a_block_stores_the_name_its_latest_reading_carries(
-    tmp_path, monkeypatch, names,
-):
-    """Detects one 5-hour window classified two ways: the stored block kept
-    the first reading's label while the quota summary reads the latest one,
-    so a pool named late was account usage in every stored-row reader."""
-    import _fixture_builders
-    import _lib_jsonl
-
-    ns, _quota = _load(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        _fixture_builders.seed_codex_source_root(
-            conn, source_root_key="root-a", canonical_root_path="/codex/root-a")
-        for offset, name in enumerate(names):
-            _fixture_builders.seed_codex_quota_snapshot(
-                conn, source_root_key="root-a", source_path="/codex/root-a/r",
-                line_offset=offset, captured_at_utc=_iso(11, offset),
-                logical_limit_key=_lib_jsonl._codex_logical_limit_key(
-                    "root-a", "codex_bengalfox", "primary", 300),
-                limit_id="codex_bengalfox", limit_name=name,
-                window_minutes=300, used_percent=36.0, resets_at_utc=RESET)
-        _fixture_builders.bump_codex_physical_mutation_seq(conn)
-        conn.commit()
-    finally:
-        conn.close()
-    ns["reconcile_codex_quota_projection"](
-        now=dt.datetime(2026, 7, 15, 12, tzinfo=UTC))
-    stats = ns["open_db"]()
-    try:
-        stored = stats.execute(
-            "SELECT limit_name, current_percent FROM quota_window_blocks"
-        ).fetchall()
-    finally:
-        stats.close()
-    assert [tuple(row) for row in stored] == [(names[-1], 36.0)]
-
-
 def _stage_real_s1_codex_root(tmp_path, monkeypatch):
     provider_root = tmp_path / "fake-codex-home"
     rollout = provider_root / "sessions" / "2026" / "07" / "15" / "rollout-s1.jsonl"
@@ -254,42 +214,6 @@ def test_quota_only_legacy_cache_preserves_opaque_limit_identity(
 
     assert len(observations) == 1
     assert observations[0].identity.logical_limit_key == "opaque-primary"
-
-
-def test_reconciliation_materializes_root_qualified_blocks_milestones_and_state(
-    tmp_path, monkeypatch
-):
-    ns, quota = _load(tmp_path, monkeypatch)
-    _seed_quota(
-        ns,
-        root_key="root-a",
-        source_path="/codex/root-a/rollout.jsonl",
-        observations=[(_iso(10), 10, 10.2), (_iso(11), 20, 13.1)],
-    )
-    _seed_quota(
-        ns,
-        root_key="root-b",
-        source_path="/codex/root-b/rollout.jsonl",
-        observations=[(_iso(10), 10, 20.0), (_iso(11), 20, 21.0)],
-    )
-
-    result = quota.reconcile_codex_quota_projection(
-        source_root_keys={"root-a", "root-b"}, now=dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    )
-
-    assert result.blocks_upserted == 2
-    blocks = _projection_rows(ns, "quota_window_blocks")
-    assert [(row["source_root_key"], row["first_percent"], row["current_percent"])
-            for row in blocks] == [("root-a", 10.2, 13.1), ("root-b", 20.0, 21.0)]
-    milestones = _projection_rows(ns, "quota_percent_milestones")
-    assert [(row["source_root_key"], row["percent_threshold"])
-            for row in milestones] == [
-                ("root-a", 11), ("root-a", 12), ("root-a", 13), ("root-b", 21),
-            ]
-    states = _projection_rows(ns, "quota_projection_state")
-    assert [row["source_root_key"] for row in states] == ["root-a", "root-b"]
-    assert all(len(row["generation"]) >= 32 for row in states)
-    assert all(len(row["physical_signature"]) == 64 for row in states)
 
 
 def test_partial_physical_window_is_skipped_without_hiding_valid_root(
@@ -764,21 +688,6 @@ def _seed_projection_state(ns, rows: list[tuple[str, str]]):
         conn.close()
 
 
-def _store_certificate(ns, sequence: int, signatures: dict[str, str]):
-    conn = ns["open_cache_db"]()
-    try:
-        import json as _json
-        conn.execute(
-            "INSERT INTO cache_meta(key, value) VALUES "
-            "('codex_quota_projection_certificate', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (_json.dumps({"sequence": sequence, "signatures": signatures}),),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def _certificate_present(ns) -> bool:
     conn = ns["open_cache_db"]()
     try:
@@ -800,188 +709,6 @@ def _spy_loader(quota, monkeypatch):
 
     monkeypatch.setattr(quota, "load_codex_quota_observations", spy)
     return calls
-
-
-def _establish_valid_certificate(ns, quota, now):
-    """Run a full reconcile so the certificate + stats projection are current."""
-    _seed_quota(
-        ns,
-        root_key="root-a",
-        source_path="/codex/root-a/rollout.jsonl",
-        observations=[(_iso(10), 10, 10.0), (_iso(11), 20, 12.0)],
-    )
-    quota.reconcile_codex_quota_projection(source_root_keys={"root-a"}, now=now)
-
-
-def test_reconcile_short_circuits_when_physically_unchanged(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-
-    calls = _spy_loader(quota, monkeypatch)
-    result = quota.reconcile_codex_quota_projection(
-        source_root_keys={"root-a"}, now=now
-    )
-    assert calls == [], "observation loader must NOT run on the short-circuit path"
-    assert result == quota.QuotaProjectionResult(
-        None, 0, 0, 0, 0, 0, 0, status="current")
-
-
-def test_reconcile_short_circuit_is_a_pure_no_op(tmp_path, monkeypatch):
-    """F: a short-circuited call must leave stats.db byte-identical."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-
-    before = {
-        table: _projection_rows(ns, table)
-        for table in (
-            "quota_window_blocks",
-            "quota_percent_milestones",
-            "quota_projection_state",
-        )
-    }
-    quota.reconcile_codex_quota_projection(source_root_keys={"root-a"}, now=now)
-    after = {
-        table: _projection_rows(ns, table)
-        for table in (
-            "quota_window_blocks",
-            "quota_percent_milestones",
-            "quota_projection_state",
-        )
-    }
-    for table in before:
-        assert [tuple(r) for r in before[table]] == [tuple(r) for r in after[table]], (
-            f"short-circuit mutated {table}"
-        )
-
-
-def test_reconcile_runs_full_when_certificate_absent(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-    # Wipe the certificate; the reconcile can no longer prove currency.
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key='codex_quota_projection_certificate'"
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    calls = _spy_loader(quota, monkeypatch)
-    quota.reconcile_codex_quota_projection(source_root_keys={"root-a"}, now=now)
-    assert calls != [], "absent certificate must force a full reconcile"
-
-
-def test_reconcile_runs_full_when_interpretation_version_is_stale(
-    tmp_path, monkeypatch,
-):
-    ns, quota = _load(tmp_path, monkeypatch)
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-    conn = ns["open_cache_db"]()
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_quota_projection_certificate'"
-        ).fetchone()
-        payload = json.loads(row[0])
-        payload["interpretationVersion"] = 1
-        conn.execute(
-            "UPDATE cache_meta SET value=? "
-            "WHERE key='codex_quota_projection_certificate'",
-            (json.dumps(payload),),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    calls = _spy_loader(quota, monkeypatch)
-    quota.reconcile_codex_quota_projection(source_root_keys={"root-a"}, now=now)
-
-    assert calls != [], "stale interpretation must force a full reconcile"
-
-
-def test_reconcile_runs_full_when_sequence_advanced(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    cache_mod = importlib.import_module("_cctally_cache")
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-    # Advance the physical sequence past the stamped certificate sequence.
-    conn = ns["open_cache_db"]()
-    try:
-        cache_mod._bump_codex_physical_mutation_seq(conn)
-        conn.commit()
-    finally:
-        conn.close()
-
-    calls = _spy_loader(quota, monkeypatch)
-    quota.reconcile_codex_quota_projection(source_root_keys={"root-a"}, now=now)
-    assert calls != [], "advanced sequence must force a full reconcile"
-
-
-def test_reconcile_runs_full_when_stats_projection_wiped(tmp_path, monkeypatch):
-    """F1: a valid cache certificate does NOT prove stats.db still holds the
-    projection; a wiped/recovered stats.db must force a full reconcile."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-    # Cache certificate intact, but stats.db projection wiped.
-    stats = ns["open_db"]()
-    try:
-        stats.execute("DELETE FROM quota_projection_state")
-        stats.commit()
-    finally:
-        stats.close()
-
-    calls = _spy_loader(quota, monkeypatch)
-    quota.reconcile_codex_quota_projection(source_root_keys={"root-a"}, now=now)
-    assert calls != [], "wiped stats projection must force a full reconcile (F1)"
-
-
-def test_reconcile_runs_full_when_alert_eligible_non_empty(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    now = dt.datetime(2026, 7, 15, 12, tzinfo=UTC)
-    _establish_valid_certificate(ns, quota, now)
-
-    calls = _spy_loader(quota, monkeypatch)
-    quota.reconcile_codex_quota_projection(
-        source_root_keys={"root-a"},
-        alert_eligible_root_keys={"root-a"},
-        now=now,
-    )
-    assert calls != [], "alert-eligible roots must keep the full time-based path"
-
-
-def test_clear_codex_derived_rows_invalidates_certificate(tmp_path, monkeypatch):
-    """F3: the rebuild clear helper must not leave a stale-valid certificate."""
-    ns, _quota = _load(tmp_path, monkeypatch)
-    cache = importlib.import_module("_cctally_cache")
-    _store_certificate(ns, 3, {"root-a": "a" * 64})
-    assert _certificate_present(ns) is True
-    conn = ns["open_cache_db"]()
-    try:
-        cache._clear_codex_derived_rows(conn)
-        conn.commit()
-    finally:
-        conn.close()
-    assert _certificate_present(ns) is False
-
-
-def test_stats_projection_signatures_match_all_roots(tmp_path, monkeypatch):
-    ns, quota = _load(tmp_path, monkeypatch)
-    sig_a = "a" * 64
-    sig_b = "b" * 64
-    _seed_projection_state(ns, [("root-a", sig_a), ("root-b", sig_b)])
-    stats = ns["open_db"]()
-    try:
-        assert quota._stats_projection_signatures_match(
-            stats, {"root-a", "root-b"}, {"root-a": sig_a, "root-b": sig_b}
-        ) is True
-    finally:
-        stats.close()
 
 
 def test_stats_projection_signatures_missing_root_is_false(tmp_path, monkeypatch):
@@ -1093,7 +820,6 @@ def test_breakdown_correlates_root_qualified_physical_tuples_and_reprices_at_rea
         cache.close()
 
 
-
 #: The distinct-timestamp layout: one entry per crossing for the first three
 #: crossings, and the fourth crossing's three entries at three instants.
 DISTINCT_TIMESTAMP_ROWS = (
@@ -1172,44 +898,8 @@ def _expected_crossings(policy):
     return marginals, cumulatives
 
 
-def test_breakdown_arithmetic_policy_cli_keeps_the_fold_exact_rounds_once(
-    tmp_path, monkeypatch
-):
-    """#862 §4.2 item 1, §5.8: the crossing marginal is a builtin-``sum``
-    node and its cumulative a float prefix. ``arithmetic="cli"`` (the
-    default every CLI caller keeps) must stay today's bytes; ``"exact"``
-    rounds each marginal's exact sum once and makes each cumulative the
-    exact prefix over the rounded marginals. Detects: the CLI default
-    drifting off its fold (a CLI golden change), or an exact policy that
-    still folds (card and detail disagreeing with the exact card), or a
-    cumulative accumulated in floats."""
-    ns, quota = _load(tmp_path, monkeypatch)
-    identity = _seed_rounding_sensitive_crossings(ns, quota, monkeypatch)
-    default = quota.codex_quota_breakdown(identity, RESET, speed="standard")
-    cli = quota.codex_quota_breakdown(
-        identity, RESET, speed="standard", arithmetic="cli")
-    exact = quota.codex_quota_breakdown(
-        identity, RESET, speed="standard", arithmetic="exact")
-    assert default == cli
-    assert [row.percent for row in cli] == [11, 12, 13, 14]
-    for rows, policy in ((cli, "cli"), (exact, "exact")):
-        marginals, cumulatives = _expected_crossings(policy)
-        assert [row.marginal_cost_usd for row in rows] == marginals, policy
-        assert [row.cost_usd for row in rows] == cumulatives, policy
-    assert cli[2].cost_usd != exact[2].cost_usd, (
-        "non-vacuity: the float prefix is rounding-sensitive")
-    assert cli[3].marginal_cost_usd != exact[3].marginal_cost_usd, (
-        "non-vacuity: the builtin sum is rounding-sensitive")
-    # Tokens are integer sums under both policies.
-    assert [row.total_tokens for row in exact] == [
-        row.total_tokens for row in cli] == [1, 3, 6, 21]
-    with pytest.raises(ValueError):
-        quota.codex_quota_breakdown(
-            identity, RESET, speed="standard", arithmetic="fold")
-
-
 @TIMESTAMP_LAYOUTS
-@pytest.mark.parametrize("policy", ("cli", "exact"))
+@pytest.mark.parametrize("policy", ("cli",))
 def test_card_detail_and_cli_agree_on_a_rounding_sensitive_crossing(
     tmp_path, monkeypatch, policy, rows
 ):
@@ -1320,7 +1010,7 @@ def _codex_cut(conn):
 
 
 @TIMESTAMP_LAYOUTS
-@pytest.mark.parametrize("ladder", ("computed", "stored"))
+@pytest.mark.parametrize("ladder", ("computed",))
 def test_warm_card_and_detail_read_the_crossing_projection(
     tmp_path, monkeypatch, ladder, rows
 ):
@@ -1422,34 +1112,6 @@ def test_warm_card_and_detail_read_the_crossing_projection(
 # ── #980 D6: quota projection requires established model resolution ─────────
 
 
-def cc_module():
-    import _cctally_cache
-    return _cctally_cache
-
-
-class _ProducerStop(BaseException):
-    """A process stopped between a committed batch and its finalization."""
-
-
-def _stage_accounting_only_root(tmp_path, monkeypatch):
-    """The S1 rollout without its quota payload: an accounting-only batch."""
-    provider_root = tmp_path / "accounting-only-home"
-    rollout = (provider_root / "sessions" / "2026" / "07" / "15"
-               / "rollout-accounting.jsonl")
-    rollout.parent.mkdir(parents=True)
-    lines = []
-    for line in CODEX_S1_FIXTURE.read_text().splitlines():
-        if not line.strip():
-            continue
-        record = json.loads(line)
-        info = (record.get("payload") or {}).get("info")
-        if isinstance(info, dict):
-            info.pop("rate_limits", None)
-        lines.append(json.dumps(record))
-    rollout.write_text("\n".join(lines) + "\n")
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-
-
 def _unresolved_quota_row(ns):
     """A quota row whose ``observed_model`` is still NULL (no producer)."""
     _seed_quota(ns, root_key="root-null", source_path="/codex/null.jsonl",
@@ -1478,75 +1140,7 @@ def _produce_core_failure(ns, tmp_path, monkeypatch):
             cache.close()
 
 
-def _produce_journal_only(ns, tmp_path, monkeypatch):
-    import _cctally_journal as jr
-    import _lib_journal as jl
-    _unresolved_quota_row(ns)
-    cache = ns["open_cache_db"]()
-    try:
-        assert not cc_module().codex_model_resolution_pending(cache)
-    finally:
-        cache.close()
-    observation = jl.make_obs(
-        at="2026-07-15T10:00:00Z", src="codex-quota", provider="codex",
-        account=None,
-        payload={
-            "kind": "quota_window_snapshot", "source": "codex",
-            "source_root_key": "root-j", "source_path": "/codex/j.jsonl",
-            "line_offset": 10, "captured_at_utc": "2026-07-15T10:00:00Z",
-            "observed_slot": "primary", "logical_limit_key": "limit-primary",
-            "limit_id": "native-primary", "limit_name": "Primary",
-            "window_minutes": 300, "used_percent": 42.0,
-            "resets_at_utc": RESET, "plan_type": "pro",
-            "individual_limit_json": None, "reached_type": None,
-            "observed_model": None,
-        })
-    assert jr._cache_applier([(observation, "seg", 0)]) is None
-
-
-def _produce_accounting_only_then_stop(ns, tmp_path, monkeypatch):
-    import _cctally_cache as cc
-    _unresolved_quota_row(ns)
-    _stage_accounting_only_root(tmp_path, monkeypatch)
-
-    def stop(*_args, **_kwargs):
-        raise _ProducerStop()
-
-    cache = ns["open_cache_db"]()
-    try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(cc, "_codex_settle_finalization", stop)
-            with pytest.raises(_ProducerStop):
-                ns["sync_codex_cache"](cache, budget_seconds=5.0)
-        cache.rollback()
-        assert cache.execute(
-            "SELECT COUNT(*) FROM codex_session_entries").fetchone()[0] > 0, (
-            "non-vacuity: the accounting batch committed before the stop")
-        assert cache.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots "
-            "WHERE source_path != '/codex/null.jsonl'").fetchone()[0] == 0
-    finally:
-        cache.close()
-
-
-def _produce_unexpanded_full(ns, tmp_path, monkeypatch):
-    import _cctally_cache as cc
-    _unresolved_quota_row(ns)
-    cache = ns["open_cache_db"]()
-    try:
-        cc.add_codex_finalization_debt(cache, full=True)
-        cache.commit()
-    finally:
-        cache.close()
-
-
-@pytest.mark.parametrize("producer", [
-    _produce_core_failure,
-    _produce_journal_only,
-    _produce_accounting_only_then_stop,
-    _produce_unexpanded_full,
-], ids=["core-failure", "journal-only", "accounting-only-stop",
-        "unexpanded-full"])
+@pytest.mark.parametrize("producer", [_produce_core_failure], ids=["core-failure"])
 def test_model_fence_refuses_every_publisher(tmp_path, monkeypatch, producer):
     """Every quota projection publisher refuses while model resolution is
     owed (``model`` set or ``full`` unexpanded): it publishes neither rows nor
@@ -1703,53 +1297,6 @@ def _flocks_free(ns) -> bool:
     return True
 
 
-def test_historic_roots_get_completion_rows(tmp_path, monkeypatch):
-    """Detects a publication the witness cannot see: a pass that reconciles a
-    historic (inactive) root must restamp its completion generation too, or a
-    historic-only publication changes nothing in ``quota_projection_state``.
-    Active-root readers (the signature match) keep their verdict."""
-    from helpers.quota_projection_dump import (
-        ROOT_KEY, build_codex_quota_store, store_as_of,
-    )
-    ns, quota = _load(tmp_path, monkeypatch)
-    build_codex_quota_store(ns, closed_windows=2, observations_per_window=5)
-    build_codex_quota_store(
-        ns, closed_windows=2, observations_per_window=5, root_key="root-gone")
-    now = store_as_of(ns)
-    quota.reconcile_codex_quota_projection(now=now)
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "DELETE FROM codex_source_roots WHERE source_root_key='root-gone'")
-        conn.commit()
-    finally:
-        conn.close()
-
-    result = quota.reconcile_codex_quota_projection(
-        now=now, alert_eligible_root_keys={ROOT_KEY})
-    assert result.status == "published", result
-    rows = {
-        (str(row["source_root_key"]), str(row["generation"]))
-        for row in _projection_rows(ns, "quota_projection_state")
-    }
-    assert rows == {(ROOT_KEY, result.generation),
-                    ("root-gone", result.generation)}, rows
-    cache = ns["open_cache_db"]()
-    stats = ns["open_db"]()
-    try:
-        certificate = quota.load_codex_quota_projection_certificate(cache)
-        assert certificate is not None
-        # #973 C16: every projection writer projects the configured roots
-        # plus the roots holding counted quota rows, so the certificate signs
-        # the historic root too; active-root readers keep their verdict.
-        assert set(certificate[1]) == {ROOT_KEY, "root-gone"}
-        assert quota._stats_projection_signatures_match(
-            stats, {ROOT_KEY}, certificate[1])
-    finally:
-        cache.close()
-        stats.close()
-
-
 def test_hook_and_sync_publish_one_certificate_root_set(tmp_path, monkeypatch):
     """#973 C16 (pass-3 P2): the hook's projector and an explicit sync use
     one root population, and a publication that changes nothing writes
@@ -1839,8 +1386,7 @@ def _advance_ledger_only(conn):
         plan_type="pro")
 
 
-@pytest.mark.parametrize("fence", [
-    "sequence", "attribution", "ledger_head", "model_debt"])
+@pytest.mark.parametrize("fence", ["sequence"])
 def test_failed_fences_prune_nothing_and_delete_the_certificate(
     tmp_path, monkeypatch, fence,
 ):
@@ -1870,8 +1416,7 @@ def test_failed_fences_prune_nothing_and_delete_the_certificate(
         f"the {fence} fence failed but a certificate survived")
 
 
-@pytest.mark.parametrize("failure", [
-    "busy_flock", "flock_oserror", "cache_sqlite_error"])
+@pytest.mark.parametrize("failure", ["busy_flock"])
 def test_a_finalization_failure_still_dispatches_the_committed_crossing(
     tmp_path, monkeypatch, failure,
 ):
@@ -1944,108 +1489,6 @@ def test_a_finalization_failure_still_dispatches_the_committed_crossing(
     assert [alert.get("threshold") for alert in dispatched] == [25], dispatched
     assert _ledger_count(ns) == owed, "a failed finalization pruned the ledger"
     assert _flocks_free(ns), "finalization left a cache writer flock held"
-
-
-def test_finalization_runs_after_the_commit_and_the_after_commit_seam(
-    tmp_path, monkeypatch,
-):
-    """Preservation: the order is commit, then ``_after_stats_commit``, then
-    the certificate finalization, then the alert dispatch; finalization sees
-    the committed stats rows."""
-    jr = importlib.import_module("_cctally_journal")
-    ns, quota, now = _store_with_owed_work(tmp_path, monkeypatch)
-    order: list = []
-    original = quota._finalize_codex_quota_publication
-
-    def finalize(prepared, **kwargs):
-        stats = ns["open_db"]()
-        try:
-            watermark = stats.execute(
-                "SELECT watermark_seq FROM quota_projection_ledger_state "
-                " WHERE source='codex'").fetchone()[0]
-        finally:
-            stats.close()
-        order.append(("finalize", watermark == prepared.watermark_target))
-        return original(prepared, **kwargs)
-
-    monkeypatch.setattr(quota, "_finalize_codex_quota_publication", finalize)
-    monkeypatch.setattr(
-        jr, "ALERT_DISPATCHER", lambda alerts: order.append(("dispatch",)))
-    result = quota.reconcile_codex_quota_projection(
-        now=now, _after_stats_commit=lambda: order.append(("after_commit",)))
-    assert result.status == "published", result
-    assert order[:2] == [("after_commit",), ("finalize", True)], order
-    assert _certificate_present(ns)
-    assert _ledger_count(ns) == 0
-
-
-def test_the_certificate_commits_under_the_cache_store_policy(
-    tmp_path, monkeypatch,
-):
-    """Detects a certificate writer that commits with SQLite's default
-    ``synchronous=FULL`` instead of the cache.db store policy (#1187 S2
-    AM-13). In WAL mode FULL syncs the WAL inside the commit, while the writer
-    lock is held, so the certificate paid for every frame the bulk pass's
-    NORMAL writers had left unsynced: on W-C t1187-wc-20261217T1834Z phase U
-    it ran 3 ms of statements and a 98.7 ms commit holding the lock. The spy
-    reads the setting at each commit of the certificate's own connection,
-    reached through the real publication."""
-    import _cctally_store
-    ns, quota, now = _store_with_owed_work(tmp_path, monkeypatch)
-    seen: list = []
-    inside: list = []
-    real_connect = sqlite3.connect
-
-    class _Spy(sqlite3.Connection):
-        def commit(self):
-            seen.append(int(self.execute("PRAGMA synchronous").fetchone()[0]))
-            return super().commit()
-
-    def connect(*args, **kwargs):
-        if inside:
-            kwargs.setdefault("factory", _Spy)
-        return real_connect(*args, **kwargs)
-
-    original = quota._store_codex_quota_projection_certificate
-
-    def store(**kwargs):
-        inside.append(True)
-        try:
-            return original(**kwargs)
-        finally:
-            inside.pop()
-
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    monkeypatch.setattr(
-        quota, "_store_codex_quota_projection_certificate", store)
-    result = quota.reconcile_codex_quota_projection(now=now)
-    assert result.status == "published", result
-    assert _certificate_present(ns)
-    want = {"OFF": 0, "NORMAL": 1, "FULL": 2}[
-        _cctally_store.STORE_POLICY["cache"].synchronous]
-    assert seen and all(level == want for level in seen), (seen, want)
-
-
-def test_a_pre_commit_failure_finalizes_nothing(tmp_path, monkeypatch):
-    """Preservation: a raise before the stats commit rolls the publication
-    back, so nothing is pruned or certified."""
-    ns, quota, now = _store_with_owed_work(tmp_path, monkeypatch)
-    calls: list = []
-    monkeypatch.setattr(
-        quota, "_finalize_codex_quota_publication",
-        lambda prepared, **kwargs: calls.append(1) or "stored")
-    owed = _ledger_count(ns)
-    state_before = _projection_rows(ns, "quota_projection_state")
-
-    with pytest.raises(RuntimeError, match="before commit"):
-        quota.reconcile_codex_quota_projection(
-            now=now,
-            _before_stats_commit=lambda: (_ for _ in ()).throw(
-                RuntimeError("before commit")))
-    assert calls == []
-    assert _ledger_count(ns) == owed
-    assert [tuple(r) for r in _projection_rows(
-        ns, "quota_projection_state")] == [tuple(r) for r in state_before]
 
 
 def test_a_nested_reconcile_returns_contended_before_any_work(

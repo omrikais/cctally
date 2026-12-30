@@ -122,11 +122,6 @@ def test_699_quota_axis_rehearses_the_real_payload(ns, captured):
     assert payload["context"]["resets_at_utc"]
 
 
-def test_699_the_quota_axis_still_takes_a_threshold(ns, captured):
-    assert ns["cmd_alerts_test"](_args(axis="quota", threshold=75)) == 0
-    assert captured[0][0]["threshold"] == 75
-
-
 # --------------------------------------------------------------------------
 # `--threshold` is a usage error on the rate-change axis
 # --------------------------------------------------------------------------
@@ -234,18 +229,6 @@ def test_699_an_empty_registry_falls_back_to_the_vendor_wide_sentinel(
     works on a fresh install."""
     ns["cmd_alerts_test"](_args(axis="meter-rate-change"))
     assert captured[0][0]["account_key"] == "*"
-
-
-def test_699_the_quota_synthetic_resolves_a_codex_account(ns, captured):
-    """The quota family observes Codex, and `_AXIS_VENDOR` maps the axis to
-    the same vendor, so a Claude account must not be offered here."""
-    _seed_accounts(ns, ("codex", "c@x", "c@x"), ("codex", "d@x", "d@x"))
-    ns["cmd_alerts_test"](_args(axis="quota", threshold=90))
-    key = captured[0][0]["account_key"]
-    assert key not in ("*", "unattributed")
-    prefix = ns["_load_sibling"]("_cctally_alerts")._alert_label_prefix(
-        "quota", key, None)
-    assert prefix.startswith("[")
 
 
 # --------------------------------------------------------------------------

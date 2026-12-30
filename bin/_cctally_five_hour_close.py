@@ -475,9 +475,10 @@ def close_due_five_hour_blocks(ctx, record, *, account_key: str,
     if not _cctally_quarantine.quarantine_gate(
             ctx, account_key)["fiveHour"].allowed:
         return 0
+    import _cctally_five_hour
     due = conn.execute(
         "SELECT id, five_hour_window_key, block_start_at, "
-        "       five_hour_resets_at "
+        "       five_hour_resets_at, pricing_provenance_json "
         "  FROM five_hour_blocks "
         " WHERE account_key = ? AND is_closed = 0 "
         "   AND unixepoch(five_hour_resets_at) + ? <= unixepoch(?) "
@@ -486,6 +487,11 @@ def close_due_five_hour_blocks(ctx, record, *, account_key: str,
     ).fetchall()
     closed = 0
     for block in due:
+        if _cctally_five_hour.is_block_protected(
+                ctx.pricing_answer, block["pricing_provenance_json"]):
+            # #1185: closed here it would keep the older price for good. A
+            # process with the current prices closes it.
+            continue
         # Read again for each block: the one before it now holds requests.
         held = held_requests(
             conn, ctx, account_key,

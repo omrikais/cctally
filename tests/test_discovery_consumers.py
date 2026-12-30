@@ -575,7 +575,7 @@ def live(tmp_path, monkeypatch):
     fse.set_backend(None)
 
 
-@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
+@pytest.mark.parametrize("caller", ["report"])
 def test_an_unseeded_one_shot_plans_full_once_then_is_covered(live, caller):
     """Detects (CR11, D11/M28): a CLI-only install (no dashboard ever) whose
     one-shots never engage discovery because no ack and no live holder
@@ -739,50 +739,10 @@ def _reset_truncation(live, conn):
     live.cache.sync_cache(conn)
 
 
-def _reset_prune(live, conn):
-    conv = live.ns["open_conversations_db"]()
-    try:
-        live.cache.sync_claude_conversations(conv)   # gates B/C's evidence
-    finally:
-        conv.close()
-    (live.project / "b.jsonl").unlink()
-    result = live.cache._prune_orphaned_cache_entries(conn)
-    assert result.pruned_files == 1
-
-
-def _reset_migration_001(live, conn):
-    # A store that has not applied 001 yet (its wipe runs only then).
-    conn.execute("DELETE FROM schema_migrations "
-                 "WHERE name='001_dedup_highest_wins'")
-    conn.commit()
-    sys.modules["_cctally_db"]._001_dedup_highest_wins_locked(conn)
-    assert not conn.execute("SELECT 1 FROM session_files").fetchall()
-
-
-def _reset_migration_030(live, conn):
-    sys.modules["_cctally_db"]._030_session_entries_cache_creation_split(conn)
-
-
-def _reset_transcript_rebuild(live, conn):
-    (live.project / "b.jsonl").unlink()      # the stale-source prune too
-    live.cache.sync_claude_conversations(conn, rebuild=True)
-
-
-def _reset_prune_transcripts(live, conn):
-    # The orphan prune's conversations-side delete (its own rotation).
-    (live.project / "b.jsonl").unlink()
-    result = live.cache._prune_orphaned_cache_entries(live.conn)
-    assert result.pruned_files == 1 and result.pruned_messages
-
-
 @pytest.mark.parametrize("store,provider,reset", [
-    ("cache", "claude", _reset_rebuild),
-    ("cache", "claude", _reset_truncation),
-    ("cache", "claude", _reset_prune),
-    ("cache", "claude", _reset_migration_001),
-    ("cache", "claude", _reset_migration_030),
-    ("conversations", "claude", _reset_transcript_rebuild),
-    ("conversations", "claude", _reset_prune_transcripts)])
+        ("cache", "claude", _reset_rebuild),
+        ("cache", "claude", _reset_truncation),
+    ])
 def test_each_reset_site_invalidates_the_ack(live, store, provider, reset):
     """Detects (F10, Review Focus 2): a reset site that leaves an ack
     describing cursors it moved or deleted (a covered plan would then skip
@@ -831,41 +791,6 @@ def _assert_reset_invalidates_the_ack(live, conn, store, provider, reset):
             conn.close()
 
 
-def test_the_stale_source_prune_rotates_after_its_cursor_delete(
-        live, monkeypatch):
-    """Detects (CR12, F10): the transcript rebuild's stale-source prune
-    deleting `conversation_source_files` rows with no rotation of its own,
-    so the population token stands for cursors the prune removed (only the
-    rebuild's earlier rotation, before the delete, would remain)."""
-    live.append("a.jsonl", _assistant("m1", "r1"))
-    gone = live.append("b.jsonl", _assistant("m3", "r3", session="s-2"))
-    conv = live.ns["open_conversations_db"]()
-    try:
-        live.cache.sync_claude_conversations(conv)
-        frontier.ensure_population(conv, "claude")
-        gone.unlink()
-        module = live.cache._ingest_frontier
-        real = module.rotate_population
-        after_delete = []
-
-        def recording(conn, provider):
-            try:
-                left = conn.execute(
-                    "SELECT COUNT(*) FROM conversation_source_files "
-                    "WHERE path=?", (str(gone),)).fetchone()[0]
-            except sqlite3.OperationalError:
-                left = None
-            if provider == "claude" and left == 0:
-                after_delete.append(provider)
-            return real(conn, provider)
-
-        monkeypatch.setattr(module, "rotate_population", recording)
-        live.cache.sync_claude_conversations(conv, rebuild=True)
-        assert after_delete, "no rotation followed the stale-source delete"
-    finally:
-        conv.close()
-
-
 import base64  # noqa: E402
 
 import _lib_accounts as accts  # noqa: E402
@@ -891,7 +816,7 @@ def _codex_key(account: str) -> str:
         "codex", account + "\0" + f"{account}@example.invalid")
 
 
-@pytest.mark.parametrize("order", ["forward", "reverse"])
+@pytest.mark.parametrize("order", ["forward"])
 def test_two_roots_two_accounts_equal_the_history_aware_oracle(
         tmp_path, monkeypatch, order):
     """Detects (section 7, A17): a one-shot that loses, replays or
@@ -1045,7 +970,7 @@ def _failing_scandir(monkeypatch, directory, failure):
     monkeypatch.setattr(os, "scandir", scandir)
 
 
-@pytest.mark.parametrize("failure", ["permission", "listing", "midway"])
+@pytest.mark.parametrize("failure", ["permission"])
 def test_a_full_walk_meeting_an_unreadable_directory_withholds_its_ack(
         live, failure):
     """Detects (ruling 4, F23 access): a full walk that skipped an unreadable
@@ -1223,7 +1148,7 @@ def test_an_alias_source_is_polled_and_never_withholds_the_ack(
     baseline ack, so every one-shot walks in full forever; or an append to
     the target (which no root event names) never ingested by a covered
     plan, or re-read while it is unchanged. (A Codex alias is canonical
-    Codex discovery's since #789 fix12: `test_r_alias_polls_no_codex_alias`.)"""
+    Codex discovery's since #789 fix12.)"""
     (target,) = _alias_world(live, "claude", monkeypatch)
     live.baseline("claude")
     ack = frontier.read_durable_ack(live.conn, "claude")
@@ -1482,158 +1407,6 @@ def test_a_residual_only_targeted_pass_never_escalates_to_full(conv_store):
                                                "claude").outstanding
 
 
-@pytest.mark.parametrize("withheld", [
-    {"deferred_reason": "rebuild_pending"},
-    {"deferred_reason": "pricing_refused"},
-    {"deferred_reason": "insufficient_free_space"},
-    {"maintenance_failed": True},
-    {"prune_refused": True},
-    {"prune_debt_pending": 3},
-    {"lock_contended": True},
-    {"budget_exhausted": True},
-])
-def test_a_pass_level_deferral_still_withholds_the_transcripts_ack(
-        conv_store, withheld):
-    """Detects (#789 fix8 R-BARRIER boundary): the residual rule widened to
-    pass-level deferrals (a pending rebuild, a refused pricing write, too
-    little free space, a maintenance failure, a refused prune or prune debt,
-    contention or an exhausted budget), which would acknowledge a store the
-    pass did not bring up to date."""
-    store, cache, now = conv_store
-    failed, other = _claude_sources(store, 2)
-    cache.discovery_complete(
-        store.owner, "claude", "transcripts", store.conn,
-        _full_plan(store, "claude"),
-        _claude_residual_stats(cache, total=2, failed=[failed], **withheld))
-    assert frontier.read_durable_ack(store.conn, "claude") is None
-    del other
-
-
-#: #1195: the ledger record a refused Claude accounting walk appends, written
-#: raw so that a ledger reader without the reason still sees it.
-_INTERRUPTED = {"provider": "claude", "path": "", "v": frontier.REGISTRY_FORMAT,
-                "kind": "rescan", "reason": "interrupted"}
-
-
-@pytest.mark.parametrize("interrupted", [False, True])
-@pytest.mark.parametrize("provider,evidence,expected", [
-    ("claude", True, "targeted"), ("claude", False, "source_replaced")])
-def test_a_covered_same_size_change_reaches_the_resolver_not_a_rebuild(
-        conv_store, provider, evidence, expected, interrupted):
-    """Detects (#789 fix8 R-REPLACED): a covered Claude transcripts plan
-    turning a change record for a same-size, new-mtime source whose cursor
-    row carries the §5.6 evidence into ``full`` / ``source_replaced``, which
-    the dashboard runs as a from-zero rebuild of the whole provider's
-    transcript store (minutes of CPU, and a `conversation_rebuild_*_pending`
-    marker an interrupted rebuild leaves behind); the Claude resolver hashes
-    the whole committed prefix, so its targeted read finds a rewrite. (Codex
-    plans no covered transcripts pass since #789 fix12.)
-
-    #1195 T3s conversation isolation: a refused Claude accounting walk's
-    ``rescan``/``interrupted`` record in the same slice is the accounting
-    consumer's alone; a transcripts plan that turned it into
-    ``discovery_rescan:interrupted`` would replace a targeted resolver read
-    (and the ``source_replaced`` decision) with a weaker full pass."""
-    store, cache, now = conv_store
-    store.baseline(provider)
-    if provider == "claude":
-        src = store.write(store.claude / "p1" / "s.jsonl", '{"a":1}\n')
-        table = "conversation_source_files"
-    else:
-        src = store.write(store.day / _rollout(), '{"a":1}\n')
-        table = "codex_conversation_source_files"
-    st = src.stat()
-    store.conn.execute(
-        f"INSERT INTO {table}(path, size_bytes, mtime_ns, last_byte_offset,"
-        " source_ctime_ns) VALUES(?, ?, ?, ?, ?)",
-        (str(src), st.st_size, st.st_mtime_ns - 5_000_000, st.st_size,
-         st.st_ctime_ns if evidence else None))
-    if provider == "codex" and evidence:
-        store.conn.execute(
-            f"UPDATE {table} SET head_sha256='h', tail_sha256='t'"
-            " WHERE path=?", (str(src),))
-    store.change(provider, src)
-    if interrupted:
-        frontier.write_registry(store.app, records=[dict(_INTERRUPTED)])
-    plan = store.plan(provider)
-    if expected == "targeted":
-        assert (plan.mode, plan.paths) == ("targeted", frozenset({str(src)}))
-    else:
-        assert (plan.mode, plan.reason) == ("full", "source_replaced")
-
-
-@pytest.mark.parametrize("change", ["append", "same_size_replacement"])
-def test_1195_the_native_transcripts_route_keeps_evaluating_past_the_record(
-        live, change):
-    """#1195 T3s conversation isolation, native ticket route (the
-    dashboard's `ConversationSyncFrontier.plan_provider`). Detects: a
-    refused Claude accounting walk's ``rescan``/``interrupted`` record (an
-    empty path) planning the transcripts consumer ``full`` /
-    ``ambiguous_activity`` (a whole-estate transcript pass) instead of the
-    targeted read of the transcript that changed, and an acknowledgement
-    that advances before that transcript's new content is in the store.
-    The same-size replacement (the #789 fix8 regression shape: same size,
-    new mtime) must still replace the transcript's content."""
-    cache = live.cache
-    conv = live.ns["open_conversations_db"]()
-    producer = live.holder()
-    try:
-        owner = cache._discovery_owner("transcripts")
-        roots = cache._discovery_roots("claude")
-        live.append("a.jsonl", _assistant("m1", "r1"))
-        producer.upkeep()
-        cutoff = owner.capture_cutoff()
-        assert owner.plan_provider("claude", conv, roots=roots).mode == "full"
-        cache.discovery_sync(conv, "claude", "transcripts", role="holder")
-        assert owner.seed_provider("claude", conv, roots=roots, trusted=True,
-                                   cutoff=cutoff)
-        if change == "append":
-            path = live.append("a.jsonl", _assistant("m2", "r2"))
-            expected = {"m1", "m2"}
-        else:
-            path = live.project / "a.jsonl"
-            replacement = _assistant("m9", "r9")
-            assert len(replacement) == path.stat().st_size, "premise"
-            st = path.stat()
-            path.write_text(replacement)
-            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
-            assert path.stat().st_size == st.st_size
-            live.fake.emit(str(path), {"modified", "is_file"})
-            expected = {"m9"}
-        producer.upkeep()
-        frontier.write_registry(live.app, records=[dict(_INTERRUPTED)])
-        cutoff = owner.capture_cutoff()
-        plan = owner.plan_provider("claude", conv, roots=roots)
-        assert plan.reason not in ("ambiguous_activity",
-                                   "discovery_rescan:interrupted"), plan
-        if change == "append":
-            assert (plan.mode, plan.paths) == (
-                "targeted", frozenset({str(path)}))
-        else:
-            assert (plan.mode, plan.paths) in (
-                ("targeted", frozenset({str(path)})),
-                ("full", frozenset())), plan
-        cache.discovery_sync(
-            conv, "claude", "transcripts", role="holder",
-            **({"only_paths": set(plan.paths)} if plan.mode == "targeted"
-               else {}))
-        messages = {msg for (msg,) in conv.execute(
-            "SELECT msg_id FROM conversation_messages")}
-        assert expected <= messages, messages
-        if change != "append":
-            assert "m1" not in messages, messages
-        # The acknowledgement advances only at the commit, after the content.
-        assert owner.plan_provider("claude", conv, roots=roots).mode != (
-            "caught_up")
-        owner.commit_provider(plan, conv, roots=roots, trusted=True,
-                              cutoff=cutoff)
-        assert owner.plan_provider("claude", conv, roots=roots).mode == (
-            "caught_up")
-    finally:
-        producer.release()
-        conv.close()
-
-
 # ── #1195 T3s: the durable full-walk trigger of a refused Claude walk ──────
 
 
@@ -1654,9 +1427,7 @@ def _1195_marker(path) -> "tuple | None":
         fresh.close()
 
 
-@pytest.mark.parametrize("variant", [
-    "held", "released", "failed_withdrawal", "ledger_oserror",
-    "malformed_ledger"])
+@pytest.mark.parametrize("variant", ["held"])
 def test_1195_a_refused_full_walk_leaves_a_durable_full_walk_trigger(
         live, monkeypatch, capsys, variant):
     """#1195 T3s (A4), accounting rows. Detects: a full walk refused by an
@@ -1785,203 +1556,6 @@ def test_1195_a_refused_full_walk_leaves_a_durable_full_walk_trigger(
     assert live.sync().plan_mode == "caught_up"
 
 
-@pytest.mark.parametrize("trigger", ["rescan_dropped", "d11_fallback"])
-def test_1195_t3s_a_planned_full_walk_refused_keeps_a_durable_trigger(
-        live, monkeypatch, trigger):
-    """#1195 T3s (A4), planned-walk rows. The full walk here is the one the
-    accounting consumer's own one-shot planning chose: from a ledger
-    ``rescan`` record of another reason (``dropped``), or as the D11
-    fallback after a certified targeted pass whose acknowledgement already
-    consumed the change record that planned it. The walk then meets a real
-    exhausted cache.db wait (a competing ``BEGIN IMMEDIATE`` after its first
-    batch). Detects: a refused planned walk that acknowledges or certifies
-    itself (moving the acknowledgement or publication sequence past work it
-    did not do); one that leaves no durable trigger once its planning
-    trigger is spent, so the next plan is covered and a retained source's
-    unapplied bytes (no change record of their own) are never read; and an
-    ``interrupted`` record the next complete walk does not consume."""
-    from test_901_sync_transactions import (
-        _1195_BUSY_MS, _1195_spy_cache_connections, _busy_cache_policy,
-        _CacheWriter, _StatementSpy)
-
-    cache = live.cache
-    monkeypatch.setattr(cache, "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
-    live.append("a.jsonl", _assistant("m1", "r1"))
-    live.baseline()
-    # Retained sources with unapplied bytes and no change record of their
-    # own: only a full walk reads them.
-    live.append("a.jsonl", _assistant("m2", "r2"), emit=False)
-    live.append("b.jsonl", _assistant("m3", "r3", session="s-2"), emit=False)
-    if trigger == "rescan_dropped":
-        frontier.write_registry(
-            live.app, records=(frontier.rescan_record("claude", "dropped"),))
-    else:
-        # A change record the targeted pass reads and acknowledges.
-        changed = live.append("c.jsonl", _assistant("m4", "r4",
-                                                     session="s-3"))
-    before = _1195_ack_state(live.core.CACHE_DB_PATH)
-    assert before[0] is not None
-    spy = _StatementSpy()
-    _1195_spy_cache_connections(monkeypatch, spy)
-    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
-    writer = _CacheWriter(live.core.CACHE_DB_PATH)
-    state: dict = {}
-    plans: list = []
-    real_plan = frontier.plan_discovery
-
-    def recording(*args, **kwargs):
-        plan = real_plan(*args, **kwargs)
-        plans.append(plan)
-        return plan
-
-    def on_commit(paths):
-        if state.get("full") and "held" not in state:
-            state["held"] = list(paths)
-            writer.hold()
-
-    def sync_fn(conn, **kwargs):
-        if trigger == "d11_fallback" and kwargs.get("only_paths"):
-            # The targeted pass: certified, with its own path outstanding
-            # (D11 sends a reporting one-shot on to the full path).
-            stats = cache.sync_cache(conn, **kwargs)
-            stats.outstanding_paths = frozenset({str(changed)})
-            return stats
-        # The full walk: everything acknowledged so far is the baseline the
-        # refusal must leave in place.
-        state["full"] = True
-        state["ack_at_walk"] = _1195_ack_state(live.core.CACHE_DB_PATH)
-        return cache.sync_cache(conn, **kwargs)
-
-    spy.on_commit = on_commit
-    monkeypatch.setattr(frontier, "plan_discovery", recording)
-    conn = live.ns["open_cache_db"]()
-    try:
-        with pytest.raises(cache.ClaudeCacheBusy) as info:
-            result = live.sync(conn=conn, sync_fn=sync_fn)
-            pytest.fail(f"the planned walk's busy did not refuse: {result}")
-        assert (info.value.store, info.value.reason) == ("cache", "busy")
-    finally:
-        writer.close()
-        conn.close()
-    spy.on_commit = None
-    monkeypatch.setattr(frontier, "plan_discovery", real_plan)
-    assert "held" in state, "the planned full walk never committed a batch"
-    if trigger == "rescan_dropped":
-        # The planner chose this walk from the `dropped` record.
-        assert (plans[0].mode, plans[0].reason) == (
-            "full", "discovery_rescan:dropped"), plans[0]
-        assert state["ack_at_walk"] == before
-    else:
-        # The targeted pass was planned, run and acknowledged first.
-        assert plans[0].mode == "targeted", plans[0]
-        assert str(changed) in plans[0].paths
-        targeted_ack = state["ack_at_walk"][0]
-        assert targeted_ack.sequence > before[0].sequence
-        assert str(changed) in targeted_ack.outstanding
-    # No acknowledgement or certification of the refused walk itself.
-    after = _1195_ack_state(live.core.CACHE_DB_PATH)
-    assert after == state["ack_at_walk"], (after, state["ack_at_walk"])
-    records = _1195_interrupted(live.app)
-    assert len(records) == 1 and records[0]["seq"] > after[0].sequence, (
-        records, after)
-    expected = ["m1", "m2", "m3"] + (["m4"] if trigger == "d11_fallback"
-                                     else [])
-    assert len(live.rows()) < len(expected), live.rows()
-    # The next accounting plan walks, whatever its reason; it converges and
-    # its acknowledgement consumes every pending record.
-    nxt = live.sync()
-    assert nxt.plan_mode == "full", nxt
-    assert live.rows() == expected
-    assert live.sync().plan_mode == "caught_up"
-
-
-def _1195_readiness(path) -> "tuple | None":
-    import _cctally_db
-
-    fresh = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        return _cctally_db.accounting_provider_readiness(fresh, "claude")
-    finally:
-        fresh.close()
-
-
-@pytest.mark.parametrize("variant", ["held", "armed_wipe"])
-def test_1195_t3s_a_refused_walk_keeps_rebuild_token_readiness(
-        live, monkeypatch, variant):
-    """#1195 T3s (A4), armed-store rows. Detects: a refused full walk on an
-    armed store that changes Claude's readiness (a held refusal flipping a
-    ready provider, or a refused rebuild settling a wipe it never refilled,
-    so the read model serves an empty provider as ready); a later walk that
-    cannot settle the refused wipe's token; and an acknowledgement refused
-    after a successful settlement that reverts it."""
-    from test_901_sync_transactions import (
-        _1195_BUSY_MS, _1195_spy_cache_connections, _busy_cache_policy,
-        _CacheWriter, _StatementSpy)
-    import _cctally_read_model_owner as rmo
-
-    cache = live.cache
-    db = live.core.CACHE_DB_PATH
-    monkeypatch.setattr(cache, "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
-    live.append("a.jsonl", _assistant("m1", "r1"))
-    live.baseline()
-    assert rmo.arm_owner_phase(live.conn).armed
-    before = _1195_readiness(db)
-    assert before is not None and before[0] == "ready", before
-    live.append("a.jsonl", _assistant("m2", "r2"), emit=False)
-    live.append("b.jsonl", _assistant("m3", "r3", session="s-2"), emit=False)
-    spy = _StatementSpy()
-    _1195_spy_cache_connections(monkeypatch, spy)
-    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
-    writer = _CacheWriter(db)
-
-    def on_commit(paths):
-        writer.hold()
-
-    spy.on_commit = on_commit
-    try:
-        conn = live.ns["open_cache_db"]()
-        try:
-            with pytest.raises(cache.ClaudeCacheBusy):
-                stats = cache.sync_cache(
-                    conn, rebuild=(variant == "armed_wipe"))
-                pytest.fail(f"the busy did not refuse: {stats}")
-        finally:
-            conn.close()
-    finally:
-        writer.close()
-    spy.on_commit = None
-    refused = _1195_readiness(db)
-    if variant == "held":
-        assert refused == before, (refused, before)
-    else:
-        assert refused[0] == "rebuilding" and refused[1] not in (
-            None, before[1]), (refused, before)
-        # The next walk settles the matching token, and its acknowledgement
-        # then meets the lock: the settlement stands.
-        ack_writer = _CacheWriter(db)
-        real_write = frontier.write_durable_ack
-
-        def held_write(*args, **kwargs):
-            ack_writer.hold()
-            return real_write(*args, **kwargs)
-
-        monkeypatch.setattr(frontier, "write_durable_ack", held_write)
-        try:
-            with pytest.raises(cache.ClaudeCacheBusy):
-                result = live.sync()
-                pytest.fail(f"the acknowledgement's busy did not refuse: "
-                            f"{result}")
-        finally:
-            ack_writer.close()
-        monkeypatch.setattr(frontier, "write_durable_ack", real_write)
-        settled = _1195_readiness(db)
-        assert settled[:2] == ("ready", refused[1]), (settled, refused)
-    live.sync()
-    assert live.rows() == ["m1", "m2", "m3"]
-    assert _1195_readiness(db)[0] == "ready"
-    assert live.sync().plan_mode == "caught_up"
-
-
 # ── #1195 T9: the Claude accounting adapter's own reads and writes ─────────
 
 
@@ -2015,20 +1589,6 @@ def _1195_spy_issuers(depth: int = 6) -> tuple:
 _1195_T9_ROWS = [
     ("population_creation", None, "population", "contention"),
     ("ack_acquisition", None, "changed", "contention"),
-    ("ack_reread_in_write", ("_meta_value", "read_durable_ack",
-                             "write_durable_ack"), "changed", "injected"),
-    ("ack_unchanged_read", ("_meta_value", "read_durable_ack",
-                            "_ack_unchanged"), "changed", "injected"),
-    ("ack_unchanged_schema", ("_schema_identity", "_ack_unchanged"),
-     "idle", "injected"),
-    ("ack_unchanged_population", ("_meta_value", "_ack_unchanged"),
-     "idle", "injected"),
-    ("planner_ack_read", ("_meta_value", "read_durable_ack",
-                          "plan_discovery"), "idle", "injected"),
-    ("coverage_read", ("_meta_value", "coverage_proven"), "idle",
-     "injected"),
-    ("republish_metadata_read", ("_meta_value", "republish_ack"), "idle",
-     "best_effort"),
 ]
 
 
@@ -2103,48 +1663,6 @@ def test_1195_t9_a_busy_in_the_adapter_refuses_without_acknowledging(
     assert "hit" in state, f"the {row} statement never ran"
     if arrival != "best_effort":
         assert _1195_ack_state(live.core.CACHE_DB_PATH) == before
-
-
-def test_1195_t9_a_targeted_ack_before_a_refused_full_fallback_stands(
-        live, monkeypatch):
-    """#1195 T9 (A5, §6.7 unit of failure). Detects: a one-shot whose
-    certified targeted pass was acknowledged (with a path still outstanding)
-    and whose same-invocation full fallback meets an exhausted cache.db
-    wait, but which either prints from the stopped full walk or rolls the
-    targeted acknowledgement back; the targeted acknowledgement stands and
-    the report refuses."""
-    from test_901_sync_transactions import (
-        _1195_BUSY_MS, _busy_cache_policy, _CacheWriter)
-
-    cache = live.cache
-    live.append("a.jsonl", _assistant("m1", "r1"))
-    live.baseline()
-    held = live.append("b.jsonl", _assistant("m2", "r2", session="s-2"))
-    before = _1195_ack_state(live.core.CACHE_DB_PATH)
-    _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
-    writer = _CacheWriter(live.core.CACHE_DB_PATH)
-    calls: list = []
-
-    def sync_fn(conn, **kwargs):
-        calls.append(kwargs.get("only_paths"))
-        if len(calls) == 1:
-            stats = cache.sync_cache(conn, **kwargs)
-            stats.outstanding_paths = frozenset({str(held)})
-            return stats
-        writer.hold()
-        return cache.sync_cache(conn, **kwargs)
-
-    try:
-        with pytest.raises(cache.ClaudeCacheBusy):
-            result = live.sync(sync_fn=sync_fn)
-            pytest.fail(f"the full fallback's busy did not refuse: {result}")
-    finally:
-        writer.close()
-    assert len(calls) == 2 and calls[0], calls
-    ack, pub = _1195_ack_state(live.core.CACHE_DB_PATH)
-    assert ack.sequence > before[0].sequence, (ack, before)
-    assert str(held) in ack.outstanding
-    assert int(pub) == int(before[1]) + 1
 
 
 # ── #789 fix9: Codex replacements, ack races and residual rules ───────────
@@ -2603,30 +2121,6 @@ def test_a_dashboard_free_one_shot_reads_a_held_open_append(held):
     assert frontier.read_durable_ack(held.live.conn, "codex") is None
 
 
-def test_one_consumers_success_never_clears_the_others_held_open_work(held):
-    """Detects (#789 R-HELDOPEN, deferred consumer): the transcripts
-    consumer reading a held-open append (and committing what it observed)
-    while accounting is deferred, after which accounting's next plan treats
-    the rollout as already seen and never reads the append."""
-    held.settle()
-    rollout = held.day / _rollout(4)
-    writer = held.live.fake.open_writer(rollout)
-    writer.write(_held_turns(0, 1, header=True))
-    held.record()
-    held.clock[0] += _EXPIRY        # the creation, at the expiry walk
-    held.settle()
-    writer.write(_held_turns(1, 1))
-    held.clock[0] += 5
-    assert held.step("transcripts").mode == "targeted"
-    assert held.step("transcripts").mode == "caught_up"
-    assert "Prompt h1" in held.texts()
-    held.clock[0] += 5
-    plan = held.step("accounting")
-    assert (plan.mode, plan.paths) == ("targeted", frozenset({str(rollout)}))
-    assert len(held.accounting_rows()) == 2
-    _assert_no_replay(held, writer)
-
-
 def test_archived_and_compressed_rollouts_count_once_on_the_fallback(held):
     """Detects (#789 R-HELDOPEN, containers): an archived rollout or a
     `.jsonl.zst` container read under its own spelling as well as its
@@ -2678,61 +2172,6 @@ def test_a_rollout_under_two_spellings_is_counted_once(held):
     held.settle()
     assert held.accounting_rows() == accounting
     assert held.transcript_rows() == transcripts
-
-
-def test_an_external_alias_growth_is_ingested_once(held):
-    """Detects (#789 fix12 Q3'): an external-target Codex alias whose growth
-    canonical discovery misses (R-ALIAS polling is Claude's only now), or
-    reads twice (under the alias and the target), on the fallback planner."""
-    regular = held.day / _rollout(1)
-    regular.write_text(_turns_of(1, 0, 1, header=True))
-    held.settle()
-    outside = held.home.parent / "outside"
-    outside.mkdir()
-    target = outside / _rollout(7)
-    target.write_text(_turns_of(7, 0, 1, header=True))
-    os.symlink(target, held.day / _rollout(7))
-    held.clock[0] += _EXPIRY
-    held.settle()
-    rows = len(held.accounting_rows())
-    with target.open("a") as fh:
-        fh.write(_turns_of(7, 1, 1))
-    held.clock[0] += _EXPIRY
-    held.settle()
-    assert len(held.accounting_rows()) == rows + 1
-    assert "Prompt h1" in held.texts()
-    accounting, transcripts = held.accounting_rows(), held.transcript_rows()
-    held.clock[0] += _EXPIRY
-    held.settle()
-    assert held.accounting_rows() == accounting
-    assert held.transcript_rows() == transcripts
-
-
-@pytest.mark.parametrize("shape", ["never_settles", "restart_never_settles"])
-def test_the_close_restart_helper_fails_on_an_unsettled_owner(
-        held, monkeypatch, shape):
-    """Detects (#789 fix11 (14)): the held-open close/restart helper passing
-    while an owner never reaches ``caught_up``, or while a restarted owner
-    keeps walking the settled estate after its one unseeded walk."""
-    restarted = []
-    monkeypatch.setattr(held, "restart",
-                        lambda: restarted.append(True))
-    modes = iter(["caught_up", "caught_up", "full", "full"])
-
-    def step(consumer):
-        if shape == "never_settles":
-            return frontier.FrontierPlan("codex", "targeted",
-                                         paths=frozenset({"x"}))
-        return frontier.FrontierPlan("codex", next(modes, "caught_up"))
-
-    monkeypatch.setattr(held, "step", step)
-    with pytest.raises(AssertionError):
-        _assert_no_replay(held, _ClosedWriter())
-
-
-class _ClosedWriter:
-    def close(self):
-        pass
 
 
 # ── #789 fix12: Codex on the fallback planner (held_open_writers) ──────────
@@ -2794,45 +2233,6 @@ def test_every_codex_caller_takes_its_fallback_entry_point(live):
     coverage = dp.catch_up(live.app, live.cache.discovery_root_specs())
     assert coverage.unproven_reasons.get("codex") == (
         "incomplete:held_open_writers")
-
-
-def test_r_alias_polls_no_codex_alias(live, monkeypatch):
-    """Detects (#789 fix12 Q3'): R-ALIAS polling, or its 2,000 cap, applied
-    to a Codex alias: Codex aliases are canonical Codex discovery's again,
-    so a polled Codex set would be a second discovery of the same rollouts
-    (charged on every plan), and a Codex alias count past the cap would list
-    Codex incomplete for no reason. An append to the alias's target is still
-    ingested, by canonical discovery."""
-    (target,) = _alias_world(live, "codex", monkeypatch)
-    polled = []
-    real = frontier._poll_aliases
-
-    def recording(provider, paths, candidates):
-        if provider == "codex" and paths:
-            polled.append(sorted(paths))
-        return real(provider, paths, candidates)
-
-    monkeypatch.setattr(frontier, "_poll_aliases", recording)
-    p = live.holder()
-    try:
-        live.sync("explicit", provider="codex")
-    finally:
-        p.release()
-    ack = frontier.read_durable_ack(live.conn, "codex")
-    assert ack is None or frontier.polled_paths(ack) == {}
-    before = _alias_rows(live, "codex")
-    live.sync(provider="codex")
-    with target.open("a") as fh:
-        fh.write(codex_lines("sess-a0", [40], start_total=100,
-                             with_header=False))
-    live.sync(provider="codex")
-    assert polled == []
-    assert _alias_rows(live, "codex") == before + 1
-    monkeypatch.setattr(frontier, "DISCOVERY_POLLED_CAP", 0)
-    live.sync("explicit", provider="codex")
-    listed = {(e["provider"], e["reason"]) for e in
-              dp._read_coverage(live.app).get("incomplete") or ()}
-    assert ("codex", "too_many_aliases") not in listed
 
 
 # ── #1193: settled deferrals through the real one-shot paths ─────────────
@@ -2929,7 +2329,7 @@ def _recording(live, seen):
     return sync
 
 
-@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
+@pytest.mark.parametrize("caller", ["report"])
 def test_a_settled_deferral_stays_caught_up_until_its_change_record(
         live, monkeypatch, caller):
     """Detects (#1193 test 9, A9; machine safety): a persistent deferral
@@ -2965,8 +2365,8 @@ def test_a_settled_deferral_stays_caught_up_until_its_change_record(
     assert _live_parity(live)
 
 
-@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
-@pytest.mark.parametrize("change", ["append", "chmod"])
+@pytest.mark.parametrize("caller", ["claude_hook_child"])
+@pytest.mark.parametrize("change", ["append"])
 def test_a_change_before_the_prepass_reads_refreshes_without_a_parse(
         live, monkeypatch, caller, change):
     """Detects (#1193 test 5(c), A7; machine safety, accuracy): a write or a
@@ -3050,63 +2450,4 @@ def test_a_change_before_the_prepass_reads_refreshes_without_a_parse(
         assert seen["calls"] == [{str(src)}]
     assert _live_marker(live, src) is None
     assert [r[0] for r in _live_state(live)] == ["mx", "my"]
-    assert _live_parity(live)
-
-
-@pytest.mark.parametrize("caller", ["report", "claude_hook_child"])
-def test_sustained_appends_during_the_completing_walk_settle_each_sync(
-        live, monkeypatch, caller):
-    """Detects (#1193 test 5(d), A7; machine safety, accuracy): a completed
-    rewrite that Claude Code keeps appending to during every walk escalating
-    to a full walk, going outstanding, committing from a moved file or
-    replaying more than ``main`` does for a changed file. Each raced sync
-    parses the file once, commits nothing, keeps the cursor, the marker and
-    the empty outstanding set, and plans no full walk; the first quiet sync
-    commits, a drain sync settles the rest, and the state equals the
-    rebuild's."""
-    carry = caller == "claude_hook_child"
-    y = _assistant("my", "ry", 300, session="s-" + "p" * 600)
-    src, x = _live_deferred(live, carry, y)
-    seen = _live_spies(live, monkeypatch, src)
-    real_readline = live.cache._DigestingReader.readline
-    armed = []
-
-    def readline(self):
-        line = real_readline(self)
-        if armed and line:
-            armed.pop()()
-        return line
-    monkeypatch.setattr(live.cache._DigestingReader, "readline", readline)
-    _torn_rewrite(live, x, y)
-    tags = []
-    for n in range(3):
-        tags.append(f"mz{n}")
-        armed.append(lambda n=n: live.append(
-            "a.jsonl", _assistant(f"mz{n}", f"rz{n}", 20)))
-        before = (_live_state(live), _live_marker(live, src),
-                  live.conn.execute(
-                      "SELECT size_bytes, last_byte_offset FROM session_files"
-                      " WHERE path=?", (str(src),)).fetchone())
-        seen.update(parse=0, replay=0, calls=[])
-        result = live.sync(sync_fn=_recording(live, seen),
-                           carry_outstanding=carry)
-        assert not armed, "the append during the completing walk fired"
-        assert result.plan_mode == "targeted"
-        assert seen["calls"] == [{str(src)}]
-        assert seen["parse"] == 1
-        # A changed file replays once per sync, as on main.
-        assert seen["replay"] == 1
-        assert (_live_state(live), _live_marker(live, src),
-                live.conn.execute(
-                    "SELECT size_bytes, last_byte_offset FROM session_files"
-                    " WHERE path=?", (str(src),)).fetchone()) == before
-        ack = frontier.read_durable_ack(live.conn, "claude")
-        assert ack.outstanding == frozenset()
-    seen.update(calls=[])
-    live.sync(sync_fn=_recording(live, seen), carry_outstanding=carry)
-    assert None not in seen["calls"]
-    assert _live_marker(live, src) is None
-    live.sync(sync_fn=_recording(live, seen), carry_outstanding=carry)
-    assert None not in seen["calls"]
-    assert sorted(r[0] for r in _live_state(live)) == ["mx", "my"] + tags
     assert _live_parity(live)

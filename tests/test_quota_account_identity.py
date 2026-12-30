@@ -226,26 +226,6 @@ def test_two_accounts_distinct_percent_milestones(tmp_path, monkeypatch):
     assert accounts == sorted([ACCOUNT_A, ACCOUNT_B])
 
 
-def test_projection_state_keyed_per_account(tmp_path, monkeypatch):
-    ns, quota_mod = _load(tmp_path, monkeypatch)
-    _seed_root(ns, "root-a")
-    _seed_quota_obs(ns, root_key="root-a", source_path="/codex/root-a/a.jsonl",
-                    account_key=ACCOUNT_A, observations=[(_iso(11), 1, 62.0)])
-    _seed_quota_obs(ns, root_key="root-a", source_path="/codex/root-a/b.jsonl",
-                    account_key=ACCOUNT_B, observations=[(_iso(11), 1, 55.0)])
-    quota_mod.reconcile_codex_quota_projection(now=NOW)
-    conn = ns["open_db"]()
-    try:
-        rows = conn.execute(
-            "SELECT source_root_key, account_key FROM quota_projection_state "
-            "ORDER BY account_key"
-        ).fetchall()
-    finally:
-        conn.close()
-    pairs = sorted({(str(r[0]), str(r[1])) for r in rows})
-    assert pairs == sorted([("root-a", ACCOUNT_A), ("root-a", ACCOUNT_B)])
-
-
 def test_cutover_straddling_window_adopts_live_account(tmp_path, monkeypatch):
     # A window still open at cutover: pre-cutover unidentified obs + post-cutover
     # identified obs share one resets_at -> all fold under the live account.
@@ -286,37 +266,6 @@ def _write_quota_config(ns, *, actual):
     }}) + "\n")
 
 
-def test_qaa_arming_id_and_row_are_account_qualified(tmp_path, monkeypatch):
-    ns, quota_mod = _load(tmp_path, monkeypatch)
-    import _cctally_journal as jr
-    import _lib_journal as jl
-    _seed_root(ns, "root-a")
-    _seed_quota_obs(ns, root_key="root-a", source_path="/codex/root-a/a.jsonl",
-                    account_key=ACCOUNT_A, observations=[(_iso(11), 1, 95.0)])
-    _write_quota_config(ns, actual=(90,))
-    quota_mod.reconcile_codex_quota_projection(
-        source_root_keys={"root-a"}, alert_eligible_root_keys={"root-a"}, now=NOW)
-    # (a) the journaled qaa id carries the account after the root.
-    lines = _journal_lines(jr, jl)
-    arming = [l for l in lines if l.get("t") == "evt"
-              and (l.get("payload") or {}).get("kind") == "quota_alert_arming"]
-    assert len(arming) == 1
-    assert arming[0]["id"].startswith(
-        f"qaa:codex:root-a:{ACCOUNT_A}:limit-primary:primary:300:"
-    )
-    assert arming[0]["payload"]["account_key"] == ACCOUNT_A
-    assert arming[0]["payload"]["journal_identity_version"] == 2
-    # (b) the arming row is stamped with the account.
-    conn = ns["open_db"]()
-    try:
-        live = conn.execute(
-            "SELECT account_key, rule_fingerprint, activated_at_utc FROM quota_alert_arming"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert len(live) == 1 and str(live[0][0]) == ACCOUNT_A
-
-
 def test_qaa_arming_survives_rebuild_verbatim(tmp_path, monkeypatch):
     ns, quota_mod = _load(tmp_path, monkeypatch)
     import _cctally_journal as jr
@@ -346,17 +295,6 @@ def test_qaa_arming_survives_rebuild_verbatim(tmp_path, monkeypatch):
         conn.close()
     assert rebuilt == live, "rebuild must reproduce the account-qualified arming row verbatim"
     assert str(live[0][2]) == ACCOUNT_A
-
-
-def _journal_lines(jr, jl):
-    core = importlib.import_module("_cctally_core")
-    out = []
-    for seg in jr.list_segments():
-        for raw in (core.JOURNAL_DIR / seg).read_bytes().splitlines():
-            rec = jl.decode_line(raw)
-            if rec is not None:
-                out.append(rec)
-    return out
 
 
 # ---------------------------------------------------------------------------

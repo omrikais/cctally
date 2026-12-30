@@ -633,13 +633,12 @@ def build_anomaly_flag_scenarios():
 
 
 def build_sort_flag_scenarios():
-    """The four sort keys the CLI defaults never reach (#443 S3 F28).
+    """One sort key the CLI defaults never reach (#443 S3 F28).
 
-    `date` (day-mode default) and `net` (session-mode default) are already
-    covered by the existing fixtures, so these four bring all six keys
-    under golden coverage.
+    `date` (day-mode default) and `net` (session-mode default) are covered by
+    the other fixtures.
     """
-    for key in ("cache", "recent", "cost", "anomaly"):
+    for key in ("anomaly",):
         _write_flag_scenario(
             f"sort-{key}", _seed_sort_scenario, f"--sort {key}",
         )

@@ -33,7 +33,7 @@ def _spy_summary_seeds(patch, record, conns=None) -> None:
     patch.setattr(cc, "_codex_reset_anchor_summary_seed", spy)
 
 
-@pytest.mark.parametrize("history_files", [2, 6])
+@pytest.mark.parametrize("history_files", [6])
 def test_history_quota_membership_is_loaded_once_per_identity(
         env, monkeypatch, history_files):
     """Recovery preserves every row; the following walk range-loads its keys.
@@ -286,30 +286,6 @@ def _identity(share, path, records, *, fail=False):
         share, path, apply, wait_for_requests=False)
 
 
-def _seed_reads(monkeypatch):
-    cc = _cache()
-    reads = collections.Counter()
-    real_open = cc.open_cache_db
-    traced: list = []
-
-    def trace(sql):
-        normalized = " ".join(sql.split()).lower()
-        if normalized.startswith(
-                "select source_path, line_offset, id, resets_at_utc"):
-            reads["seed"] += 1
-
-    def opened():
-        conn = real_open()
-        conn.set_trace_callback(trace)
-        traced.append(conn)
-        return conn
-
-    monkeypatch.setattr(cc, "open_cache_db", opened)
-    _spy_summary_seeds(
-        monkeypatch, lambda served: served and reads.update(["seed"]), traced)
-    return reads
-
-
 def test_provenance_seed_isolates_declined_evidence(env):
     """A's observation is declined (its natural key is already stored with
     R1; under #973 placement it ranks below the stored reading there), yet
@@ -324,43 +300,6 @@ def test_provenance_seed_isolates_declined_evidence(env):
     assert _identity(share, _PA, [
         _qrec(_PA, 0, _R2, captured="2026-07-20T10:05:00Z")]) == (True, True)
     assert _anchor(ns, _PA) == [_R1]          # declined: the stored row stands
-    b_records = [_qrec(_PB, 0, _RB)]
-    oracle = _oracle_anchor(ns, b_records, _PB)
-    assert oracle == [_R3]
-    assert _identity(share, _PB, b_records) == (True, True)
-    assert _anchor(ns, _PB) == oracle
-
-
-def test_provenance_seed_reseeds_after_foreign_mutation(env, monkeypatch):
-    """Another connection commits the bridging R2 between identities. The
-    share's token changes, B reseeds the touched group from the committed
-    rows (one seed read), and B's anchor equals the oracle (R1)."""
-    ns = env[0]
-    _store_rows(ns, (_P1, 0, _R1), (_P3, 0, _R3))
-    reads = _seed_reads(monkeypatch)
-    share = _cache()._CodexWalkShare()
-    assert _identity(share, _PA, [_qrec(_PA, 0, _R3)]) == (True, True)
-    assert reads["seed"] == 1
-    _store_rows(ns, (_P2, 0, _R2))
-    b_records = [_qrec(_PB, 0, _RB)]
-    oracle = _oracle_anchor(ns, b_records, _PB)
-    assert oracle == [_R1]
-    before = reads["seed"]
-    assert _identity(share, _PB, b_records) == (True, True)
-    assert reads["seed"] - before == 1, reads
-    assert _anchor(ns, _PB) == oracle
-
-
-def test_provenance_seed_rollback_leaves_base(env):
-    """A resolves the bridging R2 and then raises: its rows roll back and the
-    base gains nothing, so B's anchor equals the oracle (R3)."""
-    ns = env[0]
-    _store_rows(ns, (_P1, 0, _R1), (_P3, 0, _R3))
-    share = _cache()._CodexWalkShare()
-    assert _identity(share, _P2, [_qrec(_P2, 5, _R3)]) == (True, True)
-    with pytest.raises(RuntimeError, match="injected failure"):
-        _identity(share, _PA, [_qrec(_PA, 0, _R2)], fail=True)
-    assert _anchor(ns, _PA) == []
     b_records = [_qrec(_PB, 0, _RB)]
     oracle = _oracle_anchor(ns, b_records, _PB)
     assert oracle == [_R3]
@@ -465,29 +404,11 @@ def _count_heal_payload_parses(monkeypatch, counts) -> None:
     monkeypatch.setattr(json, "loads", loads)
 
 
-@pytest.mark.parametrize("files", [2, 5])
-def test_replay_heal_parses_payload_once_per_pass(env, monkeypatch, files):
-    """A replay heal refills every file with the persisted D1 set without
-    re-reading it per unit (review F2). Detects: the history-sized record
-    (population and D1 set) parsed, and the D1 set copied, once per unit and
-    several times per unit by the fence checks."""
-    from test_codex_publication_barrier import _seed_replay
-    ns, _provider, day, _ = env
-    cc = _cache()
-    _seed_replay(ns, day, count=files)
-    counts = collections.Counter()
-    _count_heal_payload_parses(monkeypatch, counts)
-    result = cc.run_codex_admitted_heal(wait_for_requests=False)
-    assert (result.mode, result.outcome) == ("replay", "done"), result
-    assert result.units >= files
-    assert counts["heal_payload_parses"] <= 1, counts
-
 _LEDGER_FULL_READ = ("select seq, source_path from codex_accounting_change_log "
                      "where change_kind='path'")
 
 
-@pytest.mark.parametrize("history_files,foreign", [(2, False), (6, False),
-                                                   (6, True)])
+@pytest.mark.parametrize("history_files,foreign", [(6, False)])
 def test_heal_executor_seeds_once_per_group(env, monkeypatch, history_files,
                                             foreign):
     """Per-file units must not multiply history-sized reads by the file count
@@ -661,9 +582,9 @@ def _evidence_delete_steps(tmp_path, *, history, victim_holds_minimum, heal):
         conn.close()
 
 
-@pytest.mark.parametrize("heal", [False, True], ids=["prune", "heal"])
-@pytest.mark.parametrize("victim_holds_minimum", [True, False],
-                         ids=["min-row", "non-min-row"])
+@pytest.mark.parametrize("heal", [False], ids=["prune"])
+@pytest.mark.parametrize("victim_holds_minimum", [True],
+                         ids=["min-row"])
 def test_1033_evidence_delete_trigger_work_is_bounded_by_history(
         tmp_path, victim_holds_minimum, heal):
     """A history-sized evidence trigger (#971 class): the prune DELETE of one

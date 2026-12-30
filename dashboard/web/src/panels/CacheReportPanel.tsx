@@ -50,6 +50,9 @@ import {
   presentationProviders,
   type ProviderPresentationSection,
 } from '../lib/dashboardPresentation';
+import { CacheReadSummary } from '../components/AntigravityCacheReport';
+import { AntigravityPanel, AntigravitySection } from '../components/AntigravityPanel';
+import { allProviders } from '../lib/allComposition';
 import type { CacheReportEnvelope } from '../types/envelope';
 import { SourceChip } from './sourcePanel';
 
@@ -132,6 +135,17 @@ function CacheProviderSummary({
 // Codex publishes the same computed report shape from native inclusive-input
 // cache counters. The card and modal therefore share one canonical renderer.
 export function CacheReportPanel() {
+  const source = useSyncExternalStore(subscribeStore, () => getState().activeSource);
+  const env = useScopedSnapshot();
+  if (source !== 'antigravity') return <ProviderCacheReportPanel />;
+  return (
+    <AntigravityPanel kind="cache-report" title="Cache Report" icon="activity" accent="accent-teal">
+      <CacheReadSummary env={env} />
+    </AntigravityPanel>
+  );
+}
+
+function ProviderCacheReportPanel() {
   const env = useScopedSnapshot();
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const isMobile = useIsMobile();
@@ -161,7 +175,7 @@ export function CacheReportPanel() {
         data-panel-kind="cache-report"
         data-source="all"
         role="region"
-        aria-label="Cache Report · Claude and Codex"
+        aria-label={allProviders(env).length > 2 ? 'Cache Report · Claude, Codex and Antigravity' : 'Cache Report · Claude and Codex'}
         onClick={cardRegionClick(openModal)}
         style={{ cursor: 'pointer' }}
       >
@@ -179,6 +193,9 @@ export function CacheReportPanel() {
           {composition.sections.map((section) => (
             <CacheProviderSummary key={section.source} section={section} />
           ))}
+          {allProviders(env).includes('antigravity') && (
+            <AntigravitySection id="cache-report-panel" title="cache report"><CacheReadSummary env={env} /></AntigravitySection>
+          )}
         </div>
       </section>
     );

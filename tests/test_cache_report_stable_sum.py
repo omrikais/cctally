@@ -52,12 +52,13 @@ def _nets():
     for cc, cr in SPECS:
         _s, _w, net = crk._compute_entry_cache_dollars(
             MODEL, cc, cr, input_tokens=0, pricing=_pricing(),
+            request_at=None,
         )
         out.append(net)
     return out
 
 
-def _zero_cost(_model, _usage, _mode, _cost):
+def _zero_cost(_model, _usage, _mode, _cost, *, request_at):
     return 0.0
 
 
@@ -195,6 +196,7 @@ def _breakdown_entry(cc, cr):
         input_tokens=0,
         cache_creation_tokens=cc,
         cache_read_tokens=cr,
+        timestamp=None,
     )
 
 

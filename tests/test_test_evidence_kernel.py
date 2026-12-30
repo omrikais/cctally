@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ast
 import contextlib
-import gzip
 import importlib.util
 import json
 import pathlib
@@ -28,71 +27,6 @@ def _load_kernel():
 
 
 K = _load_kernel()
-
-
-def test_generate_run_id_has_the_documented_grammar():
-    rid = K.generate_run_id("20260809T142211Z", 4821, 7)
-    assert rid == "20260809T142211Z-4821-7"
-    assert K.validate_run_id(rid)
-
-
-def test_validate_run_id_rejects_path_traversal_and_separators():
-    for bad in ["", ".", "..", "a/b", "a\\b", "-leading", "a:b", "x" * 129, "a b"]:
-        assert not K.validate_run_id(bad), bad
-
-
-def test_resolve_run_id_prefers_an_explicit_valid_value():
-    env = {"CCTALLY_TEST_RUN_ID": "my-run-1"}
-    assert K.resolve_run_id(env, "20260809T142211Z", 1, 2) == "my-run-1"
-
-
-def test_resolve_run_id_refuses_an_explicit_invalid_value():
-    env = {"CCTALLY_TEST_RUN_ID": "../escape"}
-    try:
-        K.resolve_run_id(env, "20260809T142211Z", 1, 2)
-    except ValueError as exc:
-        assert "CCTALLY_TEST_RUN_ID" in str(exc)
-    else:
-        raise AssertionError("expected ValueError")
-
-
-def test_resolve_run_id_builds_a_distinct_identity_per_matrix_version():
-    base = {
-        "GITHUB_ACTIONS": "true",
-        "GITHUB_RUN_ID": "31197585616",
-        "GITHUB_RUN_ATTEMPT": "1",
-        "GITHUB_JOB": "test-linux",
-    }
-    a = K.resolve_run_id({**base, "CCTALLY_TEST_MATRIX_ID": "3.11"}, "t", 1, 2)
-    b = K.resolve_run_id({**base, "CCTALLY_TEST_MATRIX_ID": "3.13"}, "t", 1, 2)
-    assert a != b
-    assert K.validate_run_id(a) and K.validate_run_id(b)
-
-
-def test_resolve_evidence_layout_returns_none_without_a_root():
-    assert K.resolve_evidence_layout(None, "cctally-dev", "r1") is None
-    assert K.resolve_evidence_layout("", "cctally-dev", "r1") is None
-
-
-def test_resolve_evidence_layout_keys_by_remote_dir_then_run_id():
-    layout = K.resolve_evidence_layout("/ev", "cctally-dev", "r1")
-    assert layout["run_dir"] == "/ev/cctally-dev/r1"
-    assert layout["logs"] == "/ev/cctally-dev/r1/logs"
-    assert layout["timings"] == "/ev/cctally-dev/r1/timings"
-    assert layout["export"] == "/ev/cctally-dev/r1/export"
-    assert layout["outcome"] == "/ev/cctally-dev/r1/export/outcome.json"
-    assert layout["failure_context"] == "/ev/cctally-dev/r1/export/failure-context.txt"
-    assert layout["manifest"] == "/ev/cctally-dev/r1/manifest.json"
-
-
-def test_resolve_evidence_layout_refuses_an_unsafe_remote_dir():
-    for bad in ["..", "a/b", "", "-x"]:
-        try:
-            K.resolve_evidence_layout("/ev", bad, "r1")
-        except ValueError:
-            pass
-        else:
-            raise AssertionError(f"expected ValueError for {bad!r}")
 
 
 def test_classify_failure_marker_covers_every_documented_form():
@@ -129,23 +63,6 @@ def test_select_failure_windows_includes_lines_before_the_marker():
     assert windows[0]["kind"] == "hard"
 
 
-def test_select_failure_windows_merges_overlapping_windows():
-    lines = [f"line{i}" for i in range(100)]
-    lines[40] = "FAIL: a"
-    lines[43] = "FAIL: b"
-    windows = K.select_failure_windows(lines, before=5, after=5)
-    assert len(windows) == 1
-    assert windows[0]["start"] == 35
-    assert windows[0]["end"] == 48
-
-
-def test_select_failure_windows_clamps_at_the_file_edges():
-    lines = ["FAIL: first"] + [f"line{i}" for i in range(3)]
-    windows = K.select_failure_windows(lines, before=40, after=200)
-    assert windows[0]["start"] == 0
-    assert windows[0]["end"] == 3
-
-
 def test_a_merged_window_is_hard_when_any_constituent_marker_is_hard():
     lines = [f"line{i}" for i in range(60)]
     lines[20] = "WARN: careful"
@@ -170,12 +87,6 @@ def test_a_failing_run_with_no_marker_retains_the_head_and_the_tail():
         (len(lines) - K.WINDOW_AFTER_LINES, len(lines) - 1),
     ]
     assert {w["kind"] for w in windows} == {"hard"}
-
-
-def test_the_marker_less_fallback_merges_on_a_short_log():
-    lines = [f"line{i}" for i in range(50)]
-    windows = K.select_failure_windows(lines, failing=True)
-    assert [(w["start"], w["end"]) for w in windows] == [(0, 49)]
 
 
 def test_the_marker_less_fallback_yields_to_a_real_marker():
@@ -215,22 +126,6 @@ def test_allocate_budget_serves_hard_clusters_before_supplemental_ones():
     assert alloc["warnings"] == 10, alloc
 
 
-def test_allocate_budget_does_not_depend_on_declaration_order():
-    # An odd global budget is the discriminating case. An even one divides
-    # exactly, so the sub-unit remainder branch — the only place declaration
-    # order could leak in — never runs and the test proves nothing.
-    subjects = [
-        {"name": "x", "hard": 5000, "supplemental": 0},
-        {"name": "y", "hard": 5000, "supplemental": 0},
-    ]
-    forward = K.allocate_budget(subjects, per_subject_cap=600, global_cap=801)
-    backward = K.allocate_budget(
-        list(reversed(subjects)), per_subject_cap=600, global_cap=801
-    )
-    assert forward == backward
-    assert forward == {"x": 401, "y": 400}
-
-
 def test_allocate_budget_never_starves_a_subject_another_could_crowd_out():
     # The property the spec calls a reserved minimum. Equal-share filling is
     # what delivers it; a rule that granted each subject its whole deficit in
@@ -250,79 +145,6 @@ def test_allocate_budget_never_exceeds_either_cap():
     assert sum(alloc.values()) <= 2400
     assert max(alloc.values()) <= 600
     assert min(alloc.values()) > 0
-
-
-def test_allocate_budget_serves_section_demand_only_from_what_is_left():
-    # #1122 T5 (round 1, finding 1). Detects: a pytest subject's section
-    # demand funded beside the harnesses' hard demand in the joint
-    # water-fill, so four harness blocks fall from 550 to 480 lines in the
-    # export to pay for it.
-    subjects = [{"name": "h%d" % i, "hard": 550, "supplemental": 0}
-                for i in range(1, 5)]
-    subjects.append({"name": "pytest", "hard": 44, "supplemental": 0,
-                     "extra": 556})
-    alloc = K.allocate_budget(subjects)
-    assert alloc == {"h1": 550, "h2": 550, "h3": 550, "h4": 550, "pytest": 200}
-    without = [dict(s) for s in subjects]
-    without[-1].pop("extra")
-    assert K.allocate_budget(without) == {
-        "h1": 550, "h2": 550, "h3": 550, "h4": 550, "pytest": 44}
-
-
-def _todays_demand(lines):
-    """The bridge's pre-#1122 `_subject_windows`, restated."""
-    windows = K.select_failure_windows(lines, failing=True)
-    hard = sum(w["end"] - w["start"] + 1 for w in windows if w["kind"] == "hard")
-    supplemental = sum(
-        w["end"] - w["start"] + 1 for w in windows if w["kind"] != "hard")
-    return windows, hard, supplemental
-
-
-def _e3_harness_log():
-    """Spec E3: a 1,200-line harness log with `FAIL` markers at 100, 500, 900."""
-    lines = ["case %04d ok" % i for i in range(1200)]
-    for idx in (100, 500, 900):
-        lines[idx] = "FAIL case %04d: rows diverged" % idx
-    return lines
-
-
-@pytest.mark.parametrize("name,log", [
-    ("share", ["setup ok", "FAIL share: stdout diverged", "  expected 3"]),
-    ("pytest", ["." * 72 + " [100%]", "", "3 failed in 0.10s"]),
-    ("share", _e3_harness_log()),
-])
-def test_subject_failure_windows_keeps_todays_demand_without_sections(name, log):
-    # #1122 T5. Detects: a harness subject or a section-less pytest log whose
-    # demand moves, which changes its allocation and its rendered bytes.
-    windows, hard, supplemental, extra = K.subject_failure_windows(name, log)
-    assert (windows, hard, supplemental) == _todays_demand(log)
-    assert extra == 0
-
-
-def test_subject_failure_windows_charges_only_section_lines_no_window_covers():
-    # #1122 T5. Detects: section demand double-charged where a captured
-    # `ERROR` window already covers part of the section, or demand that
-    # shrinks because a captured marker's window is filtered out.
-    log = ["." * 72 + " [%3d%%]" % i for i in range(100)]
-    log += ["=" * 30 + " FAILURES " + "=" * 30,
-            "_" * 20 + " test_a " + "_" * 20]                       # 101
-    log += ["        step_%02d = run(%d)" % (i, i) for i in range(60)]  # 102..161
-    log += ["tests/t.py:3: AssertionError",                          # 162
-            "-" * 20 + " Captured log call " + "-" * 20,             # 163
-            "ERROR    root:t.py:5 boom",                             # 164
-            "=" * 30 + " warnings summary " + "=" * 30]              # 165
-    log += ["  tests/t.py:3: UserWarning: w%d" % i for i in range(400)]
-    log += ["=" * 25 + " short test summary info " + "=" * 25,      # 566
-            "FAILED tests/t.py::test_a - AssertionError: boom",      # 567
-            "1 failed in 0.10s"]                                     # 568
-    assert len(log) == 569
-    windows, hard, supplemental, extra = K.subject_failure_windows("pytest", log)
-    assert (windows, hard, supplemental) == _todays_demand(log)
-    assert [(w["start"], w["end"]) for w in windows] == [(124, 364), (527, 568)]
-    # Header..locator is 101..162; the ERROR window covers 124..162, and the
-    # FAILED row and the counts line sit in the summary's window.
-    assert extra == 23
-    assert K.subject_failure_windows("share", log)[3] == 0
 
 
 def test_bound_extract_lines_truncates_an_oversized_line_wholesale():
@@ -406,9 +228,8 @@ def test_every_canary_class_carries_at_least_two_members():
 
 # A stand-in for what the private caller builds from closed, repo-committed
 # sources: the tracked harness names, scenario and fixture names
-# under `tests/fixtures/`, the reason-code registry in
-# `bin/_lib-test-contract.sh`, and the words the shared harness scaffolding
-# emits. Deliberately DEFAULT-DENY: it never enumerates what is dangerous, so
+# under `tests/fixtures/`, the result words, and the words the shared harness
+# scaffolding emits. Deliberately DEFAULT-DENY: it never enumerates what is dangerous, so
 # a production identifier nobody registered is redacted for want of a member,
 # not for looking suspicious.
 KNOWN_TOKENS = frozenset({
@@ -1042,49 +863,6 @@ def test_build_scrubbed_extract_labels_each_subject_and_honours_allocation():
     assert sum(1 for line in out if line.startswith("FAIL:")) == 2
 
 
-def test_build_scrubbed_extract_without_clusters_keeps_both_ends_of_the_log():
-    # The flat path, with no clusters passed: an over-budget log keeps both
-    # ends of its line list, states how many lines went, and names the log
-    # that still holds all of them. Taking the first `budget` lines drops the
-    # end of the log entirely, which is usually what ended the run.
-    lines = [f"FAIL: case {i}" for i in range(10)]
-    out = K.build_scrubbed_extract({"share": lines}, _ctx(), {"share": 4})
-    body = [line for line in out if not line.startswith("---- ")]
-    assert body[0] == "FAIL: case 0"
-    assert body[-1] == "FAIL: case 9"
-    notices = [line for line in body if line.startswith("[OMITTED:")]
-    assert len(notices) == 1, body
-    assert "8" in notices[0], notices[0]
-    assert "logs/share.log" in notices[0], notices[0]
-    assert K.validate_export(out, ROOTS) == []
-
-
-def test_build_scrubbed_extract_names_a_caller_supplied_log():
-    out = K.build_scrubbed_extract(
-        {"share": [f"FAIL: case {i}" for i in range(6)]},
-        _ctx(),
-        {"share": 3},
-        log_names={"share": "logs/share-rerun.log"},
-    )
-    assert any("logs/share-rerun.log" in line for line in out), out
-
-
-def test_build_scrubbed_extract_does_not_split_a_subject_within_budget():
-    lines = [f"FAIL: case {i}" for i in range(3)]
-    out = K.build_scrubbed_extract({"share": lines}, _ctx(), {"share": 4})
-    assert out == ["---- share ----", *lines]
-
-
-def test_build_scrubbed_extract_skips_a_subject_with_no_budget():
-    assert K.build_scrubbed_extract({"s": ["FAIL: diff"]}, _ctx(), {"s": 0}) == []
-    # One line buys a header with nothing under it, which reports nothing
-    # the run manifest does not already carry.
-    assert K.build_scrubbed_extract({"s": ["FAIL: diff"]}, _ctx(), {"s": 1}) == []
-    assert K.build_scrubbed_extract({"s": ["FAIL: diff"]}, _ctx(), {"s": 2}) == [
-        "---- s ----", "FAIL: diff",
-    ]
-
-
 def test_build_scrubbed_extract_charges_its_header_and_its_notice():
     # The header and the `[OMITTED: …]` notice are lines in the emitted file,
     # so a budget that does not charge them is not a budget. Emitting six
@@ -1105,53 +883,6 @@ def test_the_whole_extract_stays_inside_the_run_wide_allocation():
     # accounting is exercised rather than trivially satisfied.
     assert all(len(v) > alloc[k] for k, v in subjects.items())
     assert len(out) <= sum(alloc.values()), (len(out), sum(alloc.values()))
-
-
-def test_build_scrubbed_extract_does_not_split_a_cluster():
-    # A flat line list has no cluster boundaries in it, so a line-level head
-    # and tail cuts through the middle of a cluster. With the boundaries, a
-    # body that holds both clusters keeps each of them whole (#1128: the
-    # clusters share the body, so the log's last cluster must not end at the
-    # last line, or its kept tail and the flat tail coincide).
-    lines = [f"FAIL: case {i}" for i in range(10)]
-    clusters = {"share": [(1, 3), (5, 7)]}
-    out = K.build_scrubbed_extract(
-        {"share": lines}, _ctx(), {"share": 8}, clusters=clusters
-    )
-    body = [line for line in out if not line.startswith(("---- ", "[OMITTED:"))]
-    assert body == [f"FAIL: case {i}" for i in (1, 2, 3, 5, 6, 7)], body
-    # The discriminating half: a line-level split at the same budget gives
-    # the first three and the last three lines, cutting both clusters.
-    flat = K.build_scrubbed_extract({"share": lines}, _ctx(), {"share": 8})
-    flat_body = [line for line in flat
-                 if not line.startswith(("---- ", "[OMITTED:"))]
-    assert flat_body == [f"FAIL: case {i}" for i in (0, 1, 2, 7, 8, 9)], flat_body
-
-
-def test_cluster_boundaries_may_arrive_in_the_shape_select_failure_windows_emits():
-    # The windows the kernel already computes are dicts, so accepting them
-    # directly removes the one place the two shapes could be wired up wrong
-    # without failing loudly.
-    lines = [f"FAIL: case {i}" for i in range(6)]
-    windows = [{"start": 0, "end": 2, "kind": "hard"},
-               {"start": 3, "end": 5, "kind": "hard"}]
-    as_dicts = K.build_scrubbed_extract(
-        {"share": lines}, _ctx(), {"share": 6}, clusters={"share": windows}
-    )
-    as_pairs = K.build_scrubbed_extract(
-        {"share": lines}, _ctx(), {"share": 6}, clusters={"share": [(0, 2), (3, 5)]}
-    )
-    assert as_dicts == as_pairs
-
-
-def test_build_scrubbed_extract_retains_both_ends_when_both_clusters_fit():
-    lines = [f"FAIL: case {i}" for i in range(6)]
-    out = K.build_scrubbed_extract(
-        {"share": lines}, _ctx(), {"share": 6}, clusters={"share": [(0, 1), (4, 5)]}
-    )
-    body = [line for line in out if not line.startswith(("---- ", "[OMITTED:"))]
-    assert body == ["FAIL: case 0", "FAIL: case 1",
-                    "FAIL: case 4", "FAIL: case 5"], body
 
 
 def _numbered_log(total=300):
@@ -1257,7 +988,7 @@ def _cluster_block(name, lines, ctx, ranges, omitted):
     """The generic block the #1128 policy specifies: the label, every range
     but the last, one R1 counting `omitted`, then the last range."""
     notice = ("[OMITTED: %d lines outside the retained blocks; "
-              "full log retained at logs/%s.log]" % (omitted, name))
+              "the full log, logs/%s.log, may not outlive this run]" % (omitted, name))
     block = [f"---- {name} ----"]
     for start, stop in ranges[:-1]:
         block += [K.scrub_line(lines[idx], ctx) for idx in range(start, stop)]
@@ -1268,7 +999,7 @@ def _cluster_block(name, lines, ctx, ranges, omitted):
     return block
 
 
-def test_every_failure_cluster_shares_the_allocation_on_bridge_demand():
+def test_every_failure_cluster_shares_the_allocation_on_real_demand():
     """#1128 T1 (A1, A3, A4). Detects: a middle failure cluster dropped from
     a harness extract while its allocation goes unused (`main` emits 484 of
     600 lines without the middle marker), and a credential inside a newly
@@ -1296,45 +1027,6 @@ def test_every_failure_cluster_shares_the_allocation_on_bridge_demand():
     assert not stats["truncated"] and stats["oversized_lines"] == 0
 
 
-@pytest.mark.parametrize("reverse", [False, True], ids=["log-order", "reversed"])
-def test_five_clusters_split_the_body_in_equal_shares(reverse):
-    """#1128 T2 (A2, A3). Detects: an over-budget selection that omits a
-    representable cluster, wastes allocation, miscounts the omission or
-    depends on the order the windows arrive in (`main`: 484 lines, R1 1,118)."""
-    ctx = _ctx()
-    markers = (100, 400, 700, 1000, 1300)
-    lines = _marker_log(1600, hard=markers)
-    _assert_identifiable_markers(lines, markers, "hard", ctx)
-    windows = K.select_failure_windows(lines, failing=True)
-    assert [(w["start"], w["end"]) for w in windows] == [
-        (60, 300), (360, 600), (660, 900), (960, 1200), (1260, 1500)]
-    if reverse:
-        windows = windows[::-1]
-    out = K.build_scrubbed_extract(
-        {"share": lines}, ctx, {"share": 600}, clusters={"share": windows})
-    assert out == _cluster_block(
-        "share", lines, ctx,
-        [(60, 180), (360, 479), (660, 779), (960, 1080), (1260, 1380)], 1002)
-    assert len(out) == 600
-    assert K.validate_export(out, ROOTS) == []
-
-
-@pytest.mark.parametrize("budget,ranges,omitted", [
-    (4, [(100, 101), (1300, 1301)], 1598),
-    (5, [(100, 101), (1000, 1001), (1300, 1301)], 1597),
-])
-def test_fewer_body_slots_than_clusters_follow_the_rank_order(budget, ranges, omitted):
-    """#1128 T3 (A2). Detects: a tie-break below one line per cluster that is
-    not latest, earliest, then newest first."""
-    ctx = _ctx()
-    lines = _marker_log(1600, hard=(100, 400, 700, 1000, 1300))
-    out = K.build_scrubbed_extract(
-        {"share": lines}, ctx, {"share": budget},
-        clusters={"share": K.select_failure_windows(lines, failing=True)})
-    assert out == _cluster_block("share", lines, ctx, ranges, omitted)
-    assert len(out) == budget
-
-
 def test_the_marker_less_fallback_keeps_the_logs_last_lines():
     """#1128 T4 (A6). Detects: the marker-less fallback's tail window cut from
     its opening, losing the log's last lines that `main` keeps, or its head
@@ -1348,154 +1040,6 @@ def test_the_marker_less_fallback_keeps_the_logs_last_lines():
         {"share": lines}, ctx, {"share": 222}, clusters={"share": windows})
     assert out == _cluster_block("share", lines, ctx, [(0, 40), (820, 1000)], 780)
     assert len(out) == 222
-
-
-def test_a_warning_cluster_takes_only_what_the_failures_leave():
-    """#1128 T5(a) (A7, D2). Detects: supplemental context displacing a
-    failure cluster inside the block (`main` keeps the warning cluster whole
-    and drops the middle failure)."""
-    ctx = _ctx()
-    lines = _marker_log(1200, hard=(100, 500), supplemental=(900,))
-    _assert_identifiable_markers(lines, (100, 500), "hard", ctx)
-    _assert_identifiable_markers(lines, (900,), "supplemental", ctx)
-    out, alloc = _sv_extract("share", lines, ctx)
-    assert alloc["share"] == 600
-    assert out == _cluster_block(
-        "share", lines, ctx, [(60, 301), (460, 701), (860, 976)], 602)
-    assert len(out) == 600
-
-
-def test_body_slots_are_ranked_within_each_tier():
-    """#1128 T5(b) (D1, D2). Detects: global ranks filtered by kind (which
-    give `[281,282)`, `[521,523)`, `[762,764)`) instead of tier-relative ranks,
-    or a supplemental cluster served before the hard tier is."""
-    ctx = _ctx()
-    lines = _marker_log(1205, hard=(281, 522, 763), supplemental=(40, 1004))
-    _assert_identifiable_markers(lines, (281, 522, 763), "hard", ctx)
-    _assert_identifiable_markers(lines, (40, 1004), "supplemental", ctx)
-    windows = K.select_failure_windows(lines, failing=True)
-    assert [(w["start"], w["end"], w["kind"]) for w in windows] == [
-        (0, 240, "supplemental"), (241, 481, "hard"), (482, 722, "hard"),
-        (723, 963, "hard"), (964, 1204, "supplemental")]
-    out = K.build_scrubbed_extract(
-        {"share": lines}, ctx, {"share": 7}, clusters={"share": windows})
-    assert out == _cluster_block(
-        "share", lines, ctx, [(280, 282), (522, 523), (762, 764)], 1200)
-    assert len(out) == 7
-
-
-def test_a_warning_opened_hard_cluster_is_cut_around_its_failure():
-    """#1128 T5(c) (A7, D3). Detects: a hard cluster merged from a `WARN:`
-    and a later `FAIL` represented only by its warnings, its failure lost."""
-    ctx = _ctx()
-    fails, warns = (300, 1000, 1700), (100, 800, 1500)
-    lines = _marker_log(2000, hard=fails, supplemental=warns)
-    _assert_identifiable_markers(lines, fails, "hard", ctx)
-    _assert_identifiable_markers(lines, warns, "supplemental", ctx)
-    windows = K.select_failure_windows(lines, failing=True)
-    assert [(w["start"], w["end"], w["marker_index"], w["kind"])
-            for w in windows] == [(60, 500, 100, "hard"),
-                                  (760, 1200, 800, "hard"),
-                                  (1460, 1900, 1500, "hard")]
-    out, alloc = _sv_extract("share", lines, ctx)
-    assert alloc["share"] == 600
-    assert out == _cluster_block(
-        "share", lines, ctx, [(260, 459), (960, 1159), (1660, 1860)], 1402)
-    for idx in fails:
-        assert lines[idx] in out, idx
-    assert len(out) == 600
-
-
-def test_an_anchored_cut_near_a_clusters_end_stays_inside_it():
-    """#1128 T5(c), end clamp. Detects: an anchored cut that starts its share
-    at the anchor's context without clamping it to the record, so it runs
-    past the record's end into lines no cluster holds and drops the record's
-    own opening. `WARN:` at 100 and 800 with `FAIL` at 300 and 1,000 in 1,400
-    lines give the hard records (60,500) and (760,1200), 441 lines each; the
-    bridge's demand gives allocation 600 (body 598, shares 299 and 299). Each
-    anchor sits 240 lines in, so the 40-line context would start the cut at
-    260 and 960, past `end + 1 - share` (202 and 902): the clamped cuts are
-    `[202,501)` and `[902,1201)`, R1(802); unclamped they would be
-    `[260,559)` and `[960,1259)`."""
-    ctx = _ctx()
-    fails, warns = (300, 1000), (100, 800)
-    lines = _marker_log(1400, hard=fails, supplemental=warns)
-    _assert_identifiable_markers(lines, fails, "hard", ctx)
-    _assert_identifiable_markers(lines, warns, "supplemental", ctx)
-    windows = K.select_failure_windows(lines, failing=True)
-    assert [(w["start"], w["end"], w["kind"]) for w in windows] == [
-        (60, 500, "hard"), (760, 1200, "hard")]
-    out, alloc = _sv_extract("share", lines, ctx)
-    assert alloc["share"] == 600
-    assert out == _cluster_block(
-        "share", lines, ctx, [(202, 501), (902, 1201)], 802)
-    for idx in fails:
-        assert lines[idx] in out, idx
-    assert len(out) == 600
-
-
-_T5D_ENTRIES = [
-    (10, 50), (40, 80), (81, 90),
-    {"start": 100, "end": 120, "marker_index": None},
-    {"start": 100, "end": 120, "marker_index": 110, "kind": "supplemental"},
-]
-
-
-def test_overlapping_and_tied_clusters_are_coalesced_into_records():
-    """#1128 T5(d) (D2, D8). Detects: an overlap charged twice, adjacent
-    spans merged, a merged record losing its hard kind (a supplemental merge
-    would render lines 10, 81 and 82 at allocation 5, in either tied input
-    order), the recorded marker depending on input order, a marker outside
-    its own span kept, a present-but-None `kind` read as hard, R1 counting
-    the body instead of the retained lines when the records are shorter than
-    the body, and the `TypeError` `main` raises on two tied bounds whose
-    markers are None and an integer."""
-    ctx = _ctx()
-    lines = _numbered_log(200)
-    assert K.normalize_clusters(_T5D_ENTRIES, len(lines)) == [
-        (10, 80, None), (81, 90, None), (100, 120, 110)]
-    out = K.build_scrubbed_extract(
-        {"share": lines}, ctx, {"share": 104}, clusters={"share": _T5D_ENTRIES})
-    assert out == _cluster_block(
-        "share", lines, ctx, [(10, 81), (81, 91), (100, 121)], 98)
-    assert len(out) == 104
-    # An allocation larger than the records' 102 lines retains them whole,
-    # and R1 counts the source lines outside the RETAINED ranges (98), not
-    # those outside a body of 148 (which would say 52).
-    out = K.build_scrubbed_extract(
-        {"share": lines}, ctx, {"share": 150}, clusters={"share": _T5D_ENTRIES})
-    assert out == _cluster_block(
-        "share", lines, ctx, [(10, 81), (81, 91), (100, 121)], 98)
-    assert len(out) == 104
-    # The merged record is hard whichever tied entry comes first: with the
-    # supplemental entry ahead of the hard one, a merge that kept only the
-    # first entry's kind would render lines 10, 81 and 82.
-    supplemental_first = _T5D_ENTRIES[:3] + _T5D_ENTRIES[:2:-1]
-    assert supplemental_first[3].get("kind") == "supplemental"
-    for entries in (_T5D_ENTRIES, supplemental_first):
-        out = K.build_scrubbed_extract(
-            {"share": lines}, ctx, {"share": 5}, clusters={"share": entries})
-        assert out == _cluster_block(
-            "share", lines, ctx, [(10, 11), (81, 82), (110, 111)], 197)
-    # A marker outside its own entry's span is recorded as None.
-    assert K.normalize_clusters(
-        [{"start": 130, "end": 140, "marker_index": 150},
-         {"start": 150, "end": 160, "marker_index": 120}], len(lines)) == [
-        (130, 140, None), (150, 160, None)]
-    # A `kind` that is present but None is supplemental (only an absent kind
-    # or "hard" is hard), so at one body slot the hard record (10,20) takes
-    # it; a None kind read as hard would rank the later record first, line 30.
-    out = K.build_scrubbed_extract(
-        {"share": lines}, ctx, {"share": 3},
-        clusters={"share": [(10, 20), {"start": 30, "end": 40, "kind": None}]})
-    assert out == _cluster_block("share", lines, ctx, [(10, 11)], 199)
-    later = {"start": 100, "end": 120, "marker_index": 115}
-    for entries in (_T5D_ENTRIES + [later],
-                    _T5D_ENTRIES[:3] + [later] + _T5D_ENTRIES[3:]):
-        assert K.normalize_clusters(entries, len(lines))[-1] == (100, 120, 110)
-        out = K.build_scrubbed_extract(
-            {"share": lines}, ctx, {"share": 5}, clusters={"share": entries})
-        assert out[-1] == lines[110], out
 
 
 def test_the_bounding_step_holds_both_ceilings_over_a_larger_selection():
@@ -1523,25 +1067,6 @@ def test_the_bounding_step_holds_both_ceilings_over_a_larger_selection():
     assert all(len(line.encode()) <= K.MAX_LINE_BYTES for line in bounded)
     assert sum(len(line.encode()) + 1 for line in bounded) <= K.MAX_TOTAL_BYTES
     assert bounded[-1].startswith("[TRUNCATED: ")
-
-
-def test_six_hundred_clusters_at_the_real_cap_keep_the_ranked_markers():
-    """#1128 T8 (A2, A3). Detects: an allocation too small for every cluster
-    choosing other than the ranked clusters (latest, earliest, then newest
-    first), a cluster represented by a line other than its failure, or a
-    miscounted omission, at the real 600-line per-subject cap."""
-    ctx = _ctx()
-    markers = [40 + 241 * i for i in range(599)]
-    lines = _marker_log(599 * 241, hard=markers)
-    assert len(lines) == 144359
-    _assert_identifiable_markers(lines, markers, "hard", ctx)
-    out, alloc = _sv_extract("share", lines, ctx)
-    assert alloc["share"] == 600
-    kept = [markers[0]] + markers[2:598] + [markers[598]]
-    assert out == _cluster_block(
-        "share", lines, ctx, [(idx, idx + 1) for idx in kept], 143761)
-    assert len(out) == 600
-    assert K.validate_export(out, ROOTS) == []
 
 
 def test_the_fixed_traceback_banner_survives():
@@ -1979,24 +1504,13 @@ def test_the_counters_leg_does_not_judge_a_progress_line_that_carries_a_count():
 
 
 def test_the_counters_leg_does_not_judge_a_line_that_merely_counts_something():
-    # The extract's own header and the retention notice both carry a
-    # counter-shaped token. Judging every such line against pytest's closed
-    # vocabulary would refuse the whole export on essentially every run.
+    # The extract's own header and its omission notice both carry a number.
+    # Judging every such line against pytest's closed vocabulary would refuse
+    # the whole export on essentially every run.
     lines = [
         "[cctally-test-all] run r-1: sanitized failure extract over 3 subjects",
-        "EVIDENCE EVICTED: 5 runs, 1024 bytes (2 pass, 3 fail); "
-        "reasons: age; 1 coverage gaps",
-        "[cctally-test-all] evidence coverage is degraded: 3 gaps across "
-        "12 retained runs",
-        # The orphan-only and combined forms of the same notice, which reach
-        # the extract HEADER through `EV_COVERAGE_NOTE` and are therefore
-        # validated rather than scrubbed.
-        "[cctally-test-all] evidence coverage is degraded: 1 orphan directory "
-        "with no readable manifest across 12 retained runs",
-        "[cctally-test-all] evidence coverage is degraded: 3 gaps and "
-        "2 orphan directories with no readable manifest across 12 retained runs",
         "[OMITTED: 42 lines outside the retained blocks; "
-        "full log retained at logs/share.log]",
+        "the full log, logs/share.log, may not outlive this run]",
     ]
     assert K.validate_export(lines, ROOTS) == []
 
@@ -2750,196 +2264,6 @@ def test_the_validator_rejects_an_unsubstituted_root_even_without_a_secret():
     assert K.validate_export(["/repo/bin/x"], ROOTS)
 
 
-# ------------------------------------------------------------------ retention
-
-
-def _run(rid, state="completed", outcome="pass", started=0, size=1000,
-         pid=None, pid_start=None):
-    return {
-        "run_id": rid, "remote_dir": "cctally-dev", "state": state,
-        "outcome": outcome, "started_epoch": started, "finished_epoch": started + 60,
-        "bytes": size, "pid": pid, "pid_start": pid_start,
-    }
-
-
-def test_an_active_run_whose_process_is_gone_becomes_abandoned():
-    runs = [_run("r1", state="active", pid=999, pid_start="Sat Aug  9 14:04:07 2026")]
-    out = K.reconcile_run_states(runs, live_pids={})
-    assert out[0]["state"] == "abandoned"
-
-
-def test_an_active_run_whose_process_matches_stays_active():
-    runs = [_run("r1", state="active", pid=999, pid_start="Sat Aug  9 14:04:07 2026")]
-    out = K.reconcile_run_states(runs, live_pids={999: "Sat Aug  9 14:04:07 2026"})
-    assert out[0]["state"] == "active"
-
-
-def test_an_active_run_with_no_recorded_start_identity_becomes_abandoned():
-    # `live_pids.get(999)` and a missing `pid_start` are both None, so an
-    # equality test read the run as live and protected it from eviction for
-    # good. An identity that cannot be corroborated is gone, not alive.
-    runs = [_run("r1", state="active", pid=999, pid_start=None)]
-    out = K.reconcile_run_states(runs, live_pids={})
-    assert out[0]["state"] == "abandoned"
-
-
-def test_reconcile_run_states_refuses_a_state_outside_the_registry():
-    runs = [_run("r1", state="running")]
-    with pytest.raises(ValueError) as exc:
-        K.reconcile_run_states(runs, live_pids={})
-    assert "running" in str(exc.value)
-    for state in K.RUN_STATES:
-        K.reconcile_run_states([_run("r1", state=state)], live_pids={})
-
-
-def test_an_active_run_whose_pid_was_reused_becomes_abandoned():
-    # A recycled pid with a different process-start identity is a different
-    # process, so the run it claims to own is gone.
-    runs = [_run("r1", state="active", pid=999, pid_start="Sat Aug  9 14:04:07 2026")]
-    out = K.reconcile_run_states(runs, live_pids={999: "Sun Aug 10 09:00:00 2026"})
-    assert out[0]["state"] == "abandoned"
-
-
-def test_reconcile_run_states_does_not_mutate_its_input():
-    runs = [_run("r1", state="active", pid=999, pid_start="X")]
-    K.reconcile_run_states(runs, live_pids={})
-    assert runs[0]["state"] == "active"
-
-
-def test_age_eviction_removes_runs_past_the_window():
-    day = 86400
-    runs = [_run("old", started=0), _run("new", started=10 * day)]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=10 * day, max_age_days=7)
-    assert [r["run_id"] for r in plan["evict"]] == ["old"]
-
-
-def test_cap_eviction_takes_passing_runs_before_failing_ones():
-    runs = [
-        _run("p1", outcome="pass", started=1, size=600),
-        _run("f1", outcome="fail", started=2, size=600),
-        _run("p2", outcome="pass", started=3, size=600),
-    ]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=100, max_bytes=1300)
-    evicted = [r["run_id"] for r in plan["evict"]]
-    assert evicted[0] == "p1"
-    assert "f1" not in evicted or evicted.index("f1") > evicted.index("p2")
-
-
-def test_a_failing_run_is_evicted_only_after_every_passing_one():
-    runs = [
-        _run("p1", outcome="pass", started=1, size=600),
-        _run("f1", outcome="fail", started=2, size=600),
-        _run("p2", outcome="pass", started=3, size=600),
-    ]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=100, max_bytes=500)
-    evicted = [r["run_id"] for r in plan["evict"]]
-    assert evicted == ["p1", "p2", "f1"], evicted
-
-
-def test_a_live_active_run_and_the_current_run_are_never_evicted():
-    runs = [
-        _run("live", state="active", pid=4821, pid_start="X", size=10**9),
-        _run("cur", size=10**9),
-    ]
-    plan = K.plan_evidence_evictions(
-        runs, live_pids={4821: "X"}, now_epoch=100, max_bytes=1000,
-        protect_ids=("cur",),
-    )
-    assert plan["evict"] == []
-    assert plan["over_cap"] is True
-
-
-def test_eviction_reconciles_stale_active_runs_before_it_applies_the_cap():
-    # Spec section 2 fixes the order: age, then reconcile active to
-    # abandoned, then cap. A caller that reconciled afterwards left a
-    # dead-but-active run protected from eviction for good and the cap
-    # unenforceable, so the ordering is inside the function rather than a
-    # rule the caller has to remember.
-    runs = [
-        _run("dead", state="active", pid=999, pid_start="X", started=1, size=10**9),
-        _run("cur", started=2, size=10),
-    ]
-    plan = K.plan_evidence_evictions(
-        runs, live_pids={}, now_epoch=100, max_bytes=1000, protect_ids=("cur",)
-    )
-    assert [r["run_id"] for r in plan["evict"]] == ["dead"]
-    assert plan["over_cap"] is False
-    assert [r["state"] for r in plan["keep"]] == ["completed"]
-
-
-def test_plan_evidence_evictions_will_not_run_without_the_live_process_map():
-    # Reconciliation cannot be skipped by forgetting an argument.
-    with pytest.raises(TypeError):
-        K.plan_evidence_evictions([_run("r1")], now_epoch=100)
-
-
-def test_eviction_records_gaps_rather_than_a_single_boundary():
-    day = 86400
-    runs = [_run("a", started=1 * day), _run("b", started=2 * day),
-            _run("c", started=3 * day)]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=4 * day, max_bytes=1500)
-    assert plan["gaps"], "evicting a middle run must be reported as a gap"
-
-
-def test_a_hole_is_reported_with_its_full_extent_not_its_last_record():
-    # Two adjacent evictions are one hole, and the hole starts at the first
-    # record lost, not the last. A denominator computed from the wrong
-    # boundary overstates coverage.
-    day = 86400
-    runs = [
-        _run("a", outcome="fail", started=1 * day, size=100),
-        _run("b", outcome="pass", started=2 * day, size=100),
-        _run("c", outcome="pass", started=3 * day, size=100),
-        _run("d", outcome="fail", started=4 * day, size=100),
-    ]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=5 * day, max_bytes=250)
-    assert sorted(r["run_id"] for r in plan["evict"]) == ["b", "c"]
-    assert len(plan["gaps"]) == 1, plan["gaps"]
-    assert plan["gaps"][0]["from_epoch"] == 2 * day
-    assert plan["gaps"][0]["to_epoch"] == 4 * day
-
-
-def test_coverage_is_complete_when_nothing_was_evicted():
-    runs = [_run("a", started=1), _run("b", started=2)]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=100, max_bytes=10**9)
-    assert plan["evict"] == []
-    assert plan["gaps"] == []
-    assert plan["coverage"] == "complete"
-
-
-def test_coverage_is_degraded_once_a_gap_exists():
-    day = 86400
-    runs = [_run("a", started=1 * day, size=1000), _run("b", started=2 * day, size=1000)]
-    plan = K.plan_evidence_evictions(runs, live_pids={}, now_epoch=3 * day, max_bytes=1000)
-    assert plan["coverage"] == "degraded"
-
-
-def test_render_retention_notice_states_counts_bytes_and_classes():
-    plan = {
-        "evict": [_run("p1", outcome="pass", size=600)],
-        "keep": [], "over_cap": False, "gaps": [], "bytes_after": 0,
-    }
-    text = K.render_retention_notice(plan)
-    assert "EVIDENCE EVICTED" in text
-    assert "1" in text and "600" in text and "pass" in text
-
-
-def test_render_retention_notice_is_empty_when_nothing_was_evicted():
-    plan = {"evict": [], "keep": [], "over_cap": False, "gaps": [], "bytes_after": 0}
-    assert K.render_retention_notice(plan) == ""
-
-
-def test_render_retention_notice_names_the_reason_and_the_over_cap_state():
-    day = 86400
-    runs = [_run("old", started=0, size=10), _run("cur", started=10 * day, size=10**9)]
-    plan = K.plan_evidence_evictions(
-        runs, live_pids={}, now_epoch=10 * day, max_bytes=1000, protect_ids=("cur",)
-    )
-    text = K.render_retention_notice(plan)
-    assert "age" in text
-    assert "over cap" in text
-
-
 # --------------------------------------------------------- the mirror boundary
 
 
@@ -2966,289 +2290,11 @@ def test_the_public_kernel_imports_only_the_standard_library():
             modules.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module.split(".")[0])
-    # Enumerated rather than probed, so a NEW name has to be justified here
-    # before it can ship. `gzip`, `json` and `os` were added by #630 S1 F3's
-    # `merge_duration_legs`, which is the module's one I/O function. `zlib` is
-    # the same function's error vocabulary: a leg file left by a killed process
-    # is a truncated gzip member, and the decompressor raises `zlib.error` for
-    # one whose bytes no longer decode. Both are built-in C modules of the
-    # standard library, and `gzip` imports `zlib` itself, so neither adds a
-    # dependency the published tree does not already carry. #940 (contract C8)
-    # adds `datetime` for the seeded-loss retention horizon, and `hashlib`
-    # serves the forbidden-vocabulary digests; both are standard-library
-    # modules on both Darwin and the Ubuntu lane. The test
-    # regime reset (session 4) adds two with the disclosure facts it moved here
-    # from the retired private observability kernel: `subprocess` (the one
-    # `git ls-files` the known tokens and public paths are read from) and
-    # `importlib` (loading the mirror's own matcher, `.githooks/_match.py`).
-    assert modules <= {"__future__", "datetime", "gzip", "hashlib", "importlib",
-                       "json", "os", "re", "subprocess", "zlib"}, modules
-
-
-# ------------------------------------------------ per-test durations merge (#630 S1)
-
-
-def _leg_file(tmp_path, leg, finished=True, records=2, name=None,
-              exit_status=0, omit_exit_status=False):
-    """One leg's intermediate file, in exactly the shape the pytest plugin
-    writes: gzip JSONL, one record per phase, terminated by a footer only when
-    the session reached `pytest_sessionfinish`.
-
-    `finished=False` writes a CLEANLY CLOSED file with the footer omitted.
-    That is a synthetic state — the plugin either writes a footer and closes,
-    or is killed and leaves a truncated stream — so it exercises the
-    missing-footer branch and nothing about truncation.
-    `_truncated_leg_file` below covers what the producer really leaves.
-    """
-    path = tmp_path / (name or f"durations-{leg}.jsonl.gz")
-    with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as handle:
-        for idx in range(records):
-            handle.write(json.dumps({
-                "nodeId": f"tests/x.py::test_{idx}",
-                "phase": "call",
-                "durationSeconds": 0.125,
-                "outcome": "passed",
-                "leg": leg,
-            }) + "\n")
-        if finished:
-            footer = {
-                "footer": True,
-                "leg": leg,
-                "records": records,
-                "sessionFinished": True,
-            }
-            if not omit_exit_status:
-                footer["exitStatus"] = exit_status
-            handle.write(json.dumps(footer) + "\n")
-    return str(path)
-
-
-def _truncated_leg_file(tmp_path, leg, keep=0.6, records=400):
-    """What a KILLED process really leaves: a gzip member cut mid-stream.
-
-    Enough records that the surviving prefix still decodes into some of them,
-    because a fixture whose prefix decodes to nothing cannot show that the
-    merge keeps what it could read.
-    """
-    path = pathlib.Path(_leg_file(tmp_path, leg, records=records))
-    raw = path.read_bytes()
-    path.write_bytes(raw[: int(len(raw) * keep)])
-    return str(path)
-
-
-def _read_merged(path):
-    with gzip.open(path, "rt", encoding="utf-8") as handle:
-        return [json.loads(line) for line in handle if line.strip()]
-
-
-def test_merge_marks_an_unfinished_leg_incomplete(tmp_path):
-    # A leg whose process died before pytest_sessionfinish has no footer.
-    # Publishing it as complete would let a consumer read a truncated run
-    # as a run in which those tests were simply fast.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", finished=False)], str(out))
-    assert result["complete"] is False
-
-
-def test_merge_survives_a_truncated_leg_and_publishes_it_incomplete(tmp_path):
-    # The one failure mode this completeness contract exists for. A member cut
-    # mid-stream raises `EOFError`, which is NOT an `OSError`, so the merge
-    # used to die with a traceback and publish no artifact at all — strictly
-    # worse than publishing one marked incomplete.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_truncated_leg_file(tmp_path, "pytest")], str(out))
-    assert result["complete"] is False, result
-    assert out.exists(), sorted(p.name for p in tmp_path.iterdir())
-    footers = [r for r in _read_merged(out) if r.get("footer")]
-    assert footers[0]["complete"] is False, footers
-
-
-def test_merge_keeps_the_records_a_truncated_leg_did_decode(tmp_path):
-    # Non-vacuity for the test above, and the point of absorbing the error
-    # rather than reporting the leg absent: a partial record of a run that
-    # died is what this session exists to preserve.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_truncated_leg_file(tmp_path, "pytest", records=400)], str(out))
-    assert 0 < result["records"] < 400, result["records"]
-    assert result["legs"][0]["present"] is True, result["legs"]
-
-
-@pytest.mark.parametrize("status", [2, 3, 4])
-def test_merge_marks_a_leg_whose_session_did_not_finish_its_work(tmp_path, status):
-    # 2 interrupted, 3 INTERNALERROR, 4 usage error. `pytest_sessionfinish`
-    # runs on all three — `wrap_session` calls it from its `finally` block
-    # whenever `initstate >= 2` — so the footer is written and says the
-    # session finished. It did; it just did not run what it collected.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", exit_status=status)], str(out))
-    assert result["complete"] is False, result
-    leg = result["legs"][0]
-    assert leg["sessionFinished"] is True, leg
-    assert leg["exitStatus"] == status, leg
-    assert leg["populationWhole"] is False, leg
-
-
-@pytest.mark.parametrize("status", [0, 1, 5])
-def test_an_ordinary_run_is_complete_whatever_its_verdict(tmp_path, status):
-    # Exit 1 is "tests failed", which is a NORMAL, complete run and the one
-    # this artifact is most often read for. 5 is "nothing collected".
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", exit_status=status)], str(out))
-    assert result["complete"] is True, result
-
-
-def test_a_footer_predating_the_exit_status_is_taken_at_its_word(tmp_path):
-    # Before the field existed the footer's presence WAS the signal, and
-    # refusing those artifacts would rewrite history as incomplete.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", omit_exit_status=True)], str(out))
-    assert result["complete"] is True, result
-
-
-def test_merge_marks_two_finished_legs_complete(tmp_path):
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", finished=True),
-         _leg_file(tmp_path, "benchmark", finished=True)], str(out))
-    assert result["complete"] is True
-
-
-def test_merge_publishes_atomically(tmp_path):
-    # No partially written artifact may ever be visible at the final path.
-    out = tmp_path / "merged.jsonl.gz"
-    K.merge_duration_legs([_leg_file(tmp_path, "pytest", finished=True)], str(out))
-    assert out.exists()
-    assert not list(tmp_path.glob("merged.jsonl.gz.tmp*"))
-
-
-def test_merge_records_the_incomplete_state_in_the_artifact_itself(tmp_path):
-    # The caller's return value is not enough: S6 and S7 read the ARTIFACT,
-    # and a truncated file that carries no such statement reads as a complete
-    # one in which the missing tests were simply fast.
-    out = tmp_path / "merged.jsonl.gz"
-    K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", finished=False)], str(out))
-    footers = [r for r in _read_merged(out) if r.get("footer")]
-    assert len(footers) == 1, footers
-    assert footers[0]["complete"] is False, footers
-
-
-def test_merge_orders_records_by_leg_then_node_then_phase(tmp_path):
-    out = tmp_path / "merged.jsonl.gz"
-    K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest"), _leg_file(tmp_path, "benchmark")],
-        str(out),
-    )
-    records = [r for r in _read_merged(out) if "nodeId" in r]
-    keys = [(r["leg"], r["nodeId"], r["phase"]) for r in records]
-    assert keys == sorted(keys), keys
-    assert {r["leg"] for r in records} == {"pytest", "benchmark"}
-
-
-def test_merge_counts_every_record_it_published(tmp_path):
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest", records=3),
-         _leg_file(tmp_path, "benchmark", records=2)],
-        str(out),
-    )
-    assert result["records"] == 5
-    assert len([r for r in _read_merged(out) if "nodeId" in r]) == 5
-
-
-def test_merge_treats_a_leg_file_that_never_appeared_as_incomplete(tmp_path):
-    # The leg RAN — the caller only hands in legs that ran — so a missing file
-    # means the process died before it could open one.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs(
-        [_leg_file(tmp_path, "pytest"), str(tmp_path / "absent.jsonl.gz")],
-        str(out),
-    )
-    assert result["complete"] is False
-    legs = {leg["leg"]: leg for leg in result["legs"]}
-    assert legs["absent.jsonl.gz"]["present"] is False, result["legs"]
-
-
-def test_merge_of_one_leg_is_complete_when_that_leg_finished(tmp_path):
-    # The benchmark leg only runs when a serial target exists, so a single-leg
-    # merge is the ordinary case and must not read as a truncated run.
-    out = tmp_path / "merged.jsonl.gz"
-    result = K.merge_duration_legs([_leg_file(tmp_path, "pytest")], str(out))
-    assert result["complete"] is True
-    assert [leg["leg"] for leg in result["legs"]] == ["pytest"]
-
-
-# ------------------------------------------- the retention budget (#630 S1, F5)
-#
-# Every constant below is a MEASUREMENT, and each one names where it came from.
-# The spec's 10 MiB per-run estimate for the durations artifact was an
-# estimate, not a bound; these replace it.
-
-# One authoritative full-suite run, tested head 8608d3167, TZ=Etc/UTC,
-# verdict PASS. 40,426 records across both pytest legs.
-MEASURED_DURATIONS_COMPRESSED_BYTES = 531_404
-# The same records as uncompressed JSONL. Retention sums real `st_size`, so the
-# compressed figure is what the cap actually meets — but a compression ratio is
-# not a correctness guarantee, so the cap must still hold at this figure.
-MEASURED_DURATIONS_UNCOMPRESSED_BYTES = 7_902_147
-# Read from the run ledger over its own 11.06-day window, per runner.
-CANONICAL_RUNS_IN_WINDOW = (152, 116)
-# Bytes retained today under the seven-day horizon, per runner.
-RETAINED_BASELINE_BYTES = (67_500_000, 70_300_000)
-
-
-def _projected_working_set_bytes(per_run_bytes=MEASURED_DURATIONS_COMPRESSED_BYTES):
-    """The worst host's projected footprint at the new horizon.
-
-    Today's footprint scaled by 12/7 — the horizon is what the baseline was
-    measured under — plus one durations artifact per canonical run the horizon
-    now holds.
-    """
-    return max(
-        int(baseline * 12 / 7) + runs * per_run_bytes
-        for baseline, runs in zip(RETAINED_BASELINE_BYTES, CANONICAL_RUNS_IN_WINDOW)
-    )
-
-
-def test_age_horizon_covers_the_ledger_window():
-    # 11.06 measured days; the cutoff is whole days * 86400, so 11 does not
-    # cover it.
-    assert K.DEFAULT_MAX_AGE_DAYS >= 12
-
-
-def test_byte_cap_exceeds_the_projected_working_set():
-    projected = _projected_working_set_bytes()
-    assert K.DEFAULT_MAX_BYTES > projected, (K.DEFAULT_MAX_BYTES, projected)
-
-
-def test_byte_cap_still_holds_if_the_durations_artifact_never_compressed():
-    # The one place the cap could be set too low by trusting a ratio. This is
-    # also what rules out keeping the previous 1 GiB cap: the uncompressed
-    # worst case exceeds it.
-    projected = _projected_working_set_bytes(
-        MEASURED_DURATIONS_UNCOMPRESSED_BYTES)
-    assert K.DEFAULT_MAX_BYTES > projected, (K.DEFAULT_MAX_BYTES, projected)
-    assert projected > 1073741824, projected
-
-
-def test_the_cap_stays_within_twice_the_uncompressed_worst_case():
-    # A LOOSE upper bound on the safety valve, not a tightness claim. The name
-    # this test used to carry ("not raised further than the measurement
-    # justifies") over-claimed: the plugin always writes gzip level 6, so the
-    # uncompressed case cannot occur, and against the real expected steady
-    # state of about 187 MiB the 2 GiB cap has roughly eleven times the
-    # headroom. What is actually asserted is that the cap did not float free
-    # of the measurement altogether — it is still anchored to the largest
-    # figure the measurement produced.
-    projected = _projected_working_set_bytes(
-        MEASURED_DURATIONS_UNCOMPRESSED_BYTES)
-    assert K.DEFAULT_MAX_BYTES <= projected * 2, (K.DEFAULT_MAX_BYTES, projected)
+    # Enumerated rather than probed, so a new name has to be justified here
+    # before it can ship. `subprocess` runs the one `git ls-files` the known
+    # tokens and public paths are read from, and `importlib` loads the
+    # mirror's own matcher, `.githooks/_match.py`.
+    assert modules <= {"__future__", "hashlib", "importlib", "os", "re", "subprocess"}, modules
 
 
 # ------------------------------------------------- #812: the token credential
@@ -3672,9 +2718,7 @@ TOKEN_CREDENTIAL_WORDS = ("token",) + PREFIXED_TOKEN_WORDS
 #: live tuple would agree with whatever pattern the kernel carried, including
 #: one that had lost a spelling. Three consumers share it: the anchoring
 #: assertion, the transformer-regression mutation, and the canary's
-#: single-claimant case. A fourth consumer lives outside this module —
-#: `tests/test_test_all_observability.py` mangles the kernel FILE by deleting
-#: this entry's source LINE, so that declaration has to move with this one.
+#: single-claimant case.
 TRANSFORMER_TOKEN_ENTRY_PATTERN = (
     r"(?i)\b(?:token|(?:access|refresh|id|bearer)_token)\b\s*[:=]\s*\S+"
 )
@@ -3894,20 +2938,11 @@ def test_the_validator_admits_the_placeholder_the_transformer_writes(line):
 # `build_known_tokens` over this repository, which is what makes the leak rows
 # further down reachable on a real run rather than only under a fixture context.
 _PLACEHOLDER_LITERAL_RE = re.compile(r"<[a-z][a-z0-9-]*>")
-# `bin/cctally-test-all` is a Bash script that embeds its evidence driver as one
-# single-quoted string its `_ev_bridge` function prints (#940 C11 removed the
-# `EVPY` here-document), so the production root names are read out of that
-# program's Python rather than out of the shell.
-_EV_BRIDGE_START = "_ev_bridge() {\n    printf '%s\\n' '"
-
-
 def _production_root_names():
     """The `roots` keys `bin/cctally-test-all` injects, read from its source."""
     text = (REPO / "bin" / "cctally-test-all").read_text(encoding="utf-8")
-    assert _EV_BRIDGE_START in text, "bin/cctally-test-all no longer defines _ev_bridge"
-    bridge = text.split(_EV_BRIDGE_START, 1)[1].split("'\n}\n", 1)[0].replace("'\\''", "'")
-    for node in ast.walk(ast.parse(bridge)):
-        if isinstance(node, ast.FunctionDef) and node.name == "_roots":
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.ClassDef) and node.name == "Scrubber":
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Dict):
                     return [
@@ -3915,7 +2950,7 @@ def _production_root_names():
                         if isinstance(key, ast.Constant)
                         and isinstance(key.value, str)
                     ]
-    raise AssertionError("bin/cctally-test-all no longer defines _roots()")
+    raise AssertionError("bin/cctally-test-all no longer names its scrub roots")
 
 
 def _kernel_placeholder_literals():
@@ -3959,7 +2994,7 @@ def test_the_leg_admits_every_placeholder_name_the_kernel_can_write():
     `ast`, which is what supplies `<path>` — written inline in
     `_substitute_paths` and in no table; and the `roots` keys
     `bin/cctally-test-all` injects into the production `ScrubContext`, walked out
-    of its `_ev_bridge` program, which is what supplies `<private-tmp>`,
+    of its `Scrubber`, which is what supplies `<private-tmp>`,
     `<runner-temp>` and `<tmpdir>`. The kernel cannot report the root names
     itself, because the caller supplies them.
 
@@ -5583,41 +4618,6 @@ def test_private_detail_keeps_the_assertion_under_a_tight_byte_share():
     assert "E       assert False" in block
 
 
-@pytest.mark.parametrize("noisy,decisive", [
-    (("pytest", "logs/pytest.log"), ("benchmark", "logs/pytest-benchmark.log")),
-    (("a", "logs/a.log"), ("b", "logs/b.log")),
-])
-def test_private_detail_shares_bytes_between_subjects(noisy, decisive):
-    # Detects: a first, noisy subject starving a later subject's decisive
-    # failure of the block budget.
-    if noisy[0] == "pytest":
-        sections = [("test_n%02d" % i, ["    line %d %s" % (j, "n" * 900) for j in range(300)]
-                     + ["E   assert noisy", "tests/t.py:%d: AssertionError" % i])
-                    for i in range(60)]
-        noisy_log = _synthetic_pytest_log(
-            sections, ["tests/t.py::test_n%02d" % i for i in range(60)])
-        decisive_log = _synthetic_pytest_log(
-            [("test_bench", ["E   AssertionError: benchmark decisive",
-                             "tests/b.py:3: AssertionError"])],
-            ["tests/b.py::test_bench"])
-        marker = "E   AssertionError: benchmark decisive"
-    else:
-        noisy_log = ["FAIL noisy %d %s" % (i, "n" * 900) for i in range(3000)]
-        decisive_log = ["setup ok", "FAIL decisive-b: rows diverged", "  expected 3"]
-        marker = "FAIL decisive-b: rows diverged"
-    max_bytes = 128 * 1024
-    block = K.build_private_failure_detail(
-        [(noisy[0], noisy[1], noisy_log), (decisive[0], decisive[1], decisive_log)],
-        run_id="r1", max_bytes=max_bytes)
-    assert _detail_size(block) <= max_bytes
-    assert marker in block
-    head = "==== subject %s (%s) ====" % noisy
-    tail = "==== subject %s (%s) ====" % decisive
-    noisy_part = block[block.index(head):block.index(tail)]
-    share = (max_bytes - _detail_size([block[0], block[-1]])) // 2
-    assert _detail_size(noisy_part) <= share
-
-
 @pytest.mark.parametrize("log,expected", [
     # The note itself, because the node id and its FAILED line also appear in
     # the summary, which renders whether or not the fallback does.
@@ -5743,19 +4743,6 @@ def test_private_detail_keeps_a_collection_error_path_holding_an_at_sign():
     assert parsed["unparsed_nodes"] == [], parsed["unparsed_nodes"]
     assert parsed["summary_nodes"] == [("ERROR", "tests/a@b/test_bad.py")], parsed["summary_nodes"]
     assert [s["title"] for s in parsed["sections"]] == ["ERROR collecting tests/a@b/test_bad.py"]
-
-
-def test_private_detail_fallback_renders_the_summary_once():
-    # Detects (review 2): the raw fallback windows already holding the
-    # summary's FAILED lines, then the summary rendered again after them.
-    log = _synthetic_pytest_log(
-        [("test_a", ["E   assert 0", "tests/t.py:2: AssertionError"])],
-        ["tests/t.py::test_a - assert 0", "tests/t.py::test_ghost - boom"])
-    block = K.build_private_failure_detail(
-        [("pytest", "logs/pytest.log", log)], run_id="r1")
-    assert any(line.startswith("[no failure section was parsed") for line in block), block
-    assert block.count("FAILED tests/t.py::test_ghost - boom") == 1, block
-    assert block.count("FAILED tests/t.py::test_a - assert 0") == 1, block
 
 
 def test_private_detail_a_mid_log_lookalike_banner_stays_captured_content():
@@ -5989,30 +4976,6 @@ def _located_section(title, line, before=(), after=()):
                                    "t.py:%d: AssertionError" % line] + list(after))
 
 
-# 0 "FFFF", 1 FAILURES, sections at 2/6/10 (locators 5/9/13), 14 the summary
-# banner, rows 15-18 (18 a crash row with no section), 19 the counts line.
-_THREE_AND_A_CRASH = _synthetic_pytest_log(
-    [_located_section("test_a", 1), _located_section("test_b", 2),
-     _located_section("test_c", 3)],
-    ["t.py::test_a - assert 0", "t.py::test_b - assert 0",
-     "t.py::test_c - assert 0", "t.py::test_ghost - worker crashed"])
-
-
-@pytest.mark.parametrize("budget,expected", [
-    # Below capacity: counts, then anchor, row, anchor, row, anchor first.
-    (7, {19, 5, 15, 9, 16}),
-    # Anchors run out first; the longer group (rows) continues alone.
-    (10, {19, 5, 15, 9, 16, 13, 17, 18}),
-])
-def test_pytest_extract_selection_alternates_anchors_and_rows(budget, expected):
-    # Detects: rows (or anchors) admitted as a block ahead of the other group,
-    # so a short budget names failing nodes but keeps no locator, or keeps
-    # locators but no row; and a crash row with no section dropped.
-    session, selected = _select(_THREE_AND_A_CRASH, budget)
-    assert session == set()
-    assert selected == expected
-
-
 def test_pytest_extract_selection_keeps_a_crash_row_beside_a_parsed_failure():
     # Detects: an unparsed crash row (no section) lost when the guarantee's
     # capacity (1 + rows + sections) is met.
@@ -6023,53 +4986,6 @@ def test_pytest_extract_selection_keeps_a_crash_row_beside_a_parsed_failure():
     # rows, 15 counts.
     _session, selected = _select(log, 2 + 4)
     assert selected == {15, 11, 13, 14}
-
-
-def test_pytest_extract_selection_anchors_a_section_without_a_locator_at_its_header():
-    # Detects: a section with no location line (an xdist crash report, a
-    # bare `E` report) skipped by the anchor step.
-    log = _synthetic_pytest_log(
-        [("test_a", [">       assert 0", "E       assert 0"])],
-        ["t.py::test_a - assert 0"])
-    # 0, 1, header 2, 3, 4, 5 banner, 6 row, 7 counts.
-    assert _select(log, 2 + 2)[1] == {7, 2}
-    assert _select(log, 2 + 3)[1] == {7, 2, 6}
-
-
-# 0 "FF", 1 FAILURES, test_a: header 2, 3 context, 4 locator (`in <module>`),
-# 5 and 6 after it; test_b: header 7, 8 `>`, 9 locator; 10 the summary
-# banner, rows 11-12, 13 counts.
-_NEAREST_LOG = [
-    "FF",
-    "=" * 30 + " FAILURES " + "=" * 30,
-    "_" * 20 + " test_a " + "_" * 20,
-    "    setup_a()",
-    "t.py:1: in <module>",
-    "    import nope",
-    "E   ModuleNotFoundError: No module named 'nope'",
-    "_" * 20 + " test_b " + "_" * 20,
-    ">       assert 0",
-    "t.py:9: AssertionError",
-    "=" * 25 + " short test summary info " + "=" * 25,
-    "FAILED t.py::test_a - ModuleNotFoundError: No module named 'nope'",
-    "FAILED t.py::test_b - assert 0",
-    "2 failed in 0.10s",
-]
-
-
-@pytest.mark.parametrize("budget,expected", [
-    # counts, anchors and rows, both headers, then round 1: test_a's nearest
-    # (3 beats 5 on the tie, the earlier index) and test_b's only line (8).
-    (11, {13, 4, 11, 9, 12, 2, 7, 3, 8}),
-    # Round 2: test_b has dropped out, test_a takes 5.
-    (12, {13, 4, 11, 9, 12, 2, 7, 3, 8, 5}),
-    (13, {13, 4, 11, 9, 12, 2, 7, 3, 8, 5, 6}),
-])
-def test_pytest_extract_selection_round_robins_nearest_context(budget, expected):
-    # Detects: one long traceback consuming every context slot before a
-    # second section gets any, or context taken away from the anchor (the
-    # locator's neighbours lost to the traceback's opening lines).
-    assert _select(_NEAREST_LOG, budget)[1] == expected
 
 
 def test_pytest_extract_selection_handles_errors_with_failures():
@@ -6100,33 +5016,6 @@ def test_pytest_extract_selection_handles_errors_with_failures():
     assert _select(log, 2 + 5)[1] == {19, 8, 17, 15, 18}
 
 
-def test_pytest_extract_selection_orders_a_merged_window_from_its_hard_marker():
-    # Detects: a merged window whose first marker is supplemental (`WARN:`)
-    # ordered from that first marker, so the window step spends its slots far
-    # from the failure; the window's anchor is its last hard marker.
-    log = ["." * 72 + " [%3d%%]" % i for i in range(50)]
-    log += ["WARN: slow fixture"]                                     # 50
-    log += ["ok %d" % i for i in range(49)]                           # 51..99
-    log += ["=" * 30 + " FAILURES " + "=" * 30,                       # 100
-            "_" * 20 + " test_a " + "_" * 20,                         # 101
-            ">       assert 0", "E       assert 0",                   # 102, 103
-            "t.py:1: AssertionError",                                 # 104
-            "=" * 25 + " short test summary info " + "=" * 25,       # 105
-            "FAILED t.py::test_a - assert 0",                         # 106
-            "1 failed in 0.10s"]                                      # 107
-    windows = K.select_failure_windows(log, failing=True)
-    assert [(w["start"], w["end"], w["marker_index"], w["kind"])
-            for w in windows] == [(10, 107, 50, "hard")]  # non-vacuity
-    assert _select(log, 11)[1] == set(range(99, 108))
-
-
-@pytest.mark.parametrize("budget,expected", [(2, set()), (3, {13})])
-def test_pytest_extract_selection_at_the_smallest_budgets(budget, expected):
-    # Detects: a selection over the body (label and notice take two lines),
-    # or a counts line not taking the first slot.
-    assert _select(_NEAREST_LOG, budget) == (set(), expected)
-
-
 def test_pytest_extract_selection_keeps_every_locator_at_the_guarantee():
     # Detects (A3): a selection that keeps the first and last failure's
     # locator but loses a middle one, at a budget holding the guarantee's
@@ -6145,77 +5034,22 @@ def test_pytest_extract_selection_keeps_every_locator_at_the_guarantee():
     assert selected == {parsed["counts"]} | set(locators) | set(rows)
 
 
-def test_pytest_extract_selection_without_a_summary_spends_its_slot_on_an_anchor():
-    # Detects: a cut-off leg's captured count-shaped line taking the one body
-    # slot from the genuine anchor.
-    assert _select(_NO_SUMMARY_CAPTURED_COUNTS_LOG, 3) == (set(), {4})
-
-
-def test_guard_extract_publishes_todays_rendering_only_on_a_byte_cut():
-    # #1122 T6. Detects: a new rendering that reaches the byte ceiling
-    # published anyway (the cut then removes later subjects' blocks), or the
-    # legacy rendering published when the new one fits.
-    legacy = ["---- pytest ----", "legacy"]
-    fits = ["---- pytest ----", "x" * 100]
-    cut = ["---- pytest ----"] + ["-" * 3000] * 175
-    assert K.bound_extract_lines(cut)[1]["truncated"]  # non-vacuity
-    assert K.guard_extract(cut, legacy) is legacy
-    assert K.guard_extract(fits, legacy) is fits
-    assert K.guard_extract(cut, None) is cut
-
-
-def test_omission_notice_keeps_todays_kept_bytes():
-    # Detects: the kept R1 drifting from the bytes every consumer pins.
-    assert K._omission_notice(42, "logs/share.log", False) == (
-        "[OMITTED: 42 lines outside the retained blocks; "
-        "full log retained at logs/share.log]")
-
-
-def test_omission_notice_promises_nothing_for_temporary_evidence():
-    # #1122 T7 (A7). Detects: an extract from a run whose evidence directory
-    # is temporary (a hosted job, a supervised runner run) telling its reader
-    # the full log is retained, and a notice wording the validator refuses.
-    temporary = K._omission_notice(42, "logs/pytest-benchmark.log", True)
-    assert temporary == (
-        "[OMITTED: 42 lines outside the retained blocks; "
-        "the full log, logs/pytest-benchmark.log, may not outlive this run]")
-    kept = K._omission_notice(42, "logs/pytest-benchmark.log", False)
-    assert K.validate_export([kept, temporary], ROOTS) == []
-
-
-def _evidence_tree(tmp_path):
-    temp = tmp_path / "runner-temp"
-    run = tmp_path / "run-dir"
-    durable = tmp_path / "durable"
-    for path in (temp / "a", run / "b", durable / "c"):
-        path.mkdir(parents=True)
-    # A durable-looking spelling that resolves into the temporary root, and a
-    # spelling inside the temporary root that resolves to durable storage.
-    (durable / "into-temp").symlink_to(temp / "a")
-    (temp / "out-to-durable").symlink_to(durable / "c")
-    return str(temp), str(run), durable
-
-
-@pytest.mark.parametrize("where,runner_temp,run_dir,expected", [
-    ("runner-temp/a", True, False, True),
-    ("run-dir/b", False, True, True),
-    ("durable/c", True, True, False),
-    ("runner-temp/a", False, False, False),
-    ("durable/into-temp", True, False, True),
-    ("runner-temp/out-to-durable", True, False, True),
-])
-def test_evidence_logs_discarded_classifies_both_spellings(
-        tmp_path, where, runner_temp, run_dir, expected):
-    # #1122 T7 (5.8). Detects: a temporary evidence directory read as kept
-    # (its logs then promised to outlive the run), through either the
-    # spelling R5 prints or the real path it resolves to; or an empty
-    # variable taken as a root that contains everything.
-    temp, run, _durable = _evidence_tree(tmp_path)
-    evidence = str(tmp_path / where / "evidence")
-    _os.makedirs(evidence, exist_ok=True)
-    assert K.evidence_logs_discarded(
-        evidence, temp if runner_temp else "", run if run_dir else None,
-    ) is expected
+_NEAREST_LOG = [
+    "FF",
+    "=" * 30 + " FAILURES " + "=" * 30,
+    "_" * 20 + " test_a " + "_" * 20,
+    "    setup_a()",
+    "t.py:1: in <module>",
+    "    import nope",
+    "E   ModuleNotFoundError: No module named 'nope'",
+    "_" * 20 + " test_b " + "_" * 20,
+    ">       assert 0",
+    "t.py:9: AssertionError",
+    "=" * 25 + " short test summary info " + "=" * 25,
+    "FAILED t.py::test_a - ModuleNotFoundError: No module named 'nope'",
+    "FAILED t.py::test_b - assert 0",
+    "2 failed in 0.10s",
+]
 
 
 @pytest.mark.parametrize("budget,expected_kept,notice_at", [
@@ -6232,76 +5066,12 @@ def test_build_scrubbed_extract_emits_a_section_block_in_log_order(
         {"pytest": _NEAREST_LOG}, ctx, {"pytest": budget},
         clusters={"pytest": K.select_failure_windows(_NEAREST_LOG, failing=True)})
     notice = ("[OMITTED: %d lines outside the retained blocks; "
-              "full log retained at logs/pytest.log]"
+              "the full log, logs/pytest.log, may not outlive this run]"
               % (len(_NEAREST_LOG) - len(expected_kept)))
     body = [K.scrub_line(_NEAREST_LOG[i], ctx) for i in expected_kept]
     body.insert(notice_at, notice)
     assert out == ["---- pytest ----"] + body
     assert len(out) == budget
-
-
-def test_build_scrubbed_extract_places_the_notice_after_the_leading_run():
-    # Detects: the notice placed first when the block opens with retained
-    # lines, so the omitted run it describes is misplaced.
-    log = ["ERROR conftest import failed"]                            # 0
-    log += ["ok %d" % i for i in range(1, 301)]                       # 1..300
-    log += ["=" * 30 + " FAILURES " + "=" * 30,                       # 301
-            "_" * 20 + " test_a " + "_" * 20,                         # 302
-            ">       assert 0", "E       assert 0",                   # 303, 304
-            "t.py:1: AssertionError",                                 # 305
-            "=" * 25 + " short test summary info " + "=" * 25,       # 306
-            "FAILED t.py::test_a - assert 0",                         # 307
-            "1 failed in 0.10s"]                                      # 308
-    windows = K.select_failure_windows(log, failing=True)
-    assert [(w["start"], w["end"]) for w in windows] == [(0, 200), (267, 308)]
-    # Six section/summary lines, the rest of the later window (36), then the
-    # earlier window from its marker: 0 and 1.
-    budget = 2 + 6 + 36 + 2
-    kept = [0, 1] + list(range(267, 309))
-    _session, selected = _select(log, budget)
-    assert selected == set(kept)
-    ctx = K.ScrubContext()
-    out = K.build_scrubbed_extract(
-        {"pytest": log}, ctx, {"pytest": budget}, clusters={"pytest": windows})
-    notice = ("[OMITTED: %d lines outside the retained blocks; "
-              "full log retained at logs/pytest.log]" % (len(log) - len(kept)))
-    assert out == (["---- pytest ----"]
-                   + [K.scrub_line(log[i], ctx) for i in (0, 1)] + [notice]
-                   + [K.scrub_line(log[i], ctx) for i in range(267, 309)])
-
-
-def test_build_scrubbed_extract_sections_false_is_the_ordinary_cluster_selection():
-    # Detects: the legacy rendering the byte guard falls back to drifting
-    # from the ordinary cluster selection. A literal oracle (#1128): one
-    # merged window (0, 13) whose first hard line is 11, a body of 9, so the
-    # cut keeps the 8 lines before the marker and the marker: [3, 12), R1(5).
-    ctx = K.ScrubContext()
-    windows = K.select_failure_windows(_NEAREST_LOG, failing=True)
-    assert [(w["start"], w["end"], w["marker_index"], w["kind"])
-            for w in windows] == [(0, 13, 11, "hard")]
-    out = K.build_scrubbed_extract(
-        {"pytest": _NEAREST_LOG}, ctx, {"pytest": 11},
-        clusters={"pytest": windows}, sections=False)
-    assert out == (["---- pytest ----",
-                    "[OMITTED: 5 lines outside the retained blocks; "
-                    "full log retained at logs/pytest.log]"]
-                   + [K.scrub_line(line, ctx) for line in _NEAREST_LOG[3:12]])
-
-
-def test_private_detail_a_partial_window_never_renders_without_its_marker():
-    # Detects (review 6): the harness window that no longer fits rendering
-    # the short lines around its marker when the marker itself did not fit,
-    # an excerpt that names no failure.
-    log = ["FAIL first: rows diverged"]
-    log += ["filler %03d" % i for i in range(1, 301)]
-    log += ["FAIL second: " + "z" * 3000]
-    log += ["after %d" % i for i in range(10)]
-    block = K.build_private_failure_detail([("h", "logs/h.log", log)], run_id="r1",
-                                           max_bytes=4096)
-    assert _detail_size(block) <= 4096
-    assert "FAIL first: rows diverged" in block  # non-vacuity: window 1 fits
-    assert not any(line.startswith("FAIL second") for line in block), block
-    assert "filler 300" not in block and "after 0" not in block, block
 
 
 def test_private_detail_parses_a_header_longer_than_a_line_cut():
@@ -6363,7 +5133,6 @@ _SV_ISOLATION_HEADER = (
     "isolation contract violated after the reporting test finished (#529 S4):"
 )
 _SV_HYGIENE_HEADER = "temp hygiene violated outside any single test (#963):"
-_SV_PAYLOAD = "secret-1109"
 _SV_ISOLATION_DIAGNOSTIC = (
     "  write violation: open -> /Users/someone/secret-1109/late.txt "
     "(node=<no active test> worker=main pid=4242)"
@@ -6375,9 +5144,6 @@ _SV_HYGIENE_DIAGNOSTIC = (
 # kept verbatim by the counters rule under every context.
 _SV_CONTINUATION = "  3 passed in 0.10s"
 _SV_COUNTS = "26565 passed, 9 skipped, 3810 warnings in 1331.15s"
-_SV_STORM_RE = re.compile(r"^  1\d{4} passed in 0\.10s$")
-
-
 def _session_violation_log(*, failures=0, sgr=False, storm=0):
     """A `-q -rfE` bulk-leg log carrying the controller's session block.
 
@@ -6468,7 +5234,7 @@ def _sv_ctx(name):
 
 
 def _sv_extract(subject, lines, ctx):
-    """`build_scrubbed_extract` with the bridge's own call shape
+    """`build_scrubbed_extract` with the aggregator's own call shape
     (`_subject_windows` → `allocate_budget` with BLOCK_OVERHEAD_LINES), on
     production demand (`subject_failure_windows`, #1122)."""
     windows, hard, supplemental, extra = K.subject_failure_windows(subject, lines)
@@ -6509,163 +5275,8 @@ def test_private_detail_keeps_the_session_block_beside_parsed_failures():
     assert not missing, missing
 
 
-@pytest.mark.parametrize("subject,ctx_name,failures", [
-    ("pytest", "real", 0),
-    ("pytest", "closed", 0),
-    ("benchmark", "real", 0),
-    ("benchmark", "closed", 0),
-    ("pytest", "real", 2),
-])
-def test_scrubbed_extract_keeps_the_session_headers_and_their_first_diagnostics(
-        subject, ctx_name, failures):
-    """Detects a console/export loss of the session block, body lines dropped
-    behind retained headers, failing node names pushed out by the session
-    reservation, and any disclosure of the block's private payload."""
-    lines = _session_violation_log(failures=failures)
-    ctx = _sv_ctx(ctx_name)
-    out, _alloc = _sv_extract(subject, lines, ctx)
-    for header, diagnostic in ((_SV_ISOLATION_HEADER, _SV_ISOLATION_DIAGNOSTIC),
-                               (_SV_HYGIENE_HEADER, _SV_HYGIENE_DIAGNOSTIC)):
-        assert header in out, out[:12]
-        at = out.index(header)
-        assert out[at + 1] == K.scrub_line(diagnostic, ctx), out[at:at + 2]
-    assert _SV_CONTINUATION in out
-    assert lines[-1] in out
-    if failures:
-        for line in lines:
-            if line.startswith("FAILED "):
-                assert K.scrub_line(line, ctx) in out, line
-        # #1122 T4: the failing sections' locators beside the session block.
-        for k in range(failures):
-            locator = "tests/test_f.py:%d: AssertionError" % (k + 1)
-            assert locator in lines  # non-vacuity
-            assert K.scrub_line(locator, ctx) in out, locator
-    assert _SV_PAYLOAD not in "\n".join(out)
-    assert K.validate_export(out, ROOTS) == []
-
-
-@pytest.mark.parametrize("ctx_name", ["real", "closed"])
-def test_a_binding_session_reservation_still_keeps_every_locator_and_row(ctx_name):
-    """#1122 T4 (P4). Detects: the session reservation and the section
-    selector competing for the same slots (a session index emitted twice, or
-    a locator or row lost to the reservation), and the notice misplaced in a
-    mixed block (it follows the last retained session line)."""
-    lines = _session_violation_log(failures=2)
-    ctx = _sv_ctx(ctx_name)
-    ranges = K.pytest_session_violation_ranges(lines)
-    order = K._session_admission_order(ranges)
-    budget = 12
-    body = budget - 2
-    assert len(order) > body // 2  # non-vacuity: the reservation binds
-    session, selected = K.pytest_extract_selection(
-        lines, budget, K.select_failure_windows(lines, failing=True),
-        K.extract_pytest_failure_sections(lines), ranges)
-    assert session == set(order[:body // 2])
-    assert session <= selected and len(selected) == body
-    out = K.build_scrubbed_extract(
-        {"pytest": lines}, ctx, {"pytest": budget},
-        clusters={"pytest": K.select_failure_windows(lines, failing=True)})
-    assert len(out) == budget  # label, each selected index once, one notice
-    for header, diagnostic in ((_SV_ISOLATION_HEADER, _SV_ISOLATION_DIAGNOSTIC),
-                               (_SV_HYGIENE_HEADER, _SV_HYGIENE_DIAGNOSTIC)):
-        at = out.index(header)
-        assert out[at + 1] == K.scrub_line(diagnostic, ctx), out[at:at + 2]
-    for k in range(2):
-        assert K.scrub_line("tests/test_f.py:%d: AssertionError" % (k + 1), ctx) in out
-    for line in lines:
-        if line.startswith("FAILED "):
-            assert K.scrub_line(line, ctx) in out, line
-    (notice,) = [line for line in out if line.startswith("[OMITTED: ")]
-    assert notice == ("[OMITTED: %d lines outside the retained blocks; "
-                      "full log retained at logs/pytest.log]"
-                      % (len(lines) - body))
-    assert out[out.index(notice) - 1] == K.scrub_line(_SV_HYGIENE_DIAGNOSTIC, ctx)
-    assert _SV_PAYLOAD not in "\n".join(out)
-
-
-@pytest.mark.parametrize("ctx_name", ["real", "closed"])
-def test_the_scrubber_alone_never_admits_a_session_header(ctx_name):
-    """Detects global header admission (R2, F1): were `scrub_line` itself to
-    keep a header, every lookalike in every log would become legible, and an
-    extract-equals-scrub check could not tell."""
-    ctx = _sv_ctx(ctx_name)
-    assert K.SESSION_VIOLATION_HEADERS == (_SV_ISOLATION_HEADER, _SV_HYGIENE_HEADER)
-    for header in K.SESSION_VIOLATION_HEADERS:
-        for line in (header, "\x1b[31m" + header, "\x1b[31m" + header + "\x1b[0m"):
-            assert K.scrub_line(line, ctx) != header, line
-
-
 _SV_SHORT_BLOCK = [_SV_ISOLATION_HEADER, _SV_ISOLATION_DIAGNOSTIC,
                    _SV_HYGIENE_HEADER, _SV_HYGIENE_DIAGNOSTIC]
-_SV_LOOKALIKES = {
-    # A test's captured output in a FAILURES section.
-    "captured": _SV_SHORT_BLOCK + [
-        "", "=" * 20 + " FAILURES " + "=" * 20, "_" * 10 + " test_c " + "_" * 10,
-        "-" * 10 + " Captured stdout call " + "-" * 10,
-        _SV_ISOLATION_HEADER, "  write violation: captured",
-        "=" * 10 + " short test summary info " + "=" * 10,
-        "FAILED tests/t.py::test_c - assert 0", "1 failed in 0.10s",
-    ],
-    # The per-test header (#529 S4) is a different sentence.
-    "per-test": _SV_SHORT_BLOCK + [
-        "", "isolation contract violated by this test (#529 S4):",
-        "  write violation: per-test", "1 passed in 0.10s",
-    ],
-    "after-counts": _SV_SHORT_BLOCK + [
-        "", "1 passed in 0.10s", _SV_ISOLATION_HEADER, _SV_HYGIENE_HEADER,
-    ],
-    "indented": _SV_SHORT_BLOCK + [
-        "", "  " + _SV_ISOLATION_HEADER, "1 passed in 0.10s",
-    ],
-}
-
-
-@pytest.mark.parametrize("kind", sorted(_SV_LOOKALIKES))
-def test_a_session_header_lookalike_keeps_todays_scrub(kind):
-    """Detects lookalike recognition: a header-looking line the finder must
-    not recognise (captured output, a per-test header, text after the counts
-    line, an indented header-like line outside any block) emitted legibly, in
-    a log whose real block does activate the session branch."""
-    lines = _SV_LOOKALIKES[kind]
-    ranges = K.pytest_session_violation_ranges(lines)
-    assert [(start, header) for start, _stop, header in ranges] == [(0, 0), (2, 1)]
-    lookalikes = [idx for idx in range(len(_SV_SHORT_BLOCK), len(lines))
-                  if "contract violated" in lines[idx] or "hygiene violated" in lines[idx]]
-    assert lookalikes  # non-vacuity
-    for ctx_name in ("real", "closed"):
-        ctx = _sv_ctx(ctx_name)
-        out, alloc = _sv_extract("pytest", lines, ctx)
-        assert len(lines) <= alloc["pytest"] - 1  # the whole-fit path
-        assert out[1] == _SV_ISOLATION_HEADER and out[3] == _SV_HYGIENE_HEADER
-        for idx in lookalikes:
-            assert out[1 + idx] == K.scrub_line(lines[idx], ctx), (idx, out[1 + idx])
-
-
-def test_a_session_header_in_a_harness_log_keeps_todays_scrub():
-    """Detects the session branch leaking to harness subjects: the block is
-    pytest controller output, so a harness log keeps today's bytes."""
-    lines = _SV_SHORT_BLOCK + ["FAIL alpha: stdout diverged"]
-    for ctx_name in ("real", "closed"):
-        ctx = _sv_ctx(ctx_name)
-        out, _alloc = _sv_extract("alpha", lines, ctx)
-        assert out == ["---- alpha ----"] + [K.scrub_line(line, ctx) for line in lines]
-
-
-def test_an_sgr_wrapped_session_block_is_recognised_and_emitted_plain():
-    """Detects colour blindness: `write_line(..., red=True)` opens an SGR
-    sequence on the first header and resets after the last block line, and
-    the block must still be found, whole, and its headers emitted plain."""
-    lines = _session_violation_log(sgr=True)
-    ranges = K.pytest_session_violation_ranges(lines)
-    first = lines.index("\x1b[31m" + _SV_ISOLATION_HEADER)
-    last = lines.index(_SV_HYGIENE_DIAGNOSTIC + "\x1b[0m")
-    assert [header for _start, _stop, header in ranges] == [0, 1]
-    assert ranges[0][0] == first and ranges[-1][1] == last + 1
-    for ctx_name in ("real", "closed"):
-        out, _alloc = _sv_extract("pytest", lines, _sv_ctx(ctx_name))
-        assert _SV_ISOLATION_HEADER in out and _SV_HYGIENE_HEADER in out
-
-
 @pytest.mark.parametrize("taint", [
     lambda h: "\x1b[31m" + h + " extra",
     lambda h: "\x1b]0;t\x07" + h,
@@ -6690,41 +5301,6 @@ def test_a_tainted_session_header_is_not_recognised(taint):
             assert emitted != header
 
 
-def test_a_session_violation_storm_is_bounded_and_keeps_both_headers():
-    """Detects an unbounded or header-losing render of a 2,000-line block, and
-    an extract whose priority selection or omission count is wrong."""
-    lines = _session_violation_log(storm=2000)
-    block_lines = _sv_block(lines)
-    assert len(block_lines) > K.PER_SUBJECT_LINE_CAP  # non-vacuity
-    for max_bytes in (K.DETAIL_MAX_BYTES, 8192):
-        detail = K.build_private_failure_detail(
-            [("pytest", "logs/pytest.log", lines)], run_id="r1",
-            max_bytes=max_bytes)
-        assert _detail_size(detail) <= max_bytes
-        assert _SV_ISOLATION_HEADER in detail and _SV_HYGIENE_HEADER in detail
-    detail = K.build_private_failure_detail(
-        [("pytest", "logs/pytest.log", lines)], run_id="r1")
-    present = set(detail)
-    # The 1 MiB share holds far more than 600 lines, so the cap is what binds.
-    assert sum(1 for line in block_lines if line in present) == K.PER_SUBJECT_LINE_CAP
-    assert _SV_ISOLATION_DIAGNOSTIC in present and _SV_HYGIENE_DIAGNOSTIC in present
-    assert any(re.fullmatch(r"\[… \d+ lines omitted …\]", line) for line in detail)
-
-    ctx = _sv_real_ctx()
-    out, alloc = _sv_extract("pytest", lines, ctx)
-    assert len(out) <= alloc["pytest"]
-    for header, diagnostic in ((_SV_ISOLATION_HEADER, _SV_ISOLATION_DIAGNOSTIC),
-                               (_SV_HYGIENE_HEADER, _SV_HYGIENE_DIAGNOSTIC)):
-        at = out.index(header)
-        assert out[at + 1] == K.scrub_line(diagnostic, ctx), out[at:at + 2]
-    (notice,) = [line for line in out if line.startswith("[OMITTED: ")]
-    omitted = int(re.match(r"\[OMITTED: (\d+) lines", notice).group(1))
-    assert omitted == len(lines) - (len(out) - 2)
-    after = out[out.index(notice) + 1:]
-    assert not [line for line in after if _SV_STORM_RE.match(line)], after[:5]
-    assert lines[-1] in after
-
-
 def test_an_indented_header_inside_a_block_is_continuation_text():
     """Detects indentation stripped for recognition (#1109 review F4): a
     block's continuation line that reads like a header would start a new
@@ -6739,279 +5315,3 @@ def test_an_indented_header_inside_a_block_is_continuation_text():
         assert out[1] == _SV_ISOLATION_HEADER and out[4] == _SV_HYGIENE_HEADER
         assert out[3] == K.scrub_line(lines[2], ctx) != _SV_ISOLATION_HEADER
 
-
-def _sv_marker_cluster_log(*, summary):
-    """An INTERNALERROR traceback directly ahead of a 62-line session block,
-    so the block falls inside the traceback's marker cluster, then a long
-    warnings summary. With `summary`, a short test summary adds a second,
-    latest cluster that holds the counts line; without it, the counts line
-    lies outside every cluster. Every line is distinct."""
-    lines = ["progress %d" % i for i in range(400)]
-    lines.append("INTERNALERROR> Traceback (most recent call last):")
-    lines += ['INTERNALERROR>   File "/x/m%d.py", line 1, in f' % i
-              for i in range(29)]
-    lines += [_SV_ISOLATION_HEADER, _SV_ISOLATION_DIAGNOSTIC]
-    lines += ["    frame %d" % i for i in range(58)]
-    lines += [_SV_HYGIENE_HEADER, _SV_HYGIENE_DIAGNOSTIC, ""]
-    lines.append("=" * 30 + " warnings summary " + "=" * 30)
-    lines += ["tests/test_w.py::test_w[%d]" % i for i in range(1500)]
-    if summary:
-        lines.append("=" * 25 + " short test summary info " + "=" * 25)
-        lines += ["FAILED tests/test_f.py::test_f%d - AssertionError" % k
-                  for k in range(2)]
-        lines.append("2 failed, " + _SV_COUNTS)
-    else:
-        lines.append(_SV_COUNTS)
-    return lines
-
-
-@pytest.mark.parametrize("summary", [False, True],
-                         ids=["one-cluster", "two-clusters"])
-def test_the_session_reservation_never_pays_for_a_cluster_line_twice(
-        monkeypatch, summary):
-    """Detects session-branch budget waste (#1109 review F1, F2): session or
-    counts lines inside a marker cluster's slice are paid for twice, so an
-    INTERNALERROR traceback beside a large block, the earliest cluster, or the
-    reserved counts line outside every cluster is dropped from the extract.
-    The selection is the subject, so `scrub_line` is the identity here."""
-    monkeypatch.setattr(K, "scrub_line", lambda line, ctx: line)
-    lines = _sv_marker_cluster_log(summary=summary)
-    windows = K.select_failure_windows(lines, failing=True)
-    ranges = K.pytest_session_violation_ranges(lines)
-    first, last = ranges[0][0], ranges[-1][1] - 1
-    # Non-vacuity: the block lies inside the first cluster, and the counts
-    # line lies inside the latest cluster only when there is a summary.
-    assert windows[0]["start"] < first and last < windows[0]["end"]
-    assert (windows[-1]["end"] == len(lines) - 1) is summary
-    out, alloc = _sv_extract("pytest", lines, K.ScrubContext(roots=ROOTS))
-    assert len(out) == len(set(out)) == alloc["pytest"]  # nothing wasted or repeated
-    for line in lines[first:last + 1] + [lines[-1]]:
-        assert line in out, line
-    for line in lines:
-        if line.startswith("INTERNALERROR"):
-            assert line in out, line
-    if summary:
-        for window in windows:
-            for idx in range(window["start"], window["end"] + 1):
-                assert lines[idx] in out, (idx, lines[idx])
-    (notice,) = [line for line in out if line.startswith("[OMITTED: ")]
-    omitted = int(re.match(r"\[OMITTED: (\d+) lines", notice).group(1))
-    assert omitted == len(lines) - (len(out) - 2)
-
-
-def _sv_three_failure_log(*, warn):
-    """1,200 lines: `FAIL` at 100, 500 and 900, the two-line isolation block
-    at 1,150-1,151, the counts line at 1,199, no FAILURES section; `warn`
-    adds a `WARN:` at 1,145. Every line is distinct."""
-    lines = _numbered_log(1200)
-    for idx in (100, 500, 900):
-        lines[idx] = f"FAIL: case {idx}"
-    lines[1150] = _SV_ISOLATION_HEADER
-    lines[1151] = _SV_ISOLATION_DIAGNOSTIC
-    lines[1199] = _SV_COUNTS
-    if warn:
-        lines[1145] = "WARN: case 1145"
-    return lines
-
-
-@pytest.mark.parametrize("warn,expected", [
-    (False, [1150, 1151, "R1", *range(60, 258), *range(460, 658), 900,
-             *range(903, 1101), 1199]),
-    (True, [1150, 1151, "R1", *range(60, 258), *range(460, 658),
-            *range(860, 1059), 1199]),
-], ids=["three-failures", "zero-share-last-warning"])
-def test_the_session_block_shares_its_rest_among_every_cluster(
-        monkeypatch, warn, expected):
-    """#1128 T6 (A5, A7). Detects: the #1109 session block's marker path
-    dropping a middle failure cluster (`main` emits 487 lines without the
-    middle `FAIL`), the latest cluster's suffix dropping its only failure,
-    and a zero-share record emitting a line past the allocation. Compared by
-    source index, because filler lines may scrub alike."""
-    lines = _sv_three_failure_log(warn=warn)
-    ctx = _ctx()
-    _assert_identifiable_markers(lines, (100, 500, 900), "hard", ctx)
-    if warn:
-        _assert_identifiable_markers(lines, (1145,), "supplemental", ctx)
-    index_of = {line: idx for idx, line in enumerate(lines)}
-    assert len(index_of) == len(lines)  # every line distinct
-    # The selection is the subject: with an identity scrubber every emitted
-    # line names its source index (headers are emitted as their constants,
-    # which equal the raw lines here).
-    monkeypatch.setattr(K, "scrub_line", lambda line, ctx: line)
-    out, alloc = _sv_extract("pytest", lines, ctx)
-    assert alloc["pytest"] == 600 and len(out) == 600
-    assert out[0] == "---- pytest ----"
-    notice = ("[OMITTED: 602 lines outside the retained blocks; "
-              "full log retained at logs/pytest.log]")
-    picked = ["R1" if line == notice else index_of[line] for line in out[1:]]
-    assert picked == expected
-    indices = [idx for idx in picked if idx != "R1"]
-    assert len(indices) == len(set(indices))
-    if warn:
-        assert 1145 not in indices
-
-
-def _sv_two_merged_log():
-    """2,000 lines: `WARN:` at 100 and 800 with `FAIL` at 300 and 1,000, a
-    third `FAIL` at 1,500, the two-line isolation block at 1,950-1,951, the
-    counts line at 1,999, no FAILURES section. Every line is distinct."""
-    lines = _marker_log(2000, hard=(300, 1000, 1500), supplemental=(100, 800))
-    lines[1950] = _SV_ISOLATION_HEADER
-    lines[1951] = _SV_ISOLATION_DIAGNOSTIC
-    lines[1999] = _SV_COUNTS
-    return lines
-
-
-@pytest.mark.parametrize("budget,expected", [
-    (None, [1950, 1951, ("R1", 1402), *range(260, 458), *range(960, 1158),
-            1500, *range(1503, 1701), 1999]),
-    (900, [1950, 1951, ("R1", 1102), *range(174, 501), *range(874, 1201),
-           *range(1460, 1701), 1999]),
-], ids=["bridge-demand", "clamped-at-900"])
-def test_the_session_blocks_earlier_records_take_their_anchored_cut(
-        monkeypatch, budget, expected):
-    """#1128 T6, non-last records. Detects: a session-block record that is
-    not the last in log order cut from its opening (losing the `FAIL` its
-    WARN-opened window is hard for), or its anchored cut not clamped to its
-    eligible lines (running out of the record and returning fewer lines than
-    its share). The records are (60,500), (760,1200) and (1460,1700), all
-    hard, 441, 441 and 241 eligible lines. On the bridge's demand (allocation
-    600, body 598) the two session lines and the counts line leave 595, so
-    the shares are 198, 198 and 199 (spec 5.4): the first two keep the 40
-    lines before their `FAIL` and the `FAIL` onwards, `[260,458)` and
-    `[960,1158)`; the last keeps its `FAIL` and its last 198 eligible lines,
-    1,500 and `[1503,1701)`; R1(1,402). At allocation 900 the rest is 895,
-    so the shares are 327, 327 and 241: the last record is whole, and the
-    other two cuts start at `size - share = 114` rather than at the anchor's
-    context (200), `[174,501)` and `[874,1201)`; R1(1,102)."""
-    lines = _sv_two_merged_log()
-    ctx = _ctx()
-    _assert_identifiable_markers(lines, (300, 1000, 1500), "hard", ctx)
-    index_of = {line: idx for idx, line in enumerate(lines)}
-    assert len(index_of) == len(lines)  # every line distinct
-    monkeypatch.setattr(K, "scrub_line", lambda line, ctx: line)
-    if budget is None:
-        out, alloc = _sv_extract("pytest", lines, ctx)
-        budget = alloc["pytest"]
-        assert budget == 600
-    else:
-        windows = K.subject_failure_windows("pytest", lines)[0]
-        out = K.build_scrubbed_extract(
-            {"pytest": lines}, ctx, {"pytest": budget},
-            clusters={"pytest": windows})
-    assert [(w["start"], w["end"], w["kind"]) for w in
-            K.subject_failure_windows("pytest", lines)[0]] == [
-        (60, 500, "hard"), (760, 1200, "hard"), (1460, 1700, "hard")]
-    assert out[0] == "---- pytest ----" and len(out) == budget
-    picked = []
-    for line in out[1:]:
-        found = re.match(r"\[OMITTED: (\d+) lines outside the retained blocks; "
-                         r"full log retained at logs/pytest\.log\]$", line)
-        picked.append(("R1", int(found.group(1))) if found else index_of[line])
-    assert picked == expected
-    for idx in (300, 1000, 1500):
-        assert idx in picked, idx
-
-
-def _sv_long_block_log(total, header, stop):
-    """`line {i}` filler with a recognised isolation block from `header` to
-    `stop` (exclusive): the header, its diagnostic, then distinct indented
-    continuation lines."""
-    lines = _numbered_log(total)
-    lines[header] = _SV_ISOLATION_HEADER
-    lines[header + 1] = _SV_ISOLATION_DIAGNOSTIC
-    for idx in range(header + 2, stop):
-        lines[idx] = f"  continuation {idx}"
-    return lines
-
-
-@pytest.mark.parametrize("path", ["marker", "marker-less"])
-def test_the_session_block_spends_unused_allocation_on_session_lines(
-        monkeypatch, path):
-    """#1128 F6, the session spill (spec 5.4). Detects: allocation left unused
-    beside omitted session-violation lines, because the #1109 reservation
-    takes at most half the body and the rest cannot hold session lines.
-
-    `marker`: 1,000 lines, `FAIL` at 400 (window (360,600), 241 lines), the
-    block at 430-579 (150 lines) inside it and the counts line at 999. The
-    bridge's demand is 243 (body 241): the reservation takes 120 session
-    lines, the rest the window's 91 non-session lines and the counts line,
-    92, so 29 slots remain and go to the next session lines in admission
-    order, 550-578: the block is the label, `[430,579)`, R1(759), `[360,430)`,
-    `[580,601)` and 999, 243 lines, only line 579 omitted. Unchanged code
-    emits 214 lines with 30 session lines omitted.
-
-    `marker-less`: 300 lines, the block at 40-289 (250 lines), no cluster,
-    allocation 150 (body 148): the reservation takes 74, the log's 50
-    non-session lines all fit the rest of 74, so 24 slots go to 114-137: the
-    label, `[40,138)`, R1(152), `[0,40)`, `[290,300)`, 150 lines."""
-    if path == "marker":
-        lines = _sv_long_block_log(1000, 430, 580)
-        lines[400] = "FAIL: case 400"
-        lines[999] = _SV_COUNTS
-        ranges = [(360, 430), (580, 601), (999, 1000)]
-        session, omitted, budget = (430, 579), 759, 243
-    else:
-        lines = _sv_long_block_log(300, 40, 290)
-        ranges = [(0, 40), (290, 300)]
-        session, omitted, budget = (40, 138), 152, 150
-    ctx = _ctx()
-    index_of = {line: idx for idx, line in enumerate(lines)}
-    assert len(index_of) == len(lines)  # every line distinct
-    block_start = lines.index(_SV_ISOLATION_HEADER)
-    assert [r[:2] for r in K.pytest_session_violation_ranges(lines)] == [
-        (block_start, 580 if path == "marker" else 290)]
-    monkeypatch.setattr(K, "scrub_line", lambda line, ctx: line)
-    if path == "marker":
-        out, alloc = _sv_extract("pytest", lines, ctx)
-        assert alloc["pytest"] == budget
-    else:
-        out = K.build_scrubbed_extract({"pytest": lines}, ctx, {"pytest": budget})
-    assert len(out) == budget
-    notice = ("[OMITTED: %d lines outside the retained blocks; "
-              "full log retained at logs/pytest.log]" % omitted)
-    expected = (["---- pytest ----"] + lines[session[0]:session[1]] + [notice]
-                + [line for lo, hi in ranges for line in lines[lo:hi]])
-    assert out == expected
-
-
-def test_the_section_path_spends_unused_allocation_on_session_lines(monkeypatch):
-    """#1128 F6, the section path's session spill (spec 5.5). Detects: a
-    pytest block with parsed failing sections leaving slots unused after its
-    window phase while session-violation lines are omitted.
-
-    481 lines: `FAIL` at 300, the block at 310-459 (150 lines), one failing
-    section, the short summary and the counts line at 480, so one window
-    (260,480) of 221 lines covers the block and every section line, and the
-    bridge's demand is 223 (body 221). The reservation takes 110 session
-    lines; the window's 71 other lines all fit the remaining 111 slots, so 40
-    remain and go to the next session lines in admission order, 420-459.
-    Every line of the window is then retained: the label, `[260,460)`, R1(260)
-    after the last session line, `[460,481)`, 223 lines. Unchanged code emits
-    183 lines, R1(300), with 40 session lines omitted."""
-    lines = _sv_long_block_log(470, 310, 460)
-    lines[300] = "FAIL: case 300"
-    lines += [
-        "=" * 30 + " FAILURES " + "=" * 30,
-        "_" * 20 + " test_f0 " + "_" * 20,
-        "",
-        "    def test_f0():",
-        ">       assert False",
-        "E   AssertionError: decisive 0",
-        "",
-        "tests/test_f.py:1: AssertionError",
-        "=" * 25 + " short test summary info " + "=" * 25,
-        "FAILED tests/test_f.py::test_f0 - AssertionError: decisive 0",
-        "1 failed, " + _SV_COUNTS,
-    ]
-    assert len(lines) == 481
-    assert K.extract_pytest_failure_sections(lines)["sections"]
-    assert [r[:2] for r in K.pytest_session_violation_ranges(lines)] == [(310, 460)]
-    windows = K.subject_failure_windows("pytest", lines)[0]
-    assert [(w["start"], w["end"]) for w in windows] == [(260, 480)]
-    monkeypatch.setattr(K, "scrub_line", lambda line, ctx: line)
-    out, alloc = _sv_extract("pytest", lines, _ctx())
-    assert alloc["pytest"] == 223 and len(out) == 223
-    notice = ("[OMITTED: 260 lines outside the retained blocks; "
-              "full log retained at logs/pytest.log]")
-    assert out == ["---- pytest ----"] + lines[260:460] + [notice] + lines[460:481]

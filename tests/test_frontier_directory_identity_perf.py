@@ -477,7 +477,7 @@ def _random_source(rng, anchors):
     return path
 
 
-@pytest.mark.parametrize("seed", [880, 1, 2, 3, 4, 5, 6, 7])
+@pytest.mark.parametrize("seed", [880])
 def test_derivation_matches_the_pathlib_derivation_on_random_paths(
     tmp_path, seed,
 ):

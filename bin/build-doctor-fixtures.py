@@ -53,8 +53,6 @@ SCENARIOS = {
     # docs/superpowers/plans/2026-10-20-test-regime-reset-protection-map.md
     # names the retained detector of each.
     "01-all-ok":                 "all_ok",
-    "07-corrupt-update-state":   "corrupt_update_state",
-    "09-codex-cache-present":    "codex_cache_present",
     # The mixed report: hooks missing, OAuth missing, a failed migration and
     # a snapshot stale past an hour, each row as its single-failure scenario
     # rendered it before those were cut.
@@ -261,25 +259,6 @@ def _scenario_body(slug: str) -> str:
             python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" --emit-account-bound clear \\
                 "$HARNESS_FAKE_HOME"
             """)
-    if slug == "corrupt_update_state":
-        return textwrap.dedent("""\
-            write_canonical_settings "$HARNESS_FAKE_HOME/.claude/settings.json"
-            write_oauth_credentials
-            echo '{not valid json' > "$HARNESS_FAKE_HOME/.local/share/cctally/update-state.json"
-            python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" --emit-snapshot all_ok \\
-                "$HARNESS_FAKE_HOME/.local/share/cctally/stats.db"
-            """)
-    if slug == "codex_cache_present":
-        return textwrap.dedent("""\
-            mkdir -p "$HARNESS_FAKE_HOME/.codex/sessions/a"
-            write_canonical_settings "$HARNESS_FAKE_HOME/.claude/settings.json"
-            write_oauth_credentials
-            touch "$HARNESS_FAKE_HOME/.codex/sessions/a/sess-1.jsonl"
-            python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" --emit-snapshot all_ok \\
-                "$HARNESS_FAKE_HOME/.local/share/cctally/stats.db"
-            python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" --emit-codex-cache \\
-                "$HARNESS_FAKE_HOME/.local/share/cctally/cache.db"
-        """)
     if slug in {"codex_quota_fresh_stale", "codex_hooks_disabled_mixed_roots"}:
         case = slug.removeprefix("codex_").replace("_", "-")
         return _scenario_body("all_ok") + textwrap.dedent(f"""\

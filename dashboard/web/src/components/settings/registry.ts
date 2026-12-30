@@ -442,6 +442,13 @@ export const REGISTRY = [
     read: (s) => s.alerts.codex_projected_enabled ?? false,
   }),
   boolField({
+    id: 'budget.antigravity.alerts_enabled',
+    label: 'Antigravity budget alerts',
+    path: 'budget.antigravity.alerts_enabled',
+    section: 'alerts',
+    read: (s) => s.alerts.antigravity_budget_alerts_enabled ?? false,
+  }),
+  boolField({
     id: 'dashboard.cache_failure_markers',
     label: 'Show cache-failure markers',
     path: 'dashboard.cache_failure_markers',

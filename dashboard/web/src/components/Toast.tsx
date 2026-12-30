@@ -89,6 +89,7 @@ function codexToastTitle(row: CodexAlertRow): string {
 }
 
 function toastTitleText(row: SourceAlertRow): string {
+  if (row.source === 'antigravity') return `Antigravity budget ${row.threshold}% reached`;
   return row.source === 'claude' ? claudeToastTitle(row) : codexToastTitle(row);
 }
 
@@ -481,6 +482,14 @@ export function Toast() {
           </div>
           {alertPayload.source === 'claude' ? (
             <ClaudeToastBody alert={alertPayload} ctx={ctx} />
+          ) : alertPayload.source === 'antigravity' ? (
+            <>
+              <div className="toast--alert-title">{toastTitleText(alertPayload)}</div>
+              <div className="toast--alert-body">
+                <span className="num">{fmt.usd2(alertPayload.spent_usd)}</span> of{' '}
+                <span className="num">{fmt.usd2(alertPayload.budget_usd)}</span>
+              </div>
+            </>
           ) : (
             <CodexToastBody row={alertPayload} />
           )}

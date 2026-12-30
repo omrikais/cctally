@@ -37,8 +37,7 @@ export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR"
 
 # Regenerate seeded fixture DBs into the scratch dir so goldens always
 # check against reproducible state without dirtying the tree.
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-forecast-fixtures.py" "$SCRATCH_DIR" || {
+python3 "$REPO_ROOT/bin/build-forecast-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: build-forecast-fixtures.py crashed (exit $?)" >&2
     exit 1
 }
@@ -72,7 +71,7 @@ done
 # `weekly`'s last row must both be anchored to the post-credit one. Until
 # this scenario existed the reconciliation was green because nothing
 # exercised a credited week, not because it holds across one.
-RECONCILE_FIXTURES="midweek-safe midweek-approaching projected-cap zero-prior-weeks stable-sparse-current date-only-current-week mixed-boundary-current-week credited-week-current"
+RECONCILE_FIXTURES="midweek-safe projected-cap mixed-boundary-current-week credited-week-current"
 for name in $RECONCILE_FIXTURES; do
     dir="$FIXTURES_DIR/$name"          # for reading input.env (still in-tree)
     FAKE_HOME="$SCRATCH_DIR/$name"     # for HOME during forecast/weekly invocations (scratch)

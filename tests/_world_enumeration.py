@@ -409,10 +409,6 @@ def run_and_check(store, traces, *, first=ALL) -> dict:
     return out
 
 
-def dump(result) -> str:  # pragma: no cover - failure text only
-    return json.dumps(result, indent=1, default=str)
-
-
 # --------------------------------------------------------------------------
 # skeleton grammar
 # --------------------------------------------------------------------------
@@ -464,10 +460,6 @@ RECOVERY_FURTHER = (
                five=22, five_end="2026-10-20T18:00:00Z")),
 )
 
-VARIANTS = tuple(Variant(order, source, offset)
-                 for order in (0, 1) for source in ("api", "statusline")
-                 for offset in (0, -1))
-
 
 def _shift(iso_text, seconds):
     if not seconds or iso_text is None:
@@ -500,19 +492,7 @@ def _concrete(role, values, variant, override=None):
 #: representative values appears once in each excluded slot, every slot-1
 #: value meets a different slot-2 value, and the no-exclusion pair (0, 0) is
 #: included: 4 mixed traces and 61 distinct reference worlds per variant.
-#: Spec section 9 sizes the full product at every pair (16 mixed traces, 169
-#: worlds); that costs about an hour of worker time per suite run (measured
-#: 3,583 s over the 13 families on the runner), so the full product runs on
-#: demand with `CCTALLY_F17_FULL=1` and its measured run is the acceptance
-#: evidence (`.local/reports/825-832-account-bound/acceptance/`).
 GATE_PAIRS = ((0, 0), (1, 2), (2, 3), (3, 1))
-
-
-def value_pairs(count: int = 4) -> tuple:
-    import os
-    if os.environ.get("CCTALLY_F17_FULL") == "1":
-        return tuple(itertools.product(range(count), repeat=2))
-    return GATE_PAIRS
 
 
 def coverage_step(steps, variant):
@@ -537,9 +517,9 @@ def coverage_step(steps, variant):
 def mixed_traces(skel: Skeleton, variant: Variant, *, recovery=False,
                  maintenance=True, pairs=None) -> dict:
     """The skeleton's mixed traces for one variant, one per value pair in the
-    two excluded slots (`value_pairs`)."""
+    two excluded slots (`GATE_PAIRS`)."""
     out = {}
-    for first, second in (pairs or value_pairs(len(skel.values))):
+    for first, second in (pairs or GATE_PAIRS):
         picks = iter((skel.values[first], skel.values[second]))
         steps = []
         for role, values in skel.steps:
@@ -1035,8 +1015,3 @@ def run_reducer_oracle(store: ReducerStore, steps, *, label="",
     if check:
         check_c5v(steps, mixed, worlds, label=label)
     return mixed, worlds
-
-
-def residual_difference(mixed: ReducerRun, world: ReducerRun) -> collections.Counter:
-    """The mixed value keys absent from ``world`` at the end of the trace."""
-    return value_keys(mixed.snapshots[-1]) - value_keys(world.snapshots[-1])

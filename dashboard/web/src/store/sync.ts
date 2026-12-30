@@ -16,13 +16,22 @@
 //        see REGISTER_SYNC_REQUEST.
 //   other non-2xx or throw → 3 s error floor.
 //
+// #1146 — the request names the open tab. Claude and Codex are read together,
+// as before, so their tabs send nothing new. `?source=antigravity` reads this
+// Mac's Antigravity store and sends nothing to Anthropic; `?source=all` does
+// both, and its answer carries the Antigravity check's own number beside the
+// unchanged Claude and Codex contract.
+//
 // `503` is GONE from this endpoint. It used to mean "another sync is already
 // in flight", and it was answered with a silent early return placed BEFORE the
 // `r.ok` check. Contention now answers 202, so that branch was dead code and
 // removing it makes a 503 from anything else an ordinary, visible failure.
 
 import { dispatch, getState } from './store';
+import type { DashboardSelection } from '../types/envelope';
 import {
+  ANTIGRAVITY_SYNC_RESULT_MS,
+  ANTIGRAVITY_SYNC_SKIPPED,
   isFatalSyncWarning,
   syncWarningCodes,
   BUSY_SYNC_WARNINGS,
@@ -38,15 +47,34 @@ interface SyncWarning {
 interface SyncOkBody {
   status?: string;
   warnings?: SyncWarning[];
+  antigravity_request_id?: number;
 }
 interface SyncQueuedBody {
   status?: string;
   request_id?: number;
   server_epoch?: string;
+  antigravity_request_id?: number;
+}
+
+const SYNC_URL: Record<DashboardSelection, string> = {
+  claude: '/api/sync',
+  codex: '/api/sync',
+  antigravity: '/api/sync?source=antigravity',
+  all: '/api/sync?source=all',
+};
+
+function isRequestId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function registerAntigravity(id: unknown, epoch: unknown): void {
+  if (!isRequestId(id) || typeof epoch !== 'string' || epoch === '') return;
+  dispatch({ type: 'REGISTER_ANTIGRAVITY_SYNC', id, epoch });
 }
 
 export async function triggerSync(): Promise<void> {
   if (getState().syncBusy) return;
+  const source = getState().activeSource;
   const clickAt = Date.now();
   dispatch({ type: 'SET_SYNC_BUSY', busy: true });
   // success tracks whether to fire the green flash in finally. The queued and
@@ -55,7 +83,7 @@ export async function triggerSync(): Promise<void> {
   // because acceptance is not completion.
   let success = false;
   try {
-    const r = await fetch('/api/sync', {
+    const r = await fetch(SYNC_URL[source], {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
@@ -64,10 +92,13 @@ export async function triggerSync(): Promise<void> {
       // Defensive parse: a malformed body must not throw, and must not
       // register a request the client cannot later recognise.
       const body: SyncQueuedBody = await r.json().catch(() => ({} as SyncQueuedBody));
+      if (source === 'antigravity') {
+        registerAntigravity(body.request_id, body.server_epoch);
+        return;
+      }
+      registerAntigravity(body.antigravity_request_id, body.server_epoch);
       if (
-        typeof body.request_id === 'number'
-        && Number.isFinite(body.request_id)
-        && body.request_id > 0
+        isRequestId(body.request_id)
         && typeof body.server_epoch === 'string'
         && body.server_epoch !== ''
       ) {
@@ -91,6 +122,20 @@ export async function triggerSync(): Promise<void> {
         // empty warnings (treat as success).
         const body: SyncOkBody = await r.json().catch(() => ({}));
         const codes = syncWarningCodes(body.warnings);
+        const skipped = codes.includes(ANTIGRAVITY_SYNC_SKIPPED);
+        if (skipped) {
+          dispatch({
+            type: 'SET_ANTIGRAVITY_SYNC_RESULT',
+            status: 'skipped',
+            untilMs: Date.now() + ANTIGRAVITY_SYNC_RESULT_MS,
+          });
+        } else {
+          // This answer names no epoch; the frame in the store does.
+          registerAntigravity(
+            body.antigravity_request_id,
+            getState().snapshot?.sync_activity?.server_epoch,
+          );
+        }
         const fatal = codes.filter(isFatalSyncWarning);
         if (fatal.length > 0) {
           // eslint-disable-next-line no-console
@@ -111,6 +156,8 @@ export async function triggerSync(): Promise<void> {
           });
           return;
         }
+        // The Antigravity tab asked for that one read, and it did not run.
+        if (skipped && source === 'antigravity') return;
       }
       success = true;
       return;

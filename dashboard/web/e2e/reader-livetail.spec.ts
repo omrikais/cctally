@@ -18,7 +18,8 @@ import {
 //     (follow stays SUSPENDED after the top-open, `followOutput={false}`) breaks
 //     the stick half: the at-bottom append no longer follows (measured gap 162px >
 //     AT_BOTTOM_SLACK). Verified by editing `createFollowController().settle` to a
-//     no-op and rebuilding; reverted — not shipped.
+//     no-op and rebuilding; reverted — not shipped. (Since #1194 the hold also ends
+//     on scroll input and after a quiet opening, so all three must be stashed.)
 //
 // §5 (B1 consequence): the 40-item live fixture is SINGLE-PAGE, so post-B1 it now
 // opens at the TOP (the #217/#285 contract). The stick/pill halves need the

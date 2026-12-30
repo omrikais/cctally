@@ -87,8 +87,10 @@ Scenarios:
                      metadata (``malformed_row_partial``), beside a configured
                      Claude budget with no usage reading, whose subscription
                      week therefore cannot resolve (#862).
+  * ``antigravity-mixed`` — Claude, Codex and Antigravity all with data, one
+                     Antigravity model without a price (#1146).
 
-Each scenario writes ``input.env`` containing a single line
+Each scenario writes ``input.env`` containing the line
 ``AS_OF=<iso-utc>`` consumed by the dashboard harness via
 ``CCTALLY_AS_OF``.
 
@@ -107,6 +109,7 @@ asserts the stamped state per scenario.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import importlib.machinery
 import json
@@ -2610,7 +2613,7 @@ def cut_over_with_weekly_confirmation(name: str, now: dt.datetime) -> None:
         config_path.write_bytes(config_bytes)
     # The open's legacy migrations stamp the 5-hour blocks they backfill with
     # the wall clock. Pin those stamps to the scenario's instant so the store
-    # is the same on every build (`tests/test_fixture_builder_contract.py`).
+    # is the same on every build.
     conn = sqlite3.connect(stats_path)
     try:
         for column in ("created_at_utc", "last_updated_at_utc"):
@@ -2684,9 +2687,8 @@ _FIXTURE_QUOTA_GENERATION = "fixturegenerationfixturegeneration00"
 def _pin_reconcile_nondeterminism(app_dir: Path) -> None:
     """Replace the two values a real projector pass cannot repeat.
 
-    `tests/test_fixture_builder_contract.py` requires the committed tree to be
-    exactly what the builder produces AND the builder to produce the same tree
-    twice. A real pass writes `secrets.token_hex(16)` into every row's
+    The committed tree must be exactly what the builder produces, and the
+    builder must produce the same tree twice. A real pass writes `secrets.token_hex(16)` into every row's
     `generation` and records the wall-clock-named bootstrap journal segment in
     `journal_cursor`, so without this the two new scenarios would redden that
     contract on every run.
@@ -2752,6 +2754,11 @@ _RECONCILE_SIDE_ARTIFACTS: frozenset[str] = frozenset({
     # before it prunes the change ledger and stores the certificate.
     "cache.db.codex.lock",
     "cache.db.lock",
+    # `antigravity-mixed` (#1146): its Antigravity walk and its journal ingest.
+    "antigravity-ledger-witness.log",
+    "antigravity-scratch",
+    "cache.db.antigravity.lock",
+    "statusline-account-bound-v3",
     "config.json",
     "config.json.lock",
     "journal",
@@ -4164,6 +4171,205 @@ def build_all_decorated_live(as_of: dt.datetime) -> None:
     _assert_ac_display_zone(scenario_dir)
 
 
+# === #1146 — `antigravity-mixed` ============================================
+#
+# All three providers with data: `all-combined`'s Claude and Codex, 35 weeks
+# later so that Antigravity's price cards are in force, beside a real
+# Antigravity ingest of synthetic conversations, two recorded quota pools, a
+# calendar-week budget and one delivered alert. One conversation used a model
+# without an Antigravity price, so its cost, and All's, is a priced subset.
+
+_AGM_NAME = "antigravity-mixed"
+_AGM_WEEKS_LATER = dt.timedelta(weeks=35)
+#: The path the stored rows name instead of the per-run staging directory. No
+#: such directory exists when served.
+_AGM_HOME = "/fixtures/antigravity-mixed"
+_AGM_ROOT = f"{_AGM_HOME}/.gemini/antigravity-cli"
+_AGM_BUDGET_USD = 0.01
+
+
+@contextlib.contextmanager
+def _all_combined_later(shift: dt.timedelta):
+    """The `all-combined` cycles moved by ``shift`` while their seeders run."""
+    names = ("_AC_CLAUDE_WEEK_START", "_AC_CLAUDE_WEEK_END",
+             "_AC_CODEX_RESETS_AT", "_AC_CODEX_CYCLE_START")
+    before = {name: globals()[name] for name in names}
+    globals().update({name: value + shift for name, value in before.items()})
+    try:
+        yield
+    finally:
+        globals().update(before)
+
+
+def _antigravity_wire():
+    """The synthetic store encoder of `bin/build-antigravity-fixtures.py`."""
+    import importlib.util
+    path = Path(__file__).resolve().parent / "build-antigravity-fixtures.py"
+    spec = importlib.util.spec_from_loader(
+        "_antigravity_fixtures",
+        importlib.machinery.SourceFileLoader("_antigravity_fixtures", str(path)))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_antigravity_stores(root: Path, as_of: dt.datetime) -> None:
+    """Three conversations: a priced one, its subagent, and one whose model
+    has no Antigravity price."""
+    wire = _antigravity_wire()
+    hour = dt.timedelta(hours=1)
+    lanes = (1200, 300, None, 400, 80, 220)
+    for number, project, parent, model, calls in (
+        (1, "alpha", None, "gemini-4-hydrogen", (as_of - 26 * hour, as_of - 3 * hour)),
+        (2, "alpha", 1, "gemini-4-hydrogen", (as_of - 2 * hour,)),
+        (3, "beta", None, "claude-sonnet-4-6", (as_of - 9 * 24 * hour, as_of - 5 * hour)),
+    ):
+        def populate(db):
+            for index, when in enumerate(calls, start=1):
+                chat = (wire.number(3, 940)
+                        + wire.message(4, wire.usage(f"r{number}-{index}", tokens=lanes))
+                        + wire.message(9, wire.message(
+                            4, wire.timestamp(int(when.timestamp()))))
+                        + wire.string(19, model))
+                db.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
+                           (index, wire.message(1, chat)))
+            db.execute(
+                "INSERT INTO trajectory_metadata_blob (data) VALUES (?)",
+                (wire.trajectory_metadata(
+                    f"{_AGM_HOME}/projects/{project}",
+                    None if parent is None else wire.native_id(parent)),))
+        wire.create_database(
+            root / "conversations" / f"{wire.native_id(number)}.db",
+            wire.CONVERSATION_SCHEMA, populate)
+
+
+def _antigravity_receipt(captured: dt.datetime, nonce: int, used: dict, resets: dict):
+    """One status-line receipt as the real receiver journals it."""
+    import _lib_accounts
+    import _lib_antigravity_quota as quota
+    import _lib_journal
+    frame = quota.normalize_frame(json.dumps({
+        "plan_tier": "Pro", "version": "1.20.3", "email": "fixture@example.invalid",
+        "quota": {bucket: {
+            "remaining_fraction": round(1.0 - percent / 100.0, 6),
+            "reset_time": _iso(resets[bucket]),
+        } for bucket, percent in used.items()},
+    }).encode("utf-8"), captured)
+    account = _lib_accounts.account_key("antigravity", frame.email)
+    receipt = quota.build_receipt(
+        frame, registration_id="fixture", profile_key=quota.profile_key(_AGM_ROOT),
+        account_key=account, alert_gates="off", alert_rules=None,
+        captured_at=captured, nonce="%032x" % nonce)
+    return _lib_journal.make_obs(
+        at=receipt["captured_at"], src="antigravity-statusline",
+        provider="antigravity", account=account,
+        payload={"kind": "antigravity_quota_receipt", **receipt})
+
+
+def _name_antigravity_rows(cache_path: Path, staged: str, as_of: dt.datetime) -> None:
+    """Replace what a real walk cannot repeat between two builds: the staging
+    path, with the walk's selection of it, and the walk's wall clock."""
+    import _cctally_antigravity_ingest as antigravity
+    selection = antigravity.selection_digest(antigravity.discover_antigravity_stores(
+        env={"ANTIGRAVITY_DATA_DIR": _AGM_ROOT}, home=_AGM_HOME))
+    conn = sqlite3.connect(cache_path)
+    try:
+        for (table,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name LIKE 'antigravity%'").fetchall():
+            for column in conn.execute(f"PRAGMA table_info({table})").fetchall():
+                if column[2].upper() == "TEXT":
+                    conn.execute(
+                        f"UPDATE {table} SET {column[1]} = replace({column[1]}, ?, ?)"
+                        f" WHERE instr({column[1]}, ?)", (staged, _AGM_HOME, staged))
+        conn.execute("UPDATE antigravity_walks SET selection_digest = ?,"
+                     " started_utc = ?, finished_utc = ?",
+                     (selection, _iso(as_of), _iso(as_of)))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
+def build_antigravity_mixed(as_of: dt.datetime) -> None:
+    """Three providers with data (#1146 §6.7): the whole Antigravity source
+    entry, and an All composed of three of them."""
+    scenario_dir, app_dir = _scenario_dirs(_AGM_NAME)
+    create_stats_db(app_dir / "stats.db")
+    create_cache_db(app_dir / "cache.db")
+    stats_conn = sqlite3.connect(app_dir / "stats.db")
+    cache_conn = sqlite3.connect(app_dir / "cache.db")
+    try:
+        with _all_combined_later(_AGM_WEEKS_LATER):
+            _seed_all_combined_claude(stats_conn, cache_conn, as_of)
+            _seed_all_combined_codex(cache_conn, as_of)
+        _stamp_and_verify(stats_conn)
+        stats_conn.commit()
+        cache_conn.commit()
+    finally:
+        stats_conn.close()
+        cache_conn.close()
+    staged = os.path.realpath(scenario_dir)
+    root = Path(staged) / ".gemini" / "antigravity-cli"
+    _write_antigravity_stores(root, as_of)
+
+    def ingest(_core) -> None:
+        import _cctally_antigravity_ingest as antigravity
+        import _cctally_db
+        import _cctally_journal
+        import _cctally_quota
+        import cctally
+        _cctally_quota.reconcile_codex_quota_projection(
+            source_root_keys=(_AC_CODEX_ROOT_KEY,), now=as_of)
+        with contextlib.closing(cctally.open_cache_db()) as conn:
+            # `create_cache_db` stamps the migrations after it wrote the
+            # shape; on a real store the open that stamps 059 delivers it.
+            _cctally_db.deliver_accounting_shape(conn)
+            conn.commit()
+            # Every opaque key derives from the lineage key, and that from the
+            # staging path: name the served path instead.
+            lineage_key = antigravity._new_lineage_key
+            antigravity._new_lineage_key = lambda conn, _path: lineage_key(conn, _AGM_ROOT)
+            try:
+                result = antigravity.sync_antigravity_cache(
+                    conn, discovery=antigravity.discover_antigravity_stores(
+                        env={"ANTIGRAVITY_DATA_DIR": str(root)}, home=staged))
+            finally:
+                antigravity._new_lineage_key = lineage_key
+            assert result.state == "complete", result
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        minute = dt.timedelta(minutes=1)
+        resets = {"gemini-5h": as_of + 150 * minute, "gemini-weekly": as_of + 3000 * minute,
+                  "3p-5h": as_of + 60 * minute}
+        for nonce, (age, used) in enumerate((
+            (90, {"gemini-5h": 11.0, "gemini-weekly": 3.0, "3p-5h": 40.0}),
+            (40, {"gemini-5h": 19.0, "gemini-weekly": 5.0, "3p-5h": 40.0}),
+            (5, {"gemini-5h": 27.5, "gemini-weekly": 6.0}),
+        ), start=1):
+            _cctally_journal.append_record(_antigravity_receipt(
+                as_of - age * minute, nonce, used, resets))
+        for _ in range(5):
+            if _cctally_journal.run_stats_ingest(mode="authoritative").consumed == 0:
+                break
+        with contextlib.closing(sqlite3.connect(app_dir / "stats.db")) as conn:
+            week = (as_of - dt.timedelta(days=as_of.weekday())).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            _seed_budget_milestone(
+                conn, week_start=week, threshold=50, budget_usd=_AGM_BUDGET_USD,
+                spent_usd=0.0062, crossed_at=as_of - 170 * minute,
+                period="calendar-week", vendor="antigravity", account_key="*")
+            # S2 spells the period's start with its offset.
+            conn.execute("UPDATE budget_milestones SET period_start_at = ?"
+                         " WHERE vendor = 'antigravity'", (week.isoformat(),))
+            conn.commit()
+
+    _real_store_pass(app_dir, now=as_of, action=ingest)
+    _name_antigravity_rows(app_dir / "cache.db", staged, as_of)
+    _write_scenario_config(app_dir, _AGM_NAME)
+    (scenario_dir / "input.env").write_text(
+        f"AS_OF={_iso(as_of)}\nANTIGRAVITY_DATA_DIR={_AGM_ROOT}\n")
+
+
 def _seed_session_titles(app_dir: Path, titles: "dict[str, str]") -> None:
     """The transcript store's AI titles, the Sessions panel's title source."""
     path = app_dir / "conversations.db"
@@ -4294,8 +4500,8 @@ def build_codex_partial_metadata(as_of: dt.datetime) -> None:
 
 #: Every scenario's `config.json`, the one source of it. The file is
 #: gitignored under the committed `.local` tree, so a reader of a committed
-#: fixture (the field-matrix test's SSE frames) takes the configuration from
-#: here; the builders write exactly this through `_write_scenario_config`.
+#: fixture takes the configuration from here; the builders write exactly this
+#: through `_write_scenario_config`.
 SCENARIO_CONFIGS: "dict[str, dict]" = {
     "ok": {
         "budget": {
@@ -4394,6 +4600,16 @@ SCENARIO_CONFIGS: "dict[str, dict]" = {
                 "accounts": {
                     _BAF_CODEX_ACCOUNT_A: _BAF_CODEX_ACCOUNT_A_BUDGET_USD,
                 },
+            },
+        },
+    },
+    "antigravity-mixed": {
+        "budget": {
+            "antigravity": {
+                "amount_usd": _AGM_BUDGET_USD,
+                "period": "calendar-week",
+                "alerts_enabled": True,
+                "alert_thresholds": [50, 100],
             },
         },
     },
@@ -4522,6 +4738,11 @@ SCENARIOS: dict[str, tuple[dt.datetime, "callable"]] = {
     "codex-partial-metadata": (
         dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
         build_codex_partial_metadata,
+    ),
+    # Thirty-five weeks after `all-combined`, to the minute.
+    "antigravity-mixed": (
+        dt.datetime(2026, 4, 16, 14, 0, 0, tzinfo=dt.timezone.utc) + _AGM_WEEKS_LATER,
+        build_antigravity_mixed,
     ),
 }
 

@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+import _lib_data_dir
+
 
 def acquire_ordered_flocks(
     locks: list[tuple[Path, int]],
@@ -28,6 +30,7 @@ def acquire_ordered_flocks(
     held) or re-raises an ``OSError`` (an I/O error no holder caused), so a
     caller can wait for exactly that lock's release (#825/#832).
     """
+    _lib_data_dir.require_admitted()    # #1001 §4.4
     deadline = None if timeout is None else time.monotonic() + max(timeout, 0.0)
     held: list[int] = []
     current: Path | None = None

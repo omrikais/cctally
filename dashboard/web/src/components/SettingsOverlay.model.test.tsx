@@ -397,9 +397,9 @@ describe('registry structure', () => {
     }
   });
 
-  it('declares fourteen server fields, three browser fields and two staged actions', () => {
-    // Fourteen since #661 S2 added `alerts.rate_change_enabled`.
-    expect(REGISTRY.filter((f) => f.kind === 'server')).toHaveLength(14);
+  it('declares fifteen server fields, three browser fields and two staged actions', () => {
+    // Fifteen since #1146 added the Antigravity budget's alert toggle.
+    expect(REGISTRY.filter((f) => f.kind === 'server')).toHaveLength(15);
     expect(REGISTRY.filter((f) => f.kind === 'browser')).toHaveLength(3);
     expect(REGISTRY.filter((f) => f.kind === 'stagedAction')).toHaveLength(2);
   });

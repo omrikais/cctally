@@ -3,7 +3,8 @@
 Three surfaces whose exact intermediate values matter but which rendered
 output either rounds off or never reaches:
 
-  * the per-request >200K whole-request cache card (#930),
+  * the per-request >200K whole-request cache card (#930, and by the
+    request's time for Claude 4.6, #1231),
   * the explicit-dollar short-circuit, which exists at TWO structurally
     identical and independently reachable sites,
   * ``_sort_cache_rows`` across all six keys in both modes.
@@ -34,7 +35,7 @@ def _pricing():
     return _lib_pricing.CLAUDE_MODEL_PRICING
 
 
-def _zero_cost(_model, _usage, _mode, _cost):
+def _zero_cost(_model, _usage, _mode, _cost, *, request_at):
     return 0.0
 
 
@@ -50,7 +51,7 @@ def test_cache_dollars_follow_the_requests_card(model):
     def dollars(inp, creation, one_hour, read):
         return crk._compute_entry_cache_dollars(
             model, creation, read, input_tokens=inp, pricing=_pricing(),
-            cache_1h_tokens=one_hour)
+            cache_1h_tokens=one_hour, request_at=None)
 
     def usd(*amounts):
         return pytest.approx(amounts, abs=1e-12)
@@ -62,6 +63,36 @@ def test_cache_dollars_follow_the_requests_card(model):
     assert dollars(100_001, 60_000, 20_000, 40_000) == usd(0.216, 0.18, 0.036)
     # The decided example, whose read count is itself under 200,000.
     assert dollars(150_000, 0, None, 100_000) == usd(0.54, 0.0, 0.54)
+
+
+@pytest.mark.parametrize("model, before, at", [
+    # (saved, wasted, net) of: 100,001 input / 60,000 creation, 20,000 of it
+    # 1h / 40,000 read, then the example 150,000 input / 100,000 read.
+    ("claude-opus-4-6", ((0.36, 0.30, 0.06), (0.90, 0.0, 0.90)),
+     ((0.18, 0.15, 0.03), (0.45, 0.0, 0.45))),
+    ("claude-sonnet-4-6", ((0.216, 0.18, 0.036), (0.54, 0.0, 0.54)),
+     ((0.108, 0.09, 0.018), (0.27, 0.0, 0.27))),
+])
+def test_claude_46_cache_dollars_follow_the_requests_time(model, before, at):
+    """Detects a cache report that says a long Claude 4.6 request of early 2026
+    saved or wasted about half of what it did, or that keeps the retired rates
+    for a later one, in the kernel or in a per-project breakdown (#1231 A4)."""
+    import _lib_cache_report as crk
+    end = dt.datetime(2026, 3, 13, 17, 19, 1, tzinfo=dt.timezone.utc)
+    for when, (mixed, example) in (
+            (end - dt.timedelta(microseconds=1), before), (end, at)):
+        for (inp, creation, one_hour, read), usd in (
+                ((100_001, 60_000, 20_000, 40_000), mixed),
+                ((150_000, 0, None, 100_000), example)):
+            assert crk._compute_entry_cache_dollars(
+                model, creation, read, input_tokens=inp, pricing=_pricing(),
+                cache_1h_tokens=one_hour, request_at=when,
+            ) == pytest.approx(usd, abs=1e-12), when
+        rows = crk._aggregate_cache_breakdown(
+            [NS(model=model, input_tokens=150_000, cache_creation_tokens=0,
+                cache_read_tokens=100_000, timestamp=when)],
+            key_fn=lambda _e: "k", pricing=_pricing())
+        assert rows[0].net_usd == pytest.approx(example[2], abs=1e-12), when
 
 
 # === the explicit-dollar short-circuit, at BOTH sites ====================
@@ -98,7 +129,7 @@ def _breakdown_net(explicit: bool):
     cc, cr = _SHORT_CIRCUIT_TOKENS
     entry = NS(
         model=TIERED_MODEL, input_tokens=0,
-        cache_creation_tokens=cc, cache_read_tokens=cr,
+        cache_creation_tokens=cc, cache_read_tokens=cr, timestamp=_T,
         **(EXPLICIT if explicit else {}),
     )
     rows = crk._aggregate_cache_breakdown(
@@ -134,7 +165,7 @@ def test_a_partial_explicit_triple_falls_back_to_recomputation():
     cc, cr = _SHORT_CIRCUIT_TOKENS
     entry = NS(
         model=TIERED_MODEL, input_tokens=0,
-        cache_creation_tokens=cc, cache_read_tokens=cr,
+        cache_creation_tokens=cc, cache_read_tokens=cr, timestamp=_T,
         cache_saved_usd=99.0, cache_wasted_usd=7.0, cache_net_usd=None,
     )
     rows = crk._aggregate_cache_breakdown(

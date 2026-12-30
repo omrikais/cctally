@@ -696,6 +696,27 @@ MARKER_NONE = "none"
 MARKER_UNAVAILABLE = "unavailable"
 
 
+def rate_change_account(conn, displayed) -> tuple:
+    """`(usable, account_key)`: whose calibration may state a rate change
+    beside the figures of the account ``displayed`` (#1038).
+
+    With at most one real account the calibration is the merged bucket, so
+    the answer is `(True, None)`. With several, or when the displayed account
+    is not the only one recorded so far, it is the displayed real account's
+    own bucket, and `(False, None)` when that account is unknown, unresolved
+    or unattributed. The merged bucket is never the answer there: `quota` no
+    longer writes it, so it is a leftover from before the second account."""
+    import _cctally_account
+    import _lib_accounts
+    if not _cctally_account.merged_data_may_be_anothers(
+            conn, "claude", displayed):
+        return True, None
+    if not displayed or displayed in (
+            _lib_accounts.UNATTRIBUTED, _cctally_quota_model.MERGED_STATE_KEY):
+        return False, None
+    return True, str(displayed)
+
+
 def assess_active_rate_change(account_key=None, *, regimes=None,
                               stats_conn=None) -> tuple:
     """`(state, active)`; see `_assess_marker`."""

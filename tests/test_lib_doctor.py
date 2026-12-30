@@ -67,6 +67,8 @@ def test_doctor_state_has_required_fields():
         "install_is_brew",
         # Pricing-freshness check (spec 2026-05-29).
         "pricing_coverage",
+        # #1185: the prices in use and the last update check.
+        "pricing_facts",
         # Conversation viewer (Plan 2, spec §5): LAN transcript opt-in.
         "expose_transcripts",
         # Conversation-sessions rollup consistency (#217 S1 / U9).
@@ -81,6 +83,8 @@ def test_doctor_state_has_required_fields():
         "parse_health_claude", "parse_health_codex",
         "stats_db_quick_check", "cache_db_quick_check",
         "conversations_db_quick_check",
+        # #1063: the CLI's default leaves conversations.db unscanned.
+        "conversations_db_scan_skipped",
         # #787 / #861 AD22: stores whose deep quick_check was refused.
         "db_quick_check_unavailable",
         "conversations_db_refused",
@@ -200,6 +204,8 @@ def test_doctor_state_has_required_fields():
         "latest_reading_at", "freshness_unavailable_reason",
         # #1145 S2 (spec 6.14): Claude presence and the Antigravity facts.
         "claude_presence", "claude_presence_details", "antigravity",
+        # #1001: the data folder's location, from the one classifier.
+        "data_dir",
     }
     assert fields == expected, fields ^ expected
 
@@ -828,6 +834,58 @@ def test_install_mode_registered_first_in_install_category():
     assert check.severity == "ok"
     install_cat = next(c for c in rep.categories if c.id == "install")
     assert install_cat.checks[0].id == "install.mode"
+
+
+def _location(**facts):
+    return {"folder": "/h/.local/share/cctally", "defaultPath": "/h/.local/share/cctally",
+            "source": "default", "state": "default", "problem": None, "nextStep": None,
+            "retainedCopies": [], "leftovers": [], "unfinishedMove": None,
+            "finishCommand": "cctally data-dir move /d/new --yes", "besideData": None, **facts}
+
+
+@pytest.mark.parametrize("facts, severity, names", [
+    ({}, "ok", ["/h/.local/share/cctally", "default"]),
+    ({"source": "recorded", "state": "recorded", "folder": "/d/x",
+      "retainedCopies": [{"path": "/d/old", "sealed": True}]}, "ok", ["/d/x", "recorded"]),
+    ({"retainedCopies": [{"path": "/d/old", "sealed": False}]}, "warn",
+     ["/d/old", "cctally data-dir move /d/new --yes"]),
+    ({"unfinishedMove": {"kind": "copy", "from": "/d/old", "to": "/d/new",
+                         "phase": "committed"}}, "warn",
+     ["/d/new", "cctally data-dir move /d/new --yes"]),
+    ({"leftovers": [{"path": "/d/new.incoming-1 a", "bytes": 5}]}, "warn",
+     ["/d/new.incoming-1 a", "rm -rf '/d/new.incoming-1 a'"]),
+    ({"source": "environment", "folder": "/d/x", "besideData": "/d/real"}, "warn",
+     ["/d/real", "CCTALLY_DATA_DIR"]),
+    ({"source": "recorded", "state": "missing", "folder": None,
+      "problem": "/d/x is not there", "nextStep": "Connect the disk."}, "fail",
+     ["/d/x is not there", "Connect the disk."]),
+    ({"state": "split", "folder": None, "problem": "two folders", "nextStep": "Move one."},
+     "fail", ["two folders", "Move one."]),
+])
+def test_the_data_folder_check_names_what_to_do(facts, severity, names):
+    """Doctor calls an installation healthy whose data is on a missing disk or
+    half moved, or does not say how to end that (#1001)."""
+    r = L._check_install_data_dir(_state(data_dir=_location(**facts)))
+    assert (r.id, r.severity) == ("install.data_dir", severity)
+    text = f"{r.summary}\n{r.remediation or ''}"
+    assert all(name in text for name in names), text
+    assert (r.details["state"], r.details["source"]) == (
+        facts.get("state", "default"), facts.get("source", "default"))
+    assert set(r.details) == {"folder", "defaultPath", "source", "state",
+                              "retainedCopies", "leftovers", "unfinishedMove"}
+
+
+@pytest.mark.parametrize("source, folder, named", [
+    ("default", "/h/.local/share/cctally", "`rm ~/.local/share/cctally/update-suppress.json`"),
+    ("environment", "/d/my data", "`rm '/d/my data'/update-suppress.json`")])
+def test_a_removal_instruction_names_the_folder_in_use(source, folder, named):
+    """The user removes a file of the wrong installation (#1001)."""
+    report = L.run_checks(_state(
+        update_suppress_error="bad", data_dir=_location(source=source, folder=folder)))
+    texts = [c.remediation or "" for cat in report.categories for c in cat.checks]
+    assert any(named in text for text in texts), texts
+    if source != "default":
+        assert not any("~/.local/share/cctally/" in text for text in texts)
 
 
 def test_hooks_installed_all_present():
@@ -1968,6 +2026,48 @@ def test_run_checks_returns_all_categories():
     }
 
 
+def _pricing_facts(outcome=None, detail=None, source="downloaded"):
+    return {
+        "revision": {"claudeCodex": "2026-12-31", "antigravity": "2026-12-28"},
+        "source": source,
+        "lastFetch": outcome and {
+            "attemptedAt": "2026-05-13T11:00:00Z", "outcome": outcome,
+            "detail": detail, "succeededAt": None},
+    }
+
+
+@pytest.mark.parametrize("facts, words, hint", [
+    (_pricing_facts(source="built-in"), ["built into this version", "not checked"], None),
+    (_pricing_facts("updated"), ["downloaded", "3h ago", "new prices"], None),
+    (_pricing_facts("current"), ["downloaded", "3h ago", "up to date"], None),
+    (_pricing_facts("rejected", "a negative rate"), ["refused", "a negative rate"], None),
+    (_pricing_facts("failed", "HTTP 503"), ["failed", "HTTP 503"], None),
+    (_pricing_facts("needs_upgrade"), ["newer cctally"], "Run `cctally update`"),
+], ids=["never", "updated", "current", "rejected", "failed", "needs_upgrade"])
+def test_prices_in_use_names_the_revision_and_the_last_check(facts, words, hint):
+    """#1185. Fails when a user who sees a wrong cost cannot tell which prices
+    are in use, or whether newer ones wait for an upgrade. It is information,
+    never a problem: a refused download must not fail `doctor`."""
+    report = L.run_checks(_state(
+        now_utc=dt.datetime(2026, 5, 13, 14, 22, 31, tzinfo=dt.timezone.utc),
+        pricing_facts=facts))
+    check, = [c for cat in L.serialize_json(report)["categories"]
+              for c in cat["checks"] if c["id"] == "pricing.revision"]
+    assert check["severity"] == "ok"
+    for word in ["2026-12-31", "2026-12-28", *words]:
+        assert word in check["summary"]
+    assert check.get("remediation") == hint
+    assert check["details"] == facts
+
+
+def test_prices_in_use_is_absent_where_updates_are_not_eligible():
+    """#1185. Fails when a checkout or a user who turned updates off gets a
+    new line in `doctor`."""
+    report = L.run_checks(_state())
+    assert "pricing.revision" not in [
+        c.id for cat in report.categories for c in cat.checks]
+
+
 def test_accounts_codex_reset_anchors_warns_on_null_rows():
     state = _state(accounts_state={
         "claude_identity_status": "stably_absent",
@@ -2290,6 +2390,44 @@ def test_db_integrity_both_ok():
                                      conversations_db_quick_check="ok"))
     assert r.severity == "ok"
     assert "ok" in r.summary
+
+
+_CONVERSATIONS_NOT_SCANNED = (
+    "conversations.db not scanned (run `cctally doctor --deep`)")
+
+
+@pytest.mark.parametrize("state, severity, summary", [
+    (dict(stats_db_quick_check="ok", cache_db_quick_check="ok"), "ok",
+     "quick_check ok (stats.db and cache.db); "),
+    (dict(stats_db_quick_check="ok"), "ok", "quick_check ok (stats.db); "),
+    (dict(), "ok", ""),
+    (dict(stats_db_quick_check="ok",
+          cache_db_quick_check="database disk image is malformed"), "warn",
+     "cache.db quick_check: database disk image is malformed; "),
+    (dict(stats_db_quick_check="ok",
+          db_quick_check_unavailable=("cache.db",)), "warn",
+     "unavailable (cache.db could not be read); "),
+    (dict(stats_db_quick_check="malformed database schema"), "fail",
+     "stats.db quick_check: malformed database schema; "),
+], ids=["both-ok", "one-ok", "none-checked", "cache-corrupt", "cache-unread",
+        "stats-corrupt"])
+def test_db_integrity_names_the_unscanned_transcript_store(
+        state, severity, summary):
+    """#1063 (failure: a user reads a clean, or an unrelated, Integrity row as
+    proof that a damaged conversations.db was checked)."""
+    checks = {"stats_db_quick_check": None, "cache_db_quick_check": None,
+              "conversations_db_quick_check": None, **state}
+    r = L._check_db_integrity(
+        _state(**checks, conversations_db_scan_skipped=True))
+    assert (r.severity, r.summary) == (
+        severity, summary + _CONVERSATIONS_NOT_SCANNED)
+    assert r.details["skipped_stores"] == ["conversations.db"]
+    assert r.details["conversations_quick_check"] is None
+    unskipped = L._check_db_integrity(_state(**checks))
+    assert (unskipped.severity, unskipped.remediation) == (
+        r.severity, r.remediation)
+    assert "skipped_stores" not in unskipped.details
+    assert "conversations.db" not in unskipped.summary
 
 
 def test_db_lock_state_held_is_ok_and_named():

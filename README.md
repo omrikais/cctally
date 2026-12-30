@@ -169,7 +169,7 @@ cctally started as a local replacement for [ccusage](https://github.com/ryoppipp
 
 ## Privacy
 
-Everything runs locally against your own `~/.claude`, `~/.codex` and `~/.gemini` data; session content is never uploaded. The only telemetry is an anonymous, opt-out install-count beat (a rotating one-way token, the version, and a coarse OS family, at most once a day). Turn it off any time with `cctally telemetry off`. The full transparency page is [docs/telemetry.md](docs/telemetry.md).
+Everything runs locally against your own `~/.claude`, `~/.codex` and `~/.gemini` data; session content is never uploaded. The only telemetry is an anonymous, opt-out install-count beat (a rotating one-way token, the version, and a coarse OS family, at most once a day). Turn it off any time with `cctally telemetry off`. The full transparency page is [docs/telemetry.md](docs/telemetry.md). Installed copies also download [new model prices](docs/commands/config.md#model-price-updates) as one plain public file and send nothing about you or your usage.
 
 ## Documentation
 

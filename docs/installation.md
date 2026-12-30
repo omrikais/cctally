@@ -85,6 +85,8 @@ cd cctally
 If `~/.local/bin` isn't on your PATH yet, `setup` will print the line to add to
 your shell rc.
 
+To keep the data on another disk or in a folder of your own, choose it before you run any other cctally command: `cctally setup --data-dir <folder>`. Data that already exists is moved with [`cctally data-dir move`](commands/data-dir.md).
+
 ## Using cctally before (or without) `setup`
 
 You don't have to run `cctally setup` to get value from cctally. The reporting commands read your `~/.claude` session logs (and the local cache) directly, so they work immediately after an npm/npx or source install:
@@ -111,7 +113,7 @@ cctally dashboard
 
 ```bash
 cctally setup --uninstall            # remove hooks + symlinks; keep history
-cctally setup --uninstall --purge    # also wipe ~/.local/share/cctally/
+cctally setup --uninstall --purge    # also wipe cctally's data folder
 ```
 
 ## Optional: opt-in status-line integration (no OAuth API calls)

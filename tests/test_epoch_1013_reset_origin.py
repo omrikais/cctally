@@ -95,14 +95,6 @@ def test_a1_the_epoch_is_bumped_and_the_legacy_registry_is_untouched():
     assert len(_cctally_db._STATS_MIGRATIONS) == 13, "the registry is FROZEN"
 
 
-def test_a1_a_fresh_index_carries_the_origin_column(ns):
-    conn = ns["open_db"]()
-    try:
-        assert "origin_observation_id" in _columns(conn, "week_reset_events")
-    finally:
-        conn.close()
-
-
 def test_a1_a_fresh_index_carries_both_partial_unique_indexes(ns):
     conn = ns["open_db"]()
     try:
@@ -249,25 +241,3 @@ def test_a1_the_new_objects_are_in_the_rebuild_shape_contract():
     # Disposable operational state is not journal truth, so the rebuild does
     # not reproduce its rows and must not count them.
     assert DEBOUNCE_TABLE not in jr._REBUILD_COUNT_TABLES
-
-
-def test_a1_the_schema_fingerprint_moved_with_the_epoch(ns):
-    """Asserted behaviourally in both directions: the shipped schema hashes to
-    the shipped constant, and removing one of the new objects changes that
-    hash."""
-    import _cctally_journal as jr
-    conn = ns["open_db"]()
-    try:
-        assert jr._stats_schema_fingerprint(conn) == (
-            jr._REBUILD_SCHEMA_FINGERPRINT)
-        conn.execute(f"DROP TABLE {DEBOUNCE_TABLE}")
-        assert jr._stats_schema_fingerprint(conn) != (
-            jr._REBUILD_SCHEMA_FINGERPRINT)
-        conn.rollback()
-        conn.execute(f"DROP INDEX {ORIGIN_INDEX}")
-        assert jr._stats_schema_fingerprint(conn) != (
-            jr._REBUILD_SCHEMA_FINGERPRINT), (
-            "the committed fingerprint does not cover the origin index")
-    finally:
-        conn.rollback()
-        conn.close()

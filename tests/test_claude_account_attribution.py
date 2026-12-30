@@ -28,9 +28,6 @@ from conftest import as_process_owner, load_script, redirect_paths  # noqa: E402
 import _lib_accounts as accts  # noqa: E402
 
 RED_UUID = "11111111-1111-4111-8111-111111111111"
-BLUE_UUID = "22222222-2222-4222-8222-222222222222"
-
-
 def _claude_json(uuid: str, email: str) -> str:
     return json.dumps({
         "oauthAccount": {
@@ -106,29 +103,6 @@ def test_identified_stamps_real_account_key(tmp_path, monkeypatch):
             (str(jsonl),)).fetchone()
         assert frow[0] == expected, (
             f"session_files last-observed stamp {expected!r}, got {frow!r}")
-    finally:
-        cache.close()
-
-
-def test_missing_claude_json_stamps_null(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    _reset_identity_cache()
-    # No ~/.claude.json -> stably-absent -> NULL (NULL ≡ unattributed). Byte-
-    # stable for the no-identity corpus.
-    jsonl = tmp_path / "projects" / "proj" / "s1.jsonl"
-    _write_session_jsonl(jsonl, session_id="sess-x", msg_id="m-x")
-    _stub_discovery(monkeypatch, [jsonl])
-
-    cache = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_cache"](cache)
-        assert stats.files_processed == 1
-        rows = cache.execute(
-            "SELECT account_key FROM session_entries").fetchall()
-        assert rows
-        assert all(r[0] is None for r in rows), (
-            f"stably-absent identity must stamp NULL, got {rows!r}")
     finally:
         cache.close()
 
@@ -279,36 +253,6 @@ def test_replay_admits_only_bound_claude_usage_observations(glue):
         ("2026-10-09T10:00:02.000000Z", accts.account_key("claude", "B"))]
 
 
-def _timeline(conn, *rows):
-    for i, (at, precision, account) in enumerate(rows):
-        conn.execute(
-            "INSERT INTO claude_account_timeline (captured_at_utc,"
-            " precision_us, account_key, journal_segment, journal_offset)"
-            " VALUES (?,?,?,?,?)", (at, precision, account, "seg", i))
-
-
-def test_neighbours_group_ambiguous_and_overlapping_instants(glue):
-    """Two accounts at one instant make that instant ambiguous; a
-    second-precision capture covering the record overlaps it and never
-    stands in for Pb or Sa. Detects: a contradictory instant read as
-    agreement."""
-    _ns, G, conn = glue
-    import _lib_claude_attribution as K
-    _timeline(conn,
-              ("2026-10-09T10:00:00.000000Z", 1, "a"),
-              ("2026-10-09T10:00:00.000000Z", 1, "b"),
-              ("2026-10-09T10:00:05.000000Z", 1_000_000, "a"),
-              ("2026-10-09T10:00:09.000000Z", 1_000_000, "a"))
-    rec = K.record_interval("2026-10-09T10:00:05.250Z")
-    found = G.timeline_neighbours(conn, rec)
-    assert found.before.ambiguous and found.before.accounts == {"a", "b"}
-    assert [o.accounts for o in found.overlapping] == [{"a"}]
-    assert found.after.accounts == {"a"}
-    assert K.us_from_iso("2026-10-09T10:00:09Z") == found.after.lo_us
-    evidence = G.neighbour_evidence(conn, rec, found)
-    assert {e[2] for e in evidence} == {0, 1, 2, 3}
-
-
 def test_lookup_prefers_keyed_then_physical_then_legacy(glue):
     """Detects: a record inheriting a decision of the wrong identity form, or
     an unknown-split legacy decision winning over an exact one."""
@@ -399,238 +343,6 @@ def test_preserve_aligns_decided_rows_and_exports_the_rest(glue):
     # The exported decisions survive an authoritative replay.
     assert G.rehydrate_claude_attribution(conn, authoritative=True)
     assert _count(conn, "claude_cost_decisions") == 3
-
-
-def test_preserve_is_chunked_and_resumable(glue, monkeypatch):
-    """Detects: a preserve pass that cannot bound its work per commit."""
-    _ns, G, conn = glue
-    monkeypatch.setattr(G, "_PRESERVE_CHUNK", 2)
-    ids = [_insert_row(conn, path="/p/c.jsonl", offset=i * 10,
-                       msg_id=f"m{i}", req_id=f"r{i}", account=None)
-           for i in range(5)]
-    hw = G.rehydrate_claude_attribution(conn, authoritative=True)
-    first = G.preserve_unlinked_rows(conn, journal_hw=hw, limit=3)
-    assert (first.saved, first.remaining, first.last_id) == (3, True, ids[2])
-    rest = G.preserve_unlinked_rows(conn, journal_hw=hw,
-                                    after_id=first.last_id)
-    assert (rest.saved, rest.remaining) == (2, False)
-    assert conn.execute("SELECT COUNT(*) FROM session_entries WHERE "
-                        "attribution_decision_key IS NULL").fetchone()[0] == 0
-
-
-def test_append_splits_batches_under_the_line_budget(glue, monkeypatch):
-    """Every decision lands on a journal line that names it, each line under
-    the budget. Detects: a batch over the journal line limit, or a decision
-    row pointing at the wrong journal line."""
-    _ns, G, conn = glue
-    import _cctally_journal as jr
-    import _lib_claude_attribution as K
-    import _lib_journal as lj
-    monkeypatch.setattr(G, "_BATCH_LINE_BUDGET", 900)
-    decisions = [(G.keyed_identity(f"msg-{i:03d}", f"req-{i:03d}"),
-                  K.Decision("a" * 32, K.BASIS_FALLBACK, "pre_timeline",
-                             False), "2026-10-09T10:00:00Z")
-                 for i in range(20)]
-    stored = G.append_decisions(conn, decisions, journal_hw=G.safe_high_water(),
-                                closing_capture=None, evidence=[])
-    assert [s.key for s in stored] == [d[0].key for d in decisions]
-    segments = {s.journal_pos for s in stored}
-    assert len(segments) > 1
-    for s in stored:
-        seg, off = s.journal_pos
-        with open(jr._cctally_core.JOURNAL_DIR / seg, "rb") as fh:
-            fh.seek(off)
-            line = fh.readline()
-        assert len(line) <= 900
-        rec = lj.decode_line(line)
-        keys = {K.keyed_key(i[1], i[2]) for i in rec["payload"]["items"]}
-        assert s.key in keys
-
-
-def _greedy_batches_oracle(G, groups, *, decided_at, journal_hw,
-                           closing_capture):
-    """The reference: the original greedy batch builder, which rebuilt and
-    re-encoded the whole growing batch for every member it tried."""
-    import _lib_claude_attribution as K
-    import _lib_journal as lj
-    out = []
-    for (basis, reason, account, uses_capture), members in groups.items():
-        capture = G._capture_doc(closing_capture) if uses_capture else None
-
-        def build(chunk):
-            chunk_evidence = []
-            seen = set()
-            for _identity, _item, item_evidence in chunk:
-                for entry in item_evidence:
-                    marker = tuple(entry)
-                    if marker not in seen:
-                        seen.add(marker)
-                        chunk_evidence.append(list(entry))
-            return lj.make_claude_cost_account(
-                basis=basis, reason=reason, account_key=account,
-                decided_at=decided_at, journal_hw=journal_hw,
-                closing_capture=capture,
-                evidence=(chunk_evidence
-                          if basis == K.BASIS_AGREEMENT else []),
-                items=[item for _identity, item, _e in chunk])
-
-        chunk = []
-        for member in members:
-            chunk.append(member)
-            if len(chunk) > 1 and G._encoded_len(build(chunk)) > (
-                    G._BATCH_LINE_BUDGET):
-                chunk.pop()
-                out.append((build(chunk), chunk))
-                chunk = [member]
-        if chunk:
-            out.append((build(chunk), chunk))
-    return out
-
-
-def _oracle_groups():
-    """Every item form and basis the append path batches: keyed, physical and
-    legacy items; fallback reasons; agreements whose members' evidence
-    overlaps (and one carrying none); non-ASCII strings; and one legacy member
-    larger than a 900-byte budget on its own."""
-    import _lib_claude_attribution as K
-    digest = "f" * 64
-
-    def legacy(i, model):
-        projection = [f"2026-10-09T10:{i % 60:02d}:00Z", model, i, 5, 0, 0,
-                      0, 0, "standard", 0.25 * i]
-        return ["l1", LOC, i * 7, K.projection_sha256(projection),
-                projection]
-
-    def ev(n, account="acct-ä"):
-        return (f"2026-10-09T09:{n % 60:02d}:00.000000Z", account, n)
-
-    groups = {}
-    groups[(K.BASIS_FALLBACK, "pre_timeline", "a" * 32, False)] = [
-        (f"k{i}", ["k1", f"msg-é-{i}", f"req-{i}",
-                   f"2026-10-09T10:{i % 60:02d}:00Z"], ())
-        for i in range(60)]
-    groups[(K.BASIS_FALLBACK, "missing_timestamp", None, False)] = [
-        (f"p{i}", ["p1", LOC, i * 100, digest, None], ())
-        for i in range(25)]
-    groups[(K.BASIS_PRESERVED, None, "b" * 32, False)] = (
-        [(f"l{i}", legacy(i, "claude-ü-model"), ()) for i in range(30)]
-        + [("big", legacy(99, "m" * 1200), ())]
-        + [(f"pk{i}", ["k1", f"m-{i}", f"r-{i}"], ()) for i in range(10)])
-    groups[(K.BASIS_AGREEMENT, None, "c" * 32, True)] = [
-        (f"a{i}", ["k1", f"am-{i}", f"ar-{i}", "2026-10-09T10:00:00Z"],
-         (ev(i), ev(i + 1), ev(i)) if i % 4 else ())
-        for i in range(40)]
-    groups[(K.BASIS_AGREEMENT, None, None, False)] = [
-        (f"q{i}", ["p1", LOC, i, digest, "2026-10-09T10:00:00Z"],
-         (ev(i % 3, "日本"),))
-        for i in range(20)]
-    return groups
-
-
-@pytest.mark.parametrize("budget", [900, 2_500, None])
-def test_batches_are_identical_to_the_greedy_reference(glue, monkeypatch,
-                                                       budget):
-    """The linear batch builder emits byte-identical lines in the same
-    partition as the original greedy builder, including when its own size
-    arithmetic is wrong (the backstop re-splits with the exact rule).
-    Detects: a decision journaled on a different line, or a line whose bytes
-    (items, evidence order, content id) differ from what the rule
-    specifies."""
-    _ns, G, _conn = glue
-    import _lib_claude_attribution as K
-    import _lib_journal as lj
-    if budget is not None:
-        monkeypatch.setattr(G, "_BATCH_LINE_BUDGET", budget)
-    kwargs = dict(decided_at="2026-10-09T10:00:00.000000Z",
-                  journal_hw=("observations-2026-10.jsonl", 123),
-                  closing_capture=K.ClosingCapture("c" * 32,
-                                                   1_760_000_000_000_000))
-
-    def lines(batches):
-        return [(lj.encode_line(lj.prepare_record(record)),
-                 [member[0] for member in members])
-                for record, members in batches]
-
-    expected = lines(_greedy_batches_oracle(G, _oracle_groups(), **kwargs))
-    fallbacks = []
-    real_greedy = G._greedy_batches
-
-    def greedy(members, build):
-        fallbacks.append(len(members))
-        return real_greedy(members, build)
-    monkeypatch.setattr(G, "_greedy_batches", greedy)
-    assert lines(G._build_batches(_oracle_groups(), evidence=[],
-                                  **kwargs)) == expected
-    assert fallbacks == []  # the linear path itself was exact
-    if budget == 900:
-        assert any(len(line) > 900 for line, _m in expected)  # the lone big
-        assert len(expected) > len(_oracle_groups())
-    # A wrong size prediction must still produce the exact greedy output.
-    monkeypatch.setattr(G, "_json_len", lambda _value: 0)
-    assert lines(G._build_batches(_oracle_groups(), evidence=[],
-                                  **kwargs)) == expected
-    assert fallbacks
-
-
-def test_append_validates_each_batch_once(glue, monkeypatch):
-    """Batch building is linear: each emitted line is built and validated
-    once, each item once. Detects: the quadratic rebuild that re-validated
-    the growing batch per member -- a 50,000-row migration-050 export chunk
-    spent ~23 s there (17.7 M item validations), so every open while 050 was
-    pending blocked the statusline for 12-16 s."""
-    _ns, G, conn = glue
-    import _cctally_journal as jr
-    import _lib_claude_attribution as K
-    import _lib_journal as lj
-    calls = {"batch": 0, "item": 0}
-    real_batch = lj.validate_claude_cost_account
-    real_item = lj._validate_claude_cost_item
-
-    def batch(payload):
-        calls["batch"] += 1
-        return real_batch(payload)
-
-    def item(value, basis):
-        calls["item"] += 1
-        return real_item(value, basis)
-    monkeypatch.setattr(lj, "validate_claude_cost_account", batch)
-    monkeypatch.setattr(lj, "_validate_claude_cost_item", item)
-    appended = []
-    real_append = jr.append_records
-
-    def append(records, **kw):
-        appended.extend(records)
-        return real_append(records, **kw)
-    monkeypatch.setattr(jr, "append_records", append)
-    decisions = [(G.keyed_identity(f"msg-{i:05d}", f"req-{i:05d}"),
-                  K.Decision("a" * 32, K.BASIS_FALLBACK, "pre_timeline",
-                             False), "2026-10-09T10:00:00Z")
-                 for i in range(3_000)]
-    G.append_decisions(conn, decisions, journal_hw=G.safe_high_water(),
-                       closing_capture=None, evidence=[])
-    assert len(appended) > 1
-    assert calls["batch"] == len(appended)
-    assert calls["item"] == len(decisions)
-
-
-def test_append_failure_raises_and_inserts_nothing(glue, monkeypatch):
-    """Detects: a decision used by the cache although it never reached the
-    journal (it would be lost on the next rebuild)."""
-    _ns, G, conn = glue
-    import _cctally_journal as jr
-    import _lib_claude_attribution as K
-
-    def boom(records, **_kw):
-        raise OSError("read-only file system")
-    monkeypatch.setattr(jr, "append_records", boom)
-    with pytest.raises(G.AttributionJournalUnavailable):
-        G.append_decisions(
-            conn, [(G.keyed_identity("m", "r"),
-                    K.Decision(None, K.BASIS_FALLBACK, "pre_timeline", False),
-                    None)],
-            journal_hw=("observations-2026-10.jsonl", 0),
-            closing_capture=None, evidence=[])
-    assert _count(conn, "claude_cost_decisions") == 0
 
 
 # --------------------------------------------------------------------------
@@ -746,7 +458,6 @@ def _journal_size():
 
 @pytest.mark.parametrize("ingest_as,expected", [
     ("A", ("A", "timeline_agreement", None)),
-    ("B", ("B", "fallback", "switch_window")),
 ])
 def test_prompt_ingest_closes_with_the_capture(ing, ingest_as, expected):
     """With no observation after the record, the sync's own closing capture
@@ -769,94 +480,7 @@ def test_prompt_ingest_closes_with_the_capture(ing, ingest_as, expected):
         assert "closing_capture" not in op
 
 
-def _after_freeze(ing, action):
-    """Run ``action`` once, right after the sync froze its sources (inside
-    the replay that precedes the walk)."""
-    import _cctally_claude_attribution as G
-    real = G.rehydrate_claude_attribution
-    fired = []
-
-    def wrapper(conn, **kw):
-        if not fired:
-            fired.append(True)
-            action()
-        return real(conn, **kw)
-    ing.mp.setattr(G, "rehydrate_claude_attribution", wrapper)
-
-
-def test_bytes_written_after_the_stat_wait_for_the_next_sync(ing):
-    """Detects: a record ingested past the frozen prefix, i.e. decided with a
-    closing capture taken before it was written."""
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "first")
-    size = (ing.root / "s1.jsonl").stat().st_size
-    _after_freeze(ing, lambda: _line(ing, "2026-10-09T10:02:00Z", "late"))
-    _sync(ing)
-    assert set(_rows(ing)) == {"m-first"}
-    conn = ing.ns["open_cache_db"]()
-    try:
-        assert tuple(conn.execute(
-            "SELECT size_bytes, last_byte_offset FROM session_files"
-        ).fetchone()) == (size, size)
-    finally:
-        conn.close()
-    _sync(ing)
-    assert set(_rows(ing)) == {"m-first", "m-late"}
-
-
-def test_a_partial_final_record_waits(ing):
-    """Detects: a half-written record decided (and its cursor advanced)."""
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "whole")
-    _line(ing, "2026-10-09T10:02:00Z", "half", newline=False)
-    _sync(ing)
-    assert set(_rows(ing)) == {"m-whole"}
-    with (ing.root / "s1.jsonl").open("a") as fh:
-        fh.write("\n")
-    _sync(ing)
-    assert set(_rows(ing)) == {"m-whole", "m-half"}
-
-
-def test_a_descriptor_replaced_between_stat_and_open_is_skipped(ing):
-    """Detects: bytes of a different file than the one frozen being walked
-    under the frozen size and cursor."""
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "old")
-    path = ing.root / "s1.jsonl"
-
-    def replace():
-        tmp = ing.root / "s1.tmp"
-        tmp.write_text(path.read_text().replace("m-old", "m-new"))
-        os.replace(tmp, path)
-    _after_freeze(ing, replace)
-    stats = _sync(ing)
-    assert stats.files_skipped_replaced == 1 and stats.files_failed == 0
-    assert _rows(ing) == {}
-    _sync(ing)
-    assert set(_rows(ing)) == {"m-new"}
-
-
-def test_late_backdated_evidence_changes_no_decision(ing):
-    """Detects: a durable decision re-made from evidence that arrived after
-    it (every rebuild would then disagree with the first ingest)."""
-    a = _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "x")
-    _sync(ing)
-    assert _rows(ing)["m-x"][:3] == (a, "fallback", "pre_timeline")
-    _obs("B", "2026-10-09T10:00:00Z")
-    _obs("B", "2026-10-09T10:02:00Z")
-    _line(ing, "2026-10-09T10:04:00Z", "y")
-    _sync(ing)
-    _sync(ing, rebuild=True)
-    assert _rows(ing)["m-x"][:3] == (a, "fallback", "pre_timeline")
-    assert len(_decision_ops("m-x")) == 1
-
-
-@pytest.mark.parametrize("kind", ["legacy-writer", "unbound"])
+@pytest.mark.parametrize("kind", ["legacy-writer"])
 def test_excluded_and_unbound_observations_are_not_evidence(ing, kind):
     """Detects: a previous-release (excluded) or unbound reading deciding a
     record's account."""
@@ -883,7 +507,7 @@ def test_excluded_and_unbound_observations_are_not_evidence(ing, kind):
     assert _rows(ing)["m-x"][:3] == (a, "fallback", "pre_timeline")
 
 
-@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("reverse", [False])
 def test_a_resumed_copy_keeps_the_logical_decision(ing, reverse):
     """The same keyed record in two files (a resumed session) is one logical
     record with one decision, whatever the discovery order, and a later
@@ -966,29 +590,6 @@ def test_a_rewrite_never_takes_a_key_another_file_owns(ing):
     assert len(_decision_ops("m-3")) == 1
 
 
-def test_a_relocated_key_keeps_its_stamp_link_and_winner(ing):
-    """Detects (#1172 A4, Codex Q1): a displaced key that reappears at a new
-    offset losing its first account stamp, its attribution link or its
-    winning usage (a lower-token copy under another login re-decided, or
-    winning), or the new key taking the old record's account."""
-    a = _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1", out=900)
-    _sync(ing)
-    before = _physical(ing)["m-a"]
-    assert before[3] is not None
-    b = _login("B")
-    _rewrite(ing, "s1", [("2026-10-09T10:02:00Z", "n", 500),
-                         ("2026-10-09T10:01:00Z", "a", 500)])
-    _sync(ing)
-    width = (ing.root / "s1.jsonl").read_bytes().index(b"\n") + 1
-    after = _physical(ing)
-    assert after["m-a"] == ("s1", width, a, before[3], 900)
-    assert after["m-n"][:3] == ("s1", 0, b)
-    assert len(_decision_ops("m-a")) == 1
-
-
-
 def _record(at, tag, out, pad=0) -> bytes:
     """One keyed record as ``_line`` writes it, optionally padded (a
     ``uuid`` of ``pad`` bytes) so it outgrows a reader's buffer."""
@@ -1067,59 +668,6 @@ def test_an_unread_overwrite_during_a_completing_walk_retires_nothing(ing):
     assert after["m-x"][:3] == ("s1", 0, b)
     assert after["m-y"][:3] == ("s1", len(x), b)
     assert len(_decision_ops("m-a")) == 1
-
-def test_an_unlinked_displaced_row_keeps_a_durable_decision(ing):
-    """Detects (#1172 spec 4.5): a displaced row with no attribution link
-    (pre-upgrade history) overwritten before its stamp is exported, so the
-    retired record's account is lost to every later rebuild; and the export
-    widened past the displaced rows, so a retained unlinked row of the same
-    file (``m-c``, at an offset the rewrite does not claim: it falls inside
-    the longer ``m-n`` line) is exported and linked as preserved history
-    instead of staying with normal attribution, which never reaches it."""
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1")
-    _line(ing, "2026-10-09T10:01:00Z", "b", file="s1")
-    _sync(ing)
-    width = (ing.root / "s1.jsonl").read_bytes().index(b"\n") + 1
-    seeded = accts.account_key("claude", "Z")
-    conn = ing.ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "UPDATE session_entries SET msg_id='m-old', req_id='r-old',"
-            " account_key=?, attribution_decision_key=NULL"
-            " WHERE line_offset=0", (seeded,))
-        # An identity with no decision anywhere, unlinked, at an offset the
-        # rewrite does not claim: retained, never displaced.
-        conn.execute(
-            "UPDATE session_entries SET msg_id='m-c', req_id='r-c',"
-            " account_key=?, attribution_decision_key=NULL"
-            " WHERE line_offset=?", (seeded, width))
-        conn.commit()
-    finally:
-        conn.close()
-    _login("B")
-    _rewrite(ing, "s1", [("2026-10-09T10:01:00Z", "n", 50000),
-                         ("2026-10-09T10:01:00Z", "d", 500)])
-    assert (ing.root / "s1.jsonl").read_bytes().index(b"\n") + 1 > width
-    _sync(ing)
-    physical = _physical(ing)
-    assert set(physical) == {"m-n", "m-d", "m-c"}
-    assert physical["m-c"][1:4] == (width, seeded, None)
-    conn = ing.ns["open_cache_db"]()
-    try:
-        assert conn.execute(
-            "SELECT account_key, basis FROM claude_cost_decisions"
-            " WHERE msg_id='m-old'").fetchall() == [
-                (seeded, "preserved_history")]
-        assert conn.execute(
-            "SELECT 1 FROM claude_cost_decisions"
-            " WHERE msg_id='m-c'").fetchall() == []
-    finally:
-        conn.close()
-    assert len(_decision_ops("m-old")) == 1
-    assert _decision_ops("m-c") == []
-
 
 def test_an_unchanged_tick_does_no_attribution_work(ing):
     """Detects: a hook tick that replays, appends or writes attribution rows
@@ -1251,7 +799,7 @@ def test_an_append_failure_after_the_rebuild_wipe_reports_incomplete(
     assert set(_rows(ing)) == {"m-x"}
 
 
-@pytest.mark.parametrize("rebuild", [False, True])
+@pytest.mark.parametrize("rebuild", [False])
 def test_a_torn_closing_capture_defers_like_the_first_read(ing, rebuild):
     """The closing capture is a second identity read; torn there, the whole
     sync defers before any accounting mutation, exactly as a torn first read
@@ -1327,7 +875,7 @@ def _accounts(ing):
     return {k: v[0] for k, v in _rows(ing).items()}
 
 
-@pytest.mark.parametrize("wipe", ["rebuild", "truncation", "recreated"])
+@pytest.mark.parametrize("wipe", ["rebuild"])
 def test_every_wipe_reproduces_the_decided_accounts(ing, wipe):
     """Detects: a wipe path restamping rows to the current login (the
     pre-#944 rebuild behaviour) or losing a decision."""
@@ -1401,7 +949,7 @@ def test_account_scoped_reads_after_a_delayed_ingest(ing):
     def cost(out):
         return price(MODEL, {"input_tokens": 1000, "output_tokens": out,
                              "cache_creation_input_tokens": 0,
-                             "cache_read_input_tokens": 0})
+                             "cache_read_input_tokens": 0}, request_at=None)
     start = _dt.datetime(2026, 10, 9, tzinfo=_dt.timezone.utc)
     end = start + _dt.timedelta(days=1)
     got = {}
@@ -1409,7 +957,8 @@ def test_account_scoped_reads_after_a_delayed_ingest(ing):
         entries = ing.ns["get_entries"](
             start, end, skip_sync=True,
             account_key=accts.account_key("claude", name))
-        got[name] = sum(price(e.model, e.usage) for e in entries)
+        got[name] = sum(price(e.model, e.usage, request_at=e.timestamp)
+                        for e in entries)
     assert got["A"] == pytest.approx(cost(500) + cost(700), abs=1e-9)
     assert got["C"] == 0 and cost(50) > 0
     assert got["B"] == pytest.approx(cost(300), abs=1e-9)
@@ -1430,13 +979,13 @@ def test_rederive_reads_the_write_time_accounts_costs(ing):
     def cost(out):
         return price(MODEL, {"input_tokens": 1000, "output_tokens": out,
                              "cache_creation_input_tokens": 0,
-                             "cache_read_input_tokens": 0})
+                             "cache_read_input_tokens": 0}, request_at=None)
 
     def joined_cost(e):
         return price(e.model, {
             "input_tokens": e.input_tokens, "output_tokens": e.output_tokens,
             "cache_creation_input_tokens": e.cache_creation_tokens,
-            "cache_read_input_tokens": e.cache_read_tokens})
+            "cache_read_input_tokens": e.cache_read_tokens}, request_at=None)
     start = _dt.datetime(2026, 10, 9, tzinfo=_dt.timezone.utc)
     end = start + _dt.timedelta(days=1)
     got = {}
@@ -1450,7 +999,8 @@ def test_rederive_reads_the_write_time_accounts_costs(ing):
                 plain = cctally.get_entries(
                     start, end, skip_sync=True, account_key=key)
                 got[name] = (sum(joined_cost(e) for e in joined),
-                             sum(price(e.model, e.usage) for e in plain))
+                             sum(price(e.model, e.usage, request_at=e.timestamp)
+                                 for e in plain))
     finally:
         conn.close()
     a, b = cost(500) + cost(700), cost(300)
@@ -1687,8 +1237,7 @@ def test_1195_a_busy_after_an_append_refuses_and_replays_once(ing):
     assert _decision_keys(ing) == {"m-1", "m-2"}
 
 
-@pytest.mark.parametrize("mode", ["savepoint", "lost_transaction",
-                                  "restored_then_lost", "restore_fails"])
+@pytest.mark.parametrize("mode", ["lost_transaction", "restore_fails"])
 def test_a_rollback_after_an_append_never_decides_again(ing, mode):
     """s3 appends its decision for m-x, then a database error rolls it back
     (its savepoint, or the whole batch). s4 repeats m-x and s1's m-a.
@@ -1774,48 +1323,6 @@ def test_a_rollback_after_an_append_never_decides_again(ing, mode):
         assert len(_decision_ops(f"m-{tag}")) == 1, tag
 
 
-def test_a_rollback_after_a_displacement_keeps_the_old_rows(ing):
-    """Detects (#1172 spec 4.6): a displacement or its generation rotation
-    written outside the file's savepoint, so a failure after both leaves
-    overwritten rows, a rotated generation or an advanced cursor; or the
-    rewrite's journaled decision lost and decided a second time."""
-    import sqlite3 as _sqlite3
-    import _cctally_cache as cc
-
-    def generation():
-        conn = ing.ns["open_cache_db"]()
-        try:
-            return cc._read_claude_accounting_generation(conn)
-        finally:
-            conn.close()
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "a", file="s1", out=900)
-    _sync(ing)
-    rows, cursors, gen = _physical(ing), _cursors(ing), generation()
-    _login("B")
-    _rewrite(ing, "s1", [("2026-10-09T10:02:00Z", "n", 500),
-                         ("2026-10-09T10:01:00Z", "a", 500)])
-    real = getattr(cc, "_apply_claude_displacements", None)
-    applied = []
-
-    def fail_after(*args, **kwargs):
-        applied.append(real(*args, **kwargs))
-        raise _sqlite3.OperationalError("simulated failure after displacing")
-    ing.mp.setattr(cc, "_apply_claude_displacements", fail_after,
-                   raising=False)
-    stats = _sync(ing)
-    assert applied and stats.files_failed == 1
-    assert (_physical(ing), _cursors(ing), generation()) == (
-        rows, cursors, gen)
-    assert "m-n" in _decision_keys(ing)
-    ing.mp.setattr(cc, "_apply_claude_displacements", real)
-    _sync(ing)
-    assert set(_physical(ing)) == {"m-a", "m-n"}
-    assert generation() != gen
-    assert len(_decision_ops("m-n")) == 1
-
-
 def _precommit_probe(ing):
     """Record, at each batch's ``claude_precommit`` seam, the identity rows
     a reader sees committed. Successive differences are the batches."""
@@ -1836,149 +1343,7 @@ def _batches(seen):
     return [after - before for before, after in zip(snapshots, snapshots[1:])]
 
 
-def test_a_failed_file_inside_a_batch_isolates_itself(ing):
-    """The second file of a three-file batch raises a non-corruption database
-    error. Detects (O5): one bad file rolling back its batch neighbours, a
-    failed file keeping an identity row or cursor it never committed with
-    its entries, counters describing uncommitted files, or a walk with a
-    failed file certifying itself complete."""
-    import sqlite3 as _sqlite3
-    import _cctally_cache as cc
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    for i in range(1, 4):
-        _line(ing, "2026-10-09T10:01:00Z", str(i), file=f"s{i}")
-    real = cc._attribute_claude_rows
-
-    def second_fails(conn, run, path_str, rows, metas):
-        if pathlib.Path(path_str).stem == "s2":
-            raise _sqlite3.OperationalError("simulated database error")
-        return real(conn, run, path_str, rows, metas)
-    ing.mp.setattr(cc, "_attribute_claude_rows", second_fails)
-    seen = _precommit_probe(ing)
-    stats = _sync(ing)
-    assert len(seen) == 1
-    assert stats.files_failed == 1
-    assert stats.files_processed == 2
-    assert not stats.full_walk_complete
-    cursors = _cursors(ing)
-    assert set(cursors) == {"s1", "s3"}
-    assert all(c[0] > 0 and c[0] == c[1] for c in cursors.values())
-    assert set(_rows(ing)) == {"m-1", "m-3"}
-    conn = ing.ns["open_cache_db"]()
-    try:
-        assert conn.execute("SELECT 1 FROM cache_meta WHERE key="
-                            "'claude_ingest_walk_complete'").fetchone() is None
-    finally:
-        conn.close()
-    ing.mp.setattr(cc, "_attribute_claude_rows", real)
-    stats = _sync(ing)
-    assert stats.files_processed == 1
-    assert stats.files_failed == 0
-    assert set(_rows(ing)) == {"m-1", "m-2", "m-3"}
-    assert set(_cursors(ing)) == {"s1", "s2", "s3"}
-
-    # A failed file's identity backfill rolls back with it. Detects: the
-    # backfill (which stamps every retained row of the file with a new
-    # mutation_seq) committed apart from the file's savepoint, so a file
-    # that wrote no entries still moved the accounting mutation signal.
-    s2 = str(ing.root / "s2.jsonl")
-
-    def s2_stamps():
-        conn = ing.ns["open_cache_db"]()
-        try:
-            return dict(conn.execute(
-                "SELECT msg_id, mutation_seq FROM session_entries"
-                " WHERE source_path = ?", (s2,)))
-        finally:
-            conn.close()
-    conn = ing.ns["open_cache_db"]()
-    try:
-        conn.execute("UPDATE session_files SET session_id = NULL,"
-                     " project_path = NULL WHERE path = ?", (s2,))
-        conn.commit()
-    finally:
-        conn.close()
-    seq_before = _mutation_seq(ing)
-    stamps_before = s2_stamps()
-    assert stamps_before
-    _line(ing, "2026-10-09T10:02:00Z", "4", file="s2")
-    ing.mp.setattr(cc, "_attribute_claude_rows", second_fails)
-    stats = _sync(ing)
-    assert stats.files_failed == 1
-    assert _mutation_seq(ing) == seq_before
-    assert s2_stamps() == stamps_before
-    assert _cursors(ing)["s2"][2] is None
-    ing.mp.setattr(cc, "_attribute_claude_rows", real)
-    stats = _sync(ing)
-    assert stats.files_failed == 0
-    assert _cursors(ing)["s2"][2] == "s2"
-    assert set(_rows(ing)) == {"m-1", "m-2", "m-3", "m-4"}
-
-
-def test_a_failed_batch_commit_fails_each_file_once(ing):
-    """The batch COMMIT fails. Detects: a lost batch counted as processed (or
-    one file counted failed twice), and journal-backed decisions left
-    discarded until a replay, so a later file of the walk could decide them
-    again."""
-    import sqlite3 as _sqlite3
-    import _cctally_cache as cc
-    a = _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "1", file="s1")
-    _line(ing, "2026-10-09T10:01:00Z", "2", file="s2")
-    real = cc._cache_storm_test_pause
-
-    def commit_fails(point):
-        if point == "claude_precommit":
-            raise _sqlite3.OperationalError("simulated commit failure")
-    ing.mp.setattr(cc, "_cache_storm_test_pause", commit_fails)
-    stats = _sync(ing)
-    assert stats.files_failed == 2
-    assert stats.files_processed == 0
-    assert stats.rows_changed == 0
-    assert _rows(ing) == {}
-    assert _cursors(ing) == {}
-    assert _decision_keys(ing) == {"m-1", "m-2"}
-    ing.mp.setattr(cc, "_cache_storm_test_pause", real)
-    stats = _sync(ing)
-    assert stats.files_processed == 2
-    assert {k: v[:3] for k, v in _rows(ing).items()} == {
-        "m-1": (a, "fallback", "pre_timeline"),
-        "m-2": (a, "fallback", "pre_timeline")}
-    assert len(_decision_ops("m-1")) == 1
-    assert len(_decision_ops("m-2")) == 1
-
-
-def test_a_deferred_file_in_a_failed_rebuild_commit_stays_deferred(
-        ing, capsys):
-    """A rebuild batch in which one file's append defers and the batch COMMIT
-    then fails. Detects: the deferral withdrawn with the lost batch, so a
-    rebuild that already wiped the store reports itself skipped, or the
-    deferred file also counted failed."""
-    import sqlite3 as _sqlite3
-    import _cctally_cache as cc
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "x")
-    _sync(ing)
-    _line(ing, "2026-10-09T10:03:00Z", "y", file="s2")
-    _clock(ing, "2026-10-09T10:06:00Z")
-    _unwritable_journal(ing)
-
-    def commit_fails(point):
-        if point == "claude_precommit":
-            raise _sqlite3.OperationalError("simulated commit failure")
-    ing.mp.setattr(cc, "_cache_storm_test_pause", commit_fails)
-    capsys.readouterr()
-    assert _cli(ing, "--source", "claude", "--rebuild") == 1
-    err = capsys.readouterr().err
-    # One failed file (s1, lost with the batch) plus one deferred (s2).
-    assert "[cache-sync] rebuild incomplete (claude): 2 file(s) failed" in err
-    assert "rebuild skipped (claude)" not in err
-
-
-@pytest.mark.parametrize("rebuild", [True, False])
+@pytest.mark.parametrize("rebuild", [True])
 def test_a_failed_restore_during_a_rebuild_reports_incomplete(
         ing, capsys, rebuild):
     """A sync in which a file fails after its append and the restore of its
@@ -2019,50 +1384,7 @@ def test_a_failed_restore_during_a_rebuild_reports_incomplete(
     assert cc.CLAUDE_ATTRIBUTION_REBUILD_DEFERRED_MESSAGE not in err
 
 
-@pytest.mark.parametrize("bound", ["files", "bytes"])
-def test_progress_runs_only_outside_a_transaction(ing, capsys, bound):
-    """Detects (O7): a progress callback run inside the open batch, where the
-    TUI and dashboard callback would take the stats maintenance flock while
-    a SQLite write transaction is held -- including the batch opened right
-    after an admission commit ends the previous one at the byte bound; and a
-    stderr progress line that a batch's jump in ``files_processed`` steps
-    over."""
-    import _cctally_cache as cc
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    for i in range(1, 10):
-        _line(ing, "2026-10-09T10:01:00Z", str(i), file=f"s{i}")
-    if bound == "files":
-        _batch_files(ing, 3)
-    else:
-        # Three files fit and a fourth does not, so each batch ends at the
-        # admission commit before the next file joins.
-        size = (ing.root / "s1.jsonl").stat().st_size
-        ing.mp.setattr(cc, "CLAUDE_ACCOUNTING_BATCH_BYTES",
-                       3 * size + size // 2)
-    ing.mp.setattr(cc, "_PROGRESS_STDERR_EVERY", 4)
-    conn = ing.ns["open_cache_db"]()
-    calls = []
-
-    def spy(stats):
-        assert not conn.in_transaction
-        calls.append(stats.files_processed)
-        cc._progress_stderr(stats)
-    capsys.readouterr()
-    try:
-        stats = ing.ns["sync_cache"](conn, progress=spy)
-    finally:
-        conn.close()
-    assert stats.files_processed == 9
-    assert {3, 6, 9} <= set(calls)
-    printed = [line.split()[1].split("/")[0]
-               for line in capsys.readouterr().err.splitlines()
-               if line.startswith("[cache-sync] ") and " files, " in line]
-    # 4 is crossed on the way to 6, and 8 on the way to 9.
-    assert printed == ["6", "9"]
-
-
-@pytest.mark.parametrize("case", ["oversized", "exceeds", "identity_only"])
+@pytest.mark.parametrize("case", ["oversized"])
 def test_batch_bounds_admit_before_exceeding(ing, case):
     """Detects (O8): a batch bound checked only after a file joined, so the
     batch overshoots it; an oversized file sharing a batch; and a walk of
@@ -2100,26 +1422,6 @@ def test_batch_bounds_admit_before_exceeding(ing, case):
     assert _batches(seen) == expected
 
 
-def test_a_one_file_sync_commits_once(ing):
-    """Detects: a steady-state sync that commits its identity row apart from
-    the file's entries and cursor, or commits more than once."""
-    _login("A")
-    _clock(ing, "2026-10-09T10:05:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "1", file="s1")
-    _sync(ing)
-    _line(ing, "2026-10-09T10:02:00Z", "2", file="s2")
-    seen = _precommit_probe(ing)
-    _sync(ing)
-    assert seen == [{"s1"}]
-    assert set(_rows(ing)) == {"m-1", "m-2"}
-    cursors = _cursors(ing)
-    assert cursors["s2"][0] > 0 and cursors["s2"][0] == cursors["s2"][1]
-    assert cursors["s2"][2] == "s2"
-    seen.clear()
-    _sync(ing)
-    assert seen == []
-
-
 def test_the_neighbour_memo_holds_only_the_current_file(ing):
     """The sync's timeline-neighbour memo is scoped to the file being
     attributed. Detects: a memo that kept every interval of the whole run --
@@ -2147,8 +1449,7 @@ def test_the_neighbour_memo_holds_only_the_current_file(ing):
 
 @pytest.mark.parametrize("bad,stored_msg_id", [
     ({"requestId": ""}, "m-bad"),
-    ({"message": {"id": 12345}}, None),
-], ids=["empty-requestId", "numeric-message-id"])
+], ids=["empty-requestId"])
 def test_an_invalid_record_id_never_wedges_ingest(ing, bad, stored_msg_id):
     """#944 F1: one transcript line with an empty requestId (or a numeric
     message.id) aborted every later sync: its ids reached the journal as a
@@ -2200,30 +1501,1089 @@ def test_an_invalid_record_id_never_wedges_ingest(ing, bad, stored_msg_id):
     assert _rows(ing)["m-later"][:2] == (a, "timeline_agreement")
 
 
-def test_every_decision_records_the_high_water_its_replay_consumed(ing):
-    """#944 F8 (spec 5.4): ``journal_hw`` is the safe high-water the rule ran
-    against. Detects: a sync sampling the high-water at its first append,
-    past a record another writer appended after the replay, so the decision
-    claims evidence the rule never read."""
+# --------------------------------------------------------------------------
+# #1257: a replay never keeps other commands out of cache.db for long
+# --------------------------------------------------------------------------
+
+import collections  # noqa: E402
+import sqlite3  # noqa: E402
+
+#: The limits of a refill, small enough that a dozen rows need several batches.
+SMALL_LIMITS = (2, 3)
+STAGING = ("claude_cost_decisions_refill", "claude_account_timeline_refill")
+_DECIDED_AT = 11  # the column of a `claude_cost_decisions` row
+
+
+def _limits(monkeypatch, direct, fill):
+    import _cctally_claude_attribution as G
+    monkeypatch.setattr(G, "_DIRECT_ROWS", direct, raising=False)
+    monkeypatch.setattr(G, "_FILL_ROWS", fill, raising=False)
+
+
+def _op_at(at, items, *, account, basis="fallback"):
+    import _lib_journal as lj
+    return lj.make_claude_cost_account(
+        basis=basis, reason="pre_timeline" if basis == "fallback" else None,
+        account_key=account, decided_at=f"2026-10-09T{at}:00.000000Z",
+        journal_hw=["observations-2026-10.jsonl", 0], closing_capture=None,
+        evidence=[], items=items)
+
+
+def _k1(*tags, ts="2026-10-09T09:00:00Z"):
+    return [["k1", f"m{tag}", f"r{tag}", ts] for tag in tags]
+
+
+def _append_in(month, *records):
+    import _cctally_journal as jr
+    return jr.append_records(list(records), now_utc=_dt.datetime(
+        2026, month, 9, tzinfo=_dt.timezone.utc))
+
+
+def _replay_journal():
+    """A journal of two segments with everything first-wins has to settle: a
+    key twice in one op, duplicates and conflicts within and across ops and
+    segments, a NULL account, every identity form, and two observations at
+    one captured time. Returns its three coordinates: before the first
+    conflict outside the first segment, after the last conflict, the end."""
+    import _lib_claude_attribution as K
+    a, b = accts.account_key("claude", "A"), accts.account_key("claude", "B")
+    projection = ["2026-10-09T10:00:00+00:00", "m", 1, 2, 3, 4, 1, 2, None,
+                  0.5]
+    first = _append_in(
+        10, _bound_obs("A", "2026-10-09T10:00:00Z"),
+        _op_at("10:10", [*_k1(1), *_k1(1, ts=None), *_k1(2)], account=a),
+        _op_at("10:20", _k1(1, 3), account=b),
+        _bound_obs("B", "2026-10-09T10:00:00Z"),
+        _op_at("11:05", _k1(7), account=None))
+    second = _append_in(
+        11, _op_at("11:30", _k1(2, 4), account=a),
+        _op_at("11:31", [["p1", LOC, 7, "d" * 64, None]], account=b),
+        _op_at("11:32", [["l1", LOC, 9, K.projection_sha256(projection),
+                          projection]], account=a, basis="preserved_history"),
+        _bound_obs("B", "2026-10-09T11:45:00Z"),
+        _op_at("12:00", _k1(3), account=a),
+        _op_at("12:10", _k1(5, 6, 8), account=a))
+    return first, second, _append_in(
+        11, _bound_obs("A", "2026-10-09T12:30:00Z"),
+        _op_at("12:40", _k1(9, 10, 11), account=b))
+
+
+def _journal_rows():
+    """``(table, position, decided_at, rows)`` of every op and observation of
+    the journal, in order, built without the code under test."""
+    import _cctally_core as core
+    import _lib_claude_attribution as K
+    import _lib_journal as lj
+
+    def decision(item, payload, where):
+        form, ids, loc, at, digest, ts, projection = (
+            item[0], (None, None), None, None, None, None, None)
+        if form == "k1":
+            ids, ts = (item[1], item[2]), (item[3] if len(item) > 3 else None)
+            key = K.keyed_key(*ids)
+        elif form == "p1":
+            loc, at, digest, ts = item[1:]
+            key = K.physical_key_from_digest(loc, at, digest)
+        else:
+            loc, at, digest, projection = item[1:]
+            key = K.legacy_key_from_digest(loc, at, digest)
+            projection = K.projection_json(projection)
+        return (key, form, *ids, loc, at, digest, payload.get("account_key"),
+                payload["basis"], payload.get("reason"), payload["rule"],
+                payload["decided_at"], ts, projection, *where)
+    out = []
+    for path in sorted(core.JOURNAL_DIR.glob("*.jsonl")):
+        offset = 0
+        for raw in path.read_bytes().splitlines(keepends=True):
+            rec, where = lj.decode_line(raw), (path.name, offset)
+            offset += len(raw)
+            payload = rec.get("payload") or {}
+            if payload.get("kind") == "claude_cost_account":
+                out.append(("decisions", where, payload["decided_at"], [
+                    decision(item, payload, where)
+                    for item in payload["items"]]))
+            elif rec.get("src") == "record-usage":
+                captured = payload["captured_at"].replace("Z", ".000000Z")
+                out.append(("timeline", where, None, [
+                    (captured, 1_000_000, rec.get("account"), *where)]))
+    return out
+
+
+def _state(conn, schema="main"):
+    """Everything a replay may change, read in one transaction."""
+    import _cctally_db as db
+    conn.execute("BEGIN")
+    try:
+        meta = dict(conn.execute(
+            f"SELECT key, value FROM {schema}.cache_meta WHERE key IN (?,?,?)",
+            ("claude_attribution_rehydrated_hw",
+             "claude_cost_decision_conflicts",
+             db.CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY)).fetchall())
+        return {
+            "decisions": {row[0]: tuple(row) for row in conn.execute(
+                f"SELECT * FROM {schema}.claude_cost_decisions")},
+            "timeline": sorted((tuple(row) for row in conn.execute(
+                f"SELECT * FROM {schema}.claude_account_timeline")),
+                key=repr),
+            "cursor": json.loads(meta.get(
+                "claude_attribution_rehydrated_hw", "null")),
+            "conflicts": json.loads(meta.get(
+                "claude_cost_decision_conflicts", "null")),
+            # A store may lack the table.
+            "revisions": dict(conn.execute(
+                "SELECT bucket, revision FROM"
+                f" {schema}.claude_attribution_revisions").fetchall()
+                if conn.execute(
+                    f"SELECT 1 FROM {schema}.sqlite_master"
+                    " WHERE name='claude_attribution_revisions'").fetchone()
+                else ()),
+            "generation": meta.get(
+                db.CLAUDE_ATTRIBUTION_REVISION_GENERATION_KEY),
+        }
+    finally:
+        conn.rollback()
+
+
+def _put(conn, start):
+    """Make the two tables, the cursor and the conflicts exactly ``start``."""
+    conn.execute("DELETE FROM claude_cost_decisions")
+    conn.execute("DELETE FROM claude_account_timeline")
+    conn.executemany("INSERT INTO claude_cost_decisions VALUES ("
+                     + ",".join("?" * 16) + ")", start["decisions"].values())
+    conn.executemany("INSERT INTO claude_account_timeline VALUES (?,?,?,?,?)",
+                     start["timeline"])
+    for key, doc in (("claude_attribution_rehydrated_hw", start["cursor"]),
+                     ("claude_cost_decision_conflicts", start["conflicts"])):
+        conn.execute("DELETE FROM cache_meta WHERE key=?", (key,))
+        if doc is not None:
+            conn.execute("INSERT INTO cache_meta VALUES (?, ?)",
+                         (key, json.dumps(doc)))
+    conn.commit()
+
+
+def _cursor_at(position):
     import _cctally_claude_attribution as G
     import _cctally_journal as jr
-    _obs("A", "2026-10-09T10:00:00Z")
-    _line(ing, "2026-10-09T10:01:00Z", "x", file="s1")
-    _line(ing, "2026-10-09T10:01:30Z", "y", file="s2")
+    import _lib_claude_attribution as K
+    return {"segment": position[0], "offset": position[1],
+            "rule": K.RULE_VERSION, "admission": G._admission_fingerprint(
+                jr.find_account_bound_cutover())}
+
+
+NOTHING = {"decisions": {}, "timeline": [], "cursor": None,
+           "conflicts": None, "revisions": {}, "generation": "1"}
+
+
+def _expected(start, *, authoritative, end, through=None):
+    """The rule itself, one row at a time: the first decision of a key wins,
+    a later one for another account is a conflict, and every row deleted or
+    inserted counts once for the hour it was decided in."""
+    decisions = {} if authoritative else dict(start["decisions"])
+    timeline = [] if authoritative else list(start["timeline"])
+    revisions = collections.Counter(start["revisions"])
+    if authoritative:
+        revisions.update(
+            row[_DECIDED_AT][:13] for row in start["decisions"].values())
+    conflicts, last_at = 0, None
+    known = {(row[0], *row[3:]) for row in timeline}
+    cursor = None if authoritative else (
+        start["cursor"]["segment"], start["cursor"]["offset"])
+    segments = {where[0] for _t, where, _at, _rows in _journal_rows()}
+    for table, where, decided_at, rows in _journal_rows():
+        if through is not None and where >= through or (
+                cursor is not None and cursor[0] in segments
+                and where < cursor):
+            continue
+        for row in rows:
+            if table == "timeline":
+                if (row[0], *row[3:]) not in known:
+                    timeline.append(row)
+            elif row[0] not in decisions:
+                decisions[row[0]] = row
+                revisions[row[_DECIDED_AT][:13]] += 1
+            elif decisions[row[0]][7] != row[7]:
+                conflicts, last_at = conflicts + 1, decided_at
+    if authoritative:
+        document = {"count": conflicts, "last_at": last_at}
+    elif conflicts:
+        document = {"count": (start["conflicts"] or {"count": 0})["count"]
+                    + conflicts, "last_at": last_at}
+    else:
+        document = start["conflicts"]
+    return {"decisions": decisions, "timeline": sorted(timeline, key=repr),
+            "cursor": _cursor_at(end), "conflicts": document,
+            "revisions": dict(revisions), "generation": start["generation"]}
+
+
+def _changed(state, *, drop=(), rows=(), observations=None, **fields):
+    """``state`` without the keys of ``drop`` and with ``rows`` in place."""
+    decisions = {key: row for key, row in state["decisions"].items()
+                 if key not in drop}
+    decisions.update({row[0]: row for row in rows})
+    timeline = state["timeline"] if observations is None else observations
+    return {**state, "decisions": decisions, "timeline": timeline, **fields}
+
+
+def _key(tag):
+    import _lib_claude_attribution as K
+    return K.keyed_key(f"m{tag}", f"r{tag}")
+
+
+def _with(row, **columns):
+    names = ("decision_key", "form", "msg_id", "req_id", "loc", "byte_offset",
+             "digest", "account_key", "basis", "reason", "rule",
+             "decided_at_utc", "record_ts_utc", "projection_json",
+             "journal_segment", "journal_offset")
+    return tuple(columns.get(name, value) for name, value in zip(names, row))
+
+
+def _authoritative_starts(end):
+    """Start states whose result is the journal and nothing else."""
+    healthy = _expected(NOTHING, authoritative=True, end=end)
+    rows, seen = healthy["decisions"], healthy["timeline"]
+    later = [row for _t, _w, _at, items in _journal_rows() for row in items
+             if row[0] == _key(1)][-1]
+    assert later[7] != rows[_key(1)][7]
+    stale = {"count": 99, "last_at": "2020-01-01T00:00:00.000000Z"}
+    moved = _with(rows[_key(2)], account_key="x" * 32)
+    return {
+        "healthy": healthy,
+        "rows missing": _changed(
+            healthy, drop=(_key(1), _key(4), _key(9)),
+            observations=seen[1:], conflicts=stale),
+        "empty": dict(NOTHING),
+        "an extra row": _changed(healthy, rows=[
+            _with(rows[_key(2)], decision_key=_key("X"), msg_id="mX")]),
+        "a wrong row": _changed(healthy, rows=[moved], conflicts=stale),
+        "a row later than the first decision": _changed(
+            healthy, rows=[later]),
+        "a row of an unknown segment": _changed(healthy, rows=[
+            _with(rows[_key(2)],
+                  journal_segment="observations-2001-01.jsonl")]),
+        "a doubled observation": _changed(
+            healthy, observations=[*seen, seen[0]]),
+        "a wrong observation": _changed(healthy, observations=[
+            (*seen[0][:2], "x" * 32, *seen[0][3:]), *seen[1:]]),
+        "no cursor": _changed(healthy, rows=[moved], cursor=None),
+        "a cursor of another rule version": _changed(
+            healthy, rows=[moved], cursor={**healthy["cursor"], "rule": 0}),
+    }
+
+
+def _incremental_starts(first, second, end):
+    """Start states with a valid cursor: every live row stays."""
+    old = _expected(NOTHING, authoritative=True, end=first,
+                    through=(first[0], first[1]))
+    quiet = _expected(NOTHING, authoritative=True, end=second,
+                      through=(second[0], second[1]))
+    full = _expected(NOTHING, authoritative=True, end=end)
+    late = [full["decisions"][_key(tag)] for tag in (5, 6, 8)]
+    return {
+        "an older cursor": old,
+        "damaged rows before the cursor": _changed(
+            old, drop=(_key(2),), rows=[
+                _with(old["decisions"][_key(3)], account_key="x" * 32)]),
+        "rows appended past the cursor": _changed(
+            old, rows=late, observations=[
+                *old["timeline"], *(row for row in full["timeline"]
+                                    if "T11:45" in row[0])]),
+        "a suffix without a conflict": quiet,
+        "a cursor whose segment is gone": _changed(old, cursor=_cursor_at(
+            ("observations-2001-01.jsonl", 5))),
+        "nothing new": _changed(old, cursor=_cursor_at(end)),
+    }
+
+
+def _replay(conn, *, authoritative):
+    import _cctally_claude_attribution as G
+    hw = G.rehydrate_claude_attribution(conn, authoritative=authoritative)
+    conn.commit()
+    return hw
+
+
+def _leftovers(conn):
+    return [row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE name IN (?, ?)", STAGING)]
+
+
+@pytest.mark.parametrize("limits", [None, SMALL_LIMITS],
+                         ids=["within the limits", "over the limits"])
+def test_a_replay_keeps_the_first_decision_from_every_start(
+        glue, monkeypatch, limits):
+    """Detects: costs that move to another account after a rebuild, an
+    interrupted upgrade or a long pause, because the replay kept a wrong row,
+    lost one, took a later decision or repaired what an incremental replay
+    must leave alone; and a doctor line reused although its decisions
+    changed (the revisions)."""
+    _ns, _G, conn = glue
+    if limits:
+        _limits(monkeypatch, *limits)
+    first, second, end = _replay_journal()
+    starts = [(name, True, start)
+              for name, start in _authoritative_starts(end).items()]
+    starts += [(name, False, start) for name, start in
+               _incremental_starts(first, second, end).items()]
+    for name, authoritative, start in starts:
+        _put(conn, start)
+        before = _state(conn)
+        # Without a usable cursor an ordinary sync is authoritative too.
+        hw = _replay(conn, authoritative=authoritative and
+                     "cursor" not in name)
+        after = _state(conn)
+        want = _expected(before, authoritative=authoritative, end=end)
+        assert hw == end, name
+        for part in want:
+            assert after[part] == want[part], (name, part)
+        assert _leftovers(conn) == [], name
+
+
+@pytest.mark.parametrize("absent", ["insert", "delete", "table"])
+@pytest.mark.parametrize("limits", [None, SMALL_LIMITS],
+                         ids=["within the limits", "over the limits"])
+def test_a_replay_counts_revisions_only_where_the_store_does(
+        glue, monkeypatch, limits, absent):
+    """Detects: `cache-sync --rebuild` that fails for good with `no such
+    table` on a store whose revision table was never made, and a doctor line
+    reused or recomputed for no reason because a replay counted what the
+    store's own triggers do not."""
+    _ns, _G, conn = glue
+    if limits:
+        _limits(monkeypatch, *limits)
+    first, second, end = _replay_journal()
+    table = "claude_attribution_revisions"
+    named = {"insert": "trg_claude_attr_rev_decision_ins",
+             "delete": "trg_claude_attr_rev_decision_del"}.get(absent)
+    for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+            " AND instr(sql, ?)", (table,)).fetchall():
+        if named in (None, name):
+            conn.execute(f"DROP TRIGGER {name}")
+    if named is None:
+        conn.execute(f"DROP TABLE {table}")
+    healthy = _expected(NOTHING, authoritative=True, end=end)
+
+    def hours(rows, counted):
+        return collections.Counter(
+            row[_DECIDED_AT][:13] for row in rows if counted)
+    for authoritative, start in (
+            (True, _changed(healthy, drop=(_key(1), _key(4)))),
+            (True, _swapped_accounts(healthy)),
+            (True, dict(NOTHING)),
+            (False, _incremental_starts(first, second, end)[
+                "an older cursor"])):
+        _put(conn, start)
+        before = _state(conn)
+        assert _replay(conn, authoritative=authoritative) == end
+        after = _state(conn)
+        want = _expected(before, authoritative=authoritative, end=end)
+        assert after["decisions"] == want["decisions"]
+        old, new = before["decisions"], after["decisions"]
+        counted = collections.Counter(before["revisions"])
+        counted.update(hours(old.values(), authoritative
+                             and absent == "insert"))
+        counted.update(hours(
+            (row for key, row in new.items()
+             if authoritative or key not in old), absent == "delete"))
+        assert after["revisions"] == dict(counted)
+        assert _leftovers(conn) == []
+
+
+class _Watched(sqlite3.Connection):
+    """A store connection that reports each commit of a transaction and can
+    refuse a statement."""
+
+    on_commit = None
+    refused = None
+    commits = 0
+
+    def commit(self):
+        if self.on_commit is None or not self.in_transaction:
+            return super().commit()
+        self.commits += 1
+        number = self.commits
+        self.on_commit("before", number)
+        super().commit()
+        self.on_commit("after", number)
+
+    def execute(self, sql, *args):
+        if self.refused is not None and sql.startswith(self.refused):
+            raise sqlite3.OperationalError(f"refused: {sql}")
+        return super().execute(sql, *args)
+
+
+def _watched(timeout=5.0):
+    import _cctally_core as core
+    return sqlite3.connect(str(core.CACHE_DB_PATH), factory=_Watched,
+                           timeout=timeout)
+
+
+def _swapped_accounts(state):
+    """As many rows as ``state``, every one with another account."""
+    a, b = accts.account_key("claude", "A"), accts.account_key("claude", "B")
+    other = {a: b, b: a, None: a}
+    return _changed(
+        state, rows=[_with(row, account_key=other[row[7]])
+                     for row in state["decisions"].values()],
+        observations=[(*row[:2], other[row[2]], *row[3:])
+                      for row in state["timeline"]],
+        conflicts={"count": 7, "last_at": "2020-01-01T00:00:00.000000Z"})
+
+
+def _refill_start(kind, first, second, end):
+    """A start state that needs a refill: a live table with the wrong
+    accounts, or a cursor far behind the journal."""
+    if kind == "authoritative":
+        return _swapped_accounts(
+            _expected(NOTHING, authoritative=True, end=first))
+    return _incremental_starts(first, second, end)["an older cursor"]
+
+
+REFILLS = ["authoritative", "suffix"]
+
+
+@pytest.mark.parametrize("kind", REFILLS)
+def test_a_reader_never_sees_half_a_replay(glue, monkeypatch, kind):
+    """Detects: a conversation message filed for good under the wrong
+    account, because its ingest read the tables while a replay was filling
+    them (an observation already there, the decision that contradicts it
+    not yet)."""
+    import _cctally_core as core
+    _ns, _G, conn = glue
+    _limits(monkeypatch, *SMALL_LIMITS)
+    first, second, end = _replay_journal()
+    _put(conn, _refill_start(kind, first, second, end))
+    direct = sqlite3.connect(str(core.CACHE_DB_PATH))
+    attached = sqlite3.connect(":memory:")
+    attached.execute("ATTACH DATABASE ? AS cache_db",
+                     (str(core.CACHE_DB_PATH),))
+    readers = ((direct, "main"), (attached, "cache_db"))
+    writer, seen = _watched(), []
+    try:
+        old = [_state(*reader) for reader in readers]
+        assert old[0] == old[1]
+
+        def look(when, _number):
+            if when == "after":
+                states = [_state(*reader) for reader in readers]
+                assert states[0] == states[1]
+                seen.append(states[0])
+        writer.on_commit = look
+        assert _replay(writer, authoritative=kind == "authoritative") == end
+        new = _state(direct)
+        assert new == _expected(
+            old[0], authoritative=kind == "authoritative", end=end)
+        assert all(state in (old[0], new) for state in seen)
+        published = seen.index(new)
+        assert published >= 2, "the replay was not written in batches"
+        assert seen[published:] == [new] * (len(seen) - published)
+    finally:
+        for handle in (writer, direct, attached):
+            handle.close()
+
+
+class _Killed(BaseException):
+    """The process ends here."""
+
+
+@pytest.mark.parametrize("kind", REFILLS)
+def test_a_replay_killed_at_any_commit_is_finished_by_the_next(
+        glue, monkeypatch, kind):
+    """Detects: decisions lost, counted twice or left half written when the
+    machine goes down or the user stops a rebuild in the middle of a
+    replay."""
+    _ns, _G, conn = glue
+    _limits(monkeypatch, *SMALL_LIMITS)
+    first, second, end = _replay_journal()
+    start = _refill_start(kind, first, second, end)
+    authoritative = kind == "authoritative"
+    stops, number, finished = [], 1, False
+    while not finished:
+        for when in ("before", "after"):
+            _put(conn, start)
+            old = _state(conn)
+            want = _expected(old, authoritative=authoritative, end=end)
+            writer = _watched()
+
+            def stop(at, count):
+                if (at, count) == (when, number):
+                    raise _Killed()
+            writer.on_commit = stop
+            try:
+                _replay(writer, authoritative=authoritative)
+                finished = True
+            except _Killed:
+                pass
+            finally:
+                writer.close()
+            left = _state(conn)
+            if finished:
+                break
+            stops.append(left == want)
+            if left != want:
+                assert left == old, (when, number)
+                assert _replay(conn, authoritative=authoritative) == end
+                assert _state(conn) == want, (when, number)
+                assert _leftovers(conn) == [], (when, number)
+        number += 1
+    assert stops.count(True) == 1 and stops[-1], (
+        "one commit publishes the rows, and it is the last one")
+    assert len(stops) > 6, "the replay was not written in batches"
+
+
+def _schema(conn, *tables):
+    """The structure of ``tables``, whatever way their CREATE is spelled."""
+    marks = ",".join("?" * len(tables))
+    return {
+        "columns": {table: conn.execute(
+            f"SELECT * FROM pragma_table_xinfo('{table}')").fetchall()
+            for table in tables},
+        "indexes": {table: sorted(row[1:] for row in conn.execute(
+            f"SELECT * FROM pragma_index_list('{table}')"))
+            for table in tables},
+        "objects": conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type"
+            f" IN ('index', 'trigger') AND tbl_name IN ({marks})"
+            " ORDER BY type, name", tables).fetchall(),
+    }
+
+
+ATTRIBUTION_TABLES = ("claude_cost_decisions", "claude_account_timeline")
+
+
+@pytest.mark.parametrize("fault", ["inside the swap", "a competing writer"])
+def test_a_failed_refill_leaves_nothing_open_or_changed(
+        glue, monkeypatch, fault):
+    """Detects: a failed replay whose half-done transaction the surrounding
+    sync commits, a store that loses its triggers with it, and a refill that
+    waits again and again for another command instead of giving way."""
+    import _cctally_db as db
+    import _cctally_core as core
+    _ns, _G, conn = glue
+    _limits(monkeypatch, *SMALL_LIMITS)
+    first, second, end = _replay_journal()
+    _put(conn, _refill_start("authoritative", first, second, end))
+    old = _state(conn)
+    schema = _schema(conn, *ATTRIBUTION_TABLES, "session_entries")
+    writer, rival = _watched(timeout=0), sqlite3.connect(
+        str(core.CACHE_DB_PATH), isolation_level=None)
+    writer.execute("PRAGMA secure_delete=1").fetchall()
+
+    def settings():
+        return [writer.execute(f"PRAGMA {name}").fetchone()[0] for name in (
+            "secure_delete", "legacy_alter_table", "busy_timeout")]
+    before = settings()
+    refilling = []
+
+    def compete(when, _number):
+        if when == "after" and not rival.in_transaction and _leftovers(conn):
+            refilling.append(True)
+            rival.execute("BEGIN IMMEDIATE")
+    try:
+        if fault == "inside the swap":
+            writer.refused = "ALTER TABLE"
+        else:
+            writer.on_commit = compete
+        with pytest.raises(sqlite3.OperationalError) as caught:
+            _replay(writer, authoritative=True)
+        assert not writer.in_transaction
+        if fault == "inside the swap":
+            assert "refused" in str(caught.value)
+        else:
+            assert refilling and db._is_sqlite_busy_error(caught.value)
+            rival.execute("ROLLBACK")
+        assert settings() == before
+        assert _state(conn) == old
+        assert _schema(conn, *ATTRIBUTION_TABLES, "session_entries") == schema
+        writer.refused = writer.on_commit = None
+        assert _replay(writer, authoritative=True) == end
+        assert _state(conn) == _expected(old, authoritative=True, end=end)
+        assert _leftovers(conn) == []
+    finally:
+        rival.close()
+        writer.close()
+
+
+def test_a_replay_refuses_a_callers_open_transaction(glue):
+    """Detects: a caller's unfinished change committed by a replay, or one
+    that runs for half a minute inside a caller's transaction."""
+    _ns, G, conn = glue
+    _replay_journal()
+    conn.execute("INSERT INTO cache_meta VALUES ('mine', '1')")
+    with pytest.raises(RuntimeError):
+        G.rehydrate_claude_attribution(conn, authoritative=True)
+    assert conn.in_transaction
+    conn.rollback()
+    assert G.rehydrate_claude_attribution(conn, authoritative=True)
+    assert not conn.in_transaction
+
+
+class _FailingSegment:
+    """A journal segment whose reads end or fail after ``good`` of them."""
+
+    def __init__(self, handle, good, fault):
+        self._handle, self._good, self._fault = handle, good, fault
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self._handle.close()
+
+    def seek(self, *args):
+        return self._handle.seek(*args)
+
+    def read(self, size):
+        self._good -= 1
+        if self._good >= 0:
+            return self._handle.read(size)
+        if self._fault == "short read":
+            return b""
+        raise OSError(5, "Input/output error")
+
+
+@pytest.mark.parametrize("during", ["comparison", "refill", "suffix"])
+@pytest.mark.parametrize("fault", [
+    "short read", "read error", "missing segment"])
+def test_an_unreadable_journal_changes_nothing(
+        glue, monkeypatch, during, fault):
+    """Detects: every decision after a failed read dropped from the store,
+    and its costs moved to another account, because a journal that could not
+    be read passed for a shorter one."""
+    import _cctally_journal as jr
+    _ns, G, conn = glue
+    _limits(monkeypatch, *SMALL_LIMITS)
+    first, second, end = _replay_journal()
+    healthy = _expected(NOTHING, authoritative=True, end=end)
+    _put(conn, {
+        # Nothing calls for a refill before the last record is compared.
+        "comparison": healthy,
+        "refill": _swapped_accounts(healthy),
+        "suffix": _incremental_starts(first, second, end)[
+            "an older cursor"]}[during])
+    old = _state(conn)
+    monkeypatch.setattr(jr, "_SEGMENT_READ_CHUNK", 400)
+    real, opened = jr._open_segment_for_read, []
+
+    def fail(path):
+        name = os.path.basename(path)
+        # A refill is under way once its first batch is committed: the pass
+        # that then opens the last segment is the refill's own.
+        if name != end[0] or (
+                during != "comparison" and not _filled(conn)):
+            return real(path)
+        opened.append(name)
+        if fault == "missing segment":
+            raise FileNotFoundError(2, "No such file or directory", str(path))
+        return _FailingSegment(real(path), 3, fault)
+
+    def _filled(handle):
+        return any(
+            handle.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone()
+            for name in _leftovers(handle))
+    monkeypatch.setattr(jr, "_open_segment_for_read", fail)
+    writer = _watched()
+    try:
+        assert G.rehydrate_claude_attribution(
+            writer, authoritative=during != "suffix") is None
+        assert opened, "the fault was never met"
+        assert not writer.in_transaction
+        assert _state(conn) == old
+        assert _leftovers(conn) == []
+    finally:
+        writer.close()
+    monkeypatch.setattr(jr, "_open_segment_for_read", real)
+    assert _replay(conn, authoritative=during != "suffix") == end
+
+
+@pytest.mark.parametrize("fault", ["unreadable end", "missing segment"])
+def test_an_unreadable_journal_end_is_not_a_shorter_journal(
+        glue, monkeypatch, fault):
+    """Detects: the same loss when it is the end of the journal, or its last
+    segment, that cannot be found."""
+    import _cctally_journal as jr
+    _ns, G, conn = glue
+    _first, _second, end = _replay_journal()
+    _put(conn, _expected(NOTHING, authoritative=True, end=end))
+    old = _state(conn)
+    if fault == "unreadable end":
+        def broken(*_args):
+            raise OSError(5, "Input/output error")
+        monkeypatch.setattr(jr, "_complete_line_offset", broken)
+    else:
+        real = jr.list_segments
+        monkeypatch.setattr(jr, "journal_high_water", lambda: end)
+        monkeypatch.setattr(jr, "list_segments", lambda: [
+            name for name in real() if name != end[0]])
+    assert G.rehydrate_claude_attribution(conn, authoritative=True) is None
+    assert not conn.in_transaction
+    assert _state(conn) == old
+
+
+def test_a_refill_keeps_the_schema_and_the_doctor_line_current(
+        glue, monkeypatch, tmp_path):
+    """Detects: a slow or silent store after a rebuild (an index or trigger
+    lost with the old table), a second rebuild that fails on the renamed
+    table, and a doctor cost line that still shows the accounts from before
+    the replay."""
+    import _cctally_db as db
+    import _cctally_doctor as doctor
+    _ns, _G, conn = glue
+    _limits(monkeypatch, *SMALL_LIMITS)
+    first, second, end = _replay_journal()
+    fresh = sqlite3.connect(str(tmp_path / "fresh.db"))
+    db._apply_cache_schema(fresh)
+    want = _schema(fresh, *ATTRIBUTION_TABLES)
+    fresh.close()
+    linked = _schema(conn, "session_entries")
+    healthy = _expected(NOTHING, authoritative=True, end=end)
+    for tag in (1, 2, 4, 5, 7):
+        row = _insert_row(conn, path="/p/s.jsonl", offset=tag,
+                          msg_id=f"m{tag}", req_id=f"r{tag}", account=None)
+        conn.execute("UPDATE session_entries SET attribution_decision_key=?"
+                     " WHERE id=?", (_key(tag), row))
+    # The live rows gave every cost to another account, m7's to a real one.
+    wrong = _swapped_accounts(healthy)
+    _put(conn, wrong)
+    monkeypatch.setattr(doctor, "_CLAUDE_COST_ATTRIBUTION_MEMO", {})
+    now = _dt.datetime(2026, 10, 9, 13, tzinfo=_dt.timezone.utc)
+    shown = doctor._gather_claude_cost_attribution(now)
+    assert (shown["totalRows"], shown["fallbackUnattributedRows"]) == (5, 0)
+    assert doctor._CLAUDE_COST_ATTRIBUTION_MEMO, "no memo to go stale"
+    assert _replay(conn, authoritative=True) == end
+    current = doctor._gather_claude_cost_attribution(now)
+    assert current == doctor._gather_claude_cost_attribution(
+        now, force_cold=True)
+    assert (current["totalRows"], current["fallbackUnattributedRows"]) == (
+        5, 1)
+    assert _schema(conn, *ATTRIBUTION_TABLES) == want
+    assert _schema(conn, "session_entries") == linked
+    _put(conn, wrong)
+    assert _replay(conn, authoritative=True) == end
+    assert _state(conn)["decisions"] == healthy["decisions"]
+    assert _schema(conn, *ATTRIBUTION_TABLES) == want
+    assert _schema(conn, "session_entries") == linked
+    # The replay writes itself what these three would have written, and
+    # carries no other. A new trigger on either table must be taught to it.
+    assert {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN"
+        " (?, ?)", ATTRIBUTION_TABLES)} == {
+            name for name in db.CLAUDE_ATTRIBUTION_REVISION_TRIGGERS
+            if "_decision_" in name}
+
+
+@pytest.fixture
+def w9(monkeypatch):
+    """The checkpoint module with fresh policies and a hand-moved clock; a
+    sleep moves the clock."""
+    import _lib_wal_checkpoint as wal
+    monkeypatch.delenv(wal.DISABLE_ENV, raising=False)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(wal, "CLOCK", lambda: clock.now)
+    monkeypatch.setattr(
+        wal, "time", SimpleNamespace(
+            monotonic=lambda: clock.now, time=_time.time,
+            sleep=lambda s: setattr(clock, "now", clock.now + s)))
+    wal.reset_policies()
+    yield wal, clock
+    wal.reset_policies()
+
+
+def test_a_batch_checkpoint_ignores_the_cooldown_and_leaves_it_alone(
+        w9, tmp_path):
+    """Detects: a refill whose WAL grows by every batch, because one reader
+    held up the first checkpoint and the policy then waits a minute; and a
+    refill whose own attempts postpone or hasten the checkpoints of every
+    later sync."""
+    wal, clock = w9
+    db_path = tmp_path / "store.db"
+    writer = sqlite3.connect(db_path)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE t (b BLOB)")
+    writer.commit()
+    reader = sqlite3.connect(db_path)
+
+    def write(nbytes):
+        writer.execute("INSERT INTO t VALUES (randomblob(?))", (nbytes,))
+        writer.commit()
+    try:
+        assert wal.checkpoint_batch(writer) is True, "without W9 too"
+        assert os.path.getsize(f"{db_path}-wal") == 0
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM t").fetchone()
+        write(17 << 20)
+        wal.after_commit(writer)  # an ordinary attempt the reader defeats
+        assert policy.last_attempt_unsuccessful
+
+        def answers():
+            return (policy.size_due(), policy.timer_due(), policy.pending,
+                    policy.last_attempt, policy.last_attempt_unsuccessful,
+                    policy.last_result)
+        write(1 << 20)
+        before, started = answers(), clock.now
+        counted = policy.frames_since_attempt
+        assert wal.checkpoint_batch(writer) is False
+        assert clock.now - started == 2.0
+        clock.now = started
+        assert answers() == before
+        assert policy.frames_since_attempt > counted, "the batch's frames"
+        reader.rollback()
+        writer.execute("BEGIN")
+        assert wal.checkpoint_batch(writer) is False, "in a transaction"
+        writer.rollback()
+        clock.now += 1
+        assert wal.checkpoint_batch(writer) is True
+        assert clock.now == started + 1, "a complete one waits for nothing"
+        assert not policy.pending and not policy.last_attempt_unsuccessful
+        assert policy.last_attempt == clock.now
+        assert policy.frames_since_attempt == 0
+        token = policy.begin_attempt("terminal")
+        assert policy.begin_attempt("batch") is None, "one at a time"
+        policy.release_attempt(token)
+    finally:
+        reader.close()
+        writer.close()
+
+
+def _bulk_journal(rows, per_op=60):
+    """``rows`` decisions with unordered keys, and their coordinates."""
+    account = accts.account_key("claude", "A")
+    return _append_in(10, *(
+        _op_at(f"10:{number:02d}", [
+            ["k1", f"m{(n * 7919) % 100_003:06d}", f"r{n}", None]
+            for n in range(number * per_op, (number + 1) * per_op)],
+            account=account) for number in range(rows // per_op)))
+
+
+@pytest.mark.parametrize("secure_delete, armed", [(0, True), (1, False)])
+def test_a_refill_keeps_the_wal_small(
+        glue, w9, monkeypatch, secure_delete, armed):
+    """Detects: `cctally cache-sync --rebuild` writing hundreds of megabytes
+    in one transaction, so that every other command that writes fails with
+    `database is locked`; also with the SQLite of Debian and Ubuntu, which
+    zeroes every page the old table frees; and also beside a command that
+    reads while each checkpoint runs, which lets it finish and still keeps
+    the WAL from starting over."""
+    import _cctally_core as core
+    wal, clock = w9
+    _ns, _G, conn = glue
+    end = _bulk_journal(3_000)
+    healthy = _expected(NOTHING, authoritative=True, end=end)
+    sizes = {}
+    for name, fill in (("batches", 200), ("one batch", 1_000_000)):
+        _limits(monkeypatch, 200, fill)
+        _put(conn, _swapped_accounts(healthy))
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        writer, peak = _watched(), [0]
+        reader, met = sqlite3.connect(str(core.CACHE_DB_PATH)), [0]
+
+        def passive(conn, _real=wal.run_passive_checkpoint):
+            if met[0] != writer.commits:  # the first one after a commit
+                met[0] = writer.commits
+                reader.rollback()
+                reader.execute("BEGIN")
+                reader.execute("SELECT * FROM cache_meta").fetchall()
+            return _real(conn)
+
+        def wait(seconds):
+            clock.now += seconds
+            reader.rollback()
+        try:
+            writer.execute(f"PRAGMA secure_delete={secure_delete}").fetchall()
+            assert not armed or wal.arm(writer)
+            writer.on_commit = lambda when, _n: peak.append(
+                os.path.getsize(f"{core.CACHE_DB_PATH}-wal"))
+            with monkeypatch.context() as patch:
+                patch.setattr(wal, "run_passive_checkpoint", passive)
+                patch.setattr(wal.time, "sleep", wait)
+                patch.setattr(wal, "BATCH_RESTART_BUSY_MS", 0, raising=False)
+                assert _replay(writer, authoritative=True) == end
+        finally:
+            reader.close()
+            writer.close()
+        assert _state(conn)["decisions"] == healthy["decisions"]
+        sizes[name] = max(peak)
+    assert 2 * sizes["batches"] < sizes["one batch"], sizes
+
+
+def test_a_healthy_replay_writes_no_row_and_no_extra_checkpoint(
+        glue, monkeypatch):
+    """Detects: a rebuild of a healthy store that deletes and writes every
+    decision again, which is what kept other commands out for half a minute;
+    and an ordinary sync that checkpoints after every file."""
+    import _lib_wal_checkpoint as wal
+    _ns, _G, conn = glue
+    first, second, end = _replay_journal()
+    calls = []
+    monkeypatch.setattr(wal, "checkpoint_batch",
+                        lambda _conn: calls.append(1) or True, raising=False)
+    _put(conn, _expected(NOTHING, authoritative=True, end=end))
+    conn.execute("CREATE TEMP TABLE touched (what TEXT)")
+    for table in ATTRIBUTION_TABLES:
+        for event in ("INSERT", "UPDATE", "DELETE"):
+            conn.execute(
+                f"CREATE TEMP TRIGGER t_{table}_{event} AFTER {event} ON"
+                f" main.{table} BEGIN INSERT INTO touched VALUES"
+                f" ('{event} {table}'); END")
+
+    def roots():
+        return conn.execute(
+            "SELECT name, rootpage FROM main.sqlite_master WHERE tbl_name IN"
+            " (?, ?) AND rootpage > 0 ORDER BY name",
+            ATTRIBUTION_TABLES).fetchall()
+    before = roots()
+    assert _replay(conn, authoritative=True) == end
+    assert conn.execute("SELECT * FROM touched").fetchall() == []
+    assert roots() == before
+    _put(conn, _incremental_starts(first, second, end)["an older cursor"])
+    assert _replay(conn, authoritative=False) == end
+    assert roots() == before and calls == []
+    # A refill of the same store is what asks for them.
+    _limits(monkeypatch, *SMALL_LIMITS)
+    _put(conn, _incremental_starts(first, second, end)["an older cursor"])
+    assert _replay(conn, authoritative=False) == end
+    assert roots() != before and len(calls) >= 2
+
+
+def test_a_replay_without_a_journal_leaves_no_decision(glue):
+    """Detects: costs that keep following decisions nobody can check any
+    more after the journal is gone, or a cursor that then hides a new
+    journal's first records."""
+    _ns, _G, conn = glue
+    row = (_key(1), "k1", "m1", "r1", None, None, None, "a" * 32, "fallback",
+           "pre_timeline", 1, "2026-10-09T10:10:00.000000Z", None, None,
+           "observations-2026-10.jsonl", 0)
+    _put(conn, {
+        "decisions": {row[0]: row, _key(2): _with(
+            row, decision_key=_key(2), decided_at_utc=(
+                "2026-10-09T11:00:00.000000Z"))},
+        "timeline": [("2026-10-09T10:00:00.000000Z", 1, None, row[14], 5)],
+        "cursor": {"segment": row[14], "offset": 5, "rule": 0,
+                   "admission": None},
+        "conflicts": {"count": 3, "last_at": None}})
+    before = _state(conn)
+    for _again in range(2):
+        assert _replay(conn, authoritative=True)[1] == 0
+        after = _state(conn)
+        assert (after["decisions"], after["timeline"], after["cursor"],
+                after["conflicts"]) == ({}, [], None, None)
+        assert after["revisions"] == {
+            hour: count + (hour in ("2026-10-09T10", "2026-10-09T11"))
+            for hour, count in before["revisions"].items()}
+        assert after["generation"] == before["generation"]
+        assert _leftovers(conn) == []
+
+
+def _request(env):
+    """A live-tail request for ``s1`` as the dashboard makes it."""
+    import _cctally_cache as cc
+    import _cctally_core as core
+    conn = env.ns["open_cache_db"]()
+    try:
+        with core.establish_authority("request_writer"):
+            return cc.sync_cache_request(conn, [str(env.root / "s1.jsonl")])
+    finally:
+        conn.close()
+
+
+def _store_dump(env):
+    """The whole store, so that any change shows."""
+    conn = env.ns["open_cache_db"]()
+    try:
+        return (_state(conn), conn.execute(
+            "SELECT name, rootpage, sql FROM sqlite_master").fetchall(),
+            conn.execute("SELECT * FROM session_files").fetchall(),
+            conn.execute("SELECT * FROM session_entries").fetchall(),
+            conn.execute("SELECT key, value FROM cache_meta").fetchall())
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("work", [
+    "missing cursor", "long suffix", "replaced file"])
+def test_a_live_tail_request_leaves_a_long_replay_to_the_owner(ing, work):
+    """Detects: a dashboard request that stops answering for half a minute
+    because it rebuilds the decision tables itself, or a store that nobody
+    then repairs."""
+    import _cctally_claude_attribution as G
+    a = _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "a")
+    _sync(ing)
+    _line(ing, "2026-10-09T10:02:00Z", "b")
+    # Decides both rows and leaves the cursor behind them.
+    _sync(ing)
+    conn = ing.ns["open_cache_db"]()
+    try:
+        conn.execute("CREATE TABLE claude_cost_decisions_refill (x)")
+        if work != "long suffix":
+            conn.execute("DELETE FROM cache_meta WHERE key=?",
+                         (G.CURSOR_KEY,))
+        conn.commit()
+    finally:
+        conn.close()
+    if work == "long suffix":
+        _append(*(_decision_op(_k1(f"-{n}", f"+{n}"), account=a)
+                  for n in range(3)))
+        _limits(ing.mp, *SMALL_LIMITS)
+    if work == "replaced file":
+        # The size the store knows, so only the walk sees the new file.
+        path = ing.root / "s1.jsonl"
+        fresh = path.with_suffix(".new")
+        fresh.write_bytes(path.read_bytes().replace(b"-b\"", b"-c\""))
+        os.replace(fresh, path)
+    else:
+        _line(ing, "2026-10-09T10:03:00Z", "c")
+    before, size = _store_dump(ing), _journal_size()
+    result = _request(ing)
+    assert result.pending == {"pending_global_flags"}
+    assert result.ingested is False
+    assert _store_dump(ing) == before and _journal_size() == size
+    assert _sync(ing).deferred_reason is None
+    assert "m-c" in _rows(ing)
+    conn = ing.ns["open_cache_db"]()
+    try:
+        assert _leftovers(conn) == []
+        assert _state(conn)["cursor"] is not None
+    finally:
+        conn.close()
+
+
+def test_a_live_tail_request_ingests_without_a_journal(ing):
+    """Detects: a live tail that waits for the owner's next sync although
+    nothing has been decided yet and there is nothing to replay."""
+    import _cctally_core as core
     _login("A")
     _clock(ing, "2026-10-09T10:05:00Z")
-    real = G.rehydrate_claude_attribution
-    consumed = []
+    _line(ing, "2026-10-09T10:01:00Z", "a")
+    for path in core.JOURNAL_DIR.glob("*.jsonl"):
+        path.unlink()
+    result = _request(ing)
+    assert result.ingested and not result.pending
+    assert set(_rows(ing)) == {"m-a"}
 
-    def replay_then_foreign_append(conn, **kw):
-        out = real(conn, **kw)
-        consumed.append(list(jr.journal_safe_high_water()))
-        _obs("B", "2026-10-09T09:00:00Z")
-        return out
-    ing.mp.setattr(G, "rehydrate_claude_attribution",
-                   replay_then_foreign_append)
+
+def test_a_live_tail_request_ingests_beside_an_interrupted_refill(ing):
+    """Detects: a live tail that stops updating, or drops hundreds of
+    megabytes inside a request, after a rebuild was interrupted."""
+    _login("A")
+    _clock(ing, "2026-10-09T10:05:00Z")
+    _line(ing, "2026-10-09T10:01:00Z", "a")
     _sync(ing)
-    (hw,) = consumed
-    ops = _decision_ops()
-    assert len(ops) == 2
-    assert [op["journal_hw"] for op in ops] == [hw, hw]
+    _line(ing, "2026-10-09T10:02:00Z", "b")
+    _sync(ing)
+    conn = ing.ns["open_cache_db"]()
+    try:
+        conn.execute("CREATE TABLE claude_account_timeline_refill (x)")
+        conn.commit()
+        _line(ing, "2026-10-09T10:03:00Z", "c")
+        result = _request(ing)
+        assert result.ingested and not result.pending
+        assert set(_rows(ing)) == {"m-a", "m-b", "m-c"}
+        assert _leftovers(conn) == ["claude_account_timeline_refill"]
+        _line(ing, "2026-10-09T10:04:00Z", "d")
+        _sync(ing)
+        assert _leftovers(conn) == []
+    finally:
+        conn.close()

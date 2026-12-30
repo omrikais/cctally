@@ -17,10 +17,37 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fixture from './fixtures/envelope.json';
-import { makeSourceEnvelope } from '../src/test-utils/sourceEnvelope';
+import { makeAntigravityEntry, makeParticipatingAllEntry, makeSourceEnvelope } from '../src/test-utils/sourceEnvelope';
 import type { AllSourceData } from '../src/types/envelope';
 
 describe('S4 source envelope wire shape (guard)', () => {
+  // #1146 — client tests must not pass on a shape the server does not send.
+  it('the Antigravity builders carry the keys the server publishes', () => {
+    const golden = (scenario: string) => JSON.parse(readFileSync(path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      `../../../tests/fixtures/dashboard/${scenario}/golden-data.json`), 'utf8')).sources;
+    const keys = (value: unknown): unknown => (
+      Array.isArray(value) ? value.length === 0 ? [] : [keys(value[0])]
+        : value != null && typeof value === 'object'
+          ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1))
+            .map(([key, inner]) => [key, keys(inner)]))
+          : null
+    );
+    const mixed = golden('antigravity-mixed');
+    const built = makeAntigravityEntry('partial');
+    for (const domain of ['hero', 'periods', 'sessions', 'projects', 'coverage'] as const) {
+      expect([domain, keys(built.data![domain])]).toEqual([domain, keys(mixed.antigravity.data[domain])]);
+    }
+    expect(keys(built.data!.quota.sets)).toEqual(keys(mixed.antigravity.data.quota.sets));
+    expect(keys(built.data!.cache_report!.totals)).toEqual(keys(mixed.antigravity.data.cache_report.totals));
+    expect(Object.keys(built).sort()).toEqual(Object.keys(mixed.antigravity).sort());
+    expect(Object.keys(built.capabilities).sort()).toEqual(Object.keys(mixed.antigravity.capabilities).sort());
+    expect(keys(makeAntigravityEntry('neutral').data!.budget)).toEqual(keys(golden('ok').antigravity.data.budget));
+    const all = makeParticipatingAllEntry(built).data!;
+    expect(Object.keys(all).sort()).toEqual(Object.keys(mixed.all.data).sort());
+    expect(Object.keys(all.composed!).sort()).toEqual(Object.keys(mixed.all.data.composed).sort());
+  });
+
   it('the JSON fixture spreads the source fields at the envelope TOP level', () => {
     const env = fixture as Record<string, unknown>;
 
@@ -86,12 +113,12 @@ describe('S4 source envelope wire shape (guard)', () => {
     // #556 S2 §3.9 — tracks the server's current version, exactly as the JSON
     // fixture above does. Keeping the two in step is the invariant; the
     // number is not.
-    expect(slice.source_schema_version).toBe(14);
+    expect(slice.source_schema_version).toBe(15);
     expect(slice.default_source).toBe('claude');
-    expect(slice.source_order).toEqual(['claude', 'codex', 'all']);
+    expect(slice.source_order).toEqual(['claude', 'codex', 'antigravity', 'all']);
 
     const sources = slice.sources as Record<string, unknown>;
-    expect(Object.keys(sources).sort()).toEqual(['all', 'claude', 'codex']);
+    expect(Object.keys(sources).sort()).toEqual(['all', 'antigravity', 'claude', 'codex']);
     // No phantom nesting in the builder either.
     expect('sources' in sources).toBe(false);
     expect((sources.claude as { availability?: unknown }).availability).toBe('ok');
@@ -152,7 +179,7 @@ describe('v5 combined wire shape (guard)', () => {
       expect(leg.period?.end_at).toMatch(/Z$/);
     }
     expect(combined.cost_usd).toBeCloseTo(
-      combined.legs.claude.cost_usd + combined.legs.codex.cost_usd, 9);
+      combined.legs.claude.cost_usd! + combined.legs.codex.cost_usd!, 9);
     expect(combined.total_tokens).toBe(
       combined.legs.claude.total_tokens! + combined.legs.codex.total_tokens!);
   });

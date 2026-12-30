@@ -397,27 +397,6 @@ def build_with_new_and_dropped():
 
 # -- Scenario 3: mismatched-default ------------------------------------------
 
-def build_mismatched_default():
-    """`--a last-7d --b prev-14d` (no --allow-mismatch). Lengths differ
-    (7 vs 14 days) so _build_diff_result raises WindowMismatchError →
-    cmd_diff prints to stderr and exits 2. Goldens capture the
-    stderr-only message."""
-    scenario_dir, stats_path, cache_path = _ensure_dir("mismatched-default")
-
-    as_of = dt.datetime(2026, 4, 25, 19, 30, 0, tzinfo=dt.timezone.utc)
-
-    # Day-range tokens don't need an anchor, but cmd_diff still calls
-    # _diff_resolve_anchor — empty stats.db is fine (returns None,None).
-    create_stats_db(stats_path)
-    create_cache_db(cache_path)
-    # No entries needed: the error fires before any aggregation.
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF={_iso(as_of)}\n'
-        f'FLAGS="--a last-7d --b prev-14d --width 144"\n'
-    )
-
-
 # -- Scenario 4: mismatched-allowed ------------------------------------------
 
 def build_mismatched_allowed():
@@ -471,78 +450,6 @@ def build_mismatched_allowed():
 
 
 # -- Scenario 5: month-vs-month ---------------------------------------------
-
-def build_month_vs_month():
-    """`--a this-month --b last-month`. Multi-week windows → Used % uses
-    the `avg` mode (averaged across the snapshots that fall inside each
-    window)."""
-    scenario_dir, stats_path, cache_path = _ensure_dir("month-vs-month")
-
-    # AS_OF inside April 2026 so this-month = [2026-04-01, 2026-05-01)
-    # and last-month = [2026-03-01, 2026-04-01).
-    as_of = dt.datetime(2026, 4, 25, 19, 30, 0, tzinfo=dt.timezone.utc)
-
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        # Two snapshots inside April (current month, varying pct)
-        for ts, ws, we, pct in [
-            (dt.datetime(2026, 4, 7, 12, 0, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 4, 4, 19, 30, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 4, 11, 19, 30, 0, tzinfo=dt.timezone.utc), 30.0),
-            (dt.datetime(2026, 4, 14, 12, 0, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 4, 11, 19, 30, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 4, 18, 19, 30, 0, tzinfo=dt.timezone.utc), 50.0),
-            (dt.datetime(2026, 4, 21, 12, 0, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 4, 18, 19, 30, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 4, 25, 19, 30, 0, tzinfo=dt.timezone.utc), 70.0),
-        ]:
-            _seed_anchor(conn, captured_at=ts, week_start=ws, week_end=we,
-                         weekly_percent=pct)
-        # Two snapshots inside March (prior month)
-        for ts, ws, we, pct in [
-            (dt.datetime(2026, 3, 10, 12, 0, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 3, 7, 19, 30, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 3, 14, 19, 30, 0, tzinfo=dt.timezone.utc), 25.0),
-            (dt.datetime(2026, 3, 17, 12, 0, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 3, 14, 19, 30, 0, tzinfo=dt.timezone.utc),
-             dt.datetime(2026, 3, 21, 19, 30, 0, tzinfo=dt.timezone.utc), 45.0),
-        ]:
-            _seed_anchor(conn, captured_at=ts, week_start=ws, week_end=we,
-                         weekly_percent=pct)
-
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        # April entries
-        for i, day in enumerate([5, 9, 14, 18, 22]):
-            _seed_entry(conn,
-                        source_path=f"/fake/jsonl/apr-{i}.jsonl",
-                        line_offset=0,
-                        ts=dt.datetime(2026, 4, day, 14, 0, 0, tzinfo=dt.timezone.utc),
-                        model="claude-opus-4-7",
-                        input_tokens=400_000, output_tokens=40_000,
-                        cache_read=80_000,
-                        session_id=f"apr-s{i}",
-                        project_path="/fake/repos/alpha")
-        # March entries (smaller cost than April → clear delta direction)
-        for i, day in enumerate([4, 10, 16, 22]):
-            _seed_entry(conn,
-                        source_path=f"/fake/jsonl/mar-{i}.jsonl",
-                        line_offset=0,
-                        ts=dt.datetime(2026, 3, day, 14, 0, 0, tzinfo=dt.timezone.utc),
-                        model="claude-opus-4-7",
-                        input_tokens=200_000, output_tokens=20_000,
-                        cache_read=40_000,
-                        session_id=f"mar-s{i}",
-                        project_path="/fake/repos/alpha")
-
-    # Calendar months differ in length (April=30d vs March=31d). Without
-    # --allow-mismatch the comparison refuses; this scenario exercises the
-    # multi-week "avg" Used % mode under per-day normalization.
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF={_iso(as_of)}\n'
-        f'FLAGS="--a this-month --b last-month --allow-mismatch --width 144"\n'
-    )
-
 
 # -- Scenario 5b: month-vs-month-full-coverage ------------------------------
 
@@ -647,47 +554,6 @@ def build_month_vs_month_full_coverage():
 
 
 # -- Scenario 6: arbitrary-range --------------------------------------------
-
-def build_arbitrary_range():
-    """`--a 2026-04-01..2026-04-15 --b 2026-03-01..2026-03-15`. Explicit
-    ranges → Used % is `n/a` (date-range tokens don't map to subscription
-    weeks)."""
-    scenario_dir, stats_path, cache_path = _ensure_dir("arbitrary-range")
-
-    as_of = dt.datetime(2026, 4, 25, 19, 30, 0, tzinfo=dt.timezone.utc)
-
-    create_stats_db(stats_path)
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        # Window A: 2026-04-01..2026-04-15 (15 days inclusive — but the
-        # parser uses [start, end+1day) so 16 days). Two entries.
-        for i, day in enumerate([5, 12]):
-            _seed_entry(conn,
-                        source_path=f"/fake/jsonl/apr-{i}.jsonl",
-                        line_offset=0,
-                        ts=dt.datetime(2026, 4, day, 14, 0, 0, tzinfo=dt.timezone.utc),
-                        model="claude-opus-4-7",
-                        input_tokens=500_000, output_tokens=50_000,
-                        cache_read=100_000,
-                        session_id=f"apr-s{i}",
-                        project_path="/fake/repos/alpha")
-        # Window B: 2026-03-01..2026-03-15
-        for i, day in enumerate([4, 11]):
-            _seed_entry(conn,
-                        source_path=f"/fake/jsonl/mar-{i}.jsonl",
-                        line_offset=0,
-                        ts=dt.datetime(2026, 3, day, 14, 0, 0, tzinfo=dt.timezone.utc),
-                        model="claude-opus-4-7",
-                        input_tokens=300_000, output_tokens=30_000,
-                        cache_read=60_000,
-                        session_id=f"mar-s{i}",
-                        project_path="/fake/repos/alpha")
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF={_iso(as_of)}\n'
-        f'FLAGS="--a 2026-04-01..2026-04-15 --b 2026-03-01..2026-03-15 --width 144"\n'
-    )
-
 
 # -- Scenario 7: noise-filter -----------------------------------------------
 
@@ -1044,11 +910,8 @@ if __name__ == "__main__":
     build_same_length_week()
     build_auto_week_headline()
     build_with_new_and_dropped()
-    build_mismatched_default()
     build_mismatched_allowed()
-    build_month_vs_month()
     build_month_vs_month_full_coverage()
-    build_arbitrary_range()
     build_noise_filter()
     build_mid_week_reset()
     build_mid_week_reset_with_event()

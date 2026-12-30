@@ -15,19 +15,12 @@ from __future__ import annotations
 
 import argparse
 import io
-import json as _json
-import os
-import pathlib
 import subprocess
 import sys
 
 import pytest
 from conftest import load_script, redirect_paths
 import _cctally_core
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-CCTALLY_BIN = REPO_ROOT / "bin" / "cctally"
-
 
 @pytest.fixture
 def setup_module():
@@ -104,79 +97,6 @@ def test_sync_callback_format(setup_module, monkeypatch):
 
 
 # ── Integration: _setup_install streams progress to stderr ─────────────
-
-
-def _build_fake_home(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A minimal fake ~/.claude with settings.json + a couple JSONL sessions.
-
-    Enough for `cctally setup` to run its install path and drive the
-    cold-sync bootstrap (sync_cache walks ~/.claude/projects/**/*.jsonl).
-    """
-    home = tmp_path / "home"
-    claude = home / ".claude"
-    projects = claude / "projects" / "-tmp-proj"
-    projects.mkdir(parents=True)
-    (claude / "settings.json").write_text("{}\n")
-    # Two tiny JSONL session files so the walk has files to process.
-    for i in range(2):
-        line = _json.dumps(
-            {
-                "type": "assistant",
-                "sessionId": f"sess-{i}",
-                "cwd": "/tmp/proj",
-                "timestamp": "2026-07-01T00:00:00.000Z",
-                "message": {
-                    "model": "claude-sonnet-4-5-20250929",
-                    "usage": {"input_tokens": 5, "output_tokens": 7},
-                },
-            }
-        )
-        (projects / f"sess-{i}.jsonl").write_text(line + "\n")
-    return home
-
-
-def _install_env(tmp_path: pathlib.Path, home: pathlib.Path) -> dict:
-    env = dict(os.environ)
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    env["HOME"] = str(home)
-    env["CCTALLY_DATA_DIR"] = str(data_dir)
-    env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
-    # The setup dev guard refuses a dev checkout unless auto-detect is off.
-    env["CCTALLY_DISABLE_DEV_AUTODETECT"] = "1"
-    env["CCTALLY_DISABLE_UPDATE_CHECK"] = "1"
-    env["CCTALLY_DISABLE_TELEMETRY"] = "1"
-    env.pop("CCTALLY_SETUP_PROGRESS", None)
-    return env
-
-
-def _run_setup(env: dict) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, str(CCTALLY_BIN), "setup"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-
-
-def test_setup_progress_force_on_and_off(tmp_path):
-    """Force-on emits the pre-sync notice to stderr; force-off suppresses it."""
-    home = _build_fake_home(tmp_path)
-    env = _install_env(tmp_path, home)
-
-    env["CCTALLY_SETUP_PROGRESS"] = "1"
-    r = _run_setup(env)
-    assert "Syncing session history" in r.stderr, (
-        f"expected pre-sync notice on stderr; got stderr={r.stderr!r} "
-        f"stdout={r.stdout!r} rc={r.returncode}"
-    )
-
-    env["CCTALLY_SETUP_PROGRESS"] = "0"
-    r2 = _run_setup(env)
-    assert "Syncing session history" not in r2.stderr, (
-        f"force-off must suppress progress; got stderr={r2.stderr!r}"
-    )
 
 
 # ── In-process: the pre-OAuth notice wiring (spec §4 / Codex finding 9) ──

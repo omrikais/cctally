@@ -1,3 +1,5 @@
+import type { SourceName } from './providers';
+
 // #750 S4 §4.1. ONE vocabulary, both providers.
 //
 // This module used to return a week-flavoured vocabulary for Claude and a
@@ -28,7 +30,7 @@ const CYCLE_VOCABULARY: TrendVocabulary = {
   relativePrefix: 'C',
 };
 
-export function trendVocabulary(_source: 'claude' | 'codex'): TrendVocabulary {
+export function trendVocabulary(_source: SourceName): TrendVocabulary {
   return CYCLE_VOCABULARY;
 }
 

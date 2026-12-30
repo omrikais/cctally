@@ -7,6 +7,15 @@ Install
         is_dev_checkout: False
         app_dir: $HOME/.local/share/cctally
         channel: prod
+  ✓ Data folder              $HOME/.local/share/cctally (default)
+      details:
+        folder: $HOME/.local/share/cctally
+        defaultPath: $HOME/.local/share/cctally
+        source: default
+        state: default
+        retainedCopies: []
+        leftovers: []
+        unfinishedMove: None
   ✓ Update channel           stable
       details:
         channel: stable
@@ -397,4 +406,4 @@ Performance
         instances: []
         maintenance: {'charged_bytes': 0, 'largest_charge_bytes': 0, 'window_start': '2026-05-12T14:00:00Z', 'window_end': '2026-05-13T14:22:31Z', 'window_minutes': 1462, 'allowance_bytes': 6138433809, 'verdict': 'ok'}
 
-Summary: 69 OK · 6 WARN · 0 FAIL
+Summary: 70 OK · 6 WARN · 0 FAIL

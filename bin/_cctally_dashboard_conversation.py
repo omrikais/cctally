@@ -1458,7 +1458,8 @@ def _enter_conversation_session(access, attach, account):
 #: The one 500 envelope a conversation reader serves for a store it cannot
 #: read for a reason other than a typed state (corruption, an I/O error).
 _CONVERSATION_STORE_500 = {
-    "error": "transcript store unavailable; run cctally doctor for details",
+    "error": ("transcript store unavailable; run cctally doctor --deep "
+              "for details"),
 }
 
 

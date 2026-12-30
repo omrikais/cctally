@@ -731,10 +731,14 @@ def render_statusline(
     args: StatuslineArgs,
     inj: StatuslineInjections,
     now: datetime,
+    *,
+    has_data: bool = True,
 ) -> str:
     """Top-level render chokepoint. Joins segments with ` | `; suppresses
-    None segments (currently only segment 5). See spec §1 for the exact
-    layout and §3 for the data flow.
+    None segments. See spec §1 for the exact layout and §3 for the data flow.
+
+    ``has_data=False`` leaves out every amount that comes from cctally's own
+    data, because $0.00 would be read as a real one (#1001).
     """
     if args.usage_only:
         ext = resolve_cctally_extensions(
@@ -745,15 +749,19 @@ def render_statusline(
     seg1 = resolve_model_segment(inp)
 
     # Segment 2: 💰 ... session / ... today / ... block (Xh Ym left)
-    session = resolve_session_cost(inp, args.cost_source, inj)
-    today = resolve_today_cost(inp, args.display_tz_name, now, inj)
-    block, burn_kwargs = resolve_block_segment(inp, now, inj)
-    seg2 = f"💰 {session} / {today} / {block}"
-
     # Segment 3: 🔥 $X.XX/hr [visual]
-    seg3 = resolve_burn_rate(
-        burn_kwargs[0], burn_kwargs[1], args.visual_burn_rate, args.color
-    )
+    if has_data:
+        session = resolve_session_cost(inp, args.cost_source, inj)
+        today = resolve_today_cost(inp, args.display_tz_name, now, inj)
+        block, burn_kwargs = resolve_block_segment(inp, now, inj)
+        seg2 = f"💰 {session} / {today} / {block}"
+        seg3 = resolve_burn_rate(
+            burn_kwargs[0], burn_kwargs[1], args.visual_burn_rate, args.color
+        )
+    else:
+        seg2 = seg3 = None
+        if inp.cost_total_usd is not None:
+            seg2 = f"💰 {resolve_session_cost(inp, 'cc', inj)}"
 
     # Segment 4: 🧠 X% with color band
     pct_text = resolve_context_pct(inp, args, inj)
@@ -777,7 +785,4 @@ def render_statusline(
         if ext is not None:
             seg5 = _colorize_usage_segment(ext, args)
 
-    segs = [seg1, seg2, seg3, seg4]
-    if seg5 is not None:
-        segs.append(seg5)
-    return " | ".join(segs)
+    return " | ".join(seg for seg in (seg1, seg2, seg3, seg4, seg5) if seg is not None)

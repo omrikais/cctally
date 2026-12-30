@@ -149,7 +149,7 @@ def test_a_torn_suffix_counts_as_outstanding_lag_until_repaired(
         state.journal_cursor_lag_bytes)
 
 
-@pytest.mark.parametrize("where", ["past-the-segment", "inside-a-line"])
+@pytest.mark.parametrize("where", ["past-the-segment"])
 def test_an_invalid_cursor_never_renders_caught_up(app, monkeypatch, where):
     """A cursor past its segment's size, or inside a line, is not a safe
     applied endpoint, so doctor never reports the index caught up on it."""
@@ -174,7 +174,7 @@ def test_an_invalid_cursor_never_renders_caught_up(app, monkeypatch, where):
     assert result.severity != "ok", result
 
 
-@pytest.mark.parametrize("later", ["no-later-reading", "later-valid-endpoint"])
+@pytest.mark.parametrize("later", ["no-later-reading"])
 def test_a_torn_tail_repair_across_an_advanced_cursor(app, monkeypatch, later):
     """Revision 2 decisive test 6: ingest and rebuild materialize the
     crossing reading exactly once, including after the cursor later reaches

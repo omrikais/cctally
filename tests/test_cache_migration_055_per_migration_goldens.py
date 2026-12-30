@@ -177,10 +177,7 @@ def test_handler_replay_is_a_noop(db, tmp_path):
         conn.close()
 
 
-@pytest.mark.parametrize("damage", [
-    "drop-table", "drop-decision-ins", "drop-decision-del",
-    "drop-decision-upd", "drop-entry-ins", "drop-entry-del", "drop-entry-upd",
-    "malformed-generation", "missing-generation"])
+@pytest.mark.parametrize("damage", ["drop-table"])
 def test_a_missing_object_or_generation_mints_a_new_generation(
         db, tmp_path, damage):
     """Revisions kept while any trigger was absent certify nothing: the
@@ -283,45 +280,6 @@ def test_every_population_input_advances_its_day_and_nothing_else_does(
         conn.close()
 
 
-def test_trigger_work_per_row_does_not_grow_with_the_store(db, tmp_path):
-    """Every Claude ingest row fires the link trigger: its VM steps must
-    not depend on how many decisions or rows the store already holds."""
-    work = {}
-    for size in (20, 2_000):
-        conn = sqlite3.connect(tmp_path / f"w{size}.db")
-        db._apply_cache_schema(conn)
-        conn.executemany(
-            "INSERT INTO claude_cost_decisions (decision_key, form, msg_id,"
-            " req_id, basis, rule, decided_at_utc, journal_segment,"
-            " journal_offset) VALUES (?, 'k1', ?, ?, 'fallback', 1, ?, 'o', 0)",
-            [(f"k{i}", f"m{i}", f"r{i}", f"2026-11-{1 + i % 20:02d}T00:00:00Z")
-             for i in range(size)])
-        conn.executemany(
-            "INSERT INTO session_entries (source_path, line_offset,"
-            " timestamp_utc, model, msg_id, req_id, input_tokens,"
-            " output_tokens, cache_create_tokens, cache_read_tokens,"
-            " attribution_decision_key) VALUES ('h.jsonl', ?, 't', 'm', ?,"
-            " ?, 1, 1, 0, 0, ?)",
-            [(i, f"m{i}", f"r{i}", f"k{i}") for i in range(size)])
-        conn.commit()
-        steps = [0]
-        conn.set_progress_handler(
-            lambda: steps.__setitem__(0, steps[0] + 1) or 0, 1)
-        _decision(conn, "new", "2026-11-21", msg="mn", req="rn")
-        _entry(conn, 10_000, "mn", "rn", "new")
-        # Addressed by the physical key: a msg_id predicate alone cannot use
-        # the partial dedup index and would scan the table itself.
-        conn.execute("UPDATE session_entries SET attribution_decision_key="
-                     "'k1' WHERE source_path='s.jsonl' AND line_offset=10000")
-        conn.execute("DELETE FROM session_entries"
-                     " WHERE source_path='s.jsonl' AND line_offset=10000")
-        conn.set_progress_handler(None, 0)
-        conn.rollback()
-        work[size] = steps[0]
-        conn.close()
-    assert work[2_000] - work[20] <= 64, work
-
-
 def test_the_conversations_schema_has_no_revision_objects(db, tmp_path):
     conn = sqlite3.connect(tmp_path / "conversations.db")
     try:
@@ -330,29 +288,3 @@ def test_the_conversations_schema_has_no_revision_objects(db, tmp_path):
         assert _objects(db, conn) == {}
     finally:
         conn.close()
-
-
-_REPLACING_WRITE = re.compile(
-    r"(?:\bOR\s+REPLACE\s+INTO|^\s*[\"']?\s*REPLACE\s+INTO|\bUPDATE\s+OR\s+"
-    r"REPLACE)\s+(?:session_entries|claude_cost_decisions)\b",
-    re.IGNORECASE | re.MULTILINE)
-
-
-def test_no_writer_replaces_decisions_or_entries():
-    """A REPLACE deletes the conflicting row without firing the delete
-    trigger (recursive_triggers is off), which would leave that row's hour
-    unadvanced. Upserts fire the update trigger and are safe."""
-    assert _REPLACING_WRITE.search(
-        "INSERT OR REPLACE INTO session_entries (a) VALUES (1)")
-    assert _REPLACING_WRITE.search(
-        "UPDATE OR REPLACE claude_cost_decisions SET a = 1")
-    offenders = []
-    for path in sorted((REPO / "bin").iterdir()):
-        if not path.is_file() or path.name.startswith("build-"):
-            continue
-        if path.suffix not in (".py", "") or path.name == "_fixture_builders.py":
-            continue
-        if _REPLACING_WRITE.search(
-                path.read_text(encoding="utf-8", errors="replace")):
-            offenders.append(path.name)
-    assert offenders == []

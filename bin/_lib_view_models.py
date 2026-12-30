@@ -1515,6 +1515,9 @@ class BlocksView:
     period_start: "dt.datetime | None" = None
     period_end: "dt.datetime | None" = None
     display_tz_label: str = ""
+    # #1168: the 5h anchors the dashboard grouped these rows with
+    # (`_lib_blocks.pack_recorded_anchors`); None on every other path.
+    recorded_anchors: "tuple | None" = None
 
 
 def build_blocks_view(
@@ -1611,6 +1614,7 @@ def build_blocks_view(
                 for e in entry_membership.get(id(b), ()):
                     cost = _lib_pricing._calculate_entry_cost(
                         e.model, e.usage, mode=mode, cost_usd=e.cost_usd,
+                        request_at=e.timestamp,
                     )
                     per_model[e.model] = _money_add(
                         per_model.get(e.model, _money_zero()), cost)

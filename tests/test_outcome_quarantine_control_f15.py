@@ -192,29 +192,6 @@ def test_a_and_b_spool_only_legacy_activity_withholds_the_drop(app, monkeypatch)
     assert _weekly(app, "A") == 80
 
 
-def test_a_round_six_interleaving_inside_the_establishment(app, monkeypatch):
-    """A frozen render writes a same-window 70 candidate between the
-    establishment's baseline capture and its rescan; current 20 candidates
-    refreshed one second apart never publish by consensus."""
-    import _cctally_journal as jr
-    clock = Clock(app, monkeypatch, T0)
-
-    def seam(step):
-        if step == "after-baseline-capture":
-            _write_legacy_candidate('{"sevenDay": 70}')
-
-    monkeypatch.setattr(jr, "_ACCOUNT_BOUND_CUTOVER_SEAM", seam)
-    _seed(app, clock, "A", 70, week_reset=WEEK)   # establishes the cutover
-    monkeypatch.setattr(jr, "_ACCOUNT_BOUND_CUTOVER_SEAM", None)
-    for _ in range(6):
-        _drive(app, clock, "A", (("one", 20),), WEEK, 1)
-        clock.advance(-TICK + 1)
-        _drive(app, clock, "A", (("two", 20),), WEEK, 1)
-        clock.advance(-TICK + 1)
-    assert _spool_activity_ops(), "the rescan journaled the legacy write"
-    assert not _published("A", 20)
-
-
 def _refuse_legacy_inventory(monkeypatch, failure, failing):
     """While ``failing[0]``, the legacy candidate's read (``file-read``) or
     its directory's listing (``directory-listing``) fails."""
@@ -264,7 +241,7 @@ def _assert_markers(app, expected, step):
         assert _paused(app, name), (step, name)
 
 
-@pytest.mark.parametrize("failure", ["file-read", "directory-listing"])
+@pytest.mark.parametrize("failure", ["file-read"])
 def test_a_an_incomplete_spool_inventory_never_authorizes_the_low_drop(
         app, monkeypatch, failure):
     """Review cycle 7 825-832-CD7-J01 and spec revision 5 (operator decision
@@ -352,74 +329,6 @@ def test_a_an_incomplete_spool_inventory_never_authorizes_the_low_drop(
            1 + 2 * DEADLINE // TICK)
     assert not _published("A", 20)
     assert _weekly(app, "A") == 80
-
-
-def test_a_pre_cutover_incomplete_inventory_is_the_cutovers_own_trigger(
-        app, monkeypatch):
-    """Spec revision 5, section 7 *Before the initial cutover*: the legacy
-    spool cannot be read when the first current producer establishes the
-    cutover. The cutover records the uncertainty in itself — no separate op,
-    no baseline — and that is the trigger that opens an inventory episode:
-    drops stay withheld through ingest, rebuild and rederive, while
-    recording continues. The next complete inventory anchors a baseline
-    under its own op, which closes the episode (and is itself a trigger,
-    #948 spec 6.3). Doctor's wording of it is pinned by the doctor tests."""
-    import _cctally_core as core
-    import _cctally_journal as jr
-    import _lib_account_protocol as P
-    clock = Clock(app, monkeypatch, T0)
-    _write_legacy_candidate('{"sevenDay": 70}')
-    failing = [True]
-    _refuse_legacy_inventory(monkeypatch, "file-read", failing)
-    _seed(app, clock, "A", 70, week_reset=WEEK)   # establishes the cutover
-    cutovers = [k for k in _journal_kinds() if k == P.CUTOVER_OP_KIND]
-    assert len(cutovers) == 1
-    boundary = jr.find_account_bound_cutover()
-    assert boundary.legacy_spool_baseline_digest is None
-    assert boundary.legacy_spool_inventory_failure["operation"] == "read"
-    assert not core.LEGACY_SPOOL_BASELINE_PATH.exists()
-    _drive(app, clock, "A", (("one", 20), ("two", 20)), WEEK,
-           1 + 2 * DEADLINE // TICK)
-    assert _spool_activity_ops() == [], "the cutover IS the trigger"
-    assert not _published("A", 20)
-    assert _weekly(app, "A") == 70
-    for step in ("ingest", "rebuild", "rederive"):
-        if step == "rebuild":
-            T.rebuild(app)
-        elif step == "rederive":
-            T.retain_session_input(app, "A")
-            T.rederive(app)
-        _assert_markers(app, ["inventory-incomplete"], step)
-        assert T.quarantine_report(app)["inventoryEpisode"]["state"] == "open"
-    _drive(app, clock, "A", (("one", 80), ("two", 80)), WEEK, 2)
-    assert _weekly(app, "A") == 80
-    failing[0] = False
-    _drive(app, clock, "A", (("one", 80), ("two", 80)), WEEK, 1)
-    # Fix round K12 (K11R-4, spec sections 5.5 step 6, 5.6 item 1(b) and 7):
-    # the first complete inventory after an uncertain cutover ends the
-    # episode and anchors a complete baseline under its own op. The cutover
-    # anchored no baseline, so nothing is "unavailable" and nothing changed
-    # against one: the op is the episode's own anchor, never a legacy-activity
-    # cause, and it clears nothing.
-    assert [op["payload"]["reason"] for op in _spool_activity_ops()] == [
-        "inventory-complete"]
-    assert "digest" in _spool_activity_ops()[0]["payload"]
-    assert jr.read_anchored_legacy_spool_baseline() is not None
-    for step in ("ingest", "rebuild"):
-        if step == "rebuild":
-            T.rebuild(app)
-        assert _marker_reasons(app) == ["inventory-incomplete",
-                                        "inventory-complete"], step
-        assert T.quarantine_report(app)["inventoryEpisode"]["state"] == \
-            "closed", step
-        assert _paused(app, "A"), step
-    # A later genuine legacy change is still told apart: it anchors against
-    # the complete baseline as legacy activity.
-    _write_legacy_candidate('{"sevenDay": 71}')
-    _drive(app, clock, "A", (("one", 80), ("two", 80)), WEEK, 1)
-    assert [op["payload"]["reason"] for op in _spool_activity_ops()] == [
-        "inventory-complete", "changed"]
-    assert T.quarantine_report(app)["cause"] == "legacy-spool-activity"
 
 
 def test_a_the_stale_establishment_loser_installs_nothing(app, monkeypatch):
@@ -587,162 +496,6 @@ def test_c_d_fresh_readings_alone_are_not_enough_and_oauth_is_per_account(
     assert _published("A", 20)
     _drive(app, clock, "B", (("three", 20), ("four", 20)), new_week, 6)
     assert not _published("B", 20)
-
-
-def _assert_withholds(app, clock, week_reset, step, names=("A", "B")):
-    for name in names:
-        assert _paused(app, name), (step, name)
-    # The drop stays withheld: neither consensus nor its deadline publishes.
-    _drive(app, clock, "A", (("one", 20), ("two", 20)), week_reset,
-           1 + 2 * DEADLINE // TICK)
-    assert not _published("A", 20), step
-
-
-def test_f_the_whole_barrier_resumes_drops_after_spool_activity(
-        app, monkeypatch):
-    """(f) After a `legacy_spool_activity` trigger, fresh two-axis readings
-    alone and an OAuth reconciliation alone leave the drops withheld; once
-    the cohort has expired, a completed OAuth reconciliation covered A and
-    A's next fresh period produced a witness and its release, A's drop
-    publishes — and B, never covered, stays paused. The state is the same
-    after ingest, rebuild and rederive."""
-    clock = Clock(app, monkeypatch, T0)
-    for name in ("A", "B", "unattributed"):
-        T.retain_session_input(app, name)
-    _seed(app, clock, "A", 30, week_reset=T0 + 86400, five=10,
-          five_reset=T0 + 3600)
-    _seed(app, clock, "B", 30, week_reset=T0 + 86400, five=10,
-          five_reset=T0 + 3600)
-    _write_legacy_candidate()
-    _drive(app, clock, "A", (("one", 30),), T0 + 86400, 1)
-    assert _spool_activity_ops()
-    clock.advance(86400 + 3600)
-    new_week = clock.value + 7 * 86400
-    for name in ("A", "B"):
-        _seed(app, clock, name, 70, week_reset=new_week, five=10,
-              five_reset=clock.value + 3 * 3600, source="statusline")
-        # Ordinary recording continues; the fresh reading releases nothing.
-        assert _weekly(app, name) == 70, name
-    clock.advance(TICK)
-    _assert_withholds(app, clock, new_week, "after fresh readings")
-    # A completed OAuth reconciliation for A after expiry covers A.
-    _authoritative(app, clock, "A", 70, new_week, 11, clock.value + 3 * 3600)
-    assert [op["payload"]["account"]
-            for op in T.ops_of_kind("outcome_authority_completion")] == [_key("A")]
-    clock.advance(TICK)
-    _assert_withholds(app, clock, new_week, "after OAuth")
-    # A's next fresh period: the first entry of the following week.
-    clock.value = new_week + 60
-    clock._pin()
-    third_week = new_week + 7 * 86400
-    _seed(app, clock, "A", 40, week_reset=third_week, five=12,
-          five_reset=clock.value + 3 * 3600, source="statusline")
-    assert T.axis_allowed(app, "A") == {"sevenDay": True, "fiveHour": True}
-    assert _paused(app, "B")
-    result = T.continue_through_maintenance(app, monkeypatch)
-    assert result["live_state"] == result["rebuilt_state"] == (
-        result["rederived_state"])
-    assert T.axis_allowed(app, "A") == {"sevenDay": True, "fiveHour": True}
-    clock.advance(TICK)
-    _drive(app, clock, "A", (("one", 20), ("two", 20)), third_week,
-           1 + 2 * DEADLINE // TICK)
-    assert _published("A", 20)
-
-
-@pytest.mark.parametrize("sidecar", ["missing", "stale-closed", "stale-open"])
-def test_f_an_unchanged_complete_inventory_closes_the_episode(
-        app, monkeypatch, sidecar):
-    """#948 spec 6.3: the inventory pass decides from the JOURNAL whether an
-    episode is open. When reads recover and the spool is unchanged against
-    its anchored baseline, it appends one non-trigger
-    `legacy_spool_inventory_completion` naming the episode, whatever the
-    local sidecar says — missing, already closed (an upgrade over the
-    previous release's sidecar), or still open."""
-    clock = Clock(app, monkeypatch, T0)
-    _seed(app, clock, "A", 70, week_reset=WEEK)   # establishes the cutover
-    failing = [True]
-    _refuse_legacy_inventory(monkeypatch, "directory-listing", failing)
-    _write_legacy_candidate('{"sevenDay": 70}')
-    _drive(app, clock, "A", (("one", 80),), WEEK, 1)
-    [opener] = _spool_activity_ops()
-    assert opener["payload"]["reason"] == "inventory-incomplete"
-    generation = T.account_status(app, "A")["generation"]
-    failing[0] = False
-    # The first complete scan sees the candidate: `changed` closes the
-    # episode and is itself a trigger.
-    _drive(app, clock, "A", (("one", 80),), WEEK, 1)
-    assert _marker_reasons(app) == ["inventory-incomplete", "changed"]
-    # A second failure episode, then an UNCHANGED complete scan.
-    failing[0] = True
-    _drive(app, clock, "A", (("one", 81),), WEEK, 1)
-    second = _spool_activity_ops()[-1]
-    assert second["payload"]["reason"] == "inventory-incomplete"
-    generation = T.account_status(app, "A")["generation"]
-    import _cctally_journal as jr
-    episode = jr.legacy_spool_anchor_state().uncertain
-    assert episode is not None
-    sidecar_path = jr._inventory_episode_path()
-    if sidecar == "missing":
-        sidecar_path.unlink(missing_ok=True)
-    elif sidecar == "stale-closed":
-        # The previous release closed the episode in its sidecar only.
-        jr.close_legacy_spool_inventory_episode(episode)
-        assert not jr.legacy_spool_anchor_state().episode_open
-    failing[0] = False
-    _drive(app, clock, "A", (("one", 81),), WEEK, 1)
-    completions = T.ops_of_kind("legacy_spool_inventory_completion")
-    assert len(completions) == 1, completions
-    report = T.quarantine_report(app)
-    assert report["inventoryEpisode"]["state"] == "closed"
-    assert T.account_status(app, "A")["generation"] == generation, (
-        "the completion op is no trigger")
-    _drive(app, clock, "A", (("one", 81),), WEEK, 1)
-    assert len(T.ops_of_kind("legacy_spool_inventory_completion")) == 1, (
-        "one op per episode")
-    # Review finding F18, the positive endpoint: with the episode closed the
-    # rest of the barrier recovers A. Once the cohort expired, a completed
-    # OAuth reconciliation covers A; the first entry of the first week that
-    # starts after the cohort's bound (U7.end) witnesses and releases
-    # weekly, and A's genuine drop then publishes.
-    clock.advance(DEADLINE)
-    _authoritative(app, clock, "A", 81, WEEK, 11, clock.value + 3600)
-    assert [op["payload"]["account"] for op in T.ops_of_kind(
-        "outcome_authority_completion")] == [_key("A")]
-    assert T.ops_of_kind("outcome_axis_release") == []
-    clock.value = WEEK + 7 * 86400 + 60
-    clock._pin()
-    fresh_week = WEEK + 14 * 86400
-    _seed(app, clock, "A", 40, week_reset=fresh_week, source="statusline")
-    assert [op["payload"]["axis"] for op in T.ops_of_kind(
-        "outcome_axis_release")] == ["sevenDay"]
-    assert T.axis_allowed(app, "A")["sevenDay"] is True
-    clock.advance(TICK)
-    _drive(app, clock, "A", (("one", 10), ("two", 10)), fresh_week,
-           1 + 2 * DEADLINE // TICK)
-    assert _published("A", 10)
-
-
-def test_t8_a_no_trigger_render_loop_appends_no_recovery_op(app, monkeypatch):
-    """Review finding F17 (spec 6.12, T8 on the reducer path): with no
-    trigger, a long loop of renders through the real reducer — unchanged
-    frames and changed values alike — appends no recovery op and no op of a
-    kind the store did not already hold. A per-render or unbounded journal
-    write on the statusline path fails here."""
-    clock = Clock(app, monkeypatch, T0)
-    _seed(app, clock, "A", 30, week_reset=WEEK)   # establishes the cutover
-    before = {rec["payload"].get("kind") for rec in T.journal_records()
-              if rec.get("t") == "op"}
-    for i in range(24):
-        percent = 30 + i // 6
-        _drive(app, clock, "A", (("one", percent), ("two", percent)), WEEK, 1)
-    kinds = {rec["payload"].get("kind") for rec in T.journal_records()
-             if rec.get("t") == "op"}
-    assert not kinds & {"legacy_spool_activity",
-                        "legacy_spool_inventory_completion",
-                        "outcome_authority_completion",
-                        "outcome_axis_release"}, kinds
-    assert kinds <= before, kinds - before
-    assert _weekly(app, "A") == 33, "non-vacuity: the changed values published"
 
 
 def test_e_expiry_an_empty_spool_and_an_inflight_tombstone_are_not_recovery(

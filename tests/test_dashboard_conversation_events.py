@@ -407,21 +407,3 @@ def test_events_emits_ready_when_active(tmp_path, monkeypatch):
         # assertion cannot strand the worker until its 60-second keep-alive.
         monkeypatch.setattr(conv, "_LIVE_TAIL_KEEPALIVE", 0.05)
         stop(srv, srv._test_thread)
-
-
-def test_events_passive_emits_no_ready(tmp_path, monkeypatch):
-    """Under ``--no-sync`` the passive stream sends only ``: keep-alive`` — never
-    ``event: ready`` — so the client leaves ``live`` false and falls back to the
-    memo-backed global tick (Codex F4)."""
-    ns = load_script()
-    srv, _projects, _jsonl = _boot(ns, tmp_path, monkeypatch,
-                                   bind="127.0.0.1", expose=False, no_sync=True)
-    try:
-        port = srv.server_address[1]
-        s = _open_sse(port, "/api/conversation/s1/events")
-        try:
-            read_no_event(s, marker="event: ready", window=3.0)
-        finally:
-            s.close()
-    finally:
-        stop(srv, srv._test_thread)

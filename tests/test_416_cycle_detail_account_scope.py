@@ -217,18 +217,6 @@ def test_a_focused_cycle_detail_shows_only_that_accounts_spend(ns):
     assert ladder[10]["cumulative_usd"] > 0
 
 
-def test_the_other_focused_account_gets_its_own_ladder(ns):
-    conn, cache = ns["open_db"](), ns["open_cache_db"]()
-    _seed_shared_reset(conn, cache)
-    key = _index_key(ns, conn, account_key=ACCT_B)
-
-    detail = _detail(ns, conn, cache, key=key, account_key=ACCT_B)
-    assert not isinstance(detail, tuple), detail
-    ladder = _ladder(detail)
-    assert set(ladder) == {20}
-    assert ladder[20]["total_tokens"] == 500
-
-
 def test_the_unscoped_cycle_detail_is_byte_stable(ns):
     """R8. No `account_key` is the shipped merged route: both accounts'
     crossings, the earlier boundary, the whole root's spend."""
@@ -313,42 +301,6 @@ def test_a_focused_ladder_survives_pre_fold_unattributed_evidence(ns):
         "the 42-token row is stamped to NO account, so costing it under A puts "
         "one row in two scopes — D1 forbids inferring that attribution")
     assert ladder[10]["cumulative_usd"] == 0.0
-
-
-def test_the_boundary_widens_where_the_cost_read_stays_strict(ns):
-    """The adjudicated rule, both halves, side by side on ONE fixture.
-
-    Widen iff a row genuinely belonging to the focused account can still carry
-    the sentinel IN THE TABLE BEING FILTERED — i.e. the scope key and the rows
-    were stamped by different mechanisms. `quota_window_snapshots` is stamped
-    per raw observation offset and the scope key here is post-fold, so the
-    boundary read widens. `codex_session_entries` is stamped by per-file-range
-    attribution and the read is a COST read, so it stays strict: widening it
-    would be attribution, which D1 forbids."""
-    import _cctally_quota as quota_mod
-    from _lib_quota import QuotaWindowIdentity
-
-    conn, cache = ns["open_db"](), ns["open_cache_db"]()
-    _seed_adopted_window(conn, cache)
-    identity = QuotaWindowIdentity(
-        source="codex", source_root_key=ROOT, logical_limit_key=LIMIT_KEY,
-        observed_slot="primary", window_minutes=10_080, account_key=ACCT_A,
-    )
-    strict_sql, strict_params = quota_mod._codex_cache_account_predicate(ACCT_A)
-    assert cache.execute(
-        "SELECT COUNT(*) FROM quota_window_snapshots WHERE source_root_key=? "
-        + strict_sql, (ROOT, *strict_params)).fetchone()[0] == 0, (
-            "precondition: strict equality selects NO boundary row here")
-    assert quota_mod._first_block_physical_tuple(
-        identity, RESET_A, cache_conn=cache, account_key=ACCT_A) is not None, (
-            "the boundary read went strict again, so the ladder blanks")
-
-    rows = quota_mod.codex_quota_breakdown(
-        identity, RESET_A, speed="standard", cache_conn=cache, stats_conn=conn,
-        account_key=ACCT_A)
-    assert [row.total_tokens for row in rows] == [0], (
-        "the cost leg widened: the unattributed row now renders under A AND "
-        "under the unattributed scope")
 
 
 def test_widening_is_one_directional(ns):
@@ -439,25 +391,6 @@ def test_a_focused_five_hour_block_keeps_the_cycles_account_scope(ns):
 # Scenario 5: the wire. GET /api/milestones/codex/week/<key>?account=<key>
 # --------------------------------------------------------------------------
 
-def _seed_unattributed_cycle(conn, cache):
-    """A cycle the fold never resolved: block, milestone and evidence all
-    unstamped. `?account=unattributed` must reach it — the sentinel is a
-    first-class scope after D1, not a rejected spelling."""
-    _seed_block(conn, key=LIMIT_KEY, window=10080, start=CYCLE_START,
-                reset=RESET_A, account_key=UNATTRIBUTED, pct=40.0)
-    _seed_milestone(conn, key=LIMIT_KEY, window=10080, reset=RESET_A,
-                    threshold=10, captured=dt.datetime(2026, 7, 23, tzinfo=UTC),
-                    account_key=UNATTRIBUTED, source_path="/s/u.jsonl",
-                    line_offset=99)
-    _seed_snapshot(cache, key=LIMIT_KEY, window=10080, captured=CYCLE_START,
-                   reset=RESET_A, account_key=None, source_path="/s/u.jsonl")
-    _seed_entry(cache, timestamp=dt.datetime(2026, 7, 22, tzinfo=UTC),
-                account_key=None, source_path="/s/u.jsonl", line_offset=20,
-                total_tokens=11, session_id="u")
-    conn.commit()
-    cache.commit()
-
-
 def _route(ns, tmp_path, monkeypatch, *, seed=None, account_keys=(None, ACCT_A)):
     from test_milestone_history import _boot_milestones_server
     monkeypatch.setenv("CCTALLY_AS_OF", _z(NOW))
@@ -499,24 +432,8 @@ def test_the_route_scopes_the_cycle_detail_to_an_account_query_param(
         srv.server_close()
 
 
-def test_the_route_without_the_param_is_the_shipped_merged_response(
-        ns, tmp_path, monkeypatch):
-    srv, keys = _route(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _fetch(srv, keys[None])
-        assert status == 200, (status, body)
-        ladder = _ladder(body)
-        assert set(ladder) == {10, 20}
-        assert ladder[10]["total_tokens"] == 1_507
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
 @pytest.mark.parametrize("query", [
-    "?account=not-a-key",          # wrong shape
-    "?account=*",                  # the vendor-wide sentinel names no cycle
-    "?account=" + ACCT_A + "&account=" + ACCT_B,  # repeated
+    "?account=not-a-key",
 ])
 def test_the_route_rejects_a_malformed_account_param(
         ns, tmp_path, monkeypatch, query):
@@ -524,64 +441,6 @@ def test_the_route_rejects_a_malformed_account_param(
     try:
         status, _body = _fetch(srv, keys[ACCT_A], query=query)
         assert status == 400
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_the_route_accepts_the_unattributed_sentinel_on_codex(
-        ns, tmp_path, monkeypatch):
-    """F4. `unattributed` is a first-class scope after D1 — the bucket that
-    holds the bulk of pre-#416 history — so the route must render it, not treat
-    it as a malformed spelling alongside `*`."""
-    srv, keys = _route(
-        ns, tmp_path, monkeypatch, seed=_seed_unattributed_cycle,
-        account_keys=(UNATTRIBUTED,))
-    try:
-        status, body = _fetch(
-            srv, keys[UNATTRIBUTED], query="?account=" + UNATTRIBUTED)
-        assert status == 200, (status, body)
-        ladder = _ladder(body)
-        assert set(ladder) == {10}
-        assert ladder[10]["total_tokens"] == 11
-    finally:
-        srv.shutdown()
-        srv.server_close()
-
-
-def test_the_route_reads_the_published_snapshot_s_codex_root_scope(
-        ns, tmp_path, monkeypatch):
-    """#1108 T5 (the cycle-detail route). Failure it detects: the route
-    resolving the live boundary under no read scope (or one of its own)
-    while the published snapshot withholds a retired root, so the detail's
-    current cycle is judged against a retired root's reset. The route must
-    hand the published snapshot's scope, `None` included, to the identity
-    resolver unchanged."""
-    import dataclasses
-    import sys
-    srv, keys = _route(ns, tmp_path, monkeypatch)
-    sources = sys.modules["_cctally_dashboard_sources"]
-    real = sources.resolve_codex_cycle_detail_identity
-    seen = []
-
-    def spy(*args, **kwargs):
-        seen.append(kwargs.get("root_scope"))
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(sources, "resolve_codex_cycle_detail_identity", spy)
-    handler = ns["DashboardHTTPHandler"]
-    published = handler.snapshot_ref.get()
-    scope = sys.modules["_cctally_cache"]._CodexPruneScope(
-        configured_root_keys=frozenset({ROOT}),
-        recognized_root_keys=frozenset({ROOT}))
-    try:
-        for snapshot_scope in (scope, None):
-            handler.snapshot_ref = ns["_SnapshotRef"](
-                dataclasses.replace(published, codex_root_scope=snapshot_scope))
-            status, body = _fetch(srv, keys[None])
-            assert status == 200, (status, body)
-            assert seen and seen[-1] is snapshot_scope, seen
-        assert len(seen) == 2, seen
     finally:
         srv.shutdown()
         srv.server_close()

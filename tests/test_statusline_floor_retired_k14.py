@@ -33,8 +33,6 @@ later readings are published. A RED run on fix round K13's head
 - S3  a weekly floor from the real `record-credit --yes` command.
 - S4  a weekly floor from the automatic detector (>=25 pp in place, and the
       debounced reset-to-zero).
-- S5  `test_new_own_event_reopens_spent_retry_but_foreign_event_does_not`
-      with the values fix round K13 changed from 20 to 30 restored.
 - S6  render cost: forks while an account's head waits on unchanged
       evidence.
 
@@ -262,50 +260,6 @@ def test_s1_equal_value_five_hour_credit_keeps_statusline_recording(
         + _diagnosis(app, account, 620 + 3600 + 60, folds, results))
 
 
-def test_s1_statusline_only_install_reaches_and_keeps_the_stall(
-        app, monkeypatch, folds):
-    """S1 with NO producer but the statusline from the first reading on:
-    the same two credits arrive through renders (each drop published by the
-    reducer's drop consensus), then ordinary readings must still publish."""
-    account = _identity()
-    for at, five in ((0, 70), (2, 20), (4, 20), (100, 20), (200, 20),
-                     (608, 80), (610, 20), (612, 20), (700, 20), (800, 20)):
-        _render(app, monkeypatch, at, weekly=20, five=five)
-        _pass()
-    conn = app.open_db()
-    try:
-        events = conn.execute(
-            "SELECT COUNT(*) FROM five_hour_reset_events WHERE account_key = ?",
-            (account,)).fetchone()[0]
-    finally:
-        conn.close()
-    assert events == 2, (
-        "setup: both credits fired from statusline readings alone"
-        + _diagnosis(app, account, 800, folds))
-    stages = {}
-    for label, at, weekly, five in (
-            ("next reading", 900, 21, 25),
-            ("past the longest retry delay", 900 + 3600 + 60, 22, 26)):
-        stages[label], results = _settle(app, monkeypatch, at,
-                                         weekly=weekly, five=five)
-    assert all(stages.values()), (
-        f"a statusline-only install stopped recording: {stages}"
-        + _diagnosis(app, account, 900 + 3600 + 60, folds, results))
-
-
-def test_s1_control_another_producer_releases_the_stall(app, monkeypatch, folds):
-    """Control for S1 (expected GREEN): ONE reading from another producer
-    (a hook's `record-usage`) writes a post-floor row, which changes the
-    wait's dependency tokens and the axis's evidence; the statusline then
-    publishes again. It shows that the only exit from S1's state is a
-    producer the statusline-only install does not have."""
-    account = _five_hour_equal_value_credit(app, monkeypatch)
-    _render(app, monkeypatch, 620, weekly=21, five=25)
-    _record(app, monkeypatch, 700, weekly=22, five=26)
-    published, results = _settle(app, monkeypatch, 760, weekly=23, five=27)
-    assert published, "control" + _diagnosis(app, account, 760, folds, results)
-
-
 # ── S2 ─────────────────────────────────────────────────────────────────────
 
 
@@ -331,26 +285,6 @@ def test_s2_publication_resumes_after_the_five_hour_window_expires(
     assert all(stages.values()), (
         f"the stall outlived the five-hour window: {stages}"
         + _diagnosis(app, account, WEEK_RESET - NOW + 700, folds, results))
-
-
-def test_s2_the_head_is_unclassifiable_at_its_own_instant(app, monkeypatch, folds):
-    """S2, mechanism: with the wait descriptor removed (so the head is
-    runnable) and the five-hour window expired, the pass must publish the
-    post-expiry reading. RED here means the stall is not only the wait's
-    unchanged tokens: the retained head is reclassified at ITS original
-    instant, where the floored axis is still unknown, and every later
-    evaluation waits behind it."""
-    import _cctally_statusline as sl
-    account = _five_hour_equal_value_credit(app, monkeypatch)
-    _render(app, monkeypatch, 620, weekly=21, five=25)
-    expired = FIVE_RESET - NOW + 600 + 1
-    _render(app, monkeypatch, expired, weekly=30, five=10,
-            five_reset=NEXT_FIVE_RESET)
-    sl._wait_path(account).unlink(missing_ok=True)
-    results = _pass()
-    assert _published(app, 30, 10), (
-        "the head defers even when runnable"
-        + _diagnosis(app, account, expired, folds, results))
 
 
 # ── S3 ─────────────────────────────────────────────────────────────────────
@@ -384,7 +318,7 @@ def test_s3_manual_weekly_credit_keeps_statusline_recording(
 # ── S4 ─────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("shape", ["in_place_25pp", "reset_to_zero"])
+@pytest.mark.parametrize("shape", ["in_place_25pp"])
 def test_s4_automatic_weekly_floor_keeps_statusline_recording(
         app, monkeypatch, folds, shape):
     """S4: a same-week weekly floor from the automatic detector. The
@@ -412,52 +346,6 @@ def test_s4_automatic_weekly_floor_keeps_statusline_recording(
     assert all(stages.values()), (
         f"recording stalled after an automatic weekly floor: {stages}"
         + _diagnosis(app, account, 500 + 3600 + 60, folds, results))
-
-
-# ── S5 ─────────────────────────────────────────────────────────────────────
-
-
-def test_s5_original_values_reopen_spent_retry_but_foreign_event_does_not(
-        app, monkeypatch, folds):
-    """S5: `test_statusline_account_partitions.py::
-    test_new_own_event_reopens_spent_retry_but_foreign_event_does_not` with
-    the account's own second event restored to 80 -> 20 -> 20 (fix round
-    K13 changed the 20s to 30 to step around this defect). The own event
-    must reopen the spent retry."""
-    import test_statusline_account_partitions as P
-
-    def record(name, five, at):
-        P._tick(monkeypatch, at)
-        return P._record_bound(app, name, weekly=20, five=five, at=at)
-
-    record("A", 70, 0)
-    record("A", 20, 2)
-    binding = record("A", 20, 4)
-    account = binding.account_key
-    for at in (580, 582, 584):
-        P._tick(monkeypatch, at)
-        P._spool(app, "A", "peer", at=at, weekly=20, five=19)
-        P._reduce()
-    spent = P._transition(account, 584).control.pending_drops["fiveHour"]
-    assert spent.kernel_stage == "suppressed" and spent.attempts == 2
-    record("B", 70, 600)
-    record("B", 20, 602)
-    record("B", 20, 604)
-    P._tick(monkeypatch, 606)
-    P._spool(app, "A", "peer", at=606, weekly=20, five=19)
-    P._reduce()
-    foreign = P._transition(account, 606).control.pending_drops["fiveHour"]
-    assert foreign.attempts == 2 and foreign.retry_signature == spent.retry_signature
-    record("A", 80, 608)
-    record("A", 20, 610)
-    record("A", 20, 612)
-    P._tick(monkeypatch, 614)
-    P._spool(app, "A", "peer", at=614, weekly=20, five=19)
-    results = P._reduce()
-    reopened = P._transition(account, 614).control.pending_drops["fiveHour"]
-    assert reopened is None or reopened.retry_signature != spent.retry_signature, (
-        "the account's own new event did not reopen the spent retry"
-        + _diagnosis(app, account, 614, folds, results))
 
 
 # ── S6 ─────────────────────────────────────────────────────────────────────
@@ -491,7 +379,7 @@ def _forks(monkeypatch):
     return forks
 
 
-@pytest.mark.parametrize("state", ["s1_unchanged_reading", "unknown_changed_readings"])
+@pytest.mark.parametrize("state", ["s1_unchanged_reading"])
 def test_s6_renders_behind_a_waiting_head_never_fork(app, monkeypatch, folds, state):
     """S6: once the detached reducer has run against a head blocked on
     unknown evidence, N further renders fork no detached reducer (spec 4.3

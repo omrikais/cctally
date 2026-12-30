@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed ShellCheck gate over the explicit cctally shell estate (#546).
 
-Exit status: 0 clean, 2 usage, 3 otherwise. With --quick-gate (#1134) a run
+Exit status: 0 clean, 2 usage, 3 otherwise. With --tool-exit (#1134) a run
 that could not run or verify ShellCheck itself exits 4 instead: the binary is
 absent, its --version is unreadable or not the pinned version, or a target's
 ShellCheck process cannot start or exits with anything but 0 or 1. Defects
@@ -245,12 +245,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--surface", choices=("auto", "private", "public"), default="auto")
     parser.add_argument("--shellcheck", metavar="PATH")
     parser.add_argument(
-        "--quick-gate",
+        "--tool-exit",
         action="store_true",
         help="exit 4 instead of 3 when ShellCheck itself could not be run or verified",
     )
     args = parser.parse_args(argv)
-    tool_exit = EXIT_TOOL if args.quick_gate else EXIT_DEFECT
+    tool_exit = EXIT_TOOL if args.tool_exit else EXIT_DEFECT
     root = pathlib.Path(args.repo_root).resolve() if args.repo_root else pathlib.Path(__file__).resolve().parents[1]
     if not root.is_dir():
         parser.error(f"repository root is not a directory: {root}")

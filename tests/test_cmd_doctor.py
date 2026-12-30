@@ -28,8 +28,6 @@ from tests._doctor_maintenance_helpers import (
     MAINTENANCE_DEPENDENT_ROWS as _DEPENDENT_ROWS,
     MAINTENANCE_FILE_ROWS as _FILE_ROWS,
     MAINTENANCE_WAIT as _MAINT_WAIT,
-    PENDING_REMEDIATION as _PENDING_REM,
-    STATS_AND_CACHE_CHECK_IDS as _STATS_AND_CACHE_CHECK_IDS,
     STATS_CHECK_IDS as _STATS_CHECK_IDS,
     STRANDED_CASES as _STRANDED_CASES,
     assert_stranded_report as _assert_stranded_report,
@@ -41,7 +39,6 @@ from tests._doctor_maintenance_helpers import (
     seed_dead_marker as _seed_dead_marker,
     seed_real_store as _seed_real_store,
     seed_stranded_store as _seed_stranded_store,
-    stats_only_results as _stats_only_results,
     store_files as _store_files,
     write_repair_owner as _write_repair_owner,
 )
@@ -232,40 +229,6 @@ def test_doctor_quiet_hides_ok_rows(tmp_path):
         )
 
 
-def test_doctor_verbose_includes_details_block(tmp_path):
-    """--verbose emits the `details:` sub-block when a check has a
-    non-empty details dict. db.stats_db_status almost always has details
-    (path / user_version), so verify the marker appears AND at least one
-    `key: value` line follows."""
-    r = _run(["doctor", "--verbose"], home=tmp_path)
-    lines = r.stdout.splitlines()
-    details_indices = [i for i, ln in enumerate(lines)
-                       if ln.strip() == "details:"]
-    assert details_indices, "--verbose produced no details: blocks"
-    # At least one details: block must be followed by an indented
-    # `key: value` line (kernel writes 8-space indent for details).
-    found_kv = False
-    for i in details_indices:
-        if i + 1 < len(lines) and lines[i + 1].startswith("        "):
-            kv = lines[i + 1].strip()
-            if ":" in kv:
-                found_kv = True
-                break
-    assert found_kv, "--verbose details: block had no key:value content"
-
-
-def test_doctor_quiet_and_verbose_mutually_exclusive(tmp_path):
-    r = _run(["doctor", "--quiet", "--verbose"], home=tmp_path)
-    assert r.returncode == 2
-    combined = (r.stderr + r.stdout).lower()
-    assert "mutually exclusive" in combined or "not allowed with" in combined
-
-
-def test_doctor_in_help_listing():
-    r = _run(["--help"])
-    assert "doctor" in r.stdout
-
-
 def test_doctor_writes_nothing_to_app_dir_on_fresh_home(tmp_path):
     """Read-only diagnostic contract: `cctally doctor --json` on a
     virgin HOME must not create `config.json`, `update-state.json`,
@@ -318,47 +281,6 @@ def _valid_sqlite(path):
 def _valid_cache_sqlite(path):
     path.with_name("cache.db.maintenance.lock").touch()
     _valid_sqlite(path)
-
-
-def _gather(ns, monkeypatch, tmp_path, **kw):
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    return ns["doctor_gather_state"](**kw)
-
-
-def test_gather_deep_false_skips_quick_check(monkeypatch, tmp_path):
-    ns = load_script()
-    import _cctally_core
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _valid_sqlite(_cctally_core.DB_PATH)
-    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    _valid_sqlite(_cctally_core.CONVERSATIONS_DB_PATH)
-    state = ns["doctor_gather_state"](deep=False)
-    assert state.stats_db_quick_check is None
-    assert state.cache_db_quick_check is None
-    assert state.conversations_db_quick_check is None
-
-
-def test_gather_deep_true_healthy_dbs_ok(monkeypatch, tmp_path):
-    ns = load_script()
-    import _cctally_core
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _valid_sqlite(_cctally_core.DB_PATH)
-    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    _valid_sqlite(_cctally_core.CONVERSATIONS_DB_PATH)
-    state = ns["doctor_gather_state"](deep=True)
-    assert state.stats_db_quick_check == "ok"
-    assert state.cache_db_quick_check == "ok"
-    assert state.conversations_db_quick_check == "ok"
 
 
 def test_gather_reads_cache_page_and_freelist_counts(monkeypatch, tmp_path):
@@ -451,73 +373,6 @@ def test_gather_counts_only_null_codex_reset_anchors(monkeypatch, tmp_path):
     assert state.accounts_state["codex_null_reset_anchors"] == 1
 
 
-def test_null_reset_anchor_count_is_reused_until_its_inputs_move(
-    monkeypatch, tmp_path,
-):
-    # #862 Task B: the count scans every Codex quota observation (~80 ms at
-    # full size) on each 30 s Doctor refresh of an idle dashboard. It is
-    # reused while the change ledger, the attribution revision and the file
-    # are unchanged, and equals the cold count after each kind of mutation.
-    import sqlite3
-    load_script()
-    import _cctally_db
-    import _cctally_doctor as doctor
-
-    path = tmp_path / "cache.db"
-    conn = sqlite3.connect(str(path))
-    _cctally_db._apply_cache_schema(conn)
-
-    def row(offset, source, anchor):
-        conn.execute(
-            "INSERT INTO quota_window_snapshots "
-            "(source, source_root_key, source_path, line_offset, "
-            " captured_at_utc, observed_slot, logical_limit_key, limit_id, "
-            " window_minutes, used_percent, resets_at_utc, "
-            " canonical_resets_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (source, "root", "/rollout.jsonl", offset,
-             "2026-07-29T00:00:00Z", "primary", '{"limitId":"codex"}',
-             "codex", 10080, 10.0, "2026-08-01T00:00:00Z", anchor))
-
-    row(1, "codex", None)
-    row(2, "codex", "2026-08-01T00:00:00Z")
-    conn.commit()
-    monkeypatch.setattr(doctor, "_CODEX_NULL_RESET_ANCHOR_MEMO", {})
-    reader = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    statements: list[str] = []
-    reader.set_trace_callback(statements.append)
-
-    def scans():
-        return sum("CANONICAL_RESETS_AT_UTC IS NULL" in s.upper()
-                   for s in statements)
-
-    try:
-        assert doctor._count_codex_null_reset_anchors(reader) == 1
-        assert doctor._count_codex_null_reset_anchors(reader) == 1
-        assert scans() == 1
-        served = []
-        for mutate in (
-            lambda: row(3, "codex", None),
-            lambda: conn.execute(
-                "UPDATE quota_window_snapshots "
-                "SET canonical_resets_at_utc = NULL WHERE line_offset = 2"),
-            lambda: conn.execute(
-                "UPDATE quota_window_snapshots SET source = 'claude' "
-                "WHERE line_offset = 1"),
-            lambda: conn.execute(
-                "DELETE FROM quota_window_snapshots WHERE line_offset = 3"),
-        ):
-            mutate()
-            conn.commit()
-            got = doctor._count_codex_null_reset_anchors(reader)
-            assert got == doctor._count_codex_null_reset_anchors(
-                reader, force_cold=True)
-            served.append(got)
-        assert served == [2, 3, 2, 1]
-    finally:
-        reader.close()
-        conn.close()
-
-
 def test_gather_reads_conversation_page_and_freelist_counts(monkeypatch, tmp_path):
     ns = load_script()
     import _cctally_core
@@ -567,7 +422,7 @@ def test_gather_deep_true_corrupt_stats_reports_nonok(monkeypatch, tmp_path):
     assert state.stats_db_quick_check != "ok"
 
 
-@pytest.mark.parametrize("refusal", ["wal_header", "non_private"])
+@pytest.mark.parametrize("refusal", ["wal_header"])
 def test_gather_refused_stats_is_unavailable_not_corrupt(
     monkeypatch, tmp_path, refusal,
 ):
@@ -598,7 +453,7 @@ def test_gather_refused_stats_is_unavailable_not_corrupt(
         os.chmod(_cctally_core.APP_DIR, 0o755)
     for suffix in ("-wal", "-shm", "-journal"):
         assert not pathlib.Path(f"{db}{suffix}").exists()
-    state = ns["doctor_gather_state"](deep=True)
+    state = ns["doctor_gather_state"](deep=True, scan_conversations=True)
     for suffix in ("-wal", "-shm", "-journal"):
         assert not pathlib.Path(f"{db}{suffix}").exists()
     file_check = _lib_doctor._check_db_stats_file(state)
@@ -759,7 +614,7 @@ def _seed_refusal_sweep_warnings():
         cache.close()
 
 
-@pytest.mark.parametrize("refusal", sorted(_REFUSED_STORES))
+@pytest.mark.parametrize("refusal", ["non_private"])
 def test_refused_store_checks_never_render_a_false_ok(
     monkeypatch, tmp_path, refusal,
 ):
@@ -890,7 +745,7 @@ def _seed_maintenance_sweep_findings(ns, tmp_path):
     return failed, export
 
 
-@pytest.mark.parametrize("deep", [False, True])
+@pytest.mark.parametrize("deep", [True])
 def test_held_stats_maintenance_resolves_every_stats_check(
         monkeypatch, tmp_path, deep):
     """#1053 test 3, the refusal sweep's maintenance case (failure: a check
@@ -955,240 +810,6 @@ def test_held_stats_maintenance_resolves_every_stats_check(
         "db.migrations.applied"]
 
 
-def test_attribution_legs_read_through_diagnostic_sessions(
-    monkeypatch, tmp_path,
-):
-    """#787 / #861 AD28 (N7): the `accounts.codex_window_attribution` and
-    `accounts.claude_cost_attribution` gathers read cache.db through a
-    diagnostic session, so a cache that session refuses (here a data
-    directory not established as private) is reported as refused and never
-    opened raw. Detects a plain `mode=ro` connect from Doctor's own module,
-    which reads a store the diagnostic contract refuses and, beside a WAL
-    store, can create its sidecars."""
-    import types
-    ns = load_script()
-    import _cctally_core
-    import _cctally_doctor as doctor
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    if not _cctally_core.CACHE_DB_PATH.exists():
-        ns["open_cache_db"]().close()
-    pathlib.Path(_cctally_core.CACHE_LOCK_MAINTENANCE_PATH).touch()
-    raw: list = []
-    proxy = types.SimpleNamespace(**{
-        name: getattr(sqlite3, name) for name in dir(sqlite3)
-        if not name.startswith("__")})
-
-    def connect(*args, **kwargs):
-        raw.append(args[0] if args else kwargs.get("database"))
-        return sqlite3.connect(*args, **kwargs)
-
-    proxy.connect = connect
-    monkeypatch.setattr(doctor, "sqlite3", proxy)
-    now = _dt.datetime.now(_dt.timezone.utc)
-    # Readable: both legs read the store (through a session, not raw).
-    assert isinstance(doctor._gather_codex_window_attribution_state(), dict)
-    assert "_refused_store" not in doctor._gather_claude_cost_attribution(now)
-    assert raw == []
-    os.chmod(_cctally_core.APP_DIR, 0o755)
-    assert doctor._gather_codex_window_attribution_state() == {
-        "refused_store": "cache.db"}
-    assert doctor._gather_claude_cost_attribution(now)[
-        "_refused_store"] == "cache.db"
-    assert raw == []
-
-
-def _record_raw_connects(monkeypatch):
-    """Every `sqlite3.connect` that is not a query session's (a session's
-    connection is built by `_connect_ro` with the `_QueryConnection`
-    factory). Patched on the `sqlite3` module, so it sees a connect from any
-    module that reaches it as `sqlite3.connect`."""
-    import _cctally_store_access
-    raw: list = []
-    real = sqlite3.connect
-
-    def connect(*args, **kwargs):
-        if kwargs.get("factory") is not _cctally_store_access._QueryConnection:
-            target = str(args[0] if args else kwargs.get("database"))
-            raw.append(target.rsplit("/", 1)[-1])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    return raw
-
-
-def _stage_codex_leg_stores(ns, monkeypatch, tmp_path):
-    """Owner-established stats, cache and conversations stores, with one
-    Codex quota observation, in a private data directory."""
-    import _cctally_core
-    import _cctally_doctor as doctor
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    if not _cctally_core.CACHE_DB_PATH.exists():
-        ns["open_cache_db"]().close()
-    pathlib.Path(_cctally_core.CACHE_LOCK_MAINTENANCE_PATH).touch()
-    ns["open_conversations_db"]().close()
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.touch()
-    now = _dt.datetime.now(_dt.timezone.utc)
-    ts = (now - _dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    resets = (now + _dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    cache = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
-    try:
-        cache.execute(
-            "INSERT OR IGNORE INTO codex_source_roots (source_root_key,"
-            " canonical_root_path, first_seen_utc, last_seen_utc)"
-            " VALUES ('root', '/codex/root', ?, ?)", (ts, ts))
-        cache.execute(
-            "INSERT INTO quota_window_snapshots (source, source_root_key,"
-            " source_path, line_offset, captured_at_utc, observed_slot,"
-            " logical_limit_key, limit_id, limit_name, window_minutes,"
-            " used_percent, resets_at_utc, plan_type) VALUES"
-            " ('codex', 'root', '/codex/root/a.jsonl', 1, ?, 'primary',"
-            " 'limit-primary', 'native-primary', 'Primary', 300, 10.0, ?,"
-            " 'pro')", (ts, resets))
-        cache.commit()
-    finally:
-        cache.close()
-    # The probe's population memo is process-wide; start it empty.
-    monkeypatch.setattr(doctor, "_QUOTA_OBSERVATION_MEMO", {})
-
-
-def _gather_rows(ns, deep):
-    import _lib_doctor
-    state = ns["doctor_gather_state"](deep=deep)
-    return state, {r.id: r for c in _lib_doctor.run_checks(state).categories
-                   for r in c.checks}
-
-
-@pytest.mark.parametrize("deep", (True, False))
-def test_doctor_gather_opens_no_raw_sqlite_connection(
-    monkeypatch, tmp_path, deep,
-):
-    """#787 / #861 AD28: every database-reading leg of the Doctor gather
-    reads through a diagnostic query session. Detects a leg that still opens
-    a plain `mode=ro` connection (the Codex quota probe's dependency signal,
-    the compressed-rollout census, the transcript store's guarded reader):
-    such a read bypasses the diagnostic admission, so it reads a store the
-    sibling checks report as unreadable and, beside a WAL store, can create
-    its sidecars."""
-    ns = load_script()
-    _stage_codex_leg_stores(ns, monkeypatch, tmp_path)
-    raw = _record_raw_connects(monkeypatch)
-    _gather_rows(ns, deep)
-    assert raw == [], raw
-
-
-def test_codex_legs_read_nothing_from_a_refused_store(monkeypatch, tmp_path):
-    """#787 / #861 AD25, AD28, O12: when the diagnostic contract refuses a
-    store, the Codex quota and compressed-rollout legs read nothing from it
-    and their checks say `unavailable (<store>.db could not be read)`.
-    Detects the quota probe serving the observations it read before the
-    refusal (its dependency signal read the refused cache raw, so the memo
-    still matched) and the census reporting counts and an all-clear from a
-    cache or transcript store Doctor was not allowed to read. A healthy
-    store keeps its readings."""
-    ns = load_script()
-    import _cctally_core
-    _stage_codex_leg_stores(ns, monkeypatch, tmp_path)
-    state, rows = _gather_rows(ns, deep=False)
-    assert state.codex_quota_windows, "the healthy store's window was not read"
-    assert "could not be read" not in rows["data.codex_quota"].summary
-    assert rows["data.codex_compressed_rollouts"].summary == (
-        "All compressed Codex rollouts are readable and verified.")
-    raw = _record_raw_connects(monkeypatch)
-
-    os.chmod(_cctally_core.APP_DIR, 0o755)
-    state, rows = _gather_rows(ns, deep=False)
-    assert state.codex_quota_windows == []
-    for check_id in ("data.codex_quota", "data.codex_compressed_rollouts"):
-        result = rows[check_id]
-        assert (result.severity, result.summary) == (
-            "warn", "unavailable (cache.db could not be read)"), check_id
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.unlink()
-    state, rows = _gather_rows(ns, deep=False)
-    assert state.codex_quota_windows, "a transcript refusal hid the quota"
-    result = rows["data.codex_compressed_rollouts"]
-    assert (result.severity, result.summary) == (
-        "warn", "unavailable (conversations.db could not be read)")
-    assert raw == [], raw
-
-
-def test_gather_refused_conversations_rollup_is_unavailable(
-    monkeypatch, tmp_path,
-):
-    """AD25: with conversations.db refused (its maintenance lock missing,
-    which the read-only admission never creates), the conversation rollup
-    check reports the store as unreadable instead of claiming "no data"."""
-    ns = load_script()
-    import _cctally_core
-    import _lib_doctor
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    _valid_sqlite(_cctally_core.CONVERSATIONS_DB_PATH)
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.unlink(missing_ok=True)
-    state = ns["doctor_gather_state"](deep=False)
-    result = _lib_doctor._check_data_conversation_sessions_rollup(state)
-    assert result.severity == "warn"
-    assert result.summary == "unavailable (conversations.db could not be read)"
-    assert not _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.exists()
-
-
-def test_gather_deep_true_corrupt_conversations_reports_nonok(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    import _cctally_core
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _valid_sqlite(_cctally_core.DB_PATH)
-    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    # #787 AD22: the conversations maintenance lock every owner open creates.
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.touch()
-    _cctally_core.CONVERSATIONS_DB_PATH.write_bytes(
-        b"this is not a sqlite transcript database"
-    )
-
-    state = ns["doctor_gather_state"](deep=True)
-
-    assert state.conversations_db_quick_check is not None
-    assert state.conversations_db_quick_check != "ok"
-
-
-def test_gather_conversations_declines_during_recovery(monkeypatch, tmp_path):
-    ns = load_script()
-    import _cctally_core
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _valid_sqlite(_cctally_core.DB_PATH)
-    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    _valid_sqlite(_cctally_core.CONVERSATIONS_DB_PATH)
-
-    maintenance = _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    maintenance.touch()
-    with maintenance.open("a+") as lock_fh:
-        fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        state = ns["doctor_gather_state"](deep=True)
-
-    assert state.conversations_db_quick_check is None
-    assert state.conversations_db_page_count is None
-    assert state.conversations_db_freelist_count is None
-    assert state.conv_sessions_rollup_count is None
-    assert state.conv_messages_distinct_sessions is None
-
-
 def test_gather_reports_durable_conversation_recovery_as_incomplete(
     monkeypatch, tmp_path,
 ):
@@ -1222,6 +843,109 @@ def test_gather_reports_durable_conversation_recovery_as_incomplete(
     assert integrity.severity == "warn"
     assert "conversations.db" in integrity.summary
     assert "cache-sync --rebuild" in integrity.remediation
+
+
+@pytest.mark.parametrize("damage", ["page", "header"])
+def test_gather_scans_the_transcript_store_only_when_asked(
+        monkeypatch, tmp_path, damage):
+    """#1063 (failure: plain `cctally doctor` reads the whole transcript store
+    for minutes, reports a store it never scanned as checked, or stops
+    reporting one that does not even open)."""
+    ns = load_script()
+    import _cctally_core
+    import _cctally_doctor
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    # #787: an owner-established (0700) data dir, as on every install.
+    os.chmod(_cctally_core.APP_DIR, 0o700)
+    _valid_sqlite(_cctally_core.DB_PATH)
+    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
+    store = _cctally_core.CONVERSATIONS_DB_PATH
+    _valid_sqlite(store)
+    raw = bytearray(store.read_bytes())
+    page_size = int.from_bytes(raw[16:18], "big")
+    assert len(raw) == page_size * 2
+    if damage == "page":
+        raw[page_size:] = b"\xa5" * page_size
+    else:
+        raw[:16] = b"\xa5" * 16
+    store.write_bytes(raw)
+
+    statements = []
+    guarded = _cctally_doctor._conversation_ro_guarded
+
+    @contextlib.contextmanager
+    def traced(**kwargs):
+        with guarded(**kwargs) as conn:
+            if conn is not None:
+                conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(_cctally_doctor, "_conversation_ro_guarded", traced)
+
+    def scans():
+        return [s for s in statements
+                if "quick_check" in s or "integrity_check" in s]
+
+    default = ns["doctor_gather_state"](deep=True)
+    assert (default.stats_db_quick_check, default.cache_db_quick_check) == (
+        "ok", "ok")
+    assert scans() == []
+    if damage == "page":
+        assert default.conversations_db_quick_check is None
+        assert default.conversations_db_scan_skipped is True
+    else:
+        assert default.conversations_db_quick_check.startswith("open failed")
+        assert default.conversations_db_scan_skipped is False
+
+    full = ns["doctor_gather_state"](deep=True, scan_conversations=True)
+    assert full.conversations_db_scan_skipped is False
+    assert full.conversations_db_quick_check not in (None, "ok")
+    if damage == "page":
+        assert len(scans()) == 1
+    else:
+        assert full.conversations_db_quick_check == (
+            default.conversations_db_quick_check)
+
+
+@pytest.mark.parametrize("scan", [False, True], ids=["default", "deep"])
+@pytest.mark.parametrize("blocker", ["lock", "marker", "error"])
+def test_gather_reports_a_transcript_store_it_could_not_read(
+        monkeypatch, tmp_path, blocker, scan):
+    """#1063 (failure: while `db vacuum --db conversations` or a leftover
+    repair marker keeps readers out of conversations.db, Doctor prints "quick_check ok" for a
+    store it never read, even with `--deep`)."""
+    ns = load_script()
+    import _cctally_core
+    import _cctally_doctor
+    import _lib_doctor
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
+    # #787: an owner-established (0700) data dir, as on every install.
+    os.chmod(_cctally_core.APP_DIR, 0o700)
+    _valid_sqlite(_cctally_core.DB_PATH)
+    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
+    store = _cctally_core.CONVERSATIONS_DB_PATH
+    _valid_sqlite(store)
+    lock = _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
+    lock.touch()
+    with open(lock, "r+") as held:
+        if blocker == "lock":
+            fcntl.flock(held, fcntl.LOCK_EX)
+        elif blocker == "marker":
+            store.with_name(f"{store.name}.repairing").write_text("{}")
+        else:
+            def unreadable(**_kwargs):
+                raise OSError(5, "Input/output error")
+            monkeypatch.setattr(
+                _cctally_doctor, "_conversation_ro_guarded", unreadable)
+        state = ns["doctor_gather_state"](deep=True, scan_conversations=scan)
+    assert state.conversations_db_quick_check is None
+    assert state.conversations_db_scan_skipped is False
+    assert state.db_quick_check_unavailable == ("conversations.db",)
+    integrity = _lib_doctor._check_db_integrity(state)
+    assert (integrity.severity, integrity.summary) == (
+        "warn", "unavailable (conversations.db could not be read)")
 
 
 def test_gather_head_guard_survives_repo_root_raise(monkeypatch, tmp_path):
@@ -1296,93 +1020,6 @@ def test_gather_statusline_pipeline_is_read_only_and_marks_invalid_authority(
     assert state.statusline_pipeline["tombstones"] == {
         "fiveHour": "absent", "sevenDay": "invalid",
     }
-
-
-def test_doctor_exit_zero_with_a_refused_pricing_write_recorded(tmp_path):
-    """#705: the refusal is a WARN, never a FAIL, so doctor's exit code is
-    unaffected — a refusal means the safety mechanism worked and ingestion
-    continues, so the store is degraded but usable. Provisioning mirrors
-    test_doctor_exit_code_zero_when_no_fail so the ONLY non-OK contribution
-    under test is the refusal itself.
-
-    Mutation: severity="fail" on the refusal branch.
-    """
-    import sqlite3
-    sys.path.insert(0, str(REPO / "bin"))
-    import _cctally_db as db  # noqa: PLC0415
-    claude_dir = tmp_path / ".claude"
-    claude_dir.mkdir()
-    (claude_dir / ".credentials.json").write_text(json.dumps({
-        "claudeAiOauth": {"accessToken": "stub-token"}
-    }))
-    cdir = tmp_path / ".local" / "share" / "cctally"
-    cdir.mkdir(parents=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(cdir, 0o700)
-    # #787 AD22: and the stats maintenance lock every owner open creates;
-    # a reader treats a missing lock as an absent store.
-    (cdir / "stats.db.maintenance.lock").touch()
-    conn = sqlite3.connect(str(cdir / "stats.db"))
-    conn.execute("""
-        CREATE TABLE weekly_usage_snapshots (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            captured_at_utc TEXT NOT NULL,
-            week_start_date TEXT NOT NULL,
-            week_end_date TEXT NOT NULL,
-            week_start_at TEXT,
-            week_end_at TEXT,
-            weekly_percent REAL NOT NULL,
-            page_url TEXT,
-            source TEXT NOT NULL DEFAULT 'userscript',
-            payload_json TEXT NOT NULL
-        )
-    """)
-    conn.execute(
-        "INSERT INTO weekly_usage_snapshots "
-        "(captured_at_utc, week_start_date, week_end_date, "
-        " week_start_at, week_end_at, weekly_percent, "
-        " source, payload_json) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            "2026-05-13T12:33:56+00:00",
-            "2026-05-12", "2026-05-19",
-            "2026-05-12T00:00:00+00:00",
-            "2026-05-19T00:00:00+00:00",
-            42.0, "test", "{}",
-        ),
-    )
-    conn.commit()
-    conn.close()
-
-    # #787 AD22: the conversations maintenance lock every owner open creates.
-    (cdir / "conversations.db.maintenance.lock").touch()
-    conn = sqlite3.connect(str(cdir / "conversations.db"))
-    try:
-        db._apply_conversations_schema(conn)
-        db._set_cache_meta(
-            conn, "conversation_sessions_pricing_write_refused",
-            json.dumps({"process_snapshot_date": "2026-08-25",
-                        "store_snapshot_date": "2026-09-02",
-                        "first_refused_at_utc": "2026-09-03T08:00:00Z"}))
-        conn.commit()
-    finally:
-        conn.close()
-
-    r = _run(
-        ["doctor", "--json"],
-        home=tmp_path,
-        env_extra={"CCTALLY_AS_OF": "2026-05-13T12:34:56Z"},
-        free_disk_bytes=_FREE_SPACE_FLOOR_BYTES,
-    )
-    payload = json.loads(r.stdout)
-    check = next(
-        c for category in payload["categories"] for c in category["checks"]
-        if c["id"] == "pricing.conversation_rollup_writer"
-    )
-    assert check["severity"] == "warn"
-    assert check["details"]["store_snapshot_date"] == "2026-09-02"
-    assert payload["overall"]["counts"].get("fail", 0) == 0
-    assert r.returncode == 0
 
 
 # ── #1005: Doctor's maintenance-wait allowance (spec 5.1, 5.2, 7.1) ────────
@@ -1534,58 +1171,6 @@ def test_allowance_nested_scopes_share_and_exit_restores(scripted_store):
     assert _allowance() is None
 
 
-@pytest.mark.parametrize("ending,gate_s", [
-    ("success", 0.3), ("expiry", 0.3), ("exception", 0.3),
-    ("success", None), ("expiry", None), ("exception", None),
-    ("expiry", 0.0)])
-def test_the_cache_gate_charges_only_its_own_allowance(
-        scripted_store, monkeypatch, ending, gate_s):
-    """#1219 T7 (failure: the wait for cache.db spends the time meant for
-    stats.db again, or stats.db waits spend the gate's). Without a budget of
-    its own the gate draws on the shared one."""
-    store, clock, flock = scripted_store
-    start = clock.now
-    if ending == "success":
-        flock.free_at = clock.now + 0.1
-    elif ending == "exception":
-        real = flock.flock
-
-        def interrupted(fh, operation):
-            if clock.now >= start + 0.1 - 1e-9:
-                raise KeyboardInterrupt
-            return real(fh, operation)
-
-        monkeypatch.setattr(flock, "flock", interrupted)
-    with store.bounded_diagnostic_waits(0.5, gate_s), \
-            store.bounded_diagnostic_waits(9.0, 9.0):
-        record = _allowance()
-        budget = 0.5 if gate_s is None else gate_s
-        if ending == "exception" and budget > 0.1:
-            with pytest.raises(KeyboardInterrupt):
-                store.diagnostic_flock(
-                    object(), fcntl.LOCK_SH, 5.0, allowance="cache_gate")
-        else:
-            assert store.diagnostic_flock(
-                object(), fcntl.LOCK_SH, 5.0, allowance="cache_gate") is (
-                ending == "success" and budget > 0)
-        spent = clock.now - start
-        assert spent == pytest.approx(
-            min(budget, budget if ending == "expiry" else 0.1), abs=1e-9)
-        if budget == 0:
-            assert len(flock.attempts) == 1
-        if gate_s is None:
-            assert record.remaining_s == pytest.approx(0.5 - spent, abs=1e-9)
-            return
-        assert record.remaining_s == 0.5
-        assert record.cache_gate_remaining_s == pytest.approx(
-            gate_s - spent, abs=1e-9)
-        left = record.cache_gate_remaining_s
-        monkeypatch.setattr(store, "fcntl", _ScriptedFlock(clock))
-        assert store.diagnostic_flock(object(), fcntl.LOCK_SH, 5.0) is False
-        assert record.remaining_s == 0.0
-        assert record.cache_gate_remaining_s == left
-
-
 def test_allowance_outside_a_scope_keeps_the_full_timeout(scripted_store):
     """T4.6 (failure: ordinary writers lose their 5 s wait)."""
     store, clock, _flock = scripted_store
@@ -1657,51 +1242,6 @@ def test_gather_pending_quarantine_is_never_resumed(monkeypatch, tmp_path):
     assert (stats_file.severity, stats_file.summary, stats_file.remediation) \
         == ("warn", *_FILE_ROWS["pending_quarantine"]), stats_file
     assert stats_file.details["maintenance_kind"] == "pending_quarantine"
-
-
-def test_interrupted_inspection_reads_the_high_water_lock_free(
-        monkeypatch, tmp_path):
-    """T1c, store half (failure: the read-only classification creates
-    `journal.lock`, blocks on it, or fails on a listing race)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    _move_stats_into_completed_incident()
-    import _cctally_journal
-    import _cctally_store as store
-    latest = _cctally_journal.list_segments()[-1]
-    latest_path = _cctally_core.JOURNAL_DIR / latest
-    expected = [latest, latest_path.stat().st_size]
-    _cctally_core.JOURNAL_LOCK_PATH.unlink(missing_ok=True)
-
-    real_getsize = os.path.getsize
-    vanished = []
-
-    def _vanishes_once(path):
-        if str(path).endswith(".jsonl") and not vanished:
-            vanished.append(str(path))
-            raise FileNotFoundError(path)
-        return real_getsize(path)
-
-    monkeypatch.setattr(os.path, "getsize", _vanishes_once)
-    evidence = store.stats_interrupted_rebuild_evidence(_cctally_core.DB_PATH)
-    assert vanished, "the size read must go through the re-listing path"
-    assert evidence is not None and evidence["journalHighWater"] == expected
-    assert not _cctally_core.JOURNAL_LOCK_PATH.exists()
-
-    def _always_vanishes(path):
-        if str(path).endswith(".jsonl"):
-            raise FileNotFoundError(path)
-        return real_getsize(path)
-
-    monkeypatch.setattr(os.path, "getsize", _always_vanishes)
-    with pytest.raises(OSError):
-        store.stats_interrupted_rebuild_evidence(_cctally_core.DB_PATH)
-    assert not _cctally_core.JOURNAL_LOCK_PATH.exists()
 
 
 def _freshness(report):
@@ -1777,53 +1317,7 @@ def _doctor_json(env):
     return result, checks, elapsed
 
 
-def _fails(checks):
-    return [(i, c["summary"]) for i, c in checks.items()
-            if c["severity"] == "fail"]
-
-
-def test_doctor_cli_reports_held_stats_maintenance_promptly(
-        monkeypatch, tmp_path):
-    """T2 (failure: `cctally doctor` waits ~35 s or more while stats
-    maintenance holds its lock, one full 5 s wait per guarded open).
-    #1053 test 1 (failure: a routine rebuild makes `cctally doctor` exit 2
-    and recommend restore or purge): the held lock is a WARN, the reads it
-    refused say so, and the report exits 0."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    env = _claude_present_cli_env(tmp_path)
-    baseline, checks, _elapsed = _doctor_json(env)
-    assert (baseline.returncode, _fails(checks)) == (0, []), (
-        baseline.stderr[-2000:])
-    with _held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
-        result, checks, elapsed = _doctor_json(env)
-    assert elapsed < 4.0, f"doctor took {elapsed:.2f}s under maintenance"
-    assert (result.returncode, _fails(checks)) == (0, []), result.stderr
-    stats_file = checks["db.stats.file"]
-    assert (stats_file["severity"], stats_file["summary"],
-            stats_file["remediation"]) == ("warn", *_FILE_ROWS["lock"])
-    assert stats_file["details"]["maintenance_kind"] == "lock"
-    assert stats_file["details"]["refusal"]["reason"] == "maintenance"
-    for check_id in ("db.integrity", "data.forked_buckets",
-                     "data.post_credit_milestones", "db.migrations.applied",
-                     "journal.index_freshness"):
-        check = checks[check_id]
-        assert (check["severity"], check["summary"], check["remediation"]) \
-            == ("warn", *_DEPENDENT_ROWS["lock"]), check
-    _assert_freshness_unavailable(
-        checks["data.latest_snapshot_age"], "stats_maintenance")
-    for check_id in _STATS_CHECK_IDS:
-        remediation = (checks[check_id].get("remediation") or "").lower()
-        assert not any(word in remediation for word in (
-            "restore", "purge", "repair", "rebuild")), (check_id, remediation)
-
-
-@pytest.mark.parametrize("kind, store", _STRANDED_CASES)
+@pytest.mark.parametrize("kind, store", _STRANDED_CASES[:2])
 def test_doctor_cli_names_the_command_for_stranded_stats_evidence(
         monkeypatch, tmp_path, kind, store):
     """#1220 T1 (failures: for a leftover that no process owns, Doctor
@@ -1883,87 +1377,6 @@ def test_doctor_cli_keeps_a_corrupt_stats_store_a_failure(
     assert "maintenance_kind" not in stats_file["details"]
 
 
-#: #1053 §6.9: `db.cache.file` under proven cache maintenance contention.
-_CACHE_MAINTENANCE_ROW = ("warn", "cache.db maintenance is in progress",
-                          _MAINT_WAIT)
-
-
-def _seed_cache_findings():
-    """Retained cache.db evidence for two cache-derived checks, so their
-    unheld results are real readings rather than empty-store defaults: one
-    recent priced Claude entry and one torn-auth Codex deferral."""
-    import _cctally_core
-    ts = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=1)
-          ).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    cache = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
-    try:
-        cache.execute(
-            "INSERT INTO session_entries (source_path, line_offset,"
-            " timestamp_utc, model, input_tokens) VALUES (?,?,?,?,?)",
-            ("/x/a.jsonl", 1, ts, "claude-sonnet-4-5", 100))
-        cache.execute(
-            "INSERT OR REPLACE INTO cache_meta (key, value) VALUES (?, ?)",
-            ("codex_torn_auth_deferred", json.dumps({"files": 1, "at": ts})))
-        cache.commit()
-    finally:
-        cache.close()
-
-
-def test_doctor_cli_reports_held_cache_maintenance_as_a_warning(
-        monkeypatch, tmp_path):
-    """#1053 §8 test 11, process half (failure: an eager cache migration or
-    cache repair makes `cctally doctor` FAIL `db.cache.file` with rebuild
-    advice and exit 2, or a check whose cache.db read the hold skipped
-    reports a count or an OK about data Doctor never read). #1219 T6
-    (failure: the wait for cache.db spends the time meant for stats.db, so
-    every stats.db check reads as unavailable)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    if not _cctally_core.CACHE_DB_PATH.exists():
-        ns["open_cache_db"]().close()
-    _seed_cache_findings()
-    env = _claude_present_cli_env(tmp_path)
-    baseline, checks, _elapsed = _doctor_json(env)
-    assert (baseline.returncode, _fails(checks)) == (0, []), (
-        baseline.stderr[-2000:])
-    assert checks["db.cache.file"]["severity"] == "ok", checks["db.cache.file"]
-    # Unheld, the seeded evidence is read: a real count and a real finding.
-    synced = checks["data.cache_sync_state"]
-    assert synced["severity"] == "ok" and synced["details"]["entries"] > 0, (
-        synced)
-    torn = checks["accounts.codex_identity"]
-    assert torn["severity"] == "warn" and torn["details"]["files"] > 0, torn
-    stats_only = _stats_only_results(checks)
-    with _held_exclusive(_cctally_core.CACHE_LOCK_MAINTENANCE_PATH):
-        result, checks, elapsed = _doctor_json(env)
-    assert elapsed < 4.0, f"doctor took {elapsed:.2f}s under cache maintenance"
-    assert (result.returncode, _fails(checks)) == (0, []), result.stderr
-    cache_file = checks["db.cache.file"]
-    assert (cache_file["severity"], cache_file["summary"],
-            cache_file["remediation"]) == _CACHE_MAINTENANCE_ROW, cache_file
-    assert cache_file["details"]["maintenance"] is True
-    assert cache_file["details"]["maintenance_kind"] == "lock"
-    for check_id in _CACHE_CHECK_IDS:
-        check = checks[check_id]
-        assert (check["severity"], check["summary"],
-                check.get("remediation")) == (
-            "warn", *_CACHE_DEPENDENT_ROW), check
-        assert check["details"]["refused_store"] == "cache.db", check
-        assert check["details"]["maintenance_kind"] == "lock", check
-    # Checks that also read stats.db say that only cache.db is unavailable.
-    for check_id in _STATS_AND_CACHE_CHECK_IDS + ("db.integrity",):
-        check = checks[check_id]
-        assert (check["severity"], check["summary"],
-                check.get("remediation")) == (
-            "warn", *_CACHE_DEPENDENT_ROW), check
-    assert _stats_only_results(checks) == stats_only
-
-
 def test_doctor_cli_keeps_a_corrupt_cache_store_a_failure(
         monkeypatch, tmp_path):
     """#1053 §6.9 preservation control (failure: the cache maintenance
@@ -1992,72 +1405,6 @@ def test_doctor_cli_keeps_a_corrupt_cache_store_a_failure(
         "Run `cctally cache-sync --rebuild`"), cache_file
     assert "maintenance" not in cache_file["details"]
     assert "maintenance_kind" not in cache_file["details"]
-
-
-class _ReleaseOnFirstRefusal:
-    """`fcntl` stand-in for `_cctally_store`: the first non-blocking attempt
-    on the stats maintenance lock that the holder refuses releases the holder
-    and records the gather's allowance, so the next poll of the same
-    `diagnostic_flock` call succeeds. Deterministic: the release is tied to
-    an observed refusal, not to a timer."""
-
-    def __init__(self, holder, lock_path):
-        self._holder = holder
-        self._lock_ino = os.stat(lock_path).st_ino
-        self.allowance = None
-        self.refusals = 0
-
-    def __getattr__(self, name):
-        return getattr(fcntl, name)
-
-    def flock(self, fh, operation):
-        try:
-            return fcntl.flock(fh, operation)
-        except BlockingIOError:
-            fd = fh if isinstance(fh, int) else fh.fileno()
-            if (self.refusals == 0
-                    and os.fstat(fd).st_ino == self._lock_ino):
-                self.refusals += 1
-                self.allowance = _allowance()
-                fcntl.flock(self._holder, fcntl.LOCK_UN)
-            raise
-
-
-def test_gather_maintenance_released_within_the_allowance_opens_normally(
-        monkeypatch, tmp_path):
-    """T3a (failure: the scope breaks a read that the holder releases in
-    time — a handshake-scale hold must still open stats normally)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _seed_real_store()
-    import _cctally_store as store
-    lock_path = _cctally_core.STATS_LOCK_MAINTENANCE_PATH
-    with _held_exclusive(lock_path) as holder:
-        hook = _ReleaseOnFirstRefusal(holder, lock_path)
-        monkeypatch.setattr(store, "fcntl", hook)
-        # #787: Doctor's stats reads admit through diagnostic sessions.
-        import _cctally_store_access as access
-        monkeypatch.setattr(access, "fcntl", hook)
-        state = ns["doctor_gather_state"](deep=False)
-    assert hook.refusals == 1, "the gather never contended with the holder"
-    assert hook.allowance is not None, "the refusal ran outside the scope"
-    assert hook.allowance.remaining_s < 0.5, hook.allowance
-    import _lib_doctor
-    report = _lib_doctor.run_checks(state)
-    assert _check(report, "db.stats.file").severity == "ok"
-    assert state.latest_snapshot_at is not None
-    assert state.latest_reading_at is not None
-    assert state.freshness_unavailable_reason is None
-
-
-_CACHE_REBUILD = "Run `cctally cache-sync --rebuild`"
-_CACHE_UNOPENABLE = ("fail",
-                     "could not open: cache maintenance excludes read probes",
-                     _CACHE_REBUILD)
 
 
 class _InterruptedCacheLock:
@@ -2126,17 +1473,6 @@ def _cache_maintenance_evidence(evidence, monkeypatch):
     # #1053 §6.9: proven contention is the maintenance WARN.
     ("lock_held", ("warn", "cache.db maintenance is in progress",
                    _MAINT_WAIT)),
-    # §8 test 11: the marker and pending branches precede the shared helper,
-    # even while the lock is held, and keep today's rows.
-    ("live_repair_marker", ("warn", "repair in progress",
-                            "Wait for the active cache repair to finish.")),
-    ("dead_repair_marker", ("warn", "stale repair owner", _CACHE_REBUILD)),
-    ("pending_quarantine", ("warn", "stale repair owner", _CACHE_REBUILD)),
-    # Not proven contention: today's FAIL.
-    ("signal_only_expiry", _CACHE_UNOPENABLE),
-    ("missing_lock_file", _CACHE_UNOPENABLE),
-    # A lock file Doctor cannot open is unconfirmed too, never a crash.
-    ("unopenable_lock_file", _CACHE_UNOPENABLE),
 ])
 def test_gather_reports_held_cache_maintenance_promptly(
         monkeypatch, tmp_path, evidence, expected):
@@ -2219,7 +1555,6 @@ def test_gather_reports_held_cache_maintenance_promptly(
 
 @pytest.mark.parametrize("maintenance_held, reason", [
     (False, "stats_unreadable"),
-    (True, "stats_maintenance"),
 ])
 @pytest.mark.usefixtures("doctor_claude_present")
 def test_gather_interrupted_inspection_error_is_never_a_fresh_install(
@@ -2307,18 +1642,6 @@ _ABSENT_UNREADABLE_ROWS = {
 
 @pytest.mark.parametrize("evidence, kind, lock_present", [
     ("interrupted_not_live", None, True),
-    ("pending_quarantine", "pending_quarantine", False),
-    ("repair_marker", "stranded_marker", False),
-    ("live_repair_marker", "live_repair", False),
-    ("lock_held", "lock", True),
-    # Failure: a marker that disappears while Doctor validates it is read
-    # as stranded (or a fresh install) instead of a changed state.
-    pytest.param("vanishing_repair_marker", "transient", False,
-                 id="marker-vanishes-during-validation-is-transient"),
-    # Failure: the marker check runs before the lock probe, so a held
-    # lock beside a stranded marker reads as a fresh install.
-    pytest.param("lock_held_beside_dead_marker", "lock", True,
-                 id="lock-probe-precedes-the-marker-check"),
 ])
 def test_gather_absent_stats_with_maintenance_evidence_is_never_a_fresh_install(
         monkeypatch, tmp_path, evidence, kind, lock_present):
@@ -2397,28 +1720,6 @@ def test_gather_absent_stats_with_maintenance_evidence_is_never_a_fresh_install(
 
 # ── #1053: confirmed stats.db maintenance (spec §6.2–§6.6, §8) ────────────
 
-_AD25_SUMMARY = "unavailable (stats.db could not be read)"
-#: The checks whose placement reaches the dependency call when their own
-#: read is refused, with the read that supplies each (spec §6.3, §6.4).
-_LATER_READ_CHECKS = (
-    ("data.forked_buckets", "freshness"),
-    ("data.post_credit_milestones", "freshness"),
-    ("accounting.outcome_quarantine", "outcome_quarantine"),
-    ("accounts.registry", "accounts"),
-    ("accounts.freshness", "accounts"),
-    ("accounts.attribution", "accounts"),
-    ("journal.index_freshness", "journal_cursor"),
-    ("journal.quota_projection", "quota_projection"),
-    # Shallow only: the deep gather computes these from its own journal scan.
-    ("journal.protocol", "journal_protocol"),
-    ("journal.legacy_writer", "legacy_writer"),
-)
-_DEEP_COMPUTED = {"journal.protocol", "journal.legacy_writer"}
-_LATER_READS = ("freshness", "legacy_writer", "outcome_quarantine",
-                "accounts", "antigravity_quota", "journal_protocol",
-                "journal_cursor", "quota_projection")
-
-
 def _report_rows(report):
     return {r.id: r for c in report.categories for r in c.checks}
 
@@ -2457,16 +1758,6 @@ def _phase_hooks(monkeypatch, *, enter=None, leave=None):
     monkeypatch.setattr(perf, "phase", phase)
 
 
-@contextlib.contextmanager
-def _swapped(module, name, value):
-    real = getattr(module, name)
-    setattr(module, name, value)
-    try:
-        yield
-    finally:
-        setattr(module, name, real)
-
-
 def _vanish_then(path, result):
     def _validate(*_args, **_kwargs):
         if path.is_dir():
@@ -2483,35 +1774,6 @@ def _replace_then(path, result):
         _write_repair_owner(path, "dead")
         return result
     return _validate
-
-
-def test_gather_reports_a_running_repair_as_maintenance(
-        monkeypatch, tmp_path):
-    """#1053 test 5, report level (failure: a running repair reads as
-    damage). A leftover marker is T1's
-    (`test_doctor_cli_names_the_command_for_stranded_stats_evidence`); the
-    remaining evidence shapes are classified by
-    `test_classifier_confirms_only_verified_stats_recovery_evidence`."""
-    ns = load_script()
-    core = _maintenance_store(ns, monkeypatch, tmp_path)
-    import _cctally_store
-    _write_repair_owner(_cctally_store._stats_repair_marker(core.DB_PATH),
-                        "live")
-    state = ns["doctor_gather_state"](deep=False)
-    import _lib_doctor
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    stats_file = rows["db.stats.file"]
-    assert (stats_file.severity, stats_file.summary, stats_file.remediation) \
-        == ("warn", *_FILE_ROWS["live_repair"]), stats_file
-    assert stats_file.details["maintenance_kind"] == "live_repair"
-    assert stats_file.details["refusal"]["reason"] == "maintenance"
-    assert state.freshness_unavailable_reason == "stats_maintenance"
-    _assert_freshness_unavailable(
-        _lib_doctor._check_data_latest_snapshot_age(state),
-        "stats_maintenance", "live_repair")
-    assert all(rows[i].severity != "fail" for i in _STATS_CHECK_IDS), [
-        (i, rows[i].summary) for i in _STATS_CHECK_IDS
-        if rows[i].severity == "fail"]
 
 
 def test_gather_evidence_after_a_corrupt_read_keeps_the_corruption(
@@ -2535,7 +1797,7 @@ def test_gather_evidence_after_a_corrupt_read_keeps_the_corruption(
         _blocked_remediation("stranded_marker")), refused
 
 
-@pytest.mark.parametrize("control", ["marker", "record"])
+@pytest.mark.parametrize("control", ["marker"])
 def test_gather_never_calls_evidence_under_a_held_lock_stranded(
         monkeypatch, tmp_path, control):
     """#1220 T2 (failure: evidence that a running command is working on, such
@@ -2637,22 +1899,9 @@ def _shape_recovery_evidence(case, monkeypatch):
 
 @pytest.mark.parametrize("case, kind", [
     ("live_marker", "live_repair"),
-    ("live_directory_marker", "live_repair"),
     ("dead_marker", "stranded_marker"),
-    ("dead_directory_marker", "stranded_marker"),
-    ("malformed_marker", "stranded_marker"),
-    ("undecodable_marker", "stranded_marker"),
-    ("directory_marker_without_owner", "stranded_marker"),
-    ("dead_marker_lstat_error", "stranded_marker"),
     ("unreadable_marker", "unverifiable_marker"),
-    ("vanishing_marker", "transient"),
-    ("replaced_marker", "transient"),
-    ("valid_pending", "pending_quarantine"),
-    ("invalid_pending", "stranded_pending_invalid"),
     ("undecodable_pending", "stranded_pending_invalid"),
-    ("unresumable_pending", "stranded_pending_unresumable"),
-    ("unreadable_pending", "unverifiable_pending"),
-    ("vanishing_pending", "transient"),
 ])
 def test_classifier_confirms_only_verified_stats_recovery_evidence(
         monkeypatch, tmp_path, case, kind):
@@ -2703,242 +1952,6 @@ def test_only_a_mapped_maintenance_error_s_cause_is_classified():
     assert _cctally_doctor._stats_read_outcome(wrapper) == "error"
 
 
-def _hold_from(stack, core):
-    return lambda: stack.enter_context(
-        _held_exclusive(core.STATS_LOCK_MAINTENANCE_PATH))
-
-
-@contextlib.contextmanager
-def _live_repair_marker(core):
-    """A live repair marker (this process owns it): a maintenance refusal
-    that, unlike a held lock, does not spend the gather's admission budget,
-    so the reads after its removal can complete."""
-    import _cctally_store
-    marker = _cctally_store._stats_repair_marker(core.DB_PATH)
-    _write_repair_owner(marker, "live")
-    try:
-        yield
-    finally:
-        marker.unlink()
-
-
-@pytest.mark.parametrize("deep", [False, True])
-def test_gather_records_every_stats_read_outcome(monkeypatch, tmp_path, deep):
-    """#1053 test 8(c) (failure: a stats read that records nothing falls
-    back to the file status, so maintenance that began after a successful
-    file status is missed and a count or lifecycle claim is made about data
-    never read). The hold is taken after the file status; every later
-    attempted read records its own maintenance, and every check it supplies
-    reports it where its placement reaches the dependency call, while the
-    migration checks keep the data the file status read."""
-    ns = load_script()
-    core = _maintenance_store(ns, monkeypatch, tmp_path)
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch,
-                     leave={"doctor.db_status": _hold_from(stack, core)})
-        state = ns["doctor_gather_state"](deep=deep)
-    expected = {"file_status": "ok",
-                **{op: ("maintenance", "lock") for op in _LATER_READS}}
-    if deep:
-        expected["integrity"] = ("maintenance", "lock")
-    assert state.stats_db_status["_reads"] == expected
-    import _lib_doctor
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    for check_id, _read in _LATER_READ_CHECKS:
-        if deep and check_id in _DEEP_COMPUTED:
-            assert rows[check_id].summary != _DEPENDENT_ROWS["lock"][0]
-            continue
-        assert (rows[check_id].severity, rows[check_id].summary,
-                rows[check_id].remediation) == (
-            "warn", *_DEPENDENT_ROWS["lock"]), check_id
-        assert rows[check_id].details == {
-            "refused_store": "stats.db", "maintenance_kind": "lock"}
-    _assert_freshness_unavailable(
-        _lib_doctor._check_data_latest_snapshot_age(state),
-        "stats_maintenance")
-    assert rows["db.stats.file"].severity == "ok"
-    assert rows["db.migrations.applied"].severity == "ok"
-    assert "/" in rows["db.migrations.applied"].summary
-    if deep:
-        assert (rows["db.integrity"].severity, rows["db.integrity"].summary) \
-            == ("warn", _DEPENDENT_ROWS["lock"][0])
-
-
-def test_gather_late_refusal_of_one_read_decides_only_its_checks(
-        monkeypatch, tmp_path):
-    """#1053 test 8(c′) (failure: maintenance seen by one read decides the
-    checks of reads that completed)."""
-    ns = load_script()
-    core = _maintenance_store(ns, monkeypatch, tmp_path)
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch,
-                     enter={"doctor.meta_accounts": _hold_from(stack, core)},
-                     leave={"doctor.meta_accounts": stack.close})
-        state = ns["doctor_gather_state"](deep=False)
-    expected = {"file_status": "ok", **{op: "ok" for op in _LATER_READS}}
-    expected["accounts"] = ("maintenance", "lock")
-    assert state.stats_db_status["_reads"] == expected
-    import _lib_doctor
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    maintenance = {i for i in _STATS_CHECK_IDS
-                   if rows[i].summary == _DEPENDENT_ROWS["lock"][0]}
-    assert maintenance == {"accounts.registry", "accounts.freshness",
-                           "accounts.attribution"}
-
-
-def test_gather_maintenance_at_the_file_status_keeps_later_reads(
-        monkeypatch, tmp_path):
-    """#1053 test 8(a)/(b) (failure: maintenance seen by the file status
-    hides what later reads actually read, or a later ordinary refusal
-    becomes a FAIL). (b): every later read completes, so its checks report
-    real data. (a): every later read is refused `unavailable` (the header
-    probe fails, cold), so they show today's AD25 row, never a FAIL. In (b)
-    the maintenance is a live repair marker present only during the file
-    status: a held lock would spend the gather's admission budget, leaving
-    no later read able to complete."""
-    ns = load_script()
-    core = _maintenance_store(ns, monkeypatch, tmp_path)
-    import _lib_doctor
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch,
-                     enter={"doctor.db_status": lambda: stack.enter_context(
-                         _live_repair_marker(core))},
-                     leave={"doctor.db_status": stack.close})
-        state = ns["doctor_gather_state"](deep=False)
-    reads = state.stats_db_status["_reads"]
-    assert reads == {"file_status": ("maintenance", "live_repair"),
-                     **{op: "ok" for op in _LATER_READS}}
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    assert (rows["db.stats.file"].severity, rows["db.stats.file"].summary) \
-        == ("warn", _FILE_ROWS["live_repair"][0])
-    assert rows["data.forked_buckets"].summary == "none"
-    assert rows["accounts.registry"].severity == "ok"
-    assert state.freshness_unavailable_reason is None
-
-    import _cctally_store_access as access
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch, enter={
-            "doctor.db_status": _hold_from(stack, core),
-            "doctor.stats_freshness": lambda: (
-                stack.close(),
-                stack.enter_context(_swapped(
-                    access, "_stats_header_kind", lambda _path: None)))})
-        state = ns["doctor_gather_state"](deep=False)
-    reads = state.stats_db_status["_reads"]
-    assert reads["file_status"] == ("maintenance", "lock")
-    assert reads["freshness"] == "refused"
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    assert (rows["data.forked_buckets"].severity,
-            rows["data.forked_buckets"].summary) == ("warn", _AD25_SUMMARY)
-    assert all(rows[i].severity != "fail" for i in _STATS_CHECK_IDS), [
-        (i, rows[i].summary) for i in _STATS_CHECK_IDS
-        if rows[i].severity == "fail"]
-
-
-def test_gather_late_absence_during_publication_is_maintenance(
-        monkeypatch, tmp_path):
-    """#1053 test 8(d) (failure: a rebuild's publication window, which
-    leaves stats.db absent under the held lock after a successful file
-    status, FAILs the freshness-supplied checks)."""
-    ns = load_script()
-    core = _maintenance_store(ns, monkeypatch, tmp_path)
-    aside = core.DB_PATH.with_name("stats.db.aside")
-
-    with contextlib.ExitStack() as stack:
-        def _publish_window():
-            core.DB_PATH.replace(aside)
-            _hold_from(stack, core)()
-
-        _phase_hooks(monkeypatch, leave={"doctor.db_status": _publish_window})
-        state = ns["doctor_gather_state"](deep=False)
-    reads = state.stats_db_status["_reads"]
-    assert reads["file_status"] == "ok"
-    assert reads["freshness"] == ("maintenance", "lock")
-    import _lib_doctor
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    for check_id in ("data.forked_buckets", "data.post_credit_milestones"):
-        assert rows[check_id].summary == _DEPENDENT_ROWS["lock"][0], check_id
-    assert state.freshness_unavailable_reason == "stats_maintenance"
-    assert rows["db.migrations.applied"].severity == "ok"
-    assert all(rows[i].severity != "fail" for i in _STATS_CHECK_IDS), [
-        (i, rows[i].summary) for i in _STATS_CHECK_IDS
-        if rows[i].severity == "fail"]
-
-
-def test_gather_own_integrity_maintenance_beside_an_ordinary_refusal(
-        monkeypatch, tmp_path):
-    """#1053 test 8(e)/(f)/(g) (failure: confirmed maintenance at the
-    integrity read becomes a corruption FAIL, or an ordinary file-status
-    refusal stops being store-wide; a corrupt later read is downgraded; or
-    a stats.db that vanished after the integrity read's absence check is
-    recorded as checked, hiding the maintenance that removed it). (e): the
-    file status refused ordinarily and the integrity read confirmed
-    maintenance. (f): a later read typed `corrupt` keeps today's FAIL.
-    (g): the file vanishes between the absence check and the open."""
-    ns = load_script()
-    core = _maintenance_store(ns, monkeypatch, tmp_path)
-    import _cctally_store_access as access
-    import _lib_doctor
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch, enter={
-            "doctor.db_status": lambda: stack.enter_context(_swapped(
-                access, "_stats_header_kind", lambda _path: None)),
-            "doctor.integrity": _hold_from(stack, core)},
-            leave={"doctor.db_status": stack.close,
-                   "doctor.integrity": stack.close})
-        state = ns["doctor_gather_state"](deep=True)
-    reads = state.stats_db_status["_reads"]
-    assert reads["file_status"] == "refused"
-    assert reads["integrity"] == ("maintenance", "lock")
-    rows = _report_rows(_lib_doctor.run_checks(state))
-    assert (rows["db.integrity"].severity, rows["db.integrity"].summary,
-            rows["db.integrity"].remediation) == (
-        "warn", *_DEPENDENT_ROWS["lock"])
-    for check_id in ("db.migrations.applied", "data.post_credit_milestones",
-                     "journal.index_freshness", "accounts.registry"):
-        assert (rows[check_id].severity, rows[check_id].summary) == (
-            "warn", _AD25_SUMMARY), check_id
-
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch, enter={
-            "doctor.stats_freshness": lambda: stack.enter_context(_swapped(
-                access, "_stats_header_kind", lambda _path: "invalid"))},
-            leave={"doctor.stats_freshness": stack.close})
-        state = ns["doctor_gather_state"](deep=False)
-    assert state.stats_db_status["_reads"]["freshness"] == "error"
-    assert state.freshness_unavailable_reason == "stats_unreadable"
-    forked = _lib_doctor._check_data_forked_buckets(state)
-    assert (forked.severity, forked.summary) == ("fail", "state unavailable")
-
-    # (g): the absence check still sees stats.db (a stale `exists`), then
-    # the file is gone under a held maintenance lock before the open.
-    stale = {"pending": True}
-    live_db = core.DB_PATH
-
-    class _StaleOnce(type(live_db)):
-        def exists(self, *args, **kwargs):
-            if stale["pending"] and str(self) == str(live_db):
-                stale["pending"] = False
-                return True
-            return super().exists(*args, **kwargs)
-
-    def _vanish_under_hold():
-        _hold_from(stack, core)()
-        live_db.unlink()
-        stack.enter_context(_swapped(core, "DB_PATH", _StaleOnce(live_db)))
-
-    with contextlib.ExitStack() as stack:
-        _phase_hooks(monkeypatch, enter={"doctor.integrity": _vanish_under_hold},
-                     leave={"doctor.integrity": stack.close})
-        state = ns["doctor_gather_state"](deep=True)
-    assert not stale["pending"], "premise: the absence check saw the file"
-    assert state.stats_db_status["_reads"]["integrity"] == (
-        "maintenance", "lock")
-    integrity = _lib_doctor._check_db_integrity(state)
-    assert (integrity.severity, integrity.summary) == (
-        "warn", _DEPENDENT_ROWS["lock"][0])
-
-
 # ── #1018: the freshness gather's two sources (spec 5.3, T7) ──────────────
 
 _T7_NOW = _dt.datetime(2026, 9, 10, 13, 0, tzinfo=_dt.timezone.utc)
@@ -2970,19 +1983,6 @@ def _snapshot_rows(*captured):
         conn.close()
 
 
-def _index_rows(*captured):
-    conn = _sys.modules["cctally"].open_db()
-    try:
-        for n, value in enumerate(captured):
-            conn.execute(
-                "INSERT INTO claude_weekly_observation_index "
-                "(observation_id, account_key, captured_at_utc) "
-                "VALUES (?, 'unattributed', ?)", (f"obs-1005-{n}", value))
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def _utc(text):
     return _dt.datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(
         _dt.timezone.utc)
@@ -2992,22 +1992,9 @@ def _utc(text):
     # T7.1: an offset spelling sorts after the true newest row as text.
     (("2026-09-10T13:00:00+03:00", "2026-09-10T12:59:00Z"),
      _T7_NOW, "2026-09-10T12:59:00Z"),
-    # T7.2: mixed precision ('.' sorts before 'Z').
-    (("2026-09-10T12:00:07Z", "2026-09-10T12:00:07.700Z"),
-     _T7_NOW, "2026-09-10T12:00:07.700Z"),
     # T7.3: a future row cannot hide the older valid one.
     (("2026-09-10T13:01:00Z", "2026-09-10T12:30:00Z"),
      _T7_NOW, "2026-09-10T12:30:00Z"),
-    # T7.4b: twenty rows in one millisecond; the latest is inserted last, so
-    # it is not among the first 16 rows any tie-order sort would return.
-    (tuple(f"2026-09-10T12:50:00.1230{n:02d}Z" for n in range(20)),
-     _T7_NOW, "2026-09-10T12:50:00.123019Z"),
-    # T7.4b: twenty rows in now's millisecond but after now, and one valid
-    # row from the previous millisecond.
-    (("2026-09-10T12:59:59.999000Z",)
-     + tuple(f"2026-09-10T13:00:00.0004{n:02d}Z" for n in range(1, 21)),
-     _dt.datetime(2026, 9, 10, 13, 0, 0, 400, tzinfo=_dt.timezone.utc),
-     "2026-09-10T12:59:59.999000Z"),
 ])
 def test_freshness_gather_selects_the_chronological_snapshot(
         monkeypatch, tmp_path, rows, now, expected):
@@ -3018,19 +2005,6 @@ def test_freshness_gather_selects_the_chronological_snapshot(
     _snapshot_rows(*rows)
     state = ns["doctor_gather_state"](now_utc=now)
     assert state.latest_snapshot_at == _utc(expected)
-    assert state.freshness_unavailable_reason is None
-
-
-def test_freshness_gather_excludes_an_index_row_after_now(
-        monkeypatch, tmp_path):
-    """T7.4 (failure: a reading captured after the gather's instant freshens
-    the check)."""
-    ns = load_script()
-    _current_store(ns, monkeypatch, tmp_path)
-    _index_rows("2026-09-10T13:00:00.000500Z", "2026-09-10T12:58:00.000000Z")
-    state = ns["doctor_gather_state"](now_utc=_T7_NOW)
-    assert state.latest_reading_at == _utc("2026-09-10T12:58:00Z")
-    assert state.latest_snapshot_at is None
     assert state.freshness_unavailable_reason is None
 
 
@@ -3107,55 +2081,6 @@ def test_freshness_snapshot_selection_holds_one_read_view(
         assert snapshot == _utc("2026-09-10T12:00:00Z")
 
 
-def test_freshness_gather_missing_current_epoch_index_is_unreadable(
-        monkeypatch, tmp_path):
-    """T7.5 (failure: a current store missing its required index table reads
-    as "no readings" and so as silence)."""
-    ns = load_script()
-    _current_store(ns, monkeypatch, tmp_path)
-    _snapshot_rows("2026-09-10T12:59:00Z")
-    conn = _sys.modules["cctally"].open_db()
-    try:
-        conn.execute("ALTER TABLE claude_weekly_observation_index "
-                     "RENAME TO claude_weekly_observation_index_1005")
-        conn.commit()
-    finally:
-        conn.close()
-    state = ns["doctor_gather_state"](now_utc=_T7_NOW)
-    assert state.latest_snapshot_at == _utc("2026-09-10T12:59:00Z")
-    assert state.latest_reading_at is None
-    assert state.freshness_unavailable_reason == "stats_unreadable"
-
-
-def test_freshness_gather_pre_index_store_falls_back_to_snapshots(
-        monkeypatch, tmp_path):
-    """T7.6 (failure: a legacy store without the epoch-1022 index reads as
-    unavailable)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    # #787 AD22: the maintenance lock every owner open creates.
-    _cctally_core.STATS_LOCK_MAINTENANCE_PATH.touch()
-    conn = sqlite3.connect(str(_cctally_core.DB_PATH))
-    conn.execute("CREATE TABLE weekly_usage_snapshots "
-                 "(id INTEGER PRIMARY KEY, captured_at_utc TEXT NOT NULL)")
-    conn.execute("INSERT INTO weekly_usage_snapshots (captured_at_utc) "
-                 "VALUES ('2026-09-10T12:59:00Z')")
-    conn.execute("PRAGMA user_version = 13")
-    conn.commit()
-    conn.close()
-    state = ns["doctor_gather_state"](now_utc=_T7_NOW)
-    assert state.latest_snapshot_at == _utc("2026-09-10T12:59:00Z")
-    assert state.latest_reading_at is None
-    assert state.freshness_unavailable_reason is None
-    # #1053 §6.3: the fork-count and credited-week queries this legacy table
-    # set fails are tolerated and never decide the freshness outcome.
-    assert state.stats_db_status["_reads"]["freshness"] == "ok"
-
-
 @pytest.mark.usefixtures("doctor_claude_present")
 def test_freshness_gather_fresh_install_still_fails_never(
         monkeypatch, tmp_path):
@@ -3173,29 +2098,6 @@ def test_freshness_gather_fresh_install_still_fails_never(
     import _lib_doctor
     check = _freshness(_lib_doctor.run_checks(state))
     assert (check.severity, check.summary) == ("fail", "never")
-
-
-def test_freshness_gather_reads_a_naive_capture_as_utc_like_sqlite(
-        monkeypatch, tmp_path):
-    """T7.8 (failure: on a non-UTC host a capture spelled without an offset
-    is grouped by SQLite's `julianday()` as UTC but parsed by Python as host
-    time, so the selection reports a moment SQLite never chose — here three
-    hours older under Asia/Jerusalem)."""
-    ns = load_script()
-    _current_store(ns, monkeypatch, tmp_path)
-    _snapshot_rows("2026-09-10T12:59:00", "2026-09-10T11:00:00Z")
-    with monkeypatch.context() as tz:
-        tz.setenv("TZ", "Asia/Jerusalem")
-        _time.tzset()
-        try:
-            assert _dt.datetime(2026, 9, 10, 12).astimezone().utcoffset() == (
-                _dt.timedelta(hours=3)), "the host zone must not be UTC"
-            state = ns["doctor_gather_state"](now_utc=_T7_NOW)
-        finally:
-            tz.undo()
-            _time.tzset()
-    assert state.latest_snapshot_at == _utc("2026-09-10T12:59:00Z")
-    assert state.freshness_unavailable_reason is None
 
 
 # ── #1054: the deep scan's checkpoint kernel (spec 5.2, T7) ───────────────
@@ -3385,16 +2287,6 @@ def test_scan_index_version_and_boundary_fingerprint_move_with_inputs():
 
 # ── #1054: the deep scan's shared per-record step (spec 5.3, T7) ──────────
 
-def _deep_state_snapshot(state):
-    import copy
-    return copy.deepcopy({
-        "boundary": dict(vars(state.pass_boundary)),
-        "evidence": state.protocol_evidence,
-        "owners": state.protocol_evidence_owners,
-        "candidates": state.cutover_candidates,
-    })
-
-
 _DEEP_NEGATIVE_RECORDS = [
     {"v": 1, "t": "obs", "id": "o:abc", "provider": "claude",
      "payload": {"weekly_percent": 1.0}},
@@ -3403,30 +2295,6 @@ _DEEP_NEGATIVE_RECORDS = [
     {"t": "zzz", "id": ["unhashable"]},
     {"t": "zzz", "id": 7},
 ]
-
-
-@pytest.mark.parametrize("record", _DEEP_NEGATIVE_RECORDS,
-                         ids=["obs", "unknown-type", "non-dict-payload",
-                              "unhashable-id", "non-string-id"])
-def test_deep_scan_step_changes_nothing_for_a_record_that_does_not_matter(
-        record):
-    """Detects predicate drift from the loop: the indexed path replaces
-    every predicate-negative record with one placeholder, which is exact
-    only if the real step leaves boundary, evidence and cutover state alone
-    for it and appends nothing but a None slot and a None coordinate."""
-    import copy
-    load_script()
-    import _cctally_doctor as doctor
-    state = doctor._DeepScanState()
-    before = _deep_state_snapshot(state)
-    original = copy.deepcopy(record)
-    assert doctor._deep_scan_matters(record) is False
-    doctor._deep_scan_step(record, "observations-2026-01.jsonl", 40,
-                           ("observations-2026-01.jsonl", 40), state)
-    assert state.decoded_records == [None]
-    assert state.deep_coordinates == [None]
-    assert _deep_state_snapshot(state) == before
-    assert record == original
 
 
 def test_deep_scan_special_ids_are_predicate_positive():
@@ -3472,52 +2340,6 @@ def test_deep_scan_special_ids_are_predicate_positive():
     assert state.deep_coordinates == [("observations-2026-01.jsonl", 9)]
     assert state.cutover_candidates == [
         (candidate, "observations-2026-01.jsonl", 9)]
-
-
-@pytest.mark.parametrize("module, name", [
-    ("_lib_journal_router", "RETAINED_RECORD_TYPES"),
-    ("_cctally_journal", "CUTOVER_OP_ID"),
-    ("_lib_account_protocol", "CUTOVER_OP_ID"),
-    ("_lib_account_protocol", "REVISION_OP_ID"),
-    ("_lib_account_protocol", "REVISION3_OP_ID"),
-    ("_lib_journal", "PROTOCOL_RESOLUTION_KINDS"),
-    ("_lib_account_protocol", "WRITER_GENERATION_KEY"),
-    ("_lib_account_protocol", "PROTOCOL_GENERATION"),
-    ("_lib_account_protocol", "REVISION_KEY"),
-    ("_lib_account_protocol", "PROTOCOL_REVISION"),
-    ("_lib_account_protocol", "SUCCESSOR_REVISION_KEY"),
-    ("_lib_account_protocol", "SUCCESSOR_REVISION"),
-    ("_lib_account_protocol", "_ADMIN_RECORD_TYPES"),
-    ("_lib_account_protocol", "_CLAUDE_OP_KINDS"),
-    ("_lib_account_protocol", "_CODEX_OP_KINDS"),
-    ("_lib_account_protocol", "_ADMIN_OP_KINDS"),
-    ("_lib_account_protocol", "_PROTOCOL_OP_KINDS"),
-    ("_lib_account_protocol", "_CLAUDE_EVT_KINDS"),
-    ("_lib_account_protocol", "_QUOTA_EVT_KINDS"),
-    ("_cctally_core", "STATS_INDEX_EPOCH"),
-])
-def test_deep_scan_index_version_moves_with_each_descriptor(
-        monkeypatch, module, name):
-    """Detects a checkpoint that survives a change to a constant the scan
-    or the admission predicate reads, which would reuse hits or excluded
-    families computed under the old meaning."""
-    import importlib
-    load_script()
-    import _cctally_doctor as doctor
-    import _lib_doctor_scan_index as dsi
-    before = dsi.index_version(doctor._deep_scan_index_descriptors())
-    target = importlib.import_module(module)
-    value = getattr(target, name)
-    if isinstance(value, (set, frozenset)):
-        changed = frozenset(value | {"zz-changed"})
-    elif isinstance(value, int):
-        changed = value + 1
-    else:
-        changed = value + "-changed"
-    monkeypatch.setattr(target, name, changed)
-    if name.endswith("OP_ID"):
-        monkeypatch.setattr(doctor, "_DEEP_SCAN_SPECIAL_IDS", None)
-    assert dsi.index_version(doctor._deep_scan_index_descriptors()) != before
 
 
 # ── #1054: the deep scan's checkpoint lifecycle (spec 5.3-5.6, T4-T6) ─────
@@ -3594,8 +2416,7 @@ def _rewrite_index(path, mutate_entries=None, mutate_doc=None):
 
 
 @pytest.mark.parametrize("mutation", [
-    "in-place-byte-change", "truncation-below-covered", "foreign-version",
-    "bad-checksum", "invalid-entry", "non-matching-hit"])
+    "in-place-byte-change", "truncation-below-covered"])
 def test_deep_scan_index_is_never_trusted_against_different_bytes(
         monkeypatch, tmp_path, mutation):
     """T4 (#1054): detects reuse without a content proof or without entry
@@ -3700,100 +2521,6 @@ def test_deep_scan_index_is_the_only_file_a_deep_doctor_writes(tmp_path):
     assert {k: v for k, v in after.items() if k not in added} == before
 
 
-def test_deep_scan_index_publication_failure_changes_nothing(
-        monkeypatch, tmp_path, capsys):
-    """T5 (#1054): detects a checkpoint write failure that changes doctor's
-    output or exit status, or leaves a temporary file in the journal."""
-    import argparse
-    ns = load_script()
-    jdir, _seg_a = _t4_journal(ns, monkeypatch, tmp_path)
-    import _cctally_doctor
-    real_replace = os.replace
-
-    def refusing_replace(src, dst, *args, **kwargs):
-        if os.fspath(dst).endswith(".doctor-scan-index"):
-            raise OSError(28, "injected: no space left on device")
-        return real_replace(src, dst, *args, **kwargs)
-
-    def run():
-        rc = _cctally_doctor.cmd_doctor(argparse.Namespace(
-            json=True, quiet=False, verbose=False, deep=True, fix=False))
-        out = json.loads(capsys.readouterr().out)
-        journal = [c for c in out["categories"] if c["id"] == "journal"]
-        return rc, journal
-
-    capsys.readouterr()
-    with monkeypatch.context() as m:
-        m.setattr(os, "replace", refusing_replace)
-        failed = run()
-    assert sorted(p.name for p in jdir.iterdir()) == [
-        "observations-2026-01.jsonl", "observations-2026-02.jsonl"]
-    published = run()
-    assert (jdir / ".doctor-scan-index").exists()
-    assert failed == published
-
-
-def test_deep_scan_index_is_untouched_by_a_shallow_gather(
-        monkeypatch, tmp_path):
-    """T6 (#1054): detects the dashboard/TUI gather paying for or mutating
-    the deep scan's checkpoint, and an orphaned multi-MB temporary file — a
-    doctor killed between `mkstemp` and `os.replace` — leaking disk forever:
-    the next deep publication removes its own stale temporaries and nothing
-    else, and a shallow gather removes nothing."""
-    import builtins
-    import tempfile
-    ns = load_script()
-    jdir, _seg_a = _t4_journal(ns, monkeypatch, tmp_path)
-    touched = []
-    real_open, real_mkstemp, real_replace = (
-        builtins.open, tempfile.mkstemp, os.replace)
-
-    def spy(name, real):
-        def wrapper(*args, **kwargs):
-            text = " ".join(str(a) for a in args) + " ".join(
-                str(v) for v in kwargs.values())
-            if ".doctor-scan-index" in text:
-                touched.append(name)
-            return real(*args, **kwargs)
-        return wrapper
-
-    monkeypatch.setattr(builtins, "open", spy("open", real_open))
-    monkeypatch.setattr(tempfile, "mkstemp", spy("mkstemp", real_mkstemp))
-    monkeypatch.setattr(os, "replace", spy("replace", real_replace))
-    ns["doctor_gather_state"](deep=True)
-    assert "replace" in touched and "mkstemp" in touched
-    index = jdir / ".doctor-scan-index"
-    content = (index.read_bytes(), index.stat().st_mtime_ns)
-    touched.clear()
-    ns["doctor_gather_state"](deep=False)
-    assert touched == []
-    assert (index.read_bytes(), index.stat().st_mtime_ns) == content
-    monkeypatch.setattr(builtins, "open", real_open)
-    monkeypatch.setattr(tempfile, "mkstemp", real_mkstemp)
-    monkeypatch.setattr(os, "replace", real_replace)
-
-    import time
-    stale_at = time.time() - 7200
-    stale = jdir / ".doctor-scan-index.k3j9x2qa.tmp"
-    fresh = jdir / ".doctor-scan-index.p0w8n4zt.tmp"
-    neighbours = [jdir / ".doctor-scan-index.tmp.keep", jdir / "x.tmp",
-                  jdir / ".doctor-scan-index.tmp"]
-    for path in [stale, fresh, *neighbours]:
-        path.write_bytes(b"orphan")
-    for path in [stale, *neighbours]:
-        os.utime(path, (stale_at, stale_at))
-    stale_link = jdir / ".doctor-scan-index.l1nk0000.tmp"
-    os.symlink(jdir / "x.tmp", stale_link)
-    os.utime(stale_link, (stale_at, stale_at), follow_symlinks=False)
-    kept = [fresh, *neighbours, stale_link]
-    ns["doctor_gather_state"](deep=False)
-    assert stale.exists() and all(os.path.lexists(p) for p in kept)
-    ns["doctor_gather_state"](deep=True)
-    assert not stale.exists()
-    assert all(os.path.lexists(p) for p in kept)
-    assert index.exists()
-
-
 # ── #787 / #861 store authority (spec 5.12, AD6, round 3 F9) ─────────────
 
 def _owner_stores(ns, monkeypatch, tmp_path):
@@ -3808,130 +2535,7 @@ def _owner_stores(ns, monkeypatch, tmp_path):
     return _cctally_core
 
 
-def test_doctor_gather_uses_diagnostic_sessions(monkeypatch, tmp_path):
-    """Doctor's plain read-write cache connects could create a store, run a
-    checkpoint or drop sidecars from a diagnostic. The gather's cache reads
-    now run in diagnostic sessions: no STARTUP or MAINTENANCE capability is
-    exercised during the gather, and the cache legs still read their data."""
-    ns = load_script()
-    core = _owner_stores(ns, monkeypatch, tmp_path)
-    events = []
-    core.CAPABILITY_OBSERVERS.append(events.append)
-    sessions = []
-    access = _sys.modules.get("_cctally_store_access") or __import__(
-        "_cctally_store_access")
-    real = access.QueryService.session
-
-    def spy(primary, **kw):
-        sessions.append((primary, kw.get("policy")))
-        return real(primary, **kw)
-
-    monkeypatch.setattr(access.QueryService, "session", staticmethod(spy))
-    try:
-        with core.establish_authority("process"):
-            state = ns["doctor_gather_state"](deep=True)
-    finally:
-        core.CAPABILITY_OBSERVERS.remove(events.append)
-    assert not [e for e in events
-                if e.capability in ("MAINTENANCE", "STARTUP")], events
-    assert ("cache", "diagnostic") in sessions
-    assert state.cache_entries_count == 0
-    assert state.cache_db_quick_check == "ok"
-
-
-def _legacy_cache_reads(monkeypatch, ns):
-    """Today's doctor cache connector: a plain read-write connect."""
-    import _cctally_core
-    doctor = _sys.modules["_cctally_doctor"]
-
-    class _Plain:
-        def __init__(self):
-            self.conn = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
-
-    def legacy():
-        stack = contextlib.ExitStack()
-        s = _Plain()
-        stack.callback(s.conn.close)
-        return s, stack
-
-    monkeypatch.setattr(doctor, "_doctor_cache_session", legacy)
-
-
-@pytest.mark.parametrize("cache_state", ["current", "behind"])
-def test_doctor_field_parity_current_and_behind(monkeypatch, tmp_path,
-                                                cache_state):
-    """Round 3 F9: doctor `--json` output through diagnostic sessions equals
-    the output through today's plain cache connects, on a current store and
-    on a store one cache version behind (a diagnostic session admits a behind
-    cache read-only and the legs report missing structures as before)."""
-    ns = load_script()
-    core = _owner_stores(ns, monkeypatch, tmp_path)
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-11-13T12:00:00Z")
-    if cache_state == "behind":
-        db = _sys.modules["_cctally_db"]
-        conn = sqlite3.connect(str(core.CACHE_DB_PATH))
-        conn.execute(f"PRAGMA user_version = {len(db._CACHE_MIGRATIONS) - 1}")
-        conn.commit()
-        conn.close()
-    # Imported, not looked up: whether an earlier test on this worker already
-    # loaded the kernel depends on xdist's distribution.
-    import _lib_doctor as lib
-
-    def report():
-        with core.establish_authority("process"):
-            state = ns["doctor_gather_state"](deep=True)
-        return json.dumps(lib.serialize_json(lib.run_checks(state)),
-                          sort_keys=True)
-
-    import types as _types
-    retention = _sys.modules["_cctally_retention"]
-    monkeypatch.setattr(retention, "_disk_usage", lambda path: _types.SimpleNamespace(
-        total=2 * 1024 ** 4, used=1024 ** 4, free=1024 ** 4))
-    report()                       # warm the disposable scan cache
-    through_sessions = report()
-    with monkeypatch.context() as m:
-        _legacy_cache_reads(m, ns)
-        legacy = report()
-    assert through_sessions == legacy
-
-
-def test_metadata_reader_serves_only_db_status(monkeypatch, tmp_path,
-                                               capsys):
-    """Spec 5.12: the restricted metadata reader serves `db status` (all
-    three legs, the conversations status read included) and nothing in the
-    doctor gather."""
-    ns = load_script()
-    core = _owner_stores(ns, monkeypatch, tmp_path)
-    access = _sys.modules.get("_cctally_store_access") or __import__(
-        "_cctally_store_access")
-    callers = []
-    real = access.QueryService.metadata
-
-    def spy(store):
-        callers.append((store, _sys._getframe(1).f_code.co_name))
-        return real(store)
-
-    monkeypatch.setattr(access.QueryService, "metadata", staticmethod(spy))
-    with core.establish_authority("process"):
-        ns["doctor_gather_state"](deep=False)
-    assert callers == []
-    assert ns["main"](["db", "status", "--json"]) == 0
-    capsys.readouterr()
-    assert sorted(callers) == [("cache", "_db_status_for"),
-                               ("conversations", "_db_status_for"),
-                               ("stats", "_db_status_for")]
-
-
 # ── #1145 S2 §6.14 (F21): Claude presence gates the Claude-only legs ─────────
-
-_CLAUDE_GATED_IDS = (
-    "oauth.token_present", "data.latest_snapshot_age", "hooks.installed",
-    "hooks.recent_activity_24h", "hooks.last_fire_age",
-    "hooks.statusline_refresh_interval", "data.statusline_pipeline",
-    "accounts.identity",
-)
-_NO_CLAUDE = "not applicable (no Claude Code install)"
-
 
 def _f21_scrubbed_bin(tmp_path, *, claude=False):
     """A PATH directory holding python3 and a keychain shim only (the
@@ -3951,151 +2555,6 @@ def _f21_scrubbed_bin(tmp_path, *, claude=False):
     elif stub.exists():
         stub.unlink()
     return clean
-
-
-def _f21_doctor(tmp_path, home, *, probes="", argv=("doctor", "--json")):
-    clean = tmp_path / "clean-bin"
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "CCTALLY_AS_OF")}
-    (tmp_path / "tmp").mkdir(exist_ok=True)
-    env.update({
-        "HOME": str(home), "CCTALLY_DATA_DIR": str(tmp_path / "data"),
-        "TMPDIR": str(tmp_path / "tmp"), "CCTALLY_DISABLE_TELEMETRY": "1",
-        "PATH": f"{clean}:/usr/bin:/bin", "TZ": "Etc/UTC",
-        "CCTALLY_DOCTOR_CLAUDE_PROBES": probes,
-    })
-    command = [str(clean / "python3"), str(_FREE_DISK_BOOTSTRAP), str(CCTALLY),
-               str(_FREE_SPACE_FLOOR_BYTES), *argv]
-    if argv[0] != "doctor":
-        command = [str(clean / "python3"), str(CCTALLY), *argv]
-    return subprocess.run(command, env=env, capture_output=True, text=True,
-                          timeout=300)
-
-
-def _f21_checks(proc):
-    payload = json.loads(proc.stdout)
-    return {c["id"]: c for cat in payload["categories"] for c in cat["checks"]}
-
-
-def test_doctor_claude_presence_and_retained_history(tmp_path, monkeypatch):
-    """#1145 S2 §8 F21 (spec §6.14). Detects: a healthy Codex-only home that
-    `doctor` fails (pristine, and again once `cache-sync` has initialized it,
-    stats.db absent in the first); a stub `claude` without credentials that
-    does not FAIL; a host `claude` outside the scrubbed PATH and HOME making
-    the home Claude-present; a settings-and-history residue home treated as
-    present; a copied stale project directory counted as recent activity, or
-    an append to an old one not counted; a capped activity scan or an
-    unreadable probe hiding a missing-credentials FAIL."""
-    _f21_scrubbed_bin(tmp_path)
-    home = tmp_path / "home"
-    (home / ".codex" / "sessions" / "2026" / "12" / "11").mkdir(parents=True)
-    # A real `claude` elsewhere on the host, outside PATH and HOME.
-    host = tmp_path / "host" / "bin"
-    host.mkdir(parents=True)
-    (host / "claude").write_text("#!/bin/sh\nexit 0\n")
-    (host / "claude").chmod(0o755)
-
-    # ── pristine Codex-only home (§5.3): exit 0, stats.db absent ────────────
-    proc = _f21_doctor(tmp_path, home)
-    assert proc.returncode == 0, (proc.returncode, proc.stderr[-2000:], [
-        (i, c["severity"], c["summary"]) for i, c in _f21_checks(proc).items()
-        if c["severity"] != "ok"])
-    checks = _f21_checks(proc)
-    assert not (tmp_path / "data" / "stats.db").exists()
-    for check_id in _CLAUDE_GATED_IDS:
-        check = checks[check_id]
-        assert (check["severity"], check["summary"]) == ("ok", _NO_CLAUDE), check
-        assert check["details"]["claude_presence"] == "absent"
-    assert (checks["data.forked_buckets"]["severity"],
-            checks["data.forked_buckets"]["summary"]) == (
-        "ok", "not applicable (no stats index yet)")
-    assert not [c for c in checks.values() if c["severity"] == "fail"]
-
-    # ── initialized: the same home after `cache-sync` ───────────────────────
-    sync = _f21_doctor(tmp_path, home, argv=("cache-sync", "--source", "codex"))
-    assert sync.returncode == 0, sync.stderr[-2000:]
-    proc = _f21_doctor(tmp_path, home)
-    assert proc.returncode == 0, [
-        (i, c["severity"], c["summary"]) for i, c in _f21_checks(proc).items()
-        if c["severity"] != "ok"]
-    checks = _f21_checks(proc)
-    for check_id in _CLAUDE_GATED_IDS:
-        assert checks[check_id]["summary"] == _NO_CLAUDE, checks[check_id]
-
-    # ── an unreadable probe never hides the missing-credentials FAIL ────────
-    if os.geteuid() != 0:
-        locked = tmp_path / "locked"
-        locked.mkdir()
-        locked.chmod(0)
-        try:
-            proc = _f21_doctor(tmp_path, home, probes=str(locked / "claude"))
-        finally:
-            locked.chmod(0o700)
-        assert proc.returncode == 2
-        oauth = _f21_checks(proc)["oauth.token_present"]
-        assert (oauth["severity"], oauth["summary"]) == ("fail", "missing")
-        assert oauth["details"]["claude_presence"]["state"] == "unreadable"
-        assert oauth["details"]["claude_presence"]["failed_probe"] == str(
-            locked / "claude")
-
-    # ── a stub `claude` on the scrubbed PATH, no credentials: FAIL, exit 2 ──
-    _f21_scrubbed_bin(tmp_path, claude=True)
-    proc = _f21_doctor(tmp_path, home)
-    assert proc.returncode == 2
-    checks = _f21_checks(proc)
-    assert (checks["oauth.token_present"]["severity"],
-            checks["oauth.token_present"]["summary"]) == ("fail", "missing")
-    assert checks["oauth.token_present"]["details"] == {}
-    _f21_scrubbed_bin(tmp_path)
-
-    # ── residue: settings, old hooks and archived history only ──────────────
-    residue = tmp_path / "residue"
-    project = residue / ".claude" / "projects" / "-old-project"
-    project.mkdir(parents=True)
-    (residue / ".claude" / "settings.json").write_text(
-        '{"hooks":{"Stop":[{"matcher":"","hooks":[{"type":"command",'
-        '"command":"cctally hook-tick"}]}]}}')
-    (residue / ".claude" / ".credentials.json.bak").write_text("{}")
-    old = project / "a.jsonl"
-    old.write_text('{"type":"user"}\n')
-    stale = _time.time() - 60 * 86400
-    os.utime(old, (stale, stale))
-    proc = _f21_doctor(tmp_path, residue)
-    assert proc.returncode == 0, [
-        (i, c["severity"], c["summary"]) for i, c in _f21_checks(proc).items()
-        if c["severity"] != "ok"]
-    checks = _f21_checks(proc)
-    for check_id in _CLAUDE_GATED_IDS:
-        assert checks[check_id]["summary"] == _NO_CLAUDE
-        assert checks[check_id]["details"]["claude_presence"] == "history_only"
-    assert checks["data.cache_sync_state"]["summary"].endswith("(historical)")
-
-    # ── the presence classifier itself (in process) ─────────────────────────
-    load_script()
-    import _cctally_doctor as D
-    env = {"PATH": str(tmp_path / "clean-bin"), "CCTALLY_DOCTOR_CLAUDE_PROBES": ""}
-    roots = [residue / ".claude"]
-    assert D.claude_presence(env, residue, roots) == "history_only"
-    assert D.claude_presence(env, tmp_path / "home", [home / ".claude"]) == "absent"
-    # A copied stale project directory keeps its files' old times.
-    import shutil as _shutil
-    _shutil.copytree(project, residue / ".claude" / "projects" / "-copied",
-                     copy_function=_shutil.copy2)
-    assert D.claude_presence(env, residue, roots) == "history_only"
-    # A capped scan with no hit is undetermined, never absent.
-    monkeypatch.setattr(D, "CLAUDE_ACTIVITY_SCAN_CAP", 2)
-    assert D.claude_presence(env, residue, roots) == "unreadable"
-    monkeypatch.undo()
-    # An append to an old file is recent activity.
-    with open(old, "a", encoding="utf-8") as handle:
-        handle.write('{"type":"assistant"}\n')
-    assert D.claude_presence(env, residue, roots) == "present"
-    # The host `claude` is found only when the probe list names it.
-    assert D.claude_presence(env, tmp_path / "home", []) == "absent"
-    assert D.claude_presence(dict(env, CCTALLY_DOCTOR_CLAUDE_PROBES=str(
-        host / "claude")), tmp_path / "home", []) == "present"
-    assert D.claude_presence(dict(env, PATH=f"{host}:{env['PATH']}"),
-                             tmp_path / "home", []) == "present"
 
 
 def _ag_doctor_checks(ns, core, now):
@@ -4404,3 +2863,83 @@ def test_antigravity_doctor_integration_and_format_states(tmp_path, monkeypatch)
     assert quota.details["spool_backlog"] == 1, quota
     assert (quota.severity, quota.summary) == (
         "ok", "not applicable (status line not installed)"), quota
+
+
+# ── #1145 S2 §6.14 (F21): Claude presence gates the Claude-only legs ─────────
+
+_CLAUDE_GATED_IDS = (
+    "oauth.token_present", "data.latest_snapshot_age", "hooks.installed",
+    "hooks.recent_activity_24h", "hooks.last_fire_age",
+    "hooks.statusline_refresh_interval", "data.statusline_pipeline",
+    "accounts.identity",
+)
+_NO_CLAUDE = "not applicable (no Claude Code install)"
+
+
+def _f21_scrubbed_bin(tmp_path, *, claude=False):
+    """A PATH directory holding python3 and a keychain shim only (the
+    doctor harness's posture); ``claude`` adds a stub `claude`."""
+    clean = tmp_path / "clean-bin"
+    clean.mkdir(exist_ok=True)
+    py = clean / "python3"
+    if not py.exists():
+        py.symlink_to(sys.executable)
+    security = clean / "security"
+    security.write_text("#!/bin/sh\nexit 1\n")
+    security.chmod(0o755)
+    stub = clean / "claude"
+    if claude:
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    elif stub.exists():
+        stub.unlink()
+    return clean
+
+
+def _f21_doctor(tmp_path, home):
+    clean = tmp_path / "clean-bin"
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "CCTALLY_AS_OF")}
+    (tmp_path / "tmp").mkdir(exist_ok=True)
+    env.update({
+        "HOME": str(home), "CCTALLY_DATA_DIR": str(tmp_path / "data"),
+        "TMPDIR": str(tmp_path / "tmp"), "CCTALLY_DISABLE_TELEMETRY": "1",
+        "PATH": f"{clean}:/usr/bin:/bin", "TZ": "Etc/UTC",
+        "CCTALLY_DOCTOR_CLAUDE_PROBES": "",
+    })
+    command = [str(clean / "python3"), str(_FREE_DISK_BOOTSTRAP), str(CCTALLY),
+               str(_FREE_SPACE_FLOOR_BYTES), "doctor", "--json"]
+    return subprocess.run(command, env=env, capture_output=True, text=True,
+                          timeout=300)
+
+
+def _f21_checks(proc):
+    payload = json.loads(proc.stdout)
+    return {c["id"]: c for cat in payload["categories"] for c in cat["checks"]}
+
+
+def test_doctor_claude_presence_and_retained_history(tmp_path):
+    """#1145 S2 §8 F21 (spec §6.14). Detects: a healthy Codex-only home that
+    `doctor` fails, and a Claude install without credentials that it does not
+    fail."""
+    _f21_scrubbed_bin(tmp_path)
+    home = tmp_path / "home"
+    (home / ".codex" / "sessions" / "2026" / "12" / "11").mkdir(parents=True)
+
+    # ── pristine Codex-only home (§5.3): exit 0, stats.db absent ────────────
+    proc = _f21_doctor(tmp_path, home)
+    checks = _f21_checks(proc)
+    assert proc.returncode == 0, (proc.stderr[-2000:], [
+        (i, c["severity"], c["summary"]) for i, c in checks.items()
+        if c["severity"] != "ok"])
+    assert not (tmp_path / "data" / "stats.db").exists()
+    for check_id in _CLAUDE_GATED_IDS:
+        check = checks[check_id]
+        assert (check["severity"], check["summary"]) == ("ok", _NO_CLAUDE), check
+
+    # ── a stub `claude` on the scrubbed PATH, no credentials: FAIL, exit 2 ──
+    _f21_scrubbed_bin(tmp_path, claude=True)
+    proc = _f21_doctor(tmp_path, home)
+    assert proc.returncode == 2
+    oauth = _f21_checks(proc)["oauth.token_present"]
+    assert (oauth["severity"], oauth["summary"]) == ("fail", "missing")

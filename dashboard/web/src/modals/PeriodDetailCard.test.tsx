@@ -66,7 +66,7 @@ describe('PeriodDetailCard', () => {
         row={periodRow({ label: '04-16' })}
         variant="daily"
         accentClass="accent-indigo"
-        providerLegs={{ claude, codex: null }}
+        providerLegs={[{ source: 'claude', row: claude }, { source: 'codex', row: null }]}
       />,
     );
 

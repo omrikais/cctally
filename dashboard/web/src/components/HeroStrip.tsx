@@ -16,12 +16,16 @@ import {
 } from '../lib/dashboardPresentation';
 import { joinCodexQuotaLabels } from '../lib/sourceRows';
 import { combinedHeading, combinedPresentation, warningForDomain } from '../lib/sourceGating';
+import { allComposition, allProviders } from '../lib/allComposition';
+import { weekSpend } from '../lib/antigravity';
+import { PROVIDER_LABEL } from '../lib/providers';
 import { trendVocabulary } from '../lib/trendVocabulary';
 import { claudeWeekShortReason, selectClaudeAccountWeek } from '../store/claudeWeek';
 import { resolveSourceView } from '../store/sourceView';
 import { useAccountScope } from '../hooks/useScopedSnapshot';
 import { sourceAccounts } from '../store/accountFocus';
 import { AccountHeroCards } from './AccountHeroCards';
+import { AntigravityAllBlock, AntigravityHero, antigravityShareLabel } from './AntigravityHero';
 import { PanelReadFailure } from './PanelReadFailure';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import type {
@@ -29,6 +33,7 @@ import type {
   AllCombinedLeg,
   AllCombinedPeriod,
   AllSourceData,
+  AntigravitySourceEntry,
   CodexSourceData,
   DashboardSelection,
   Envelope,
@@ -164,6 +169,7 @@ const HERO_REGION_NAME: Record<DashboardSelection, string> = {
   all: 'Combined usage summary',
   claude: 'Claude cycle usage summary',
   codex: 'Codex cycle usage summary',
+  antigravity: 'Antigravity usage summary',
 };
 
 function HeroSpendFigure({
@@ -234,7 +240,9 @@ export function HeroStrip() {
   const openCurrentWeek = () => dispatch({ type: 'OPEN_MODAL', kind: 'current-week' });
   const activate = openCurrentWeek;
 
-  const body = <SharedHero source={activeSource} env={env} ctx={ctx} verdict={verdict} />;
+  const body = activeSource === 'antigravity'
+    ? <AntigravityHero entry={env?.sources?.antigravity ?? null} nowMs={snapshotNowMs(env)} />
+    : <SharedHero source={activeSource} env={env} ctx={ctx} verdict={verdict} />;
 
   return (
     <section
@@ -615,6 +623,17 @@ function SharedHero({
   const withheldReason = published ? null : combined.unavailable;
   const claudeLeg = combined.legs?.claude ?? null;
   const codexLeg = combined.legs?.codex ?? null;
+  // Null while Antigravity takes no part, which keeps the two-provider hero.
+  const antigravity = allProviders(env).includes('antigravity')
+    ? env?.sources?.antigravity ?? null : null;
+  const antigravityLeg = combined.legs?.antigravity ?? null;
+  // Antigravity can bring four qualifications at once. They are one statement
+  // about one share, so they are one chip, with every sentence behind it.
+  const [antigravityNotes, qualifications] = [
+    combined.qualifications.filter((item) => item.provider === 'antigravity'),
+    combined.qualifications.filter((item) => item.provider !== 'antigravity'),
+  ];
+  const antigravityNote = antigravityNotes.map((item) => item.message).join(' ');
   const hasAccountCycles = claudeLeg?.scope === 'account_cycles'
     || codexLeg?.scope === 'account_cycles';
   // A WITHHELD figure is not "no data". Under decoration both providers have
@@ -685,9 +704,14 @@ function SharedHero({
   const claudeLegFailed = claudeRead.status === 'failed'
     || panelReadState(env, 'claude', 'daily')[0].status === 'failed';
   const codexLegFailed = codexRead.status === 'failed';
-  const legsLostToFailure = withheldReason != null && (claudeLegFailed || codexLegFailed);
-  const claudeOwnSpendUsd = legsLostToFailure ? cw?.spent_usd ?? null : null;
-  const codexOwnSpendUsd = legsLostToFailure && cycle != null ? spentUsd : null;
+  // #1146 — the same when Antigravity alone could not be added.
+  const causes = allComposition(env?.sources?.all).combined_unavailable?.causes ?? [];
+  const withheldByAntigravity = withheldReason != null && causes.length > 0
+    && causes.every((cause) => cause.provider === 'antigravity');
+  const legsLost = withheldByAntigravity
+    || (withheldReason != null && (claudeLegFailed || codexLegFailed));
+  const claudeOwnSpendUsd = legsLost ? cw?.spent_usd ?? null : null;
+  const codexOwnSpendUsd = legsLost && cycle != null ? spentUsd : null;
   // Under focus the account answers, including when its answer is "no figure".
   // Falling through to `h.used_pct` would publish the owner's percentage as
   // this account's own. This is the headline layer of the rule
@@ -764,6 +788,7 @@ function SharedHero({
             resetInSec={codexResetSeconds}
           />
         </div>
+        {antigravity != null && <AntigravityAllBlock entry={antigravity} nowMs={nowMs} />}
         {claudeFailure}
         {codexFailure}
       </div>
@@ -798,7 +823,7 @@ function SharedHero({
               : published
                 ? (
                   <span data-testid="hero-combined-no-data">
-                    no accounting in either current cycle
+                    no accounting in {antigravity != null ? 'any' : 'either'} current cycle
                   </span>
                 )
                 : null}
@@ -810,7 +835,7 @@ function SharedHero({
         ) : null}
         {combined.qualifications.length > 0 ? (
           <div className="hs-sub hero-combined-qualifications">
-            {combined.qualifications.map((qualification) => (
+            {qualifications.map((qualification) => (
               <span
                 key={qualification.code + (qualification.provider ?? '')}
                 className="chip hero-combined-qualification"
@@ -822,6 +847,17 @@ function SharedHero({
                 {qualificationChipLabel(qualification)}
               </span>
             ))}
+            {antigravityNotes.length > 0 && (
+              <span
+                className="chip hero-combined-qualification"
+                data-testid="hero-combined-qualification"
+                data-code="antigravity"
+                title={antigravityNote}
+                aria-label={antigravityNote}
+              >
+                {antigravityShareLabel(antigravityLeg?.state, antigravity)}
+              </span>
+            )}
           </div>
         ) : null}
       </div>
@@ -860,15 +896,18 @@ function SharedHero({
             />
           </span>
         </div>
+        {antigravity != null && (
+          <div className="sup-row">
+            <span className="sup-l">Antigravity · calendar week</span>
+            <span className="sup-v" data-testid="hero-leg-antigravity">
+              <AntigravityLeg entry={antigravity} />
+            </span>
+          </div>
+        )}
       </div>
     </>
   );
 }
-
-const PROVIDER_LABEL: Record<SourceName, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-};
 
 // The server's own snapshot instant, which is what every hero countdown is
 // measured from. It is refreshed on each tick beside the values it bounds, so
@@ -973,8 +1012,8 @@ function LegAmount({
   // An account IS focused and has no figure. Distinct from a null
   // `focusedCostUsd`, which also means "nothing is focused".
   absent?: boolean;
-  // #1179 — the provider's own current-cycle spend, when a failed read withheld
-  // the legs. Consulted only where the row would say "no data".
+  // #1179 — the provider's own current-cycle spend, when another provider
+  // withheld the legs. Consulted only where the row would say "no data".
   ownSpendUsd: number | null;
   read: ProviderReadState['status'];
 }) {
@@ -1013,6 +1052,24 @@ function LegAmount({
     );
   }
   return <>{fmt.usd2(leg.cost_usd)}</>;
+}
+
+// #1146 — Antigravity's row reads its own week, so an unpriced or uncounted one
+// says which it is; the leg beside it only says whether it was added.
+function AntigravityLeg({ entry }: { entry: AntigravitySourceEntry }) {
+  const spend = weekSpend(entry);
+  if (spend.kind === 'figure') {
+    return (
+      <span title={spend.note}>
+        {spend.lowerBound && <><span className="sr-only">at least </span><span aria-hidden="true">≥</span></>}
+        {spend.text}
+      </span>
+    );
+  }
+  const text = {
+    withheld: 'no known cost', 'not-counted': 'not counted', none: 'no data', unread: 'not read',
+  }[spend.kind];
+  return <span className="hero-leg-no-data" title={spend.note ?? undefined}>{text}</span>;
 }
 
 // Qualifications arrive as `{code, message}`. The chip is the short sighted

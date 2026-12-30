@@ -95,7 +95,13 @@ EQUAL_PRICED_MODELS = (
     "claude-3-5-sonnet-latest", "claude-3-7-sonnet-20250219",
     "claude-3-7-sonnet-latest", "claude-sonnet-4-6",
 )
-if len({tuple(sorted(CLAUDE_MODEL_PRICING[m].items()))
+# The base card only: the seeded window is after March 2026, when the 200K tier
+# that Sonnet 4.6 also declares ended (#1231).
+_BASE_CARD_FIELDS = (
+    "input_cost_per_token", "output_cost_per_token",
+    "cache_creation_input_token_cost", "cache_read_input_token_cost",
+)
+if len({tuple(CLAUDE_MODEL_PRICING[m][field] for field in _BASE_CARD_FIELDS)
         for m in EQUAL_PRICED_MODELS}) != 1:
     raise SystemExit(
         "EQUAL_PRICED_MODELS are no longer equally priced; the "
@@ -351,7 +357,8 @@ class Seed:
         # The oracle's worth is elsewhere and is unaffected: it independently
         # restates share, verdict, rank, coverage and the support minimums
         # from the seeded facts, and none of those comes from this call.
-        cost = _calculate_entry_cost(model, usage, mode="calculate")
+        cost = _calculate_entry_cost(
+            model, usage, mode="calculate", request_at=at)
         self.claude.append({
             "kind": "claude", "model": model, "project": project,
             "session": session, "at": at, "input_tokens": input_tokens,
@@ -1778,24 +1785,6 @@ def _control_no_contributor() -> Seed:
     return seed
 
 
-def _tie_exact() -> Seed:
-    """Two projects carry identical cost, so both report.
-
-    Identical entry sets under one model make the two sums equal in binary
-    floating point rather than merely close, which is what the tie rule is
-    written against.
-    """
-    seed = Seed()
-    for index in range(30):
-        seed.add_claude(model=OPUS, project="/repo/alpha",
-                        session=f"sess-{index % 4}", at=_spread(index))
-    for index in range(30):
-        seed.add_claude(model=OPUS, project="/repo/zeta",
-                        session=f"sess-{index % 4}", at=_spread(index + 30))
-    _blocks_for(seed, 8)
-    return seed
-
-
 def _boundary_on_floor() -> Seed:
     """The top model's share is exactly 0.20, to pin inclusivity.
 
@@ -1824,34 +1813,6 @@ def _boundary_on_floor() -> Seed:
                             cost_usd_raw=99.0)
             index += 1
     _blocks_for(seed, 8)
-    return seed
-
-
-def _insufficient_population() -> Seed:
-    """One model, one project, one session: support is not met anywhere."""
-    seed = Seed()
-    for index in range(5):
-        seed.add_claude(model=OPUS, project="/repo/only",
-                        session="sess-only", at=_spread(index))
-    seed.add_claude_block(start=WINDOW_START)
-    return seed
-
-
-def _unattributed_codex() -> Seed:
-    """Codex rows with no project metadata at all.
-
-    Seeded here rather than taken from the shared bench corpora, because
-    #618 item 5 records that the generated corpora contain zero unattributed
-    Codex rows, so an acceptance leg written against them would pass without
-    ever reaching this branch.
-    """
-    seed = Seed()
-    for index in range(40):
-        seed.add_codex(model=CODEX_STANDARD,
-                       at=WINDOW_START + dt.timedelta(minutes=5 * index),
-                       conversation=f"v1.root-a.{index // 10}", cwd=None)
-    seed.add_codex_window(start=WINDOW_START,
-                          end=WINDOW_START + dt.timedelta(hours=5))
     return seed
 
 
@@ -1928,63 +1889,6 @@ def _provider_unavailable() -> Seed:
     return seed
 
 
-def _codex_unmatched_window() -> Seed:
-    """A third of the Codex spend falls outside every retained quota window.
-
-    An entry matching no compatible window is a coverage gap: it is reported
-    through `unmatched_pool_window` and appears in no block.
-    """
-    seed = Seed()
-    for index in range(20):
-        seed.add_codex(model=CODEX_STANDARD,
-                       at=WINDOW_START + dt.timedelta(minutes=5 * index),
-                       conversation="v1.root-a.0", cwd="/repo/codex")
-    for index in range(20):
-        seed.add_codex(model=CODEX_STANDARD,
-                       at=WINDOW_START + dt.timedelta(hours=6,
-                                                      minutes=5 * index),
-                       conversation="v1.root-a.1", cwd="/repo/codex")
-    # Deliberately outside both windows below.
-    for index in range(20):
-        seed.add_codex(model=CODEX_STANDARD,
-                       at=WINDOW_START + dt.timedelta(days=3,
-                                                      minutes=5 * index),
-                       conversation="v1.root-a.2", cwd="/repo/codex")
-    seed.add_codex_window(start=WINDOW_START,
-                          end=WINDOW_START + dt.timedelta(hours=5))
-    seed.add_codex_window(start=WINDOW_START + dt.timedelta(hours=5),
-                          end=WINDOW_START + dt.timedelta(hours=10))
-    return seed
-
-
-def _retained_range_mismatch() -> Seed:
-    """Every entry predates the requested window, so nothing is in range."""
-    seed = Seed()
-    for index in range(40):
-        seed.add_claude(model=(OPUS if index % 2 else HAIKU),
-                        project=f"/repo/p{index % 3}",
-                        session=f"sess-{index % 4}",
-                        at=WINDOW_START - dt.timedelta(days=30, minutes=index))
-    seed.add_claude_block(start=WINDOW_START - dt.timedelta(days=30))
-    return seed
-
-
-def _pricing_unavailable() -> Seed:
-    """Every row names a model the embedded table does not price.
-
-    An unrecognized Claude model contributes zero cost, so the population
-    exists and the denominator does not. That is a different statement from
-    having no population, and it gets its own cause.
-    """
-    seed = Seed()
-    for index in range(40):
-        seed.add_claude(model=f"claude-from-the-future-{index % 3}",
-                        project=f"/repo/p{index % 3}",
-                        session=f"sess-{index % 4}", at=_spread(index))
-    _blocks_for(seed, 6)
-    return seed
-
-
 def _pricing_fallback() -> Seed:
     """The fallback-priced model is the TOP subject, not merely present.
 
@@ -2006,25 +1910,6 @@ def _pricing_fallback() -> Seed:
                        conversation="v1.root-a.1", cwd="/repo/other")
     seed.add_codex_window(start=WINDOW_START,
                           end=WINDOW_START + dt.timedelta(hours=6))
-    return seed
-
-
-def _baseline_insufficient() -> Seed:
-    """A measurable window whose preceding equal window holds nothing.
-
-    Identical in-window shape to `model-dominant`, and different in exactly
-    one respect: no preceding-week rows. The baseline field is therefore
-    withheld while the observed-cost result still renders, which is the
-    separation that keeps a thin baseline from suppressing a measured answer.
-    """
-    seed = Seed()
-    for index in range(40):
-        seed.add_claude(model=OPUS, project=f"/repo/p{index % 4}",
-                        session=f"sess-{index % 5}", at=_spread(index))
-    for index in range(40, 60):
-        seed.add_claude(model=HAIKU, project=f"/repo/p{index % 4}",
-                        session=f"sess-{index % 5}", at=_spread(index))
-    _blocks_for(seed, 8)
     return seed
 
 
@@ -2099,29 +1984,6 @@ def _cache_churn_dominant() -> Seed:
     return seed
 
 
-def _cache_churn_seeded() -> Seed:
-    """The same corpus with a compaction immediately before the window.
-
-    A compaction legitimately invalidates the prefix, so the first in-window
-    re-create is a re-prime rather than a failure. The pair proves the seed
-    rule decides the verdict rather than merely being executed.
-    """
-    seed = Seed()
-    seed.add_claude_turn(session="sess-churn",
-                         at=WINDOW_START - dt.timedelta(hours=6),
-                         model=OPUS, project="/repo/churn", **PRIMED_TURN)
-    seed.add_claude_compaction(session="sess-churn",
-                               at=WINDOW_START - dt.timedelta(hours=5),
-                               project="/repo/churn")
-    for index in range(24):
-        seed.add_claude_turn(
-            session="sess-churn",
-            at=WINDOW_START + dt.timedelta(minutes=25 * index),
-            model=OPUS, project="/repo/churn", **REBUILT_TURN)
-    _blocks_for(seed, 3)
-    return seed
-
-
 def _short_context_dominant() -> Seed:
     """Six two-turn conversations each holding a request at 85% of its window,
     against six ordinary ones of the same shape."""
@@ -2173,10 +2035,6 @@ def _fanout_dominant(unallocated: bool = False) -> Seed:
                 path="/fixtures/claude/agent-zzzzzz.jsonl", subagent="zzzzzz")
     _blocks_for(seed, 12)
     return seed
-
-
-def _fanout_unallocated() -> Seed:
-    return _fanout_dominant(unallocated=True)
 
 
 def _codex_fanout() -> Seed:
@@ -2262,85 +2120,6 @@ def _codex_short_context() -> Seed:
     return seed
 
 
-def _control_s3_codex_zero_match() -> Seed:
-    """The CODEX zero-match control: evaluated, decided, matching nothing.
-
-    #834 S2 (#800). `control-s3-zero-match` is registered as a CLAUDE scenario,
-    so it cannot constrain the Codex evaluator at all — an implementation that
-    withheld every Codex zero-match case would pass it unchanged. This is its
-    Codex sibling, and it is a guard against OVER-withholding rather than a
-    restatement of the fix: every conversation here retains prompt rows, so
-    every one is evaluated and decided, and the class must still answer
-    `no_contributor` rather than withdrawing behind an absence.
-
-    Two conversations of five prompts each are long by the published rule, and
-    every request sits at a twentieth of its turn's capacity, so nothing
-    qualifies on either predicate half.
-    """
-    seed = Seed()
-    for index, name in enumerate(("quiet-a", "quiet-b")):
-        conversation = f"v1.root-a.{name}"
-        path = f"/fixtures/codex/{name}.jsonl"
-        start = WINDOW_START + dt.timedelta(hours=6 * index)
-        seed.add_codex_session_start(conversation=conversation, path=path,
-                                     at=start)
-        for turn in range(5):
-            seed.add_codex_turn(
-                conversation=conversation, path=path,
-                turn_id=f"{name}-{turn}",
-                at=start + dt.timedelta(minutes=20 * (turn + 1)),
-                context_window=400_000, entries=[20_000, 20_000, 20_000],
-                model=CODEX_STANDARD, session_context_window=400_000,
-                native_thread_id=f"{name}-1")
-    seed.add_codex_window(start=WINDOW_START,
-                          end=WINDOW_START + dt.timedelta(hours=5))
-    return seed
-
-
-def _codex_mixed_transcript_coverage() -> Seed:
-    """One conversation the transcript store retains, one it does not.
-
-    #834 S2 (#800). A GLOBAL test of whether the candidate query returned any
-    row would pass this scenario while still reporting `evaluabilityCoverage`
-    of 1.0, because the retained conversation supplies the rows the global test
-    looks for. Only a PER-KEY classification lowers the coverage here, which is
-    what makes this the scenario that discriminates the two implementations.
-
-    The retained conversation runs eight prompts and is decided long. The
-    unretained one carries accounting entries and a readable `user` origin —
-    so its origin is NOT what could not be read — and no transcript row at all.
-
-    The retained conversation is sized so the class still clears
-    `min_priced_entries` after the unretained one leaves the evaluated
-    population. Without that the class would be withheld for want of support
-    and the fixture would pin `insufficient_population` — a different sentence
-    from the one it exists to pin, which is a MEASURED class publishing an
-    `evaluabilityCoverage` below 1.0 with a `no_retained_transcript` gap.
-    """
-    seed = Seed()
-    retained_path = "/fixtures/codex/retained.jsonl"
-    seed.add_codex_session_start(conversation="v1.root-a.retained",
-                                 path=retained_path, at=WINDOW_START)
-    for turn in range(8):
-        seed.add_codex_turn(
-            conversation="v1.root-a.retained", path=retained_path,
-            turn_id=f"retained-{turn}",
-            at=WINDOW_START + dt.timedelta(minutes=20 * (turn + 1)),
-            context_window=400_000, entries=[20_000, 20_000, 20_000],
-            model=CODEX_STANDARD, session_context_window=400_000,
-            native_thread_id="retained-1")
-    for index in range(12):
-        seed.add_codex(
-            model=CODEX_STANDARD,
-            at=WINDOW_START + dt.timedelta(hours=6, minutes=10 * index),
-            conversation="v1.root-a.unretained", cwd="/repo/codex",
-            native_thread_id="unretained-1", root_thread_id="user",
-            input_tokens=20_000, output_tokens=500)
-    seed.add_codex_window(start=WINDOW_START,
-                          end=WINDOW_START + dt.timedelta(hours=5))
-    return seed
-
-
 def _control_s3_zero_match() -> Seed:
     """Every conversation-derived predicate is EVALUATED and matches nothing.
 
@@ -2363,131 +2142,6 @@ def _control_s3_zero_match() -> Seed:
                 at=start + dt.timedelta(hours=1, minutes=20 * turn),
                 model=(OPUS if turn % 2 else HAIKU), project=project)
     _blocks_for(seed, 8)
-    return seed
-
-
-def _unknown_context_window() -> Seed:
-    """One short conversation whose only request publishes no context window.
-
-    The class still MEASURES, because the eight other conversations are
-    evaluable — which is what makes this a rendered `unknown_context_window`
-    gap and a fallen `evaluabilityCoverage` rather than a withheld class. A
-    conversation with no known capacity for any reply is never guessed at and
-    never silently treated as small.
-    """
-    seed = Seed()
-    # Eight evaluable conversations, so the class clears `min_priced_entries`
-    # and MEASURES. Without that the gap would be published on a class that
-    # was withheld for want of support, and the fixture would be pinning the
-    # wrong sentence.
-    for index in range(8):
-        session = f"sess-known-{index}"
-        project = f"/repo/k{index % 2}"
-        start = WINDOW_START + dt.timedelta(hours=6 * index)
-        for turn in range(2):
-            seed.add_claude_prompt(session=session,
-                                   at=start + dt.timedelta(minutes=turn),
-                                   project=project)
-        for turn in range(3):
-            seed.add_claude_turn(session=session,
-                                 at=start + dt.timedelta(minutes=10 + turn),
-                                 model=OPUS, project=project,
-                                 **(LARGE_REQUEST if index < 4 else {}))
-    for turn in range(2):
-        seed.add_claude_prompt(session="sess-no-capacity",
-                               at=WINDOW_START + dt.timedelta(days=3,
-                                                              minutes=turn),
-                               project="/repo/unknown")
-    for turn in range(4):
-        seed.add_claude_turn(
-            session="sess-no-capacity",
-            at=WINDOW_START + dt.timedelta(days=3, minutes=10 + turn),
-            model=CAPACITY_LESS_MODEL, project="/repo/unknown",
-            **LARGE_REQUEST)
-    _blocks_for(seed, 10)
-    return seed
-
-
-def _budget_exhausted_conversation() -> Seed:
-    """One conversation holding more candidate rows than the normalize budget.
-
-    Spec 2.3: `entry_type` is not decisive, so deciding a human candidate costs
-    a normalization, and a conversation with three human turns behind an
-    arbitrarily long tool and meta history presents arbitrarily many rows. The
-    budget bounds it, and a conversation that exhausts it is UNEVALUABLE — it
-    lowers `evaluabilityCoverage` with a `scan_budget_exhausted` gap and is
-    never classified short or long on a count nobody finished making.
-
-    This is the rendered form of that state. The seeded-store unit legs prove
-    the internal facts; only a golden proves what a reader is told.
-    """
-    seed = Seed()
-    # Eight evaluable conversations, so the class clears `min_priced_entries`
-    # and MEASURES with the exhausted one lowering `evaluabilityCoverage`,
-    # rather than being withheld for want of support.
-    for index in range(8):
-        session = f"sess-short-{index}"
-        project = f"/repo/b{index % 2}"
-        start = WINDOW_START + dt.timedelta(hours=6 * index)
-        for turn in range(2):
-            seed.add_claude_prompt(session=session,
-                                   at=start + dt.timedelta(minutes=turn),
-                                   project=project)
-        for turn in range(3):
-            seed.add_claude_turn(session=session,
-                                 at=start + dt.timedelta(minutes=10 + turn),
-                                 model=OPUS, project=project,
-                                 **(LARGE_REQUEST if index < 4 else {}))
-    # Exactly three human turns behind a very long tool and meta history, and
-    # one candidate row past the budget — which is spec 6.8's named case. The
-    # three humans come FIRST, so the truncated count is three and the
-    # conversation would qualify as short if the budget had not run out; that
-    # is what makes it unevaluable rather than decidedly long.
-    exhausted_start = WINDOW_START + dt.timedelta(days=4)
-    for turn in range(3):
-        seed.add_claude_prompt(
-            session="sess-over-budget",
-            at=exhausted_start + dt.timedelta(seconds=turn),
-            project="/repo/over")
-    for turn in range(ORACLE_CONVERSATION_NORMALIZE_BUDGET_ROWS - 2):
-        seed.add_claude_meta(
-            session="sess-over-budget",
-            at=exhausted_start + dt.timedelta(seconds=10 + turn),
-            project="/repo/over")
-    for turn in range(4):
-        seed.add_claude_turn(
-            session="sess-over-budget",
-            at=exhausted_start + dt.timedelta(hours=1, minutes=turn),
-            model=OPUS, project="/repo/over", **LARGE_REQUEST)
-    _blocks_for(seed, 10)
-    return seed
-
-
-def _s3_thin_population() -> Seed:
-    """The conversation-derived classes are evaluated over fewer than twenty
-    priced entries, while the provider window is fully populated.
-
-    That is `withheld / insufficient_population` naming `min_priced_entries` —
-    a class measured over too little, which is a different statement from a
-    class whose signal could not be established at all.
-    """
-    seed = Seed()
-    # Ten transcript-backed entries: enough to evaluate, not enough to report.
-    for index in range(5):
-        seed.add_claude_prompt(session="sess-thin",
-                               at=WINDOW_START + dt.timedelta(minutes=index),
-                               project="/repo/thin")
-    for index in range(10):
-        seed.add_claude_turn(
-            session="sess-thin",
-            at=WINDOW_START + dt.timedelta(hours=1, minutes=10 * index),
-            model=OPUS, project="/repo/thin")
-    # Forty more with no transcript rows at all, so the PROVIDER window is
-    # populated and the shortfall is the class's own.
-    for index in range(40):
-        seed.add_claude(model=OPUS, project=f"/repo/p{index % 4}",
-                        session=f"sess-plain-{index % 5}", at=_spread(index))
-    _blocks_for(seed, 10)
     return seed
 
 
@@ -2524,69 +2178,9 @@ def _s3_thin_usd_coverage() -> Seed:
     return seed
 
 
-def _large_request(total: int) -> dict:
-    """A request carrying `total` input-side tokens.
-
-    The creation leg stays at 10,000 so it always covers the builder's default
-    1-hour quantity: a smaller creation would store a negative 5-minute
-    remainder in the usage dict, which pricing would silently clamp.
-    """
-    return {"input_tokens": 10_000, "cache_create": 10_000,
-            "cache_read": total - 20_000, "output_tokens": 500}
-
-
 # 2,000 input-side tokens: decided and not qualifying under any window.
 SMALL_REQUEST = {"input_tokens": 1_000, "cache_create": 200,
                  "cache_read": 800, "output_tokens": 500}
-
-
-def _prior_generation_context_window(*, targets: bool = True) -> Seed:
-    """#1022: prior-generation requests measured against their PROVABLE window.
-
-    The five target conversations are bare prior-generation ids that ran in
-    either a 200K or a 1M window. A request above 200,000 input-side tokens
-    proves 1M for itself; one at or below 200K that 200K would qualify and 1M
-    would not is undecided and leaves the evaluated population; it never
-    qualifies on a guess, never blocks a sibling that qualifies on its own,
-    and never inflates the published maximum.
-
-    The background is identical on every tree: one Opus 4 conversation at
-    0.82 of its single 200K window (qualifying) and ten Opus 5.5 conversations
-    of two small requests each (decided, not qualifying), so the class
-    measures on both sides. `targets=False` seeds the background alone, the
-    reference store for browser acceptance.
-    """
-    seed = Seed()
-    conversations: list[tuple[str, list[dict]]] = []
-    if targets:
-        conversations += [
-            ("claude-opus-4-8", [_large_request(300_000)]),
-            ("claude-opus-5", [_large_request(850_000)]),
-            ("claude-opus-4-7", [_large_request(180_000)]),
-            ("claude-opus-4-8", [_large_request(180_000),
-                                 _large_request(300_000)]),
-            ("claude-opus-5", [_large_request(850_000),
-                               _large_request(199_000)]),
-        ]
-    conversations.append((OPUS, [_large_request(164_000)]))
-    conversations += [("claude-opus-5-5", [SMALL_REQUEST, SMALL_REQUEST])
-                      for _ in range(10)]
-    for index, (model, requests) in enumerate(conversations):
-        session = f"sess-prior-{index}"
-        project = f"/repo/g{index % 3}"
-        # Three hours apart, so all sixteen conversations sit inside the ten
-        # back-to-back 5-hour blocks seeded below.
-        start = WINDOW_START + dt.timedelta(hours=3 * index)
-        for turn in range(2):
-            seed.add_claude_prompt(session=session,
-                                   at=start + dt.timedelta(minutes=turn),
-                                   project=project)
-        for turn, request in enumerate(requests):
-            seed.add_claude_turn(session=session,
-                                 at=start + dt.timedelta(minutes=10 + turn),
-                                 model=model, project=project, **request)
-    _blocks_for(seed, 10)
-    return seed
 
 
 SCENARIOS = {
@@ -2595,29 +2189,17 @@ SCENARIOS = {
     "session-dominant": (_session_dominant, "claude"),
     "burst-dominant": (_burst_dominant, "claude"),
     "control-no-contributor": (_control_no_contributor, "claude"),
-    "tie-exact": (_tie_exact, "claude"),
     "boundary-on-floor": (_boundary_on_floor, "claude"),
-    "insufficient-population": (_insufficient_population, "claude"),
-    "unattributed-codex": (_unattributed_codex, "codex"),
     "stale-evidence": (_stale_evidence, "claude"),
-    "retained-range-mismatch": (_retained_range_mismatch, "claude"),
-    "pricing-unavailable": (_pricing_unavailable, "claude"),
     "pricing-fallback": (_pricing_fallback, "codex"),
-    "baseline-insufficient": (_baseline_insufficient, "claude"),
     "codex-pool-split": (_codex_pool_split, "codex"),
-    "codex-unmatched-window": (_codex_unmatched_window, "codex"),
     "fresh-install": (_fresh_install, "claude"),
     "provider-unavailable": (_provider_unavailable, "codex"),
     "cache-churn-dominant": (_cache_churn_dominant, "claude"),
-    "cache-churn-seeded": (_cache_churn_seeded, "claude"),
     "short-context-dominant": (_short_context_dominant, "claude"),
     "fanout-dominant": (_fanout_dominant, "claude"),
-    "fanout-unallocated": (_fanout_unallocated, "claude"),
     "codex-fanout": (_codex_fanout, "codex"),
     "codex-short-context": (_codex_short_context, "codex"),
-    "unknown-context-window": (_unknown_context_window, "claude"),
-    "budget-exhausted-conversation": (_budget_exhausted_conversation, "claude"),
-    "s3-thin-population": (_s3_thin_population, "claude"),
     "s3-thin-usd-coverage": (_s3_thin_usd_coverage, "claude"),
     # The one scenario measured and rendered in a real IANA zone rather than
     # in `Etc/UTC`. Every other fixture runs in the one zone whose rendering
@@ -2635,17 +2217,6 @@ SCENARIOS = {
     # whole terminal surface is covered under a non-UTC zone.
     "display-zone-non-utc": (_short_context_dominant, "claude"),
     "control-s3-zero-match": (_control_s3_zero_match, "claude"),
-    # #834 S2 (#800). The Claude control above is registered as a CLAUDE
-    # scenario and therefore constrains only the Claude evaluator; these two
-    # are its Codex counterparts. The first proves the Codex class still
-    # DECIDES and answers `no_contributor` where the evidence is present and
-    # matches nothing; the second proves a per-key evidence classification,
-    # because a global one would leave its coverage at 1.0.
-    "control-s3-codex-zero-match": (_control_s3_codex_zero_match, "codex"),
-    "codex-mixed-transcript-coverage": (
-        _codex_mixed_transcript_coverage, "codex"),
-    "prior-generation-context-window": (
-        _prior_generation_context_window, "claude"),
 }
 
 

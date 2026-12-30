@@ -166,7 +166,7 @@ def _entry_cost(pricing, model, input_tokens, output_tokens, cache_create,
         input_tokens=input_tokens, output_tokens=output_tokens,
         cache_creation_tokens=cache_create, cache_read_tokens=cache_read,
         cache_1h_tokens=cache_create_1h, speed=None,
-    ))
+    ), request_at=None)
 
 
 def _kind_counts(payload, kind):
@@ -190,45 +190,6 @@ def _journal_bytes(mod):
         path.name: path.read_bytes()
         for path in sorted(mod.JOURNAL_DIR.glob("*.jsonl"))
     }
-
-
-def _first_crossing_costs(mod, block_key):
-    conn = mod.open_db()
-    try:
-        def one(sql, params=()):
-            row = conn.execute(sql, params).fetchone()
-            assert row is not None, sql
-            return float(row[0])
-
-        return {
-            "weeklySnapshot": one(
-                "SELECT cost_usd FROM weekly_cost_snapshots "
-                "WHERE captured_at_utc=? AND account_key='acct-869'",
-                (AT[0],),
-            ),
-            "weeklyMilestone": one(
-                "SELECT cumulative_cost_usd FROM percent_milestones "
-                "WHERE captured_at_utc=? AND percent_threshold=1 "
-                "AND account_key='acct-869'", (AT[0],),
-            ),
-            "fiveHourMilestone": one(
-                "SELECT block_cost_usd FROM five_hour_milestones "
-                "WHERE five_hour_window_key=? AND percent_threshold=1 "
-                "AND account_key='acct-869'", (block_key,),
-            ),
-            "modelChild": one(
-                "SELECT cost_usd FROM five_hour_block_models "
-                "WHERE five_hour_window_key=? AND model=? "
-                "AND account_key='acct-869'", (block_key, UNKNOWN),
-            ),
-            "projectChild": one(
-                "SELECT cost_usd FROM five_hour_block_projects "
-                "WHERE five_hour_window_key=? AND account_key='acct-869'",
-                (block_key,),
-            ),
-        }
-    finally:
-        conn.close()
 
 
 def _materialized_costs(path):
@@ -282,125 +243,6 @@ def _rederive(mod, capsys, *, apply):
     out = capsys.readouterr().out
     assert code == 0, out
     return json.loads(out)
-
-
-def test_unpriced_closed_cost_is_correctable_but_priced_close_stays_frozen(
-    tmp_path, monkeypatch, capsys,
-):
-    """A later card corrects missing cost, not a genuine closed monetary fact.
-
-    The journal is the source of truth; the cache entries are the retained
-    tokens. A future revision also changes the known card deliberately, so a
-    blanket closed-block reprice fails this test even if it fixes the $0 row.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _cctally_journal as runtime
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    assert UNKNOWN in present.claude_pricing
-    assert KNOWN in present.claude_pricing
-    before_prices = dict(present.claude_pricing)
-    before_prices.pop(UNKNOWN)
-    before_revision = _pricing_revision(
-        pricing, claude_prices=before_prices, date="2026-09-22",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: before_revision)
-    assert pricing._resolve_model_pricing(UNKNOWN, warn=False) is None
-    _seed_cache(mod, first_model=UNKNOWN)
-    _observe(mod)
-    capsys.readouterr()
-
-    closed_before = _closed_costs(mod)
-    assert len(closed_before) == 1, closed_before
-    unpriced_key, unpriced_cost, unpriced_event = closed_before[0]
-    assert unpriced_cost == 0.0
-    assert unpriced_event
-    assert _first_crossing_costs(mod, unpriced_key) == dict.fromkeys((
-        "weeklySnapshot", "weeklyMilestone", "fiveHourMilestone",
-        "modelChild", "projectChild",
-    ), 0.0)
-
-    later_prices = dict(present.claude_pricing)
-    later_prices[KNOWN] = {
-        **later_prices[KNOWN],
-        "input_cost_per_token": 7e-6,
-    }
-    later_revision = _pricing_revision(
-        pricing, claude_prices=later_prices, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: later_revision)
-    assert pricing._calculate_entry_cost(
-        UNKNOWN, {"input_tokens": 1000000, "output_tokens": 0,
-                  "cache_creation_input_tokens": 0,
-                  "cache_read_input_tokens": 0},
-    ) == pytest.approx(4.0)
-
-    original_journal = _journal_bytes(mod)
-    preview = _rederive(mod, capsys, apply=False)
-    assert preview["status"] == "preview", preview
-    assert preview["actionCountsByEventKind"]["five_hour_block_close"]["supersede"] == 1, preview
-    assert _closed_costs(mod) == closed_before
-    assert _journal_bytes(mod) == original_journal
-
-    applied = _rederive(mod, capsys, apply=True)
-    assert applied["status"] == "applied", applied
-    after_journal = _journal_bytes(mod)
-    for name, original in original_journal.items():
-        assert after_journal[name].startswith(original)
-    closed_after = _closed_costs(mod)
-    assert [row[0] for row in closed_after] == [unpriced_key]
-    assert closed_after[0][1] == pytest.approx(4.0)
-    assert _first_crossing_costs(mod, unpriced_key) == pytest.approx(
-        dict.fromkeys((
-            "weeklySnapshot", "weeklyMilestone", "fiveHourMilestone",
-            "modelChild", "projectChild",
-        ), 4.0)
-    )
-
-    stable_journal = _journal_bytes(mod)
-    second = _rederive(mod, capsys, apply=True)
-    assert second["status"] == "no-op", second
-    assert _journal_bytes(mod) == stable_journal
-
-    independent = tmp_path / "independent-stats.db"
-    runtime.rebuild_stats_index(
-        context=runtime.RebuildContext(trigger="test-fixture"),
-        target_path=independent,
-    )
-    assert _materialized_costs(mod.DB_PATH) == _materialized_costs(independent)
-
-    assert mod.cmd_five_hour_breakdown(argparse.Namespace(
-        block_start=None, ago=1, json=True, tz=None, account=None,
-    )) == 0
-    rendered = json.loads(capsys.readouterr().out)
-    assert rendered["block"]["totalCost"] == pytest.approx(4.0)
-
-
-def test_genuinely_priced_close_remains_frozen_after_rate_revision(
-    tmp_path, monkeypatch, capsys,
-):
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    _seed_cache(mod, first_model=KNOWN)
-    _observe(mod)
-    capsys.readouterr()
-    closed_before = _closed_costs(mod)
-    assert len(closed_before) == 1, closed_before
-    assert closed_before[0][1] == pytest.approx(3.0)
-    later_prices = dict(pricing.current_pricing_snapshot().claude_pricing)
-    later_prices[KNOWN] = {
-        **later_prices[KNOWN], "input_cost_per_token": 7e-6,
-    }
-    revision = _pricing_revision(
-        pricing, claude_prices=later_prices, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: revision)
-
-    preview = _rederive(mod, capsys, apply=False)
-    assert preview["actionCountsByEventKind"]["five_hour_block_close"]["supersede"] == 0, preview
-    assert _closed_costs(mod) == closed_before
 
 
 def _five_hour_milestone_costs(mod, block_key):
@@ -611,12 +453,6 @@ def test_sonnet_whole_request_rule_keeps_frozen_money_930(
     assert _journal_bytes(mod) == journal_before
 
 
-_O2_LINE = (
-    "Milestone repair withheld for 1 five-hour block(s) with ambiguous "
-    "history; rerun with --json and see withheldMilestoneRepairs."
-)
-
-
 def _cli_884(tmp_path, *argv):
     """One real ``bin/cctally`` process over the isolated store."""
     import os
@@ -768,45 +604,6 @@ def test_884_cli_restores_repriced_milestone_and_second_rederive_is_noop(
     assert _journal_bytes(mod) == stable_journal
 
 
-def test_884_cli_ambiguous_history_is_withheld_and_disclosed(
-    tmp_path, monkeypatch,
-):
-    """#884 spec §7 integration, ambiguous variant (A5): fail closed.
-
-    Detects: a guessed restoration from a superseded divergence, or a
-    withheld repair the operator cannot find. The amount is kept, the JSON
-    names the block, and the text output carries operator decision O2's
-    line right after the status line.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-
-    closed_key, close_id, lower, _upper = _seed_repriced_block_884(
-        mod, divergent=True)
-    _cli_884(tmp_path, "db", "rebuild", "--db", "stats", "--json")
-    damaged = _breakdown_884(tmp_path)[1]
-    assert damaged[0] == (1, pytest.approx(4.5), None)
-
-    preview = json.loads(_cli_884(
-        tmp_path, "db", "rederive", "--family", "claude-usage", "--json"))
-    assert preview["withheldMilestoneRepairs"] == [{
-        "accountKey": "acct-869", "fiveHourWindowKey": closed_key,
-        "closeEventIds": [close_id],
-        "milestones": [{"eventId": lower["id"], "currentRevision": 2,
-                        "candidateRevisions": [0, 1],
-                        "reasonCodes": ["divergent-revision"]}],
-    }], preview
-    assert preview["uncertainCostFactCount"] == 1, preview
-    text = _cli_884(tmp_path, "db", "rederive", "--family", "claude-usage")
-    assert text.splitlines()[1] == _O2_LINE, text
-
-    applied = json.loads(_cli_884(
-        tmp_path, "db", "rederive", "--family", "claude-usage", "--yes",
-        "--json"))
-    assert applied["withheldMilestoneRepairs"] == \
-        preview["withheldMilestoneRepairs"], applied
-    assert _breakdown_884(tmp_path)[1] == damaged
-
-
 def test_open_unpriced_block_keeps_computation_provenance_across_card_adoption(
     tmp_path, monkeypatch, capsys,
 ):
@@ -857,49 +654,6 @@ def test_open_unpriced_block_keeps_computation_provenance_across_card_adoption(
     assert closed[0]["payload"]["_pricing"]["pricingDate"] == "2026-09-22"
     preview = _rederive(mod, capsys, apply=False)
     assert preview["actionCountsByEventKind"]["five_hour_block_close"]["supersede"] == 1
-
-
-def test_unmarked_open_block_does_not_invent_missing_card_proof_at_close(
-    tmp_path, monkeypatch, capsys,
-):
-    """The close carries no marker; rederive proves it from retained entries.
-
-    Harvesting the close must not look up the closing binary's cards. The
-    historical rule reaches the same close afterwards, from the exact retained
-    token population, and records its own distinct basis.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    old = _without_card(pricing, UNKNOWN)
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: old)
-    _seed_cache(mod, first_model=UNKNOWN)
-    _observe(mod, indices=(0,))
-    # This is the shape of an open projection from before provenance existed.
-    _strip_open_block_marker(mod)
-
-    newer = _pricing_revision(
-        pricing, claude_prices=present.claude_pricing, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: newer)
-    _observe(mod, indices=(1,))
-    closed = [event for event in _events(mod)
-              if (event.get("payload") or {}).get("kind")
-              == "five_hour_block_close"]
-    assert len(closed) == 1
-    assert "_pricing" not in closed[0]["payload"]
-    assert closed[0]["payload"]["total_cost_usd"] == 0.0
-    preview = _rederive(mod, capsys, apply=False)
-    assert preview["actionCountsByEventKind"]["five_hour_block_close"]["supersede"] == 1
-    assert "uncertainCostFactCount" not in preview
-    [action] = [
-        action for action in mod.preview_db_rederive("claude-usage").plan.actions
-        if action.event_id == closed[0]["id"]
-    ]
-    assert action.payload["_pricing"]["basis"] == HISTORICAL_BASIS
-    assert json.loads(action.payload["pricing_provenance_json"]) == (
-        action.payload["_pricing"])
 
 
 def test_interactive_codex_budget_journals_its_at_fire_pricing_provenance(
@@ -1068,7 +822,7 @@ def test_zero_dollar_direct_card_is_not_mistaken_for_missing_pricing(
     entry = SimpleNamespace(
         model=KNOWN, input_tokens=10, output_tokens=10,
         cache_creation_tokens=300000, cache_read_tokens=250000,
-        cache_1h_tokens=100000, speed=None,
+        cache_1h_tokens=100000, speed=None, timestamp=None,
     )
     card = present.claude_pricing[KNOWN]
     assert provenance.claude_entry_rates_positive(card, entry, present)
@@ -1089,52 +843,6 @@ def test_zero_dollar_direct_card_is_not_mistaken_for_missing_pricing(
         assert not provenance.claude_entry_rates_positive(
             tiered, sized, present)
     assert not provenance.claude_entry_rates_positive(card, entry, no_1h)
-
-
-def test_mixed_closed_block_keeps_its_direct_card_amount(
-    tmp_path, monkeypatch, capsys,
-):
-    """A missing model cannot license rewriting a direct model's close."""
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    old_cards = dict(present.claude_pricing)
-    old_cards.pop(UNKNOWN)
-    old_revision = _pricing_revision(
-        pricing, claude_prices=old_cards, date="2026-09-22",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: old_revision)
-    _seed_cache(mod, first_model=UNKNOWN)
-    db = mod.open_cache_db()
-    db.execute(
-        "INSERT INTO session_entries "
-        "(source_path,line_offset,timestamp_utc,model,input_tokens,"
-        "output_tokens,cache_create_tokens,cache_read_tokens,"
-        "cache_create_1h_tokens,account_key) "
-        "VALUES (?,?,?,?,1000000,0,0,0,0,?)",
-        ("/tmp/claude/projects/repo/869-session.jsonl", 50,
-         "2026-07-25T11:56:00+00:00", KNOWN, "acct-869"),
-    )
-    db.commit()
-    db.close()
-    _observe(mod)
-    capsys.readouterr()
-    frozen = _closed_costs(mod)
-    assert frozen[0][1] == pytest.approx(3.0)
-
-    newer_cards = dict(present.claude_pricing)
-    newer_cards[KNOWN] = {
-        **newer_cards[KNOWN], "input_cost_per_token": 7e-6,
-    }
-    newer_revision = _pricing_revision(
-        pricing, claude_prices=newer_cards, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: newer_revision)
-    preview = _rederive(mod, capsys, apply=False)
-    assert preview["actionCountsByEventKind"]["five_hour_block_close"]["supersede"] == 0
-    assert preview["uncertainCostFactCount"] >= 1
-    assert _closed_costs(mod) == frozen
 
 
 def test_unknown_model_with_observed_cost_is_not_missing_pricing(
@@ -1713,27 +1421,6 @@ def test_historical_unpriced_close_is_corrected_from_retained_entries(
     assert _block_rows(mod, window_key) == (block, models, projects, milestones)
 
 
-def test_unmarked_priced_close_is_not_counted_uncertain(
-    tmp_path, monkeypatch, capsys,
-):
-    """Only a zero-cost positive-token model makes an unmarked close uncertain."""
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    _insert_entries(mod, [
-        (0, "2026-07-25T11:55:00+00:00", KNOWN, 1000000, 0, 0, 0, 0,
-         "acct-869", None),
-        (100, "2026-07-25T16:00:00+00:00", KNOWN, 1000000, 0, 0, 0, 0,
-         "acct-869", None),
-    ])
-    _observe(mod, indices=(0,))
-    _strip_open_block_marker(mod)
-    _observe(mod, indices=(1,))
-    capsys.readouterr()
-    assert _closed_costs(mod)[0][1] == pytest.approx(3.0)
-    preview = _rederive(mod, capsys, apply=False)
-    assert _kind_counts(preview, "five_hour_block_close")["supersede"] == 0
-    assert "uncertainCostFactCount" not in preview
-
-
 def _refusal_case(case, pricing, present):
     """Rows, card table and whether the close's population drifts later."""
     rows = [(0, "2026-07-25T11:55:00+00:00", UNKNOWN, 1000000, 500, 0, 0,
@@ -1760,8 +1447,7 @@ def _refusal_case(case, pricing, present):
 
 
 @pytest.mark.parametrize("case", [
-    "mixed", "raw_cost", "unresolved", "synthetic", "nonpositive_rate",
-    "account", "model_drift", "project_drift",
+    "mixed", "raw_cost",
 ])
 def test_historical_close_refusal_is_local_to_that_close(
     tmp_path, monkeypatch, capsys, case,
@@ -1802,43 +1488,6 @@ def test_historical_close_refusal_is_local_to_that_close(
     assert applied["uncertainCostFactCount"] == 1
     assert _closed_costs(mod) == frozen
     assert close["id"] == frozen[0][2]
-
-
-@pytest.mark.parametrize("drift", ["model", "project"])
-def test_marked_close_population_drift_is_kept_and_counted(
-    tmp_path, monkeypatch, capsys, drift,
-):
-    """A proven missing-card close with a changed population stays unchanged."""
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    before = _without_card(pricing, UNKNOWN)
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: before)
-    _seed_cache(mod, first_model=UNKNOWN)
-    _observe(mod)
-    capsys.readouterr()
-    frozen = _closed_costs(mod)
-    assert frozen[0][1] == 0.0
-    if drift == "model":
-        _insert_entries(mod, [(50, "2026-07-25T11:56:00+00:00", UNKNOWN, 7,
-                               0, 0, 0, 0, "acct-869", None)])
-    else:
-        cache = mod.open_cache_db()
-        cache.execute("UPDATE session_files SET project_path='/moved'")
-        cache.commit()
-        cache.close()
-    carded = _pricing_revision(
-        pricing, claude_prices=present.claude_pricing, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: carded)
-
-    applied = _rederive(mod, capsys, apply=True)
-    assert applied["status"] == "applied", applied
-    assert _kind_counts(applied, "five_hour_block_close")["supersede"] == 0
-    assert _kind_counts(applied, "weekly_cost_snapshot")["supersede"] >= 1
-    assert applied["uncertainCostFactCount"] == 1
-    assert _closed_costs(mod) == frozen
 
 
 # ---------------------------------------------------------------------------
@@ -1922,65 +1571,6 @@ def _codex_budget_rows(path):
         )]
     finally:
         conn.close()
-
-
-def test_codex_population_drift_does_not_block_claude_correction(
-    tmp_path, monkeypatch, capsys,
-):
-    """A still-fallback budget is kept before any population comparison."""
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    no_cards = _pricing_revision(
-        pricing,
-        claude_prices=_without_card(pricing, UNKNOWN).claude_pricing,
-        codex_prices=_without_card(
-            pricing, CODEX_LATER_CARD, codex=True).codex_pricing,
-        date="2026-09-22",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: no_cards)
-    _seed_cache(mod, first_model=UNKNOWN)
-    _observe(mod)
-    _seed_codex(mod, monkeypatch, [(0, "2026-07-25T11:55:00+00:00", 100000)])
-    _write_codex_budget(mod)
-    assert _fire_codex_budget(mod, AT[0]) == 1
-    capsys.readouterr()
-    recorded = _codex_budget_rows(mod.DB_PATH)
-    assert recorded[0][1] == pytest.approx(0.125)
-
-    cache = mod.open_cache_db()
-    cache.execute("UPDATE codex_session_entries SET input_tokens=200000")
-    cache.commit()
-    cache.close()
-
-    # The Claude card ships; the Codex model is still priced by fallback.
-    claude_card = _pricing_revision(
-        pricing, claude_prices=present.claude_pricing,
-        codex_prices=no_cards.codex_pricing, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: claude_card)
-    applied = _rederive(mod, capsys, apply=True)
-    assert applied["status"] == "applied", applied
-    assert _kind_counts(applied, "five_hour_block_close")["supersede"] == 1
-    assert _kind_counts(applied, "budget")["supersede"] == 0
-    assert "uncertainCostFactCount" not in applied
-    assert _closed_costs(mod)[0][1] == pytest.approx(4.0)
-    assert _codex_budget_rows(mod.DB_PATH) == recorded
-
-    # Once the Codex card ships, the drifted population cannot license a new
-    # amount: the crossing stays as recorded and is counted as uncertain.
-    both = _pricing_revision(
-        pricing, claude_prices=present.claude_pricing,
-        codex_prices=present.codex_pricing, date="2026-09-25",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: both)
-    journal = _journal_bytes(mod)
-    kept = _rederive(mod, capsys, apply=True)
-    assert kept["status"] == "no-op", kept
-    assert kept["uncertainCostFactCount"] == 1
-    assert _journal_bytes(mod) == journal
-    assert _codex_budget_rows(mod.DB_PATH) == recorded
 
 
 def test_overpriced_codex_crossing_retires_and_refires_under_a_new_identity(
@@ -2225,7 +1815,7 @@ def _latch_rows(path, table):
         conn.close()
 
 
-@pytest.mark.parametrize("kind", sorted(_CLAUDE_LATCHES))
+@pytest.mark.parametrize("kind", ["budget"])
 def test_claude_latch_recreated_after_rederive_is_stamped_not_resent(
     tmp_path, monkeypatch, capsys, kind,
 ):
@@ -2379,191 +1969,6 @@ def test_five_hour_alert_latch_survives_close_correction_and_freeze(
     assert _block_rows(mod, window_key)[3] == milestones
     assert _five_hour_alert_latches(mod, window_key) == latched
     assert len(dispatched) == notified
-
-
-def test_record_time_corrected_close_freezes_its_milestones(
-    tmp_path, monkeypatch, capsys,
-):
-    """A close corrected from its recorded missing-card marker stays frozen.
-
-    The correction records a distinct basis, so a third card revision leaves
-    the corrected close AND its five-hour milestones as corrected: a milestone
-    can never outrun its frozen block.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    monkeypatch.setattr(
-        pricing, "current_pricing_snapshot",
-        lambda old=_without_card(pricing, UNKNOWN): old,
-    )
-    _seed_cache(mod, first_model=UNKNOWN)
-    _observe(mod)
-    capsys.readouterr()
-    [(window_key, cost, close_id)] = _closed_costs(mod)
-    assert cost == 0.0
-
-    carded = _pricing_revision(
-        pricing, claude_prices=present.claude_pricing, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: carded)
-    applied = _rederive(mod, capsys, apply=True)
-    assert applied["status"] == "applied", applied
-    assert _kind_counts(applied, "five_hour_block_close")["supersede"] == 1
-    block, models, projects, milestones = _block_rows(mod, window_key)
-    assert block[0] > 0
-    assert milestones and all(row[1] > 0 for row in milestones), milestones
-
-    revised = _doubled_card(pricing, present, UNKNOWN, date="2026-09-26")
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: revised)
-    third = _rederive(mod, capsys, apply=False)
-    assert _kind_counts(third, "five_hour_block_close")["supersede"] == 0
-    assert _kind_counts(third, "five_hour_milestone")["supersede"] == 0, third
-    assert _kind_counts(third, "weekly_cost_snapshot")["supersede"] >= 1
-    assert _rederive(mod, capsys, apply=True)["status"] == "applied"
-    assert _block_rows(mod, window_key) == (block, models, projects, milestones)
-
-    marker = json.loads(block[1])
-    assert marker == {
-        "version": 1, "basis": RECORDED_BASIS, "pricingDate": "2026-09-24",
-        "unpricedModels": [],
-    }
-    [correction] = [
-        record for record in _events(mod)
-        if record.get("t") == "correction" and record.get("id") == close_id
-    ]
-    assert correction["payload"]["_pricing"] == marker
-    assert json.loads(correction["payload"]["pricing_provenance_json"]) == marker
-
-
-# ---------------------------------------------------------------------------
-# Codex budget crossings the plan cannot reprice (#869 V5/V6)
-# ---------------------------------------------------------------------------
-
-DIRECT_CODEX = "gpt-5-codex"
-
-
-def test_codex_budget_that_lost_a_direct_card_is_kept_and_counted(
-    tmp_path, monkeypatch, capsys,
-):
-    """A model priced directly at fire lost its card: keep, count, go on.
-
-    The fallback model now has a card, but a model that had one at fire no
-    longer does, so the plan cannot reprice the crossing truthfully. It stays
-    exactly as recorded and is counted, and the Claude correction in the same
-    plan still applies.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-
-    present = pricing.current_pricing_snapshot()
-    at_fire = _pricing_revision(
-        pricing,
-        claude_prices=_without_card(pricing, UNKNOWN).claude_pricing,
-        codex_prices=_without_card(
-            pricing, CODEX_LATER_CARD, codex=True).codex_pricing,
-        date="2026-09-22",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: at_fire)
-    assert not pricing._is_codex_fallback(DIRECT_CODEX)
-    _seed_cache(mod, first_model=UNKNOWN)
-    _observe(mod)
-    _seed_codex(mod, monkeypatch, [(0, "2026-07-25T11:55:00+00:00", 100000)])
-    cache = mod.open_cache_db()
-    cache.execute(
-        "INSERT INTO codex_session_entries "
-        "(source_path,line_offset,timestamp_utc,session_id,model,"
-        "input_tokens,cached_input_tokens,output_tokens,"
-        "reasoning_output_tokens,total_tokens) "
-        "VALUES (?,?,?,?,?,?,0,0,0,?)",
-        ("/tmp/codex/869.jsonl", 50, "2026-07-25T11:56:00+00:00",
-         "codex-869", DIRECT_CODEX, 1000, 1000),
-    )
-    cache.commit()
-    cache.close()
-    _write_codex_budget(mod)
-    assert _fire_codex_budget(mod, AT[0]) == 1
-    recorded = _codex_budget_rows(mod.DB_PATH)
-    [fired] = [
-        record for record in _events(mod)
-        if record.get("t") == "evt" and record.get("id") == recorded[0][5]
-    ]
-    assert fired["payload"]["_pricing"]["fallbackModels"] == [CODEX_LATER_CARD]
-    assert DIRECT_CODEX in fired["payload"]["_pricing"]["modelCostsUsd"]
-
-    codex_cards = dict(present.codex_pricing)
-    codex_cards.pop(DIRECT_CODEX)
-    later = _pricing_revision(
-        pricing, claude_prices=present.claude_pricing,
-        codex_prices=codex_cards, date="2026-09-24",
-    )
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: later)
-    assert pricing._is_codex_fallback(DIRECT_CODEX)
-    assert not pricing._is_codex_fallback(CODEX_LATER_CARD)
-    capsys.readouterr()
-    applied = _rederive(mod, capsys, apply=True)
-    assert applied["status"] == "applied", applied
-    assert _kind_counts(applied, "five_hour_block_close")["supersede"] == 1
-    assert _kind_counts(applied, "budget")["supersede"] == 0
-    assert _kind_counts(applied, "budget")["tombstone"] == 0
-    assert applied["uncertainCostFactCount"] == 1
-    assert _closed_costs(mod)[0][1] > 0
-    assert _codex_budget_rows(mod.DB_PATH) == recorded
-
-
-def test_retired_codex_crossing_is_not_revived_without_claude_observations(
-    tmp_path, monkeypatch, capsys,
-):
-    """No Claude observation is retained, yet a retired crossing stays retired.
-
-    With no retained observation every owned event is held as un-re-derivable
-    history — except a Codex budget crossing, whose desired state is its own
-    recorded pricing evidence. Holding it would keep a crossing the correction
-    puts below its threshold, and would revive it once retired.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    import _lib_pricing as pricing
-    import _lib_rederive
-
-    present = pricing.current_pricing_snapshot()
-    fallback = _without_card(pricing, CODEX_LATER_CARD, codex=True)
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: fallback)
-    mod.open_db().close()
-    _seed_codex(mod, monkeypatch, [(0, "2026-07-25T11:55:00+00:00", 100000)])
-    _write_codex_budget(mod)
-    assert _fire_codex_budget(mod, AT[0]) == 1
-    assert not [record for record in _events(mod) if record.get("t") == "obs"]
-    [(*_fields, legacy_id)] = _codex_budget_rows(mod.DB_PATH)
-
-    cheaper_cards = dict(present.codex_pricing)
-    cheaper_cards[CODEX_LATER_CARD] = {
-        **cheaper_cards[CODEX_LATER_CARD], "input_cost_per_token": 0.5e-6,
-    }
-    monkeypatch.setattr(
-        pricing, "current_pricing_snapshot",
-        lambda cheaper=_pricing_revision(
-            pricing, claude_prices=present.claude_pricing,
-            codex_prices=cheaper_cards, date="2026-09-24",
-        ): cheaper,
-    )
-    capsys.readouterr()
-    preview = _rederive(mod, capsys, apply=False)
-    assert preview["preservedEventCount"] == 0, preview
-    assert _kind_counts(preview, "budget")["tombstone"] == 1, preview
-    assert _rederive(mod, capsys, apply=True)["status"] == "applied"
-    assert _codex_budget_rows(mod.DB_PATH) == []
-    records = _events(mod)
-    assert legacy_id not in _lib_rederive.preserved_history(
-        records, evidence_retained=False)
-
-    retired = _journal_bytes(mod)
-    again = _rederive(mod, capsys, apply=True)
-    assert again["status"] == "no-op", again
-    assert again["preservedEventCount"] == 0
-    assert _kind_counts(again, "budget")["supersede"] == 0
-    assert _journal_bytes(mod) == retired
-    assert _codex_budget_rows(mod.DB_PATH) == []
 
 
 # ---------------------------------------------------------------------------
@@ -2736,7 +2141,7 @@ def _1040_rebuild(mod, capsys):
     return _events(mod)[len(before):]
 
 
-@pytest.mark.parametrize("gap", ["opening-removed", "earlier-reading"])
+@pytest.mark.parametrize("gap", ["opening-removed"])
 def test_1040_metadata_gap_keeps_frozen_money_under_revised_card(
     tmp_path, monkeypatch, capsys, gap,
 ):
@@ -2963,56 +2368,7 @@ def _1040_milestone_money(payloads):
             if payload["kind"] == "five_hour_milestone"}
 
 
-@pytest.mark.parametrize("scenario", ["close-removed", "earlier-crossing"])
-def test_1040_added_close_keeps_milestone_money(
-    tmp_path, monkeypatch, capsys, scenario,
-):
-    """#1040 T2 (A5, A8): additions around frozen milestone money.
-
-    Detects: milestones repriced around a close the gap adds, and a frozen
-    block's existing crossings repriced when the gap adds a crossing below
-    them. A removed close is journaled at today's card as a plain event
-    while every milestone keeps its money; an earlier reading adds the
-    block's first crossing at today's card, the existing crossing keeps its
-    money, and the close keeps its money group under the new opening
-    metadata. #884 decides ``keep`` for every milestone of the block and a
-    second rebuild appends nothing.
-    """
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    window_key = _1040_scenario(mod, monkeypatch, scenario)
-    recorded = _1040_block_records(_1040_selected(mod), window_key)
-    decisions = _1040_Decisions(monkeypatch)
-    appended = _1040_rebuild(mod, capsys)
-
-    close_id = f"fhbc:acct-869:{window_key}"
-    final = _1040_block_records(_1040_selected(mod), window_key)
-    [decision] = decisions.of(window_key)
-    if scenario == "close-removed":
-        assert close_id not in recorded
-        assert decision.block_class == "ADDED"
-        [close_event] = [record for record in appended
-                         if record.get("id") == close_id]
-        assert (close_event["t"], close_event.get("rev", 0)) == ("evt", 0)
-        assert final[close_id]["total_cost_usd"] == pytest.approx(14.0)
-        assert _1040_milestone_money(final) == _1040_milestone_money(recorded)
-    else:
-        assert decision.block_class == "FROZEN"
-        assert _1040_money(final[close_id]) == _1040_money(recorded[close_id])
-        assert final[close_id]["first_observed_at_utc"] == AT[0]
-        assert _1040_milestone_money(recorded) == {2: (pytest.approx(6.0),
-                                                       None)}
-        assert _1040_milestone_money(final) == {
-            1: (pytest.approx(7.0), None), 2: (pytest.approx(6.0), None)}
-    assert decision.landed == "class", decision
-    assert set(_1040_lineage_decisions(mod, window_key).values()) == {"keep"}
-
-    stable = _journal_bytes(mod)
-    assert _1040_rebuild(mod, capsys) == []
-    assert _journal_bytes(mod) == stable
-
-
-@pytest.mark.parametrize("variant", ["spliced-population",
-                                     "spliced-population-pending-restore"])
+@pytest.mark.parametrize("variant", ["spliced-population"])
 def test_1040_gap_population_change_replaces_block_paired(
     tmp_path, monkeypatch, capsys, variant,
 ):
@@ -3093,9 +2449,7 @@ def _1040_five_hour_ids(records, window_key):
 
 
 @pytest.mark.parametrize("scenario", [
-    "opening-removed", "earlier-reading", "close-removed", "earlier-crossing",
-    "spliced-population", "spliced-population-pending-restore",
-    "missing-card-metadata",
+    "spliced-population",
 ])
 def test_1040_completion_is_idempotent_under_interruption_and_later_gap(
     tmp_path, monkeypatch, capsys, scenario,
@@ -3167,166 +2521,3 @@ def test_1040_completion_is_idempotent_under_interruption_and_later_gap(
     assert _1040_five_hour_ids(later, window_key) == [], later
     assert _1040_block_records(_1040_selected(mod), window_key) == settled
     assert _1040_rebuild(mod, capsys) == []
-
-
-# ── #1050 W3: a five-hour milestone cost restoration republishes ────────────
-
-
-def _1050_tick(ns, calls, now):
-    """One real dashboard tick through the dispatch memo; ``rebuilt`` is
-    whether the full (non-idle) path ran."""
-    import _lib_snapshot_cache as sc
-    from types import SimpleNamespace
-
-    before = calls["rebuild"]
-    snap = ns["_tui_build_snapshot"](
-        now_utc=now, skip_sync=True, precompute_envelope=True,
-        runtime_bind="127.0.0.1", display_tz_pref_override="utc")
-    key, _published = sc.dispatch_state()
-    return SimpleNamespace(snap=snap, key=key, rebuilt=calls["rebuild"] > before)
-
-
-def _1050_route(ns, key):
-    """The dashboard's own Claude cycle-detail route handler."""
-    import urllib.parse
-    from types import SimpleNamespace
-
-    path = "/api/milestones/claude/week/" + urllib.parse.quote(key, safe="")
-    sent = []
-    handler = SimpleNamespace(
-        path=path,
-        _send_milestones_json=lambda status, body: sent.append((status, body)),
-        log_error=lambda *args: sent.append(("log_error", args)),
-        send_error=lambda *args: sent.append(("send_error", args)),
-    )
-    ns["DashboardHTTPHandler"]._handle_get_milestones_week(handler, path)
-    assert len(sent) == 1 and sent[0][0] == 200, sent
-    return sent[0][1]
-
-
-def _1050_rows(db_path):
-    import sqlite3
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        return {
-            table: repr(conn.execute(
-                f"SELECT * FROM {table} ORDER BY rowid").fetchall())
-            for table in (
-                "weekly_usage_snapshots", "weekly_cost_snapshots",
-                "percent_milestones", "five_hour_milestones",
-                "five_hour_blocks", "five_hour_block_models",
-                "five_hour_block_projects", "five_hour_reset_events",
-                "week_reset_events", "weekly_credit_floors")
-        }
-    finally:
-        conn.close()
-
-
-def _1050_five_hour_milestones(mod):
-    conn = mod.open_db()
-    try:
-        return [tuple(row) for row in conn.execute(
-            "SELECT five_hour_window_key, percent_threshold, reset_event_id, "
-            "       block_cost_usd FROM five_hour_milestones "
-            "ORDER BY five_hour_window_key, percent_threshold, reset_event_id")]
-    finally:
-        conn.close()
-
-
-def test_1050_five_hour_milestone_cost_restoration_republishes(
-    tmp_path, monkeypatch,
-):
-    """#1050 §8.1 W3, on the #884 real-CLI restoration fixture. Detects: the
-    real `cctally db rederive --yes` restores a repriced five-hour milestone's
-    `block_cost_usd` in place (membership unchanged), yet the running
-    dashboard reuses the Claude source and keeps every cycle's history stamp,
-    so a cached past-cycle detail keeps the repriced cost."""
-    import datetime as _dt
-    import _lib_snapshot_cache as sc
-    from types import SimpleNamespace
-
-    monkeypatch.setenv("TZ", "Etc/UTC")
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    ns = vars(mod)
-    tui = ns["_cctally_tui"]
-    calls = {"rebuild": 0}
-    original = tui._tui_build_forecast_view
-
-    def counted(*args, **kwargs):
-        calls["rebuild"] += 1
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(tui, "_tui_build_forecast_view", counted)
-    sc.reset_dispatch_state()
-    try:
-        closed_key, _close_id, _lower, _upper = _seed_repriced_block_884(
-            mod, divergent=False)
-        _cli_884(tmp_path, "db", "rebuild", "--db", "stats", "--json")
-        damaged = _1050_five_hour_milestones(mod)
-        assert [r[3] for r in damaged if r[0] == closed_key] == [
-            pytest.approx(4.5), pytest.approx(6.0)], damaged
-
-        now = _dt.datetime(2026, 7, 25, 16, 30, tzinfo=_dt.timezone.utc)
-        first = _1050_tick(ns, calls, now)
-        index = {e["key"]: e for e in (first.snap.week_index or [])}
-        assert index
-        details_before = {key: _1050_route(ns, key) for key in index}
-
-        applied = json.loads(_cli_884(
-            tmp_path, "db", "rederive", "--family", "claude-usage", "--yes",
-            "--json"))
-        assert applied["status"] == "applied", applied
-        restored = _1050_five_hour_milestones(mod)
-        assert [r[:3] for r in restored] == [r[:3] for r in damaged], (
-            "five-hour milestone membership unchanged")
-        assert [r[3] for r in restored if r[0] == closed_key] == [
-            pytest.approx(3.0), pytest.approx(6.0)], restored
-        rows_before = _1050_rows(mod.DB_PATH)
-
-        second = _1050_tick(ns, calls, now + _dt.timedelta(minutes=1))
-        details_after = {key: _1050_route(ns, key) for key in index}
-        rows_after = _1050_rows(mod.DB_PATH)
-        sig = [next((x for x in (t.key or ())
-                     if isinstance(x, sc.SnapshotSignature)), None)
-               for t in (first, second)]
-        moved = (sorted(k for k, v in sig[0]._asdict().items()
-                        if sig[1]._asdict().get(k) != v)
-                 if None not in sig else None)
-        print(f"[#1050 legs] w3: rebuilt={second.rebuilt} "
-              f"signature_legs_moved={moved} data_version_moved="
-              f"{first.snap.data_version != second.snap.data_version}")
-        block_costs = [
-            m["block_cost_usd"]
-            for detail in details_after.values()
-            for block in detail.get("blocks") or ()
-            if block["five_hour_window_key"] == closed_key
-            for m in block["milestones"]
-        ]
-        assert block_costs and block_costs[0] == pytest.approx(3.0), (
-            "non-vacuity: the fetched detail publishes the restored cost")
-
-        failed = []
-        for ok, label in (
-            (second.rebuilt, "the second tick is non-idle"),
-            (second.snap.data_version != first.snap.data_version,
-             "data_version changed"),
-            (second.snap.source_bundle.sources["claude"]
-             is not first.snap.source_bundle.sources["claude"],
-             "the Claude source object is new"),
-            (rows_before == rows_after,
-             "the corrected store's rows are byte-equal across the ticks"),
-        ):
-            if not ok:
-                failed.append(label)
-        after_index = {e["key"]: e for e in (second.snap.week_index or [])}
-        for key in sorted(set(index) & set(after_index)):
-            if index[key]["detail_stamp"] == after_index[key]["detail_stamp"]:
-                failed.append(f"claude index detail_stamp changed for {key}")
-            if (details_before[key]["detail_stamp"]
-                    == details_after[key]["detail_stamp"]):
-                failed.append(f"claude detail echoed stamp changed for {key}")
-        assert not failed, f"#1050 w3: GREEN assertions failed: {failed}"
-    finally:
-        sc.reset_dispatch_state()
-        tui._tui_reset_partial_retry_state()

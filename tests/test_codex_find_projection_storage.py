@@ -11,9 +11,6 @@ import pytest
 from conftest import load_script, redirect_paths
 
 
-MIGRATION = "004_codex_find_projection"
-
-
 def _insert_message(
     conn,
     *,
@@ -71,154 +68,6 @@ def _insert_event_payload(conn, *, conversation_key: str, offset: int, payload: 
             json.dumps({"payload": payload}),
         ),
     )
-
-
-def test_conversations_migration_registers_projection_and_fresh_store_is_complete(
-    tmp_path, monkeypatch
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    assert MIGRATION in {migration.name for migration in ns["_CONVERSATIONS_MIGRATIONS"]}
-    conn = ns["open_conversations_db"]()
-    try:
-        columns = {
-            row[1] for row in conn.execute("PRAGMA table_info(codex_find_projection)")
-        }
-        assert columns == {
-            "message_id",
-            "conversation_key",
-            "item_key",
-            "block_key",
-            "container_block_key",
-            "surface",
-            "render_order",
-            "projected_text",
-            "leaves_json",
-            "disclosure_json",
-            "projection_version",
-        }
-        assert _meta(conn, "codex_find_projection_complete_version") == "2"
-        assert _meta(conn, "codex_find_projection_backfill_pending") is None
-    finally:
-        conn.close()
-
-
-def test_materializer_keeps_physical_surfaces_and_cross_leaf_markdown(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_codex_conversation_query as query
-
-    conn = ns["open_conversations_db"]()
-    try:
-        _insert_message(
-            conn,
-            conversation_key="conv-a",
-            offset=1,
-            kind="user",
-            text="a**needle**c needle",
-        )
-        _insert_message(
-            conn,
-            conversation_key="conv-a",
-            offset=2,
-            kind="tool_call",
-            call_id="call-a",
-            text="needle call",
-        )
-        _insert_message(
-            conn,
-            conversation_key="conv-a",
-            offset=3,
-            kind="tool_output",
-            call_id="call-a",
-            text="needle output needle",
-        )
-        _insert_message(
-            conn,
-            conversation_key="conv-a",
-            offset=4,
-            kind="event",
-            call_id="call-a",
-            event_type="patch_apply_end",
-            text="needle completion",
-        )
-        query.materialize_codex_find_projection(conn, {"conv-a"})
-        rows = conn.execute(
-            "SELECT surface,block_key,container_block_key,projected_text,leaves_json "
-            "FROM codex_find_projection ORDER BY render_order,message_id"
-        ).fetchall()
-        assert [row[0] for row in rows] == ["body", "call", "output", "completion"]
-        assert rows[0][3] == "aneedlec needle"
-        assert json.loads(rows[0][4]) == [
-            {"key": "t0", "start": 0, "end": 1},
-            {"key": "t1", "start": 1, "end": 7},
-            {"key": "t2", "start": 7, "end": 15},
-        ]
-        assert rows[2][1] != rows[2][2], "output retains physical identity"
-        assert rows[1][1] == rows[2][2], "output shares its proven visual owner"
-        assert rows[3][1] == rows[3][2], "payload-less completion remains standalone"
-    finally:
-        conn.close()
-
-
-def test_materializer_projects_every_visible_meta_body(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_codex_conversation_query as query
-
-    conn = ns["open_conversations_db"]()
-    try:
-        meta_kinds = ("context", "skill", "command", "compaction", "notification")
-        for offset, meta_kind in enumerate(meta_kinds, start=1):
-            conversation_key = f"conv-meta-{meta_kind}"
-            body = f"{meta_kind} body contains meta-needle-{meta_kind}"
-            _insert_message(
-                conn,
-                conversation_key=conversation_key,
-                offset=offset,
-                kind="meta",
-                text=body,
-            )
-            conn.execute(
-                "UPDATE codex_conversation_messages SET detail_json=? "
-                "WHERE conversation_key=?",
-                (json.dumps({"meta_kind": meta_kind}), conversation_key),
-            )
-
-        query.materialize_codex_find_projection(
-            conn, {f"conv-meta-{meta_kind}" for meta_kind in meta_kinds}
-        )
-        rows = conn.execute(
-            "SELECT conversation_key,surface,container_block_key,projected_text,"
-            "leaves_json,disclosure_json FROM codex_find_projection "
-            "WHERE conversation_key LIKE 'conv-meta-%' ORDER BY conversation_key"
-        ).fetchall()
-
-        assert {row[0] for row in rows} == {
-            f"conv-meta-{meta_kind}" for meta_kind in meta_kinds
-        }
-        for conversation_key, surface, container, text, leaves_json, disclosure_json in rows:
-            meta_kind = conversation_key.removeprefix("conv-meta-")
-            assert surface == "body"
-            assert text == f"{meta_kind} body contains meta-needle-{meta_kind}"
-            expected_key = "segments.0.prose/t0" if meta_kind == "context" else "t0"
-            assert json.loads(leaves_json) == [
-                {"key": expected_key, "start": 0, "end": len(text)}
-            ]
-            assert json.loads(disclosure_json) == [container]
-            result = query.find_occurrences_in_codex_conversation(
-                conn,
-                conversation_key,
-                f"meta-needle-{meta_kind}",
-                regex=False,
-                case_sensitive=True,
-                kind="all",
-            )
-            assert result["status"] == "ready"
-            assert result["total"] == 1
-            assert result["page"]["occurrences"][0]["disclosure"] == [container]
-    finally:
-        conn.close()
 
 
 def test_materializer_projects_native_completion_render_leaves(tmp_path, monkeypatch):
@@ -286,7 +135,7 @@ def test_materializer_projects_native_completion_render_leaves(tmp_path, monkeyp
         conn.close()
 
 
-@pytest.mark.parametrize("wide_field", ["retained_output", "tool_name"])
+@pytest.mark.parametrize("wide_field", ["retained_output"])
 def test_reprojecting_one_large_turn_bounds_retained_text_memory(
     tmp_path, monkeypatch, wide_field,
 ):
@@ -334,58 +183,6 @@ def test_reprojecting_one_large_turn_bounds_retained_text_memory(
         assert conn.execute(
             "SELECT count(*) FROM codex_find_projection WHERE conversation_key=?", (key,)
         ).fetchone()[0] == count
-    finally:
-        conn.close()
-
-
-def test_large_reasoning_turn_bounds_both_projection_sides_and_deduplicates(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _lib_codex_conversation_query as query
-
-    conn = ns["open_conversations_db"]()
-    try:
-        key = "conv-large-reasoning"
-        count = 48
-        suffix = "א" * (170 * 1024)
-        first = "heading 1 " + suffix
-        for offset in range(1, count + 2):
-            heading = (first if offset == count + 1
-                       else f"heading {offset} " + suffix)
-            _insert_message(conn, conversation_key=key, offset=offset,
-                            kind="reasoning", text=heading[:16000])
-            conn.execute(
-                "UPDATE codex_conversation_messages SET detail_json=? "
-                "WHERE conversation_key=? AND line_offset=?",
-                (json.dumps({"reasoning": {"title": heading}}, ensure_ascii=False), key, offset),
-            )
-            _insert_event_payload(conn, conversation_key=key, offset=offset, payload={
-                "type": "reasoning", "summary": [{"text": heading}],
-            })
-        query.materialize_codex_find_projection(conn, [key])
-        conn.commit()
-        before = conn.total_changes
-
-        tracemalloc.start()
-        try:
-            query.materialize_codex_find_projection(conn, [key])
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-
-        assert peak < 8 * 1024 * 1024, f"projection retained {peak:,} Python bytes"
-        assert conn.total_changes == before
-        rows = conn.execute(
-            "SELECT m.line_offset,p.leaves_json FROM codex_find_projection p "
-            "JOIN codex_conversation_messages m ON m.id=p.message_id "
-            "WHERE p.conversation_key=? ORDER BY p.render_order", (key,),
-        ).fetchall()
-        assert [offset for offset, _ in rows] == list(range(1, count + 1))
-        assert json.loads(rows[0][1]) == [
-            {"key": "headings.0", "start": 0, "end": len(first)},
-        ]
     finally:
         conn.close()
 

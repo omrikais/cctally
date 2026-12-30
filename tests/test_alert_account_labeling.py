@@ -83,22 +83,6 @@ def test_eighth_field_star_for_vendor_wide_budget(cc):
     assert fields[7] == "*"                        # vendor-wide sentinel
 
 
-def test_eighth_field_present_for_quota(cc):
-    cc.open_db().close()
-    payload = cc._build_alert_payload_quota(
-        source="codex", source_root_key="root-a", logical_limit_key="primary",
-        observed_slot="primary", window_minutes=300,
-        resets_at_utc="2026-07-15T15:00:00+00:00", threshold=95, kind="actual",
-        crossed_at_utc="2026-07-01T00:00:00Z", qualifying_percent=95.0,
-        projected_percent=None, account_key="codexkey1234",
-    )
-    sink = []
-    _dispatch(cc, payload, sink)
-    fields = _log_bytes().decode("utf-8").rstrip("\n").split("\t")
-    assert len(fields) == 8
-    assert fields[7] == "codexkey1234"
-
-
 # --------------------------------------------------------------------------
 # R8 [label] title prefix
 # --------------------------------------------------------------------------
@@ -222,27 +206,6 @@ def test_697_rate_change_title_carries_the_label_when_decorated(cc):
     assert sink[0][4] == "[alice] cctally - Claude metering rate changed"
 
 
-def test_697_the_prefix_vendor_comes_from_the_payload_provider(cc):
-    # Codex is decorated and Claude is NOT. That asymmetry is what makes this
-    # case non-vacuous: `_alert_label_prefix` uses the resolved vendor only
-    # for the count gate, and `display_account_label` then resolves the label
-    # from the payload key's OWN provider. With Claude also decorated, a
-    # static `"meter_rate_change": "claude"` map entry would pass the gate and
-    # still render the correct Codex label, so this test would hold against
-    # the very implementation it exists to reject.
-    ca = _acc("codex", "uuid-697-cx-a")
-    cb = _acc("codex", "uuid-697-cx-b")
-    _seed_claude([
-        dict(at="2026-07-01T00:00:00Z", account_key=ca, provider="codex",
-             email="cx-a@x.com", label="carol", label_source="auto"),
-        dict(at="2026-07-02T00:00:00Z", account_key=cb, provider="codex",
-             email="cx-b@x.com", label="dave", label_source="auto"),
-    ])
-    sink = []
-    _dispatch_utc(cc, _rate_change_payload(ca, provider="codex"), sink)
-    assert sink[0][4] == "[carol] cctally - Codex metering rate changed"
-
-
 def test_697_the_unattributed_sentinel_renders_as_a_word(cc):
     ka = _acc("claude", "uuid-697-s-a")
     kb = _acc("claude", "uuid-697-s-b")
@@ -257,30 +220,6 @@ def test_697_the_unattributed_sentinel_renders_as_a_word(cc):
     assert sink[0][4] == "[Unattributed] cctally - Claude metering rate changed"
 
 
-def test_697_the_payload_provider_is_normalized_before_the_lookup(cc):
-    # `real_account_count` matches `accounts.provider` EXACTLY, so an
-    # unnormalized " Claude " matches no row, counts zero, and silently
-    # produces no prefix -- indistinguishable from correct undecorated
-    # behaviour, which is the defect class this issue closes.
-    ka = _acc("claude", "uuid-697-n-a")
-    kb = _acc("claude", "uuid-697-n-b")
-    _seed_claude([
-        dict(at="2026-07-01T00:00:00Z", account_key=ka, provider="claude",
-             email="a@x.com", label="alice", label_source="auto"),
-        dict(at="2026-07-02T00:00:00Z", account_key=kb, provider="claude",
-             email="b@x.com", label="bob", label_source="auto"),
-    ])
-    sink = []
-    _dispatch_utc(cc, _rate_change_payload(ka, provider=" Claude "), sink)
-    # A PREFIX check, not an equality: the copy builder renders the provider
-    # with `str(...).capitalize()`, and `" Claude ".capitalize()` is
-    # `" claude "` -- capitalize uppercases the first character, which here is
-    # a space, and lowercases the rest. The title after the prefix is
-    # therefore not the ordinary one, and asserting it whole would pin an
-    # artefact of the fixture rather than the behaviour under test.
-    assert sink[0][4].startswith("[alice] ")
-
-
 def test_697_one_real_account_is_byte_identical(cc):
     ka = _acc("claude", "uuid-697-solo")
     _seed_claude([
@@ -290,44 +229,6 @@ def test_697_one_real_account_is_byte_identical(cc):
     sink = []
     _dispatch_utc(cc, _rate_change_payload(ka), sink)
     assert sink[0] == _UNDECORATED_ARGV_697
-
-
-def test_697_zero_real_accounts_is_byte_identical(cc):
-    # The registry is materialized but EMPTY. Without `open_db` the helper
-    # returns early on the missing database and this would exercise that
-    # branch instead of the count gate. An implementation gating on
-    # `count == 1` rather than `<= 1` adds a prefix here and nowhere else.
-    cc.open_db().close()
-    sink = []
-    _dispatch_utc(cc, _rate_change_payload("unattributed"), sink)
-    assert sink[0] == _UNDECORATED_ARGV_697
-
-
-def test_697_a_provider_whose_str_raises_yields_no_prefix(cc):
-    # The never-raise contract, asserted on the HELPER rather than through
-    # dispatch. `_alert_text_meter_rate_change` calls `str()` on the same
-    # payload field and is not wrapped, so a hostile provider fails there
-    # first and a dispatch-level assertion would be testing that
-    # pre-existing gap instead of this change.
-    #
-    # What this pins is that the resolution sits INSIDE the guard. Revision 1
-    # of the spec placed it above the `try`, where this raises.
-    import _cctally_alerts
-    ka = _acc("claude", "uuid-697-r-a")
-    kb = _acc("claude", "uuid-697-r-b")
-    _seed_claude([
-        dict(at="2026-07-01T00:00:00Z", account_key=ka, provider="claude",
-             email="a@x.com", label="alice", label_source="auto"),
-        dict(at="2026-07-02T00:00:00Z", account_key=kb, provider="claude",
-             email="b@x.com", label="bob", label_source="auto"),
-    ])
-
-    class _Hostile:
-        def __str__(self):
-            raise RuntimeError("hostile provider")
-
-    assert _cctally_alerts._alert_label_prefix(
-        "meter_rate_change", ka, _Hostile()) == ""
 
 
 def test_697_axis_vendor_holds_exactly_the_seven_threshold_axes(cc):

@@ -1,4 +1,5 @@
 import { Fragment, useSyncExternalStore } from 'react';
+import { compositionText } from '../lib/allComposition';
 import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { useIsMobile } from '../hooks/useIsMobile';
 import { useIsDesktopBento } from '../hooks/useIsDesktopBento';
@@ -16,6 +17,7 @@ import {
   presentationDailyRows,
   presentationProviders,
 } from '../lib/dashboardPresentation';
+import { costNote, emptyCopy, usd } from '../lib/antigravity';
 import { warningForDomain } from '../lib/sourceGating';
 import { withheldMessage } from '../lib/withheldCopy';
 import { DegradedChip } from './sourcePanel';
@@ -53,8 +55,13 @@ function fmtChunkRange(firstIso: string, lastIso: string): string {
 // room), false only in the 640–900 tablet band where the full-detail stacked cell
 // has vertical room and keeps full usd2 precision. The `$` keeps the magnitude
 // unambiguous. (#214 M3-3 origin.)
-export function formatDailyCell(costUsd: number, compact: boolean): string {
-  if (costUsd <= 0) return '—';
+// A cost with unpriced calls behind it is a lower bound: rounding it UP would
+// claim more than is known, so it rounds down (#1146).
+export function formatDailyCell(
+  costUsd: number | null, compact: boolean, partial = false,
+): string {
+  if (costUsd == null || costUsd <= 0) return '—';
+  if (partial) return `≥${compact && costUsd >= 1 ? `$${Math.floor(costUsd)}` : usd(costUsd)}`;
   return compact ? `$${Math.ceil(costUsd)}` : fmt.usd2(costUsd);
 }
 
@@ -73,10 +80,17 @@ function Cell({
   // "$50.27" collapses to "$51" and fits the narrow cell. The 640–900 tablet band
   // keeps the full "$NN.NN" precision. Tooltip stays usd2 — title attributes don't
   // fire on touch anyway, so the precise value is the only consumer.
-  const cellCost = formatDailyCell(r.cost_usd, compact);
+  // Rounding a day under a dollar up to "$1" would say something else beside
+  // Antigravity's exact lower bounds.
+  const cellCost = r.antigravity != null && !r.cost_partial && r.cost_usd != null && r.cost_usd > 0 && r.cost_usd < 1
+    ? fmt.usd0(r.cost_usd)
+    : formatDailyCell(r.cost_usd, compact, r.cost_partial);
   const tooltip = [
-    `${r.label} · ${r.cost_usd > 0 ? fmt.usd2(r.cost_usd) : '—'}`,
+    `${r.label} · ${r.cost_partial && r.cost_usd != null ? 'at least ' : ''}${
+      r.cost_usd != null && r.cost_usd > 0 ? usd(r.cost_usd) : '—'}`,
     ...r.models.map((m) => `${m.display} ${m.cost_pct.toFixed(0)}%`),
+    ...(r.antigravity ? [costNote(r.antigravity)].filter(Boolean)
+      : r.cost_partial ? ['some Antigravity calls have no price'] : []),
   ].join(' · ');
   return (
     <button
@@ -117,6 +131,7 @@ export function DailyPanel() {
   );
   const daily = presentationDailyRows(env, activeSource);
   const rows = daily.state === 'available' ? daily.rows : [];
+  const { made, missing } = compositionText(env);
   // §3.7 — an empty array used to be the ONLY way this adapter could report a
   // failure, so a withheld aggregate read as "No usage history yet".
   const withheld = daily.state === 'withheld' ? daily : null;
@@ -130,13 +145,15 @@ export function DailyPanel() {
   // sync hasn't published the field yet.
   const total = activeSource === 'claude'
     ? env?.daily?.total_cost_usd ?? 0
-    : rows.reduce((sum, row) => sum + row.cost_usd, 0);
+    : rows.some((row) => row.cost_usd != null)
+      ? rows.reduce((sum, row) => sum + (row.cost_usd ?? 0), 0) : null;
+  const totalIsPartial = activeSource !== 'claude' && rows.some((row) => row.cost_partial);
   const peak = activeSource === 'claude'
     ? env?.daily?.peak ?? null
     : rows.reduce<DailyPanelRow | null>((best, row) =>
-        row.cost_usd <= 0
+        row.cost_usd == null || row.cost_usd <= 0
           ? best
-          : best == null || row.cost_usd > best.cost_usd ? row : best, null);
+          : best == null || row.cost_usd > (best.cost_usd ?? 0) ? row : best, null);
   const hydrating = presentationProviders(env, activeSource).hydrating;
   // #569 item 1 — ONE predicate for the sub-line and the body, so the two
   // cannot disagree about the same moment. The body already tested this first
@@ -234,7 +251,8 @@ export function DailyPanel() {
           : withheld
             ? 'withheld'
             : failed.length > 0 && rows.length === 0 ? 'unavailable'
-            : `30 days${activeSource === 'all' ? ' · both providers' : ''}`}
+            : ['30 days', activeSource === 'all' ? made : null, activeSource === 'all' ? missing : null]
+              .filter((part) => part != null).join(' · ')}
       </div>
       <div className="panel-body" id="panel-daily-body">
         {/* HYDRATING IS TESTED FIRST, ahead of `withheld`. The store's initial
@@ -255,7 +273,7 @@ export function DailyPanel() {
             {withheldMessage(withheld, 'history')}
           </div>
         ) : rows.length === 0 ? failed.length > 0 ? null : (
-          <div className="panel-empty">No usage history yet.</div>
+          <div className="panel-empty">{emptyCopy(env, activeSource, 'No usage history yet.')}</div>
         ) : (
           <>
             <div className="daily-legend" aria-label="Color intensity legend">
@@ -305,7 +323,10 @@ export function DailyPanel() {
                   <use href="/static/icons.svg#pie-chart" />
                 </svg>
                 <div className="daily-foot-text">
-                  <span className="lbl">Total ({rows.length} {rows.length === 1 ? 'day' : 'days'})</span>
+                  <span className="lbl">
+                    Total ({rows.length} {rows.length === 1 ? 'day' : 'days'})
+                    {totalIsPartial ? ' · partial cost' : ''}
+                  </span>
                   <span className="val">{fmt.usd2(total)}</span>
                 </div>
               </div>
@@ -326,7 +347,9 @@ export function DailyPanel() {
                     <span className="lbl">Peak day</span>
                     <span className="val">
                       <span className="d">{fmtPeakDate(peak.date)}</span>
-                      <span className="a">{fmt.usd2(peak.cost_usd)}</span>
+                      <span className="a">
+                        {'cost_partial' in peak && peak.cost_partial ? '≥' : ''}{fmt.usd2(peak.cost_usd)}
+                      </span>
                     </span>
                   </div>
                 </button>

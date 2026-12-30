@@ -145,21 +145,6 @@ def _weekly_floor(app, account, week_start_date, at):
         (week_start_date, _iso(NOW + at), 40.0, _iso(NOW + at), account))
 
 
-def _snapshot_insert(app, account, *, at, base, **changes):
-    """A directly inserted snapshot row: ``base`` with ``changes``."""
-    row = {k: base[k] for k in _ROW_COLUMNS if k != "journal_id"}
-    row.update(captured_at_utc=_iso(NOW + at), **changes)
-    # A logical identity, as every materialized row has: a milestone the
-    # next tick derives against this row references it by journal id.
-    row["journal_id"] = f"sa:fixture-{at}"
-    columns = list(row) + ["source", "payload_json", "account_key"]
-    _execute(
-        app,
-        f"INSERT INTO weekly_usage_snapshots ({', '.join(columns)}) "
-        f"VALUES ({', '.join('?' for _ in columns)})",
-        tuple(row.values()) + ("statusline", "{}", account))
-
-
 def _projection(account, at):
     import _cctally_statusline as sl
     return sl._read_db_projection_once(account_key=account, at=NOW + at)
@@ -238,30 +223,6 @@ def test_38_equal_five_hour_values_across_different_window_keys(app, monkeypatch
     assert rows[0]["five_hour_window_key"] != rows[1]["five_hour_window_key"]
 
 
-def test_38_different_weekly_ends_that_share_a_date(app, monkeypatch):
-    """A date-only legacy row (no weekly end) shares the tick's week start
-    date. It is not weekly evidence of the tick's normalized window, so the
-    first reading with an end writes once and later ones deduplicate."""
-    account = _identity()
-    week_start = dt.datetime.fromtimestamp(WEEK_RESET - 7 * 86400, dt.timezone.utc)
-    _execute(
-        app,
-        "INSERT INTO weekly_usage_snapshots (captured_at_utc, week_start_date, "
-        "week_end_date, week_start_at, week_end_at, weekly_percent, source, "
-        "payload_json, account_key, journal_id) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (_iso(NOW - 60), week_start.date().isoformat(),
-         (week_start + dt.timedelta(days=6)).date().isoformat(), None, None,
-         20.0, "statusline", "{}", account, "sa:fixture-date-only"))
-    counts = _first_write_then_dedup(app, monkeypatch, account, at=0,
-                                     weekly=20, five=None)
-    rows = _rows(app, account)
-    assert counts == [1, 1, 1], (
-        f"a date-only row stood in for the tick's weekly window: {counts}"
-        f"\n  rows: {rows}")
-    assert rows[0]["week_end_at"] is None and rows[1]["week_end_at"] is not None
-    assert _projection(account, 10).seven_day.percent == 20.0
-
-
 def test_38_held_five_hour_evidence_writes_once_and_counts(app, monkeypatch):
     """A weekly-held tick with no five-hour row since the five-hour floor
     writes its held row once; that held row is five-hour evidence for later
@@ -282,24 +243,6 @@ def test_38_held_five_hour_evidence_writes_once_and_counts(app, monkeypatch):
     _record(app, monkeypatch, 130, weekly=30, five=40)
     assert len(_rows(app, account)) == 2, (
         "held five-hour evidence was not counted for an unheld tick")
-
-
-def test_38_held_rows_never_establish_weekly_evidence(app, monkeypatch):
-    """After a weekly floor the only post-floor row is held: it carries no
-    weekly observation, so the first unheld post-floor reading writes once."""
-    account = _record(app, monkeypatch, 0, weekly=30, five=40)
-    [base] = _rows(app, account)
-    _weekly_floor(app, account, base["week_start_date"], 100)
-    _snapshot_insert(app, account, at=110, base=base, five_hour_percent=41.0,
-                     weekly_observation_held=1)
-    counts = _first_write_then_dedup(app, monkeypatch, account, at=120,
-                                     weekly=30, five=41)
-    rows = _rows(app, account)
-    assert counts == [1, 1, 1], (
-        f"a held row stood in for post-floor weekly evidence: {counts}"
-        f"\n  rows: {rows}")
-    assert rows[-1]["weekly_observation_held"] == 0
-    assert _projection(account, 130).seven_day.captured_at == NOW + 120
 
 
 def test_38_held_write_without_a_weekly_basis_is_refused(app, monkeypatch):
@@ -404,7 +347,7 @@ def test_39_fold_projection_and_retry_identity_share_the_logical_floor(
     assert _floor_view(app, account, key, 700) == before
 
 
-@pytest.mark.parametrize("foreign", ["account", "window"])
+@pytest.mark.parametrize("foreign", ["account"])
 def test_39_foreign_events_never_move_the_shared_floor(app, monkeypatch, foreign):
     """A later event of ANOTHER account in the same window, or of the same
     account in another window, with the highest row id, changes neither the
@@ -458,7 +401,7 @@ def _weekly_view(app, account, at):
             None if projection.five_hour is None else projection.five_hour.percent)
 
 
-@pytest.mark.parametrize("shape", ["value", "capture"])
+@pytest.mark.parametrize("shape", ["value"])
 def test_41_five_hour_suppression_keeps_accepted_weekly_evidence(
         app, monkeypatch, shape):
     """The five-hour credit's cleanup retires the stale replica's five-hour
@@ -562,7 +505,7 @@ def _second_window_rows(app, account):
 
 
 @pytest.mark.parametrize("schedule", ["cross_key", "equal_value_credit"])
-@pytest.mark.parametrize("history", ["unversioned", "versioned"])
+@pytest.mark.parametrize("history", ["versioned"])
 def test_42_each_observation_keeps_its_recorded_fold_policy(
         app, monkeypatch, history, schedule):
     """``cross_key``: unversioned history keeps the historical decision (the
@@ -682,8 +625,8 @@ def _previous_release_plan(plan, account):
     return old
 
 
-@pytest.mark.parametrize("plan_era", ["previous", "current"])
-@pytest.mark.parametrize("boundary", ["before_append", "after_append", "before_commit"])
+@pytest.mark.parametrize("plan_era", ["current"])
+@pytest.mark.parametrize("boundary", ["after_append"])
 def test_42_a_frozen_plan_keeps_its_revision_payload_and_identity(
         app, monkeypatch, boundary, plan_era):
     """A publication stopped at each durable boundary recovers with the

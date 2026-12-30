@@ -751,6 +751,7 @@ class BlockTotalsEngine:
             )
             cost = _record._calculate_entry_cost(
                 entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
+                request_at=entry.timestamp,
             )
             run.costs[index] = cost
         return cost
@@ -1673,6 +1674,7 @@ def replay_scratch_records(
     retention=None, prepare: "Callable[[dict], dict] | None" = None,
     retained_closes=None,
     record_start: "Callable[[int], tuple | None] | None" = None,
+    pricing_answer: str = "not-newer",
 ) -> list[dict]:
     """THE scratch derivation: run every rederivable raw record of
     ``records`` through the live pipeline hooks and harvest, in journal
@@ -1700,7 +1702,9 @@ def replay_scratch_records(
     `_cctally_five_hour_close.RetainedCloses`) are the window-end closes the
     replay applies, and ``record_start(index)`` is where a record's line
     starts (by default its ``coordinates``), which tells a close's own trigger
-    from an identical copy. Returns every candidate in derivation order."""
+    from an identical copy. ``pricing_answer`` is each input's
+    `IngestContext.pricing_answer`. Returns every candidate in derivation
+    order."""
     events: list[dict] = []
     if record_start is None and coordinates is not None:
         record_start = coordinates.__getitem__
@@ -1745,6 +1749,7 @@ def replay_scratch_records(
             scratch_retention=retention,
             retained_closes=retained_closes,
             memberships=memberships,
+            pricing_answer=pricing_answer,
         )
 
     def _apply_close(ctx, close, *, at_own_position=False):

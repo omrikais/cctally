@@ -859,7 +859,7 @@ def _stamp_exact_money_watermark(sc):
 @pytest.mark.parametrize("owner", ["unarmed", "armed-on-an-exited-thread"])
 def test_per_test_reset_leaves_no_accelerator_or_arithmetic_behind(tmp_cache, owner):
     """A correct change must not fail the merge gate by test order alone
-    (#1124, broad run #1123): an exact-money test leaves the watermark at
+    (#1124, #1123): an exact-money test leaves the watermark at
     ``True`` and accelerator entries behind, and the next non-exact test's
     first guard call clears that test's own seeds, so a snapshot-cache
     accuracy test can fail, or pass without exercising the reconcile it

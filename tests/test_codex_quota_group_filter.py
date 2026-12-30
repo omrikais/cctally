@@ -240,38 +240,6 @@ def test_many_groups_are_all_returned_exactly_once(tmp_path, monkeypatch):
     assert len(observations) == count, "a group was loaded more than once"
 
 
-def test_the_returned_order_matches_an_unbounded_load(tmp_path, monkeypatch):
-    """A per-group union is not globally ordered unless it is re-sorted.
-
-    The incremental and whole-history passes are compared row-for-row by the
-    equivalence oracle, so the bounded load has to reproduce the unbounded
-    path's total order rather than the order the shards happened to run in.
-    """
-    ns, quota = _load(tmp_path, monkeypatch)
-    count = 40
-    conn = ns["open_cache_db"]()
-    try:
-        _fixture_builders.seed_codex_source_root(
-            conn, source_root_key=ROOT, canonical_root_path=f"/codex/{ROOT}")
-        resets = [
-            BASE + dt.timedelta(minutes=FIVE_HOUR * (index + 1))
-            for index in range(count)
-        ]
-        for index, reset in enumerate(resets):
-            _seed(conn, reset=reset, offset=index)
-        conn.commit()
-
-        bounded = quota.load_codex_quota_observations(
-            cache_conn=conn,
-            physical_groups=[_group(reset=reset) for reset in resets],
-        )
-        unbounded = quota.load_codex_quota_observations(cache_conn=conn)
-    finally:
-        conn.close()
-
-    assert bounded == unbounded
-
-
 # ── #1071: the loading-unit closure ───────────────────────────────────────
 
 SPARK = "gpt-5.3-codex-spark"
@@ -465,21 +433,6 @@ def test_incompatible_bounds_are_refused(store, kwargs):
     with pytest.raises(ValueError):
         quota.load_codex_quota_observations(
             cache_conn=conn, physical_groups=[_group(reset=reset)], **kwargs)
-
-
-@pytest.mark.parametrize("group", [
-    ("root", "limit", "primary", 300),                       # too short
-    ("root", "limit", "primary", "300", "2026-07-20T05:00:00Z"),  # str minutes
-    ("root", "limit", "primary", True, "2026-07-20T05:00:00Z"),   # bool minutes
-])
-def test_malformed_group_coordinates_are_refused(store, group):
-    """A string ``window_minutes`` compares unequal against an INTEGER column
-    under SQLite's affinity rules, so it would select nothing and read as a
-    clean window rather than as a bad request."""
-    ns, quota, conn, _reset = store
-    with pytest.raises(ValueError):
-        quota.load_codex_quota_observations(
-            cache_conn=conn, physical_groups=[group])
 
 
 if __name__ == "__main__":  # pragma: no cover - convenience

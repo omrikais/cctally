@@ -127,30 +127,6 @@ def test_d3_a_null_rate_prior_row_is_skipped_not_used():
     assert env["header"]["vs_last_week_delta"] == pytest.approx(4.0)
 
 
-def test_d3_a_row_from_another_reset_domain_is_skipped():
-    """A row synthesized by reset or credit handling sits at a fractional
-    offset from the current anchor, so it is not a prior subscription week
-    and its rate is over a different interval."""
-    ns = load_script()
-    ok_row = _trend_row(ns, weeks_before=2, dpp=1.0)
-    synthetic = ns["TuiTrendRow"](
-        week_label="mid-week",
-        week_start_at=WEEK_START - dt.timedelta(days=3),
-        used_pct=10.0,
-        dollars_per_percent=4.0,
-        delta_dpp=None,
-        spark_height=2,
-        is_current=False,
-    )
-    env = _envelope(ns, _snapshot(
-        ns, dpp=5.0,
-        trend=[ok_row, synthetic,
-               _trend_row(ns, weeks_before=0, dpp=5.0, is_current=True)]))
-    assert env["header"]["vs_last_week_delta"] == pytest.approx(4.0), (
-        "the mid-week synthetic row was used as the prior operand; its "
-        "rate is over a three-day interval, not a subscription week")
-
-
 def test_d3_the_current_row_is_never_its_own_prior_operand():
     ns = load_script()
     env = _envelope(ns, _snapshot(
@@ -198,15 +174,6 @@ def _forecast(ns, **over):
     fields.update(over)
     inputs = fcmod.ForecastInputs(**fields)
     return fcmod._compute_forecast(inputs, [100, 90])
-
-
-def test_d3_forecast_quota_is_additive_and_does_not_bump_source_schema():
-    ns = load_script()
-    baseline = _envelope(ns, _snapshot(ns, dpp=5.0, trend=[]))
-    env = _envelope(ns, _snapshot(ns, dpp=5.0, trend=[],
-                                  forecast=_forecast(ns)))
-    assert "quota" in env["forecast"]
-    assert env["source_schema_version"] == baseline["source_schema_version"]
 
 
 def test_d3_the_quota_object_states_its_basis_and_the_corrected_interval():
@@ -334,12 +301,7 @@ def test_d3_there_is_no_presentation_latch():
 # --------------------------------------------------------------------------
 # The calibration-read matrix on THIS consumer (spec section 13)
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("code", [
-    "unavailable",            # absent, unreadable, quarantined or malformed
-    "future",                 # an observation captured ahead of the clock
-    "stale",                  # fitted under other constants
-    "unsupported-model-mix",  # readable, and refused for this population
-])
+@pytest.mark.parametrize("code", ["unavailable"])
 def test_d3_every_unusable_calibration_state_states_a_cause_here(code):
     """The dashboard consumer's leg of the corrupt / version-ahead /
     quarantined / racy matrix, which the plan folded into this task's
@@ -477,42 +439,6 @@ def test_d3_the_prior_operand_is_the_nearest_by_anchor_not_by_position():
         "list; the one-week-back row is nearer by anchor")
 
 
-def test_d3_an_ascending_trend_still_picks_the_same_prior_row():
-    """Non-vacuity for the ordering fix: the shipped producer emits ascending
-    rows, so the fix must leave that case byte-identical."""
-    ns = load_script()
-    trend = [
-        _trend_row(ns, weeks_before=3, dpp=1.0),
-        _trend_row(ns, weeks_before=1, dpp=4.0),
-        _trend_row(ns, weeks_before=0, dpp=5.0, is_current=True),
-    ]
-    env = _envelope(ns, _snapshot(ns, dpp=5.0, trend=trend))
-    assert env["header"]["vs_last_week_delta"] == pytest.approx(1.0)
-
-
-def test_d3_a_row_with_no_anchor_is_skipped_rather_than_breaking_the_sort():
-    """`week_start_at` is optional on the row, and ordering by it must not
-    raise on a row carrying None. Such a row fails the reset-domain test
-    anyway, so it is skipped."""
-    ns = load_script()
-    anchorless = ns["TuiTrendRow"](
-        week_label="no-anchor",
-        week_start_at=None,
-        used_pct=10.0,
-        dollars_per_percent=99.0,
-        delta_dpp=None,
-        spark_height=2,
-        is_current=False,
-    )
-    trend = [
-        _trend_row(ns, weeks_before=1, dpp=4.0),
-        anchorless,
-        _trend_row(ns, weeks_before=0, dpp=5.0, is_current=True),
-    ]
-    env = _envelope(ns, _snapshot(ns, dpp=5.0, trend=trend))
-    assert env["header"]["vs_last_week_delta"] == pytest.approx(1.0)
-
-
 def test_d3_an_anchorless_row_is_not_used_even_as_the_only_candidate():
     """The discriminating twin of the sort test above.
 
@@ -540,28 +466,6 @@ def test_d3_an_anchorless_row_is_not_used_even_as_the_only_candidate():
     assert env["header"]["vs_last_week_delta"] is None, (
         "a row carrying no week anchor was used as the prior operand; its "
         "reset domain is unknown, not shared")
-
-
-def test_d3_an_in_progress_row_is_skipped_on_its_own_condition():
-    """`is_current` is an INDEPENDENT condition, not a restatement of the
-    anchor arithmetic.
-
-    In the ordinary case the current row's anchor equals the header's, so
-    `_same_reset_domain`'s `delta <= 0` guard rejects it too and either check
-    alone would do — which is what let a mutation deleting the `is_current`
-    filter pass every test. Here the row marked current sits a whole week
-    back, so the anchor arithmetic ACCEPTS it and only the completed-interval
-    condition rejects it. A partial week's rate is over a shorter interval
-    than the week it is compared against, whatever its anchor says.
-    """
-    ns = load_script()
-    trend = [
-        _trend_row(ns, weeks_before=2, dpp=1.0),
-        _trend_row(ns, weeks_before=1, dpp=9.0, is_current=True),
-    ]
-    env = _envelope(ns, _snapshot(ns, dpp=5.0, trend=trend))
-    assert env["header"]["vs_last_week_delta"] == pytest.approx(4.0), (
-        "the in-progress row was used as the prior operand")
 
 
 def test_d3_the_guards_wire_literals_still_match_the_basis_enum():

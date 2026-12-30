@@ -2,8 +2,11 @@ import { fmt } from '../lib/fmt';
 import { cacheVocabulary } from '../lib/cacheReportVocabulary';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { ModelCostBars } from './ModelCostBars';
-import type { DailyPanelRow, PeriodRow } from '../types/envelope';
-import { modelChipStyle } from '../lib/model';
+import type { DailyProviderLeg } from '../lib/dashboardPresentation';
+import { PROVIDER_LABEL } from '../lib/providers';
+import { CostFigure, FigureNotes, ModelsTable, TokenTiles } from '../components/AntigravityFigures';
+import type { PeriodRow } from '../types/envelope';
+import { modelChipClass, modelChipStyle } from '../lib/model';
 
 interface Props {
   row: PeriodRow;
@@ -15,31 +18,28 @@ interface Props {
   // for aggregating daily cost. Supplied only under All; a provider with no
   // activity that day is `null` rather than a $0.00 row, so the card can say
   // it had none instead of showing a figure nobody measured.
-  providerLegs?: { claude: DailyPanelRow | null; codex: DailyPanelRow | null };
+  providerLegs?: DailyProviderLeg[];
 }
 
-function DailyProviderLegs({
-  legs,
-}: { legs: { claude: DailyPanelRow | null; codex: DailyPanelRow | null } }) {
-  const entries = (['claude', 'codex'] as const).map((source) => ({
-    source,
-    label: source === 'claude' ? 'Claude' : 'Codex',
-    row: legs[source],
-  }));
+function DailyProviderLegs({ legs }: { legs: DailyProviderLeg[] }) {
   return (
     <div className="daily-provider-legs" data-testid="daily-provider-legs">
-      {entries.map(({ source, label, row }) => (
+      {legs.map(({ source, row, unread }) => (
         <div key={source} className="daily-provider-leg" data-provider-leg={source}>
-          <span className={`source-chip source-chip--${source}`}>{label}</span>
+          <span className={`source-chip source-chip--${source}`}>{PROVIDER_LABEL[source]}</span>
           {row == null ? (
-            <span className="muted">No activity</span>
+            <span className="muted">{unread ? 'Not read' : 'No activity'}</span>
           ) : (
             <>
-              <span className="cost">{fmt.usd2(row.cost_usd)}</span>
+              <span className="cost"><CostFigure cost={row.cost_usd} antigravity={row.antigravity} /></span>
               {/* §6.2 — chips render PER LEG. The merged row carries no model
                   set at all, because one stack over two providers' families
                   sharing one denominator is not a model split of anything. */}
               <span className="models-chips">
+                {/* An unpriced model has no share of the cost, but it was used. */}
+                {(row.antigravity?.models ?? []).filter((m) => m.cost_usd == null).map((m) => (
+                  <span key={m.model} className={`chip ${modelChipClass(m.model)}`} style={modelChipStyle(m.model)} title="No price is known">{m.model}</span>
+                ))}
                 {row.models.map((m) => (
                   <span
                     key={m.model}
@@ -78,8 +78,10 @@ export function PeriodDetailCard({
   const weeklyWindowLabel = windowLabel ?? 'Subscription window';
   // Claude's legacy daily row may have no source even under All. The detail
   // legs identify a one-provider day without changing the retained row.
-  const singleProvider = providerLegs?.claude && !providerLegs.codex ? 'claude'
-    : providerLegs?.codex && !providerLegs.claude ? 'codex' : null;
+  const active = (providerLegs ?? []).filter((leg) => leg.row != null);
+  // A provider nobody read may have been active too, so it leaves no such day.
+  const singleProvider = active.length === 1 && !providerLegs?.some((leg) => leg.unread)
+    ? active[0].source : null;
   const visibleSource = singleProvider ?? (row.source !== 'all' ? row.source : null);
   // "Today" for daily; "Now" for weekly/monthly. Only rendered when
   // is_current is true (today's date / current week / current month).
@@ -93,14 +95,21 @@ export function PeriodDetailCard({
               className={`source-chip source-chip--${visibleSource}`}
               data-period-source={visibleSource}
             >
-              {visibleSource === 'claude' ? 'Claude' : 'Codex'}
+              {PROVIDER_LABEL[visibleSource]}
             </span>
           )}
           {row.label}
           {row.is_current && <span className="pill-current">{currentLabel}</span>}
         </div>
         <div>
-          <span className="cost" style={{ color: 'var(--text)', fontWeight: 700 }}>{fmt.usd2(row.cost_usd)}</span>
+          <span className="cost" style={{ color: 'var(--text)', fontWeight: 700 }}>
+            {row.antigravity == null && row.cost_partial && row.cost_usd != null && (
+              <span title="Some Antigravity calls have no price">
+                <span className="sr-only">at least </span><span aria-hidden="true">≥</span>
+              </span>
+            )}
+            <CostFigure cost={row.cost_usd} antigravity={row.antigravity} />
+          </span>
           {' '}
           {row.delta_cost_pct == null
             ? <span className="delta flat">—</span>
@@ -119,8 +128,9 @@ export function PeriodDetailCard({
           sibling. A merged day has no model rows and needs both legs. */}
       {providerLegs && !singleProvider && <DailyProviderLegs legs={providerLegs} />}
 
+      {row.antigravity && <ModelsTable models={row.antigravity.models} />}
       <div className="tokens-row">
-        {row.codex_tokens ? (
+        {row.antigravity ? <TokenTiles row={row.antigravity} /> : row.codex_tokens ? (
           <>
             <div className="t"><span className="k">Input</span><span className="v">{fmt.compact(row.codex_tokens.input_tokens)}</span></div>
             <div className="t"><span className="k">Cached input</span><span className="v">{fmt.compact(row.codex_tokens.cached_input_tokens)}</span></div>
@@ -152,7 +162,11 @@ export function PeriodDetailCard({
           </div>
         )}
       </div>
-      {variant === 'weekly' && (
+      {row.antigravity && <FigureNotes row={row.antigravity} />}
+      {row.source === 'all' && row.total_tokens == null && (
+        <p className="ag-note">Tokens are not added: not every Antigravity call has a verified count.</p>
+      )}
+      {variant === 'weekly' && row.source !== 'antigravity' && (
         <div className="stats2">
           <div className="s"><span className="k">Used %</span><span className="v">{fmt.pct0(row.used_pct)}</span></div>
           <div className="s"><span className="k">$/1%</span><span className="v">{fmt.usd2(row.dollar_per_pct)}</span></div>

@@ -32,6 +32,8 @@ COMMON = [--profile KEY_PREFIX] [--bucket ID] [--account REF]
 
 A bucket reports `used = 100 × (1 − remaining_fraction)` when its fraction and its reset time are both valid. Otherwise it carries a reason: `disabled`, `malformed_reset`, `malformed_fraction`, `amount_only` or `malformed_bucket`. On a `free` or `plus` plan a 5-hour bucket with no reading shows `n/a — this plan has no 5-hour window`; a usable reading always wins over the plan. The countdown `agy` prints is never used in place of a reset time.
 
+Just after a credit, `agy` can report slightly more than a full quota, such as `1.00196`. A fraction above 1 and up to 1.01 reads as exactly 0% used. Anything higher is `malformed_fraction`.
+
 `--bucket` narrows the selection; it never combines buckets.
 
 ## Data and freshness
@@ -95,6 +97,10 @@ cctally antigravity quota statusline --as-of 2026-12-10T12:00:00Z --json
 
 Projects each bucket's current cycle to its reset, using the readings since the cycle's last gap longer than the freshness bound. The status is the shared quota forecast's (`ok`, `insufficient-history`, `stale`, `future`, `unavailable`), or `withheld` with its reason when the bucket is not usable, not applicable or its cycle is reset-ambiguous.
 
+Once a [credit](#credits-inside-a-window) is recognised, the pace and the confidence are measured from the first lower reading, the time that the credit line shows. Google may have given the credit earlier. For a given reading the pace can therefore be too high because of that, never too low. Confidence can be lower than before the credit, because the period is shorter. `agy` alternates between two views of the meter, which moves the projection most just after a credit. An old value that `agy` shows again for a moment makes the projection too high until the next reading.
+
+Once the reset time of its latest reading has passed, a window with a credit is `withheld` with the reason `cycle_ended` and the text `No reading for this cycle yet.`, until a newer reading arrives.
+
 ```bash
 cctally antigravity quota forecast --bucket 3p-weekly
 ```
@@ -115,6 +121,34 @@ The integer-percent crossings of one cycle: the first reading at or above each p
 cctally antigravity quota breakdown --bucket gemini-weekly --reset-at 2026-12-14T11:32:43Z
 ```
 
+## Credits inside a window
+
+Google can give quota back inside a window without moving its reset time. The meter then falls to below 1% and climbs again, so the same percent can be reached a second time. Both breakdowns, and the milestone lists in the dashboard, show a line between the two climbs:
+
+```text
+  1%  2026-12-08T09:00:00Z  1.1%
+⚡ CREDIT  0.8% → 0.0%  2026-12-08T10:05:00Z
+  1%  2026-12-09T09:00:00Z  1.1%
+```
+
+The line gives the last reading before the fall, the first lower reading, and the time of that lower reading. Google does not report when the credit was given.
+
+A fall counts as a credit when all of these hold:
+
+- the readings are below 1%, and the first is at least 1.05 percentage points below the highest reading since the window or the last credit began;
+- at least 3 readings at different times stay that low, over at least 15 minutes;
+- each of them was taken before its own reset time.
+
+A reading at or above 1%, or back at the level before the fall, cancels it. After a credit, a percent at or below the earlier high counts once another reading supports it, because `agy` sometimes shows an old value again for a moment. It is then listed at the time it was first seen. A cycle without a credit is listed as before.
+
+Limits:
+
+- A credit that leaves the meter at 1% or more is not recognised. Neither is one after which the meter reaches 1% before 3 low readings over 15 minutes were taken. The [forecast](#forecast) then still measures its pace from the start of the window and can be too low.
+- When the first low reading is less than 1.05 points below the highest one, such as 0.03% after a high of 1.06%, the credit is missed or is marked at a later reading.
+- `agy` sometimes shows an older value for a while. If that value stays below 1% for 15 minutes, at least 1.05 points under the real one, it is taken for a credit, and the forecast that measures from it is too high. After a credit, an old value is taken as real when it is above the highest reading before the credit, when a different value supports it, or when it stays for 15 minutes.
+- A quota alert still fires once for each window and threshold.
+- Readings that an earlier cctally version stored as `malformed_fraction` have no value and stay unusable. A view at a time when one was the newest still says so.
+
 ## Labels and accounts
 
 Labels name the pool and window (`Gemini weekly`, `Third-party 5h`). The profile appears only when there is more than one. Accounts follow the per-provider [R8 rule](account.md): one real Antigravity account (with or without `unattributed`) stays undecorated, and two or more add the account to each label, alert and next command. Readings with no usable email are `unattributed`.
@@ -122,6 +156,8 @@ Labels name the pool and window (`Gemini weekly`, `Third-party 5h`). The profile
 ## JSON
 
 `--json` emits a `schemaVersion: 1` envelope with `"source": "antigravity"`, `"freshnessSource": "status-line"`, `generatedAt` and `installationState`, plus the leaf's list (`history`, `windows`, `forecast`, `blocks` or `breakdown`). Each entry carries `profileKey`, `poolId`, `bucketId`, `windowMinutes`, `state`, `reason` and `freshness` (`state`, `capturedAt`, `ageSeconds`, `staleAfterSeconds`), and the account fields when R8 decorates.
+
+When the cycle has a [credit](#credits-inside-a-window), `breakdown` adds a top-level `credits: [{creditedAt, priorPercent, postPercent, deltaPp}]` and a `segment` number on every milestone: 0 before the first credit, 1 after it, and so on. `creditedAt` is the time of the first lower reading. The same `percent` can then appear once in each segment, so a milestone is identified by `(segment, percent)`. A cycle without a credit has neither key.
 
 ## Alerts
 

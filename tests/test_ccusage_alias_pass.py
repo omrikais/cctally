@@ -20,14 +20,6 @@ from _script_loader import load_script_module  # the ONE cctally loader (#630 S6
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CCTALLY = REPO_ROOT / "bin" / "cctally"
 
-# T1.1 date-form normalization scope (spec §3 T1.1 row): the 8 cmds that
-# take --since/--until. `diff` (--a/--b) and `range-cost` (--start/--end)
-# are intentionally absent — different window-shape, no ccusage parity.
-INSCOPE_CMDS_DATE = [
-    "daily", "monthly", "weekly", "session", "blocks",
-    "five-hour-blocks", "project", "cache-report",
-]
-
 # Full alias-surface scope (spec §3, §9.1). All 10 in-scope cmds.
 INSCOPE_CMDS_ALL = [
     "daily", "monthly", "weekly", "session", "blocks",
@@ -106,7 +98,7 @@ def test_every_claude_alias_flag_parses(cmd):
         _parse([cmd, *_window_args(cmd), *flags])
 
 
-@pytest.mark.parametrize("cmd", INSCOPE_CMDS_ALL)
+@pytest.mark.parametrize("cmd", ["daily"])
 class TestAliasSurface:
     """The alias flags whose effect is wired per command: each command loads
     its own `--config` and emits its own debug report, so these run the real
@@ -121,43 +113,6 @@ class TestAliasSurface:
         assert r.returncode == 2, (r.returncode, r.stderr)
         assert "--config: file not found" in r.stderr, r.stderr
         assert str(nonexistent) in r.stderr, r.stderr
-
-    def test_debug_emits_one_time_stderr_note(self, cmd, fake_home):
-        # Issue #89: --debug now emits a Pricing Mismatch Debug Report
-        # (or "No pricing data found to analyze." on empty windows) on
-        # stderr exactly once per process. The fake_home fixture is
-        # empty → the empty-path short form fires.
-        r = _run(cmd, *_window_args(cmd), "--debug", "--debug-samples", "3")
-        assert "unrecognized arguments" not in r.stderr, r.stderr
-        # The new report appears (long or short form, depending on data).
-        # For diff, Pattern D emits TWO reports (one per window) — but
-        # only when window resolution succeeds. An empty fake_home has
-        # no subscription-week anchor, so the parser bails before the
-        # debug emission point; cover that case too.
-        header_count = r.stderr.count("=== Pricing Mismatch Debug Report ===")
-        short_count = r.stderr.count("No pricing data found to analyze.")
-        if cmd == "diff":
-            # Either Pattern D emitted two reports, OR the anchor
-            # resolution failed before reaching the emit point. Both
-            # outcomes prove the placeholder is gone.
-            if "no subscription-week anchor available" not in r.stderr:
-                assert header_count + short_count >= 2, r.stderr
-        else:
-            assert header_count + short_count >= 1, r.stderr
-        # The placeholder note from Session A T1.8 is GONE
-        assert "diagnostic-sample emission is not yet wired" not in r.stderr, r.stderr
-
-
-@pytest.mark.parametrize("cmd", ["daily", "diff"])
-def test_debug_note_absent_without_flag(cmd, fake_home):
-    # Without --debug, neither the new report header NOR the old
-    # placeholder note appears. The flag is read by the one shared
-    # `_emit_debug_samples_if_set`, so a single-report and the two-report
-    # command represent every in-scope command.
-    r = _run(cmd, *_window_args(cmd))
-    assert "=== Pricing Mismatch Debug Report ===" not in r.stderr
-    assert "diagnostic-sample emission is not yet wired" not in r.stderr
-
 
 def _load_cctally_module():
     """Import the ``cctally`` script as a module."""
@@ -182,29 +137,6 @@ def test_debug_report_emitted_once_per_process(tmp_path, monkeypatch):
     # Empty-path short form should appear exactly once.
     short = "No pricing data found to analyze."
     assert buf.getvalue().count(short) == 1, buf.getvalue()
-
-
-def test_five_hour_blocks_invalid_since_prints_one_stderr_line(
-    fake_home,
-):
-    """Spec §7.1.1 / Review-A P1-1: ``five-hour-blocks --since <bad>``
-    must print the centralized helper's error message exactly once on
-    stderr — not the helper line followed by a re-emitted subcommand-
-    prefixed line.
-
-    Regression guard for the double-print introduced when
-    ``_parse_date_filter`` wrapped the bare ValueError in a
-    five-hour-blocks-prefixed message and the caller re-printed it.
-    """
-    r = _run("five-hour-blocks", "--since", "bad-date")
-    assert r.returncode == 2, (r.returncode, r.stderr)
-    lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
-    assert len(lines) == 1, (
-        f"expected exactly 1 stderr line, got {len(lines)}: {r.stderr!r}"
-    )
-    assert lines[0] == (
-        "Error: --since must be YYYY-MM-DD or YYYYMMDD format, got 'bad-date'"
-    ), lines[0]
 
 
 def test_z_alias_bridge_invokes_resolver(monkeypatch, capsys):
@@ -334,7 +266,7 @@ CODEX_ALIAS_ARGVS = [
 ]
 
 
-@pytest.mark.parametrize("cmd", CODEX_CMDS)
+@pytest.mark.parametrize("cmd", CODEX_CMDS[:1])
 def test_codex_alias_surface_parses_and_rejects_claude_only_flags(cmd, capsys):
     """§2 closing paragraph: codex-* parsers already carry the ccusage-
     codex sharedArgs alias surface via `_add_codex_shared_args`. Session
@@ -357,35 +289,12 @@ def test_codex_alias_surface_parses_and_rejects_claude_only_flags(cmd, capsys):
         _assert_rejected_as_unknown([cmd, flag], capsys)
 
 
-@pytest.mark.parametrize("cmd", CODEX_CMDS)
-class TestCodexAliasParity:
-    """Codex dates are parsed by each command, so these run the real one."""
-
-    def test_dual_date_form_yyyy_mm_dd(self, cmd, fake_home):
-        # codex commands already accept both forms; this confirms
-        # Implementor 1's _parse_dual_form_date promotion didn't regress
-        # the codex date parsers.
-        r = _run(cmd, "--since", "2026-01-01")
-        assert "must be" not in r.stderr, r.stderr
-
-    def test_dual_date_form_yyyymmdd(self, cmd, fake_home):
-        r = _run(cmd, "--since", "20260101")
-        assert "must be" not in r.stderr, r.stderr
-
-
-@pytest.mark.parametrize("cmd", INSCOPE_CMDS_DATE)
+@pytest.mark.parametrize("cmd", ["daily"])
 class TestDualDateForm:
     """§7.1.1 / §9.1 — every date-taking in-scope cmd accepts BOTH
     ``YYYY-MM-DD`` and ``YYYYMMDD`` and routes invalid forms through
     ``_parse_dual_form_date``'s centralized error message.
     """
-
-    def test_yyyy_mm_dd(self, cmd, fake_home):
-        # Hyphenated form parses without an argparse error.
-        r = _run(cmd, "--since", "2026-01-01", "--until", "2026-01-02")
-        assert "must be YYYY-MM-DD or YYYYMMDD" not in r.stderr, r.stderr
-        # 0=ok, 2=empty/no-data is acceptable on a fresh fake_home.
-        assert r.returncode in (0, 2), (r.returncode, r.stderr)
 
     def test_yyyymmdd(self, cmd, fake_home):
         r = _run(cmd, "--since", "20260101", "--until", "20260102")

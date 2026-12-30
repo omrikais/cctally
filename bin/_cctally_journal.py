@@ -43,6 +43,7 @@ import stat
 import sys
 import time
 from array import array
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace as _dc_replace
 
 import _cctally_core
@@ -3469,9 +3470,40 @@ class IngestContext:
     # which makes a context per record, shares one among them.
     memberships: object = field(
         default_factory=_cctally_five_hour_close.MembershipIndex)
+    # #1185 spec 4.5: `_pricing_answer()` of this cycle, asked once under the
+    # ingest lock. A completion's replay gets the answer of its rebuild, and
+    # `db rederive`, an explicit correction, the default.
+    pricing_answer: str = "not-newer"
 
     def as_of_for(self, record: dict) -> str:
         return record["at"]
+
+
+def _pricing_answer() -> str:
+    """Whether a new process of this installation would use newer prices than
+    this one (#1185 spec 4.5). Asked under a stats write lock: every other
+    writer had its prices on disk before it could write."""
+    try:
+        import _cctally_pricing_pack
+        return _cctally_pricing_pack.current_answer()
+    except Exception:  # noqa: BLE001 — an installation that is being replaced
+        return "unknown"
+
+
+def _newer_prices_in(path):
+    """What a rebuild of the index at ``path`` keeps of it (#1185 spec 4.5).
+    An index that cannot be read has nothing to keep."""
+    import _cctally_five_hour
+    answer = _pricing_answer()
+    blocks = ()
+    if answer != "not-newer" and _derivation_family_readable(path):
+        try:
+            with contextlib.closing(sqlite3.connect(
+                    f"file:{path}?mode=ro", uri=True, timeout=5.0)) as conn:
+                blocks = _cctally_five_hour.read_protected_blocks(conn, answer)
+        except (sqlite3.Error, TypeError, ValueError):
+            pass
+    return _cctally_five_hour.NewerPrices(answer, blocks)
 
 
 @dataclass(frozen=True)
@@ -4959,9 +4991,9 @@ _FILE_ACCOUNT_KIND_MARKER = f'"{_FILE_ACCOUNT_OP_KIND}"'.encode("ascii")
 # This reverses the fix-round's last-op-wins. The #374 concern that motivated it
 # (a fold applier is an inserter, not a convergence operator) does not apply
 # here, because the path that must converge — `cache-sync --rebuild` — runs
-# `rehydrate_codex_file_accounts(authoritative=True)`, which DELETEs the table
-# before replaying. After an authoritative clear, `DO NOTHING` is first-WINS on
-# an empty table, not a no-op, so clear-then-replay still repairs a drifted row
+# the authoritative rehydration, which replays into an EMPTY TEMP table with this
+# same statement and then corrects the map from it (#1227). On an empty table
+# `DO NOTHING` is first-WINS, not a no-op, so a drifted row is still repaired
 # (pinned by `test_authoritative_replay_still_repairs_a_drifted_row`).
 #
 # Last-op-wins was actively wrong on the one path where duplicates are
@@ -4985,6 +5017,26 @@ _FILE_ACCOUNT_INSERT = (
     "VALUES (?,?,?,?,?,?) "
     "ON CONFLICT(file_identity, incarnation, from_offset) DO NOTHING"
 )
+
+# #1227: the authoritative replay's result, built beside the map. The map's
+# columns, types, NOT NULLs and primary key, and the statement above with only
+# the table name changed, so SQLite itself decides which record lands, which is
+# dropped and which is declined, exactly as clear-then-replay did. TEMP, so it
+# writes no WAL.
+_FILE_ACCOUNT_REPLAY_TABLE = "temp.codex_file_accounts_replay"
+_FILE_ACCOUNT_REPLAY_DDL = (
+    f"CREATE TEMP TABLE {_FILE_ACCOUNT_REPLAY_TABLE.partition('.')[2]} ("
+    " file_identity  TEXT    NOT NULL,"
+    " incarnation    INTEGER NOT NULL,"
+    " from_offset    INTEGER NOT NULL,"
+    " root_scope     TEXT    NOT NULL,"
+    " account_key    TEXT,"
+    " decided_at_utc TEXT    NOT NULL,"
+    " PRIMARY KEY (file_identity, incarnation, from_offset))"
+)
+#: Rows one read of the built result takes. Read in pages, never through an
+#: open cursor: a statement left open across a commit pins the WAL snapshot.
+_FILE_ACCOUNT_REPLAY_PAGE = 1_000
 
 # The incarnation high-water rides the same replay. MAX-set, never an increment,
 # so replaying the same op converges instead of drifting.
@@ -5304,6 +5356,24 @@ def _apply_window_attribution_records(cache, records) -> "tuple[int, int, int]":
     return asserted, retracted, skipped
 
 
+def _insert_file_account(cache, values, table="codex_file_accounts") -> str:
+    """One `_FILE_ACCOUNT_INSERT` into ``table``: ``restored`` (absent before,
+    landed), ``dropped`` (absent before, refused by another constraint),
+    ``conflict`` (declined: another account is already recorded at the key) or
+    ``same``."""
+    prior = cache.execute(
+        f"SELECT account_key FROM {table} "
+        "WHERE file_identity = ? AND incarnation = ? AND from_offset = ?",
+        values[:3],
+    ).fetchone()
+    before = cache.total_changes
+    cache.execute(
+        _FILE_ACCOUNT_INSERT.replace("codex_file_accounts", table), values)
+    if prior is None:
+        return "restored" if cache.total_changes > before else "dropped"
+    return "conflict" if prior[0] != values[4] else "same"
+
+
 def _apply_file_account_records(cache, records) -> "tuple[int, int]":
     """Materialize the given ``codex_file_account`` ops into an OPEN cache.db
     transaction; return ``(restored, conflicts)`` — how many rows were ABSENT
@@ -5337,23 +5407,14 @@ def _apply_file_account_records(cache, records) -> "tuple[int, int]":
     restored = conflicts = 0
     for rec in records:
         values = _file_account_values(rec)
-        prior = cache.execute(
-            "SELECT account_key FROM codex_file_accounts "
-            "WHERE file_identity = ? AND incarnation = ? AND from_offset = ?",
-            values[:3],
-        ).fetchone()
-        before = cache.total_changes
-        cache.execute(_FILE_ACCOUNT_INSERT, values)
-        landed = cache.total_changes > before
-        if prior is None:
-            if not landed:
-                # Dropped by a constraint the map table carries and the
-                # incarnation table does not (`root_scope`, `decided_at_utc`).
-                # Nothing was restored and nothing may be advanced.
-                continue
-            restored += 1
-        elif prior[0] != values[4]:
-            conflicts += 1
+        outcome = _insert_file_account(cache, values)
+        if outcome == "dropped":
+            # Dropped by a constraint the map table carries and the
+            # incarnation table does not (`root_scope`, `decided_at_utc`).
+            # Nothing was restored and nothing may be advanced.
+            continue
+        restored += outcome == "restored"
+        conflicts += outcome == "conflict"
         cache.execute(_FILE_INCARNATION_INSERT, (values[0], values[1], values[5]))
     if restored:
         # #980 D3: a restored decision can move an account baseline, so the
@@ -5853,11 +5914,11 @@ def _apply_quota_records(
 
 
 class CoverageInvariantViolation(RuntimeError):
-    """A caller reached a covered-family delete without invalidating coverage.
+    """A caller reached a covered-family rewrite without invalidating coverage.
 
     Raised rather than asserted, because `python -O` strips `assert` and this is
     the only guard standing between a new `authoritative=True` caller and a
-    certificate left standing over a table that was just emptied.
+    certificate left standing over a table that was just rewritten.
     """
 
 
@@ -5872,17 +5933,20 @@ def _assert_coverage_already_invalidated(
     families, and a message naming the wrong function would send the next
     debugger to the wrong call site.
 
-    `rehydrate_codex_file_accounts(authoritative=True)` empties
-    `codex_file_accounts`, a member of `COVERAGE_CACHE_FAMILIES`, before
-    replaying, yet its inventory entry is `preserve`. That holds only because
+    `rehydrate_codex_file_accounts(authoritative=True)` corrects and removes
+    rows of `codex_file_accounts`, a member of `COVERAGE_CACHE_FAMILIES`, yet
+    its inventory entry is `preserve`. That holds only because
     its one caller — `sync_codex_cache` under `--rebuild` — already ran
     `_clear_codex_derived_rows` and committed, which deleted both the
-    certificate and any recovery progress. A second caller, or a reordering
+    certificate and any recovery progress; #1227 commits the correction in
+    several units, and a recovery pass waits for all of them
+    (`_codex_replay_awaits_rehydration`), so neither key can be stored between
+    two of them. A second caller, or a reordering
     inside `sync_codex_cache`, would break it silently and the writer-surface
     scanner could not see it, because the key is already in the inventory with a
     green label. This turns that ordering into a checked precondition.
 
-    **Where to look when it fires.** No legitimate ordering reaches it today,
+    **Where to look when it fires.** No legitimate ordering reaches it,
     and six were checked. If a future caller does, `sync_codex_cache`'s
     `except Exception` catches `CoverageInvariantViolation`, rolls back, sets
     `deferred_reason = "attribution_rehydration"`, prints one line and skips the
@@ -5903,9 +5967,9 @@ def _assert_coverage_already_invalidated(
         return
     if row is not None:
         raise CoverageInvariantViolation(
-            f"{caller} clears a covered "
+            f"{caller} rewrites a covered "
             f"family while {row[0]!r} is still stored; the caller must "
-            "invalidate coverage in the transaction that clears"
+            "invalidate coverage first"
         )
 
 
@@ -5969,11 +6033,63 @@ def _earliest_journal_cursor(cursors, segments) -> "tuple[str, int] | None":
     return chosen
 
 
+def _correct_codex_file_accounts(cache_conn, cut) -> None:
+    """Steps 2 and 3 of the authoritative replay (#1227 spec 5.7): make the map
+    equal to the built TEMP result in place, calling ``cut(None)`` before each
+    row, so the map is never partly empty and each committed prefix holds only
+    rows the finished result holds too, plus rows not yet reached."""
+    last = 0
+    while True:
+        page = cache_conn.execute(
+            "SELECT rowid, file_identity, incarnation, from_offset, "
+            " root_scope, account_key, decided_at_utc "
+            f"FROM {_FILE_ACCOUNT_REPLAY_TABLE} WHERE rowid > ? "
+            "ORDER BY rowid LIMIT ?",
+            (last, _FILE_ACCOUNT_REPLAY_PAGE)).fetchall()
+        if not page:
+            break
+        for rowid, *values in page:
+            cut(None)
+            # Only a missing or different row is written; a NULL account is a
+            # value, hence `IS NOT`.
+            cache_conn.execute(
+                "INSERT INTO codex_file_accounts "
+                "(file_identity, incarnation, from_offset, root_scope, "
+                " account_key, decided_at_utc) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(file_identity, incarnation, from_offset) "
+                "DO UPDATE SET root_scope = excluded.root_scope, "
+                " account_key = excluded.account_key, "
+                " decided_at_utc = excluded.decided_at_utc "
+                "WHERE codex_file_accounts.root_scope "
+                "       IS NOT excluded.root_scope "
+                "   OR codex_file_accounts.account_key "
+                "       IS NOT excluded.account_key "
+                "   OR codex_file_accounts.decided_at_utc "
+                "       IS NOT excluded.decided_at_utc", values)
+            # Whether or not the map row matched: a matching row can stand
+            # beside a counter that is too low.
+            cache_conn.execute(
+                _FILE_INCARNATION_INSERT, (values[0], values[1], values[5]))
+            last = rowid
+    stale = [row[0] for row in cache_conn.execute(
+        "SELECT rowid FROM codex_file_accounts AS m WHERE NOT EXISTS ("
+        f" SELECT 1 FROM {_FILE_ACCOUNT_REPLAY_TABLE} AS r "
+        " WHERE r.file_identity = m.file_identity "
+        "   AND r.incarnation = m.incarnation "
+        "   AND r.from_offset = m.from_offset)")]
+    for rowid in stale:
+        cut(None)
+        cache_conn.execute(
+            "DELETE FROM codex_file_accounts WHERE rowid = ?", (rowid,))
+
+
 def rehydrate_codex_journal_families(
     cache_conn, *, authoritative: bool = False,
     file_account_since=None, window_attribution_since=None,
     want_file_accounts: bool = True, want_window_attributions: bool = True,
     caller: str = "rehydrate_codex_journal_families(authoritative=True)",
+    unit_changes: "int | None" = None,
+    commit_unit: "Callable[[tuple[str, int] | None], None] | None" = None,
 ) -> CodexJournalRehydration:
     """ONE journal traversal that materializes BOTH journal-derived Codex cache
     families — the ``codex_file_account`` attribution map and the #500 operator
@@ -6007,7 +6123,22 @@ def rehydrate_codex_journal_families(
     sibling would also reinstate exactly the whole-journal traversal under both
     cache flocks that this fusion exists to remove.
 
-    The caller owns the flocks, the transaction and the commit; this function
+    **Units (#1227).** ``commit_unit`` is called before the next file-account
+    row once this unit made ``unit_changes`` changes, and must commit. The
+    additive form passes the next record's ``(segment, offset)``, the cursor to
+    store in that same transaction: the floor is inclusive, so a resume starts
+    with exactly that record. The authoritative form passes None: an interrupted
+    pass starts over and rewrites no row it already corrected. The last unit is
+    left open for the caller, and holds the whole window family: its records
+    are buffered (operator assertions, dozens by design), so that table and its
+    cursor stay as they were until then. Counts are totals over all units.
+
+    **Authoritative** replays into an empty TEMP table and then corrects
+    ``codex_file_accounts`` from it in place (``_correct_codex_file_accounts``);
+    the result is the one clear-then-replay gives.
+
+    The caller owns the flocks, the transaction and the commit, and a caller
+    that passes no ``commit_unit`` keeps ONE transaction; this function
     only runs the idempotent statements, so it can sit inside
     ``sync_codex_cache``'s already-locked phases without inverting the lock
     order. Both declined/skipped counts are RETURNED rather than reported here,
@@ -6021,60 +6152,36 @@ def rehydrate_codex_journal_families(
     # #946: the window-attribution cursor stored below is this coordinate,
     # so it is the safe complete-line endpoint, never the raw size.
     hw = journal_safe_high_water()
-    if hw is None:
-        # No journal at all: an authoritative pass still says "the journal is
-        # the truth", and the truth is that there is nothing to attribute.
-        if authoritative and want_file_accounts:
-            cache_conn.execute("DELETE FROM codex_file_accounts")
-            # Review round 2, finding R2-4: the same rule F10 states for the
-            # window cursor, and the file family needs it stated here because
-            # `sync_codex_cache` writes no replacement when the pass returns no
-            # high-water. `_iter_range_with_segments` restarting from zero for a
-            # vanished segment does not cover this: `segment_name` is
-            # `observations-YYYY-MM.jsonl`, so a wiped journal that receives a
-            # record in the same calendar month re-creates the SAME segment name
-            # at offset 0 and a stale non-zero cursor skips the new bytes.
-            cache_conn.execute(
-                "DELETE FROM cache_meta WHERE key = ?",
-                (_cctally_cache.CODEX_FILE_ACCOUNT_CURSOR_KEY,))
-        if authoritative and want_window_attributions:
-            before = cache_conn.total_changes
-            cache_conn.execute("DELETE FROM codex_window_attributions")
-            window_rows_cleared = cache_conn.total_changes > before
-            if window_rows_cleared:
-                # The cross-build quota memo keys the semantic attribution
-                # revision, not the replay cursor.  With no replacement
-                # assertion, `_apply_window_attribution_records` has no chance
-                # to advance that revision, yet the authoritative empty result
-                # still changed the projection input.  Keep the invalidation in
-                # the same transaction as the deletion.
-                _cctally_cache.bump_codex_window_attribution_revision(
-                    cache_conn)
-            # #500 review finding F10: the cursor describes a table that no
-            # longer has any rows, so leaving it would let the NEXT delta pass
-            # skip journal bytes on the strength of a claim this branch just
-            # falsified.
-            cache_conn.execute(
-                "DELETE FROM cache_meta WHERE key = ?",
-                (_cctally_cache.CODEX_WINDOW_ATTRIBUTION_CURSOR_KEY,))
+    if hw is None and not authoritative:
         return CodexJournalRehydration(0, None, 0, 0, 0)
-    window_rows_cleared = False
     if authoritative:
-        if want_file_accounts:
-            cache_conn.execute("DELETE FROM codex_file_accounts")
-        if want_window_attributions:
-            before = cache_conn.total_changes
-            cache_conn.execute("DELETE FROM codex_window_attributions")
-            window_rows_cleared = cache_conn.total_changes > before
-        # A clear-then-replay is only correct from the beginning of the journal.
+        # An authoritative result is only correct from the beginning of the
+        # journal.
         file_account_since = window_attribution_since = None
+    unit_base = cache_conn.total_changes
+
+    def cut(resume) -> None:
+        nonlocal unit_base
+        if (commit_unit is not None and unit_changes is not None
+                and cache_conn.total_changes - unit_base >= unit_changes):
+            commit_unit(resume)
+            unit_base = cache_conn.total_changes
+
+    build = authoritative and want_file_accounts
+    if build:
+        owns_transaction = not cache_conn.in_transaction
+        # A failed pass leaves the table for its caller's rollback; the next
+        # pass on this connection starts from an empty one either way.
+        cache_conn.execute(
+            f"DROP TABLE IF EXISTS {_FILE_ACCOUNT_REPLAY_TABLE}")
+        cache_conn.execute(_FILE_ACCOUNT_REPLAY_DDL)
 
     # ONE enumeration, shared by the range floors below and by the traversal, so
     # a floor's segment index and a yielded record's segment index name the same
     # position. Two enumerations could disagree by a segment appended between
     # them, and a floor computed against the other list would then admit or
     # exclude the wrong records.
-    segments = list_segments()
+    segments = [] if hw is None else list_segments()
     starts = []
     if want_file_accounts:
         starts.append(file_account_since)
@@ -6098,8 +6205,8 @@ def rehydrate_codex_journal_families(
         else _journal_cursor_order_key(window_attribution_since, segments))
     segment_positions = {name: idx for idx, name in enumerate(segments)}
 
-    applied = conflicts = attributed = skipped = 0
-    window_records_changed = False
+    applied = conflicts = 0
+    window_records = []
     # Streamed, never materialized, for the reason above: this runs on the FIRST
     # ordinary sync of every cache.db while both cache flocks are held. The
     # cheap byte prefilters skip the JSON decode for every uninteresting line;
@@ -6107,7 +6214,12 @@ def rehydrate_codex_journal_families(
     # escapes an ASCII kind token, so a genuine op always carries its marker
     # substring verbatim. A false positive is harmless — it is decoded and
     # rejected by the real predicate.
-    for _seg, _off, raw in iter_range(since, hw, segments):
+    #
+    # No journal at all (`hw is None`) is an empty traversal: an authoritative
+    # pass still says "the journal is the truth", and the truth is then that
+    # there is nothing to attribute.
+    for _seg, _off, raw in (
+            () if hw is None else iter_range(since, hw, segments)):
         position = (segment_positions[_seg], int(_off))
         want_file_here = want_file_accounts and (
             file_floor is None or position >= file_floor)
@@ -6124,24 +6236,73 @@ def rehydrate_codex_journal_families(
         if rec is None:
             continue
         if file_hit and _is_codex_file_account_op(rec):
+            if build:
+                outcome = _insert_file_account(
+                    cache_conn, _file_account_values(rec),
+                    _FILE_ACCOUNT_REPLAY_TABLE)
+                applied += outcome == "restored"
+                conflicts += outcome == "conflict"
+                continue
+            cut((str(_seg), int(_off)))
             _restored, _conflicts = _apply_file_account_records(
                 cache_conn, (rec,))
             applied += _restored
             conflicts += _conflicts
             continue
         if window_hit and _is_codex_window_attribution_record(rec):
-            _asserted, _retracted, _skipped = (
-                _apply_window_attribution_records(cache_conn, (rec,)))
-            attributed += _asserted
-            skipped += _skipped
-            window_records_changed = window_records_changed or bool(
-                _asserted or _retracted)
-    if window_rows_cleared and not window_records_changed:
-        # A replacement assertion/retraction advances the revision inside its
-        # applier.  The deletion-only authoritative outcome has no applier-side
-        # mutation, so advance it here instead.  This also covers a journal
-        # containing only malformed/skipped attribution records.
+            window_records.append(rec)
+    if build:
+        if owns_transaction and cache_conn.in_transaction:
+            # Only TEMP rows so far. End that implicit deferred transaction, so
+            # the correction below takes the write lock with its first write
+            # and never upgrades a read snapshot taken before it.
+            cache_conn.commit()
+        unit_base = cache_conn.total_changes
+        _correct_codex_file_accounts(cache_conn, cut)
+        if applied:
+            # #980 D3: the reconciliation a rewritten map requires, owed even
+            # when every row already matched.
+            _cctally_cache.add_codex_finalization_debt(
+                cache_conn, attribution=True)
+        cache_conn.execute(f"DROP TABLE {_FILE_ACCOUNT_REPLAY_TABLE}")
+
+    attributed = retracted = skipped = 0
+    window_rows_cleared = False
+    if authoritative and want_window_attributions:
+        before = cache_conn.total_changes
+        cache_conn.execute("DELETE FROM codex_window_attributions")
+        window_rows_cleared = cache_conn.total_changes > before
+    if window_records:
+        attributed, retracted, skipped = _apply_window_attribution_records(
+            cache_conn, window_records)
+    if window_rows_cleared and not (attributed or retracted):
+        # A replacement assertion/retraction advances the semantic attribution
+        # revision inside its applier, and the cross-build quota memo keys that
+        # revision, not the replay cursor.  The deletion-only authoritative
+        # outcome (no journal, no record, or only malformed records) has no
+        # applier-side mutation, so advance it here, in the deletion's own
+        # transaction.
         _cctally_cache.bump_codex_window_attribution_revision(cache_conn)
+    if hw is None:
+        # Review round 2, finding R2-4 and #500 review finding F10: a cursor
+        # describes a table that no longer has any rows, so leaving it would
+        # let the NEXT delta pass skip journal bytes on the strength of a claim
+        # this pass just falsified. `sync_codex_cache` writes no replacement
+        # when the pass returns no high-water, and
+        # `_iter_range_with_segments` restarting from zero for a vanished
+        # segment does not cover it: `segment_name` is
+        # `observations-YYYY-MM.jsonl`, so a wiped journal that receives a
+        # record in the same calendar month re-creates the SAME segment name at
+        # offset 0 and a stale non-zero cursor skips the new bytes.
+        cache_conn.executemany(
+            "DELETE FROM cache_meta WHERE key = ?",
+            [(key,) for wanted, key in (
+                (want_file_accounts,
+                 _cctally_cache.CODEX_FILE_ACCOUNT_CURSOR_KEY),
+                (want_window_attributions,
+                 _cctally_cache.CODEX_WINDOW_ATTRIBUTION_CURSOR_KEY),
+            ) if wanted])
+        return CodexJournalRehydration(0, None, 0, 0, 0)
     if want_window_attributions and (
             authoritative or window_attribution_since != (str(hw[0]), int(hw[1]))):
         # Only when it actually moves. This runs on every ordinary Codex sync,
@@ -6177,7 +6338,7 @@ def rehydrate_codex_file_accounts(
     retry would never replay it and would re-decide from a possibly-changed
     identity instead.
 
-    ``authoritative`` ignores ``since`` — a clear-then-replay is only correct
+    ``authoritative`` ignores ``since`` — its result is only correct
     from the beginning of the journal.
 
     The caller owns the flocks, the transaction and the commit — this function
@@ -6197,7 +6358,8 @@ def rehydrate_codex_file_accounts(
     defect reachable by a shorter road.
 
     ``authoritative=True`` makes the replay a CONVERGENCE operator rather than an
-    inserter: it clears ``codex_file_accounts`` first, so a row that has drifted
+    inserter: it replays into an empty TEMP table and corrects
+    ``codex_file_accounts`` from it, so a row that has drifted
     away from the journal is corrected instead of being silently preserved by the
     ``DO NOTHING`` conflict clause (the #374 fold-applier defect class — see
     ``docs/journal-gotchas.md``). This is lossless because the ingest's
@@ -9119,10 +9281,14 @@ def _refresh_account_open_blocks(conn, account_key) -> None:
     """Re-project every open block of ``account_key`` now (#956 spec 4.6.3):
     an opening's convergence or removal changes the window set ownership is
     resolved over. Used on the journal's convergence paths, which run with no
-    ingest context."""
+    ingest context; this one carries the pricing answer (#1185) and no dirty
+    set, so each block is refreshed at once."""
+    import types
+
     import _cctally_record
     _cctally_record.mark_account_open_blocks_dirty(
-        conn, None, account_key, as_of=_now_iso())
+        conn, types.SimpleNamespace(pricing_answer=_pricing_answer()),
+        account_key, as_of=_now_iso())
 
 
 def _converge_opened_block(conn, seed_rowid) -> None:
@@ -9536,6 +9702,8 @@ class ScratchRetention:
         self.current_input = None
         self.applied: dict = {}
         self.fired: dict = {}
+        #: The replay's `IngestContext.pricing_answer` (#1185).
+        self.pricing_answer = "not-newer"
 
     def seed(self, event_ids) -> None:
         for event_id in event_ids:
@@ -9737,7 +9905,9 @@ class ScratchRetention:
             for candidate in candidates:
                 touched |= five_hour_windows_touched_by_evt(conn, candidate)
             _cctally_record.flush_five_hour_dirty_windows(
-                conn, types.SimpleNamespace(five_hour_dirty_windows=touched),
+                conn, types.SimpleNamespace(
+                    five_hour_dirty_windows=touched,
+                    pricing_answer=self.pricing_answer),
                 as_of=str(record.get("at") or _now_iso()))
 
     def _on_journaled(self, conn, record, event_id, target) -> None:
@@ -12979,7 +13149,8 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
     ctx = IngestContext(conn=conn, batch=batch,
                         config=(_load_config_once() if batch else None),
                         unread_from=cursor_target,
-                        admission_boundary=boundary)
+                        admission_boundary=boundary,
+                        pricing_answer=_pricing_answer())
     # #876 spec 4.2: a close the cycle stops short of is not applied yet, but
     # its requests are already counted.
     if cursor_target is not None and cursor_target != hw:
@@ -16361,6 +16532,21 @@ def _tail_quota_in_progress(cache):
         (_TAIL_QUOTA_PENDING, generation)).fetchone() is not None
 
 
+def _codex_replay_awaits_rehydration(cache) -> bool:
+    """#1227 spec 5.7: whether a byte-zero replay cleared the store and its
+    authoritative attribution replay has not committed its last unit.
+
+    `_assert_coverage_already_invalidated` refuses that replay while recovery
+    progress or a certificate is stored, so a recovery chunk committed in this
+    interval would defer the Codex sync for good."""
+    import _cctally_cache as cc
+    record = cc.load_codex_heal_record(cache)
+    return (record is not None and not record.get("malformed")
+            and record.get("mode") == "replay"
+            and record.get("phase") == "units"
+            and not record.get("rehydrated"))
+
+
 def _adoptable_progress(progress, *, generation, high_water) -> bool:
     """Whether a committed progress record can be continued by a new pass
     (A2-2): same generation and interpretation, every pinned segment still
@@ -16419,6 +16605,8 @@ def _quota_recovery_prologue(*, explicit: bool,
             return _NOT_TRACKED
         if _tail_quota_in_progress(cache):
             return _QuotaRecoveryAdmission(None, "journalTailRecovery", None)
+        if _codex_replay_awaits_rehydration(cache):
+            return _QuotaRecoveryAdmission(None, "attributionReplay", None)
         generation = _cc.codex_quota_obligation_generation(
             _cc.read_codex_quota_obligation(cache))
         state = _cc.load_codex_quota_recovery_admission(cache, generation)
@@ -18360,6 +18548,10 @@ def _run_bounded_recovery(
                     cache.rollback()
                     outcome, stop_reason = "incomplete", "journalTailRecovery"
                     break
+                if _codex_replay_awaits_rehydration(cache):
+                    cache.rollback()
+                    outcome, stop_reason = "incomplete", "attributionReplay"
+                    break
                 txn_start = cache.total_changes
                 chunk_end = replay_end
                 if chunk_index > 0 or adopted is not None:
@@ -18890,6 +19082,7 @@ def rebuild_stats_index(
     update_quota_cache: bool = True,
     before_swap=None,
     complete_derivation: bool = False,
+    newer_prices=None,
 ) -> RebuildResult:
     """Rebuild the stats index under a SHARED `artifact-retention.lock` hold.
 
@@ -18912,6 +19105,10 @@ def rebuild_stats_index(
     rebuild and the deferred rebuild reach the same cutover. It is refcounted,
     so a caller that already holds it pays nothing.
 
+    A rebuild of the live index asks here what it keeps of the replaced one
+    (`_newer_prices_in`, #1185). ``newer_prices`` hands that to a build of
+    another file, which is the completion step's predecessor.
+
     See `_rebuild_stats_index_locked` for the rebuild itself.
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
@@ -18922,6 +19119,7 @@ def rebuild_stats_index(
         # after this is the one a physical publication creates for itself.
         import _cctally_db
         _cctally_db.refuse_active_stats_controls()
+        newer_prices = _newer_prices_in(pathlib.Path(_cctally_core.DB_PATH))
     if complete_derivation:
         if target_path is not None:
             raise ValueError(
@@ -18940,6 +19138,7 @@ def rebuild_stats_index(
                 high_water=high_water,
                 update_quota_cache=update_quota_cache,
                 before_swap=before_swap,
+                newer_prices=newer_prices,
             )
     import _cctally_retention
 
@@ -18950,6 +19149,7 @@ def rebuild_stats_index(
             high_water=high_water,
             update_quota_cache=update_quota_cache,
             before_swap=before_swap,
+            newer_prices=newer_prices,
         )
 
 
@@ -19066,6 +19266,7 @@ def _rebuild_stats_index_locked(
     before_swap=None,
     derivation_frontier=_CARRY_FRONTIER,
     whole_prefix: "bool | None" = None,
+    newer_prices=None,
 ) -> RebuildResult:
     """Build a FRESH stats index from the journal alone (spec §5.4).
 
@@ -19782,6 +19983,12 @@ def _rebuild_stats_index_locked(
         except Exception as exc:  # pragma: no cover — projection is best-effort
             print(f"[rebuild] open 5h block re-materialization failed: {exc}",
                   file=sys.stderr)
+        # #1185 spec 4.5: required, unlike the projection. A failure fails the
+        # rebuild before it publishes, so the replaced index stays live.
+        if newer_prices is not None:
+            import _cctally_five_hour
+            _cctally_five_hour.restore_protected_blocks(
+                conn, newer_prices.blocks)
         phase_seconds["open_block_projection"] = round(
             time.monotonic() - projection_started, 6)
         journaled_first = retired_openings = None

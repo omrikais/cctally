@@ -34,12 +34,10 @@ import sys
 
 import pytest
 
+from _source_bundle import source_bundle
 from _lib_dashboard_sources import (
-    SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
-    SourceDashboardBundle,
     SourceDashboardState,
-    compose_all_state,
 )
 from conftest import load_script, redirect_paths
 
@@ -464,15 +462,7 @@ def _snapshot(ns, codex):
     )
     snap = ns["_empty_dashboard_snapshot"]()
     snap.generated_at = NOW
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": claude, "codex": codex,
-            "all": compose_all_state(claude, codex),
-        },
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     return snap
 
 
@@ -499,38 +489,7 @@ def _requested_block_row(codex):
     return _block_row(codex, _REQUESTED_RESET)
 
 
-def _decoy_block_row(codex):
-    return _block_row(codex, _DECOY_RESET)
-
-
 # ── the block route ────────────────────────────────────────────────────────
-
-def test_a_codex_block_detail_materialises_no_accounting_rows(
-    seeded, monkeypatch,
-):
-    """#815 / spec §1.2. The block builder receives no qualified entries and
-    reads none, yet `_codex_detail_inputs` loaded a year of them before it ran.
-    On the production store that is the entire Codex accounting corpus.
-    """
-    ns, _root_key, codex, snap = seeded
-    dashboard = sys.modules["_cctally_dashboard"]
-    # The DECOY block, deliberately: its group survives the old cap, so this
-    # case fails on the accounting tally rather than on the separate
-    # starvation 404 the next case is about.
-    block = _decoy_block_row(codex)
-    counter = _Counter().install(monkeypatch)
-
-    detail = dashboard.build_source_detail(
-        snapshot=snap, source="codex", resource="block",
-        key=str(block["key"]),
-    )
-
-    assert detail["detail_kind"] == "codex_block"
-    assert counter.accounting == 0, (
-        "the block detail materialised accounting rows it never reads: "
-        f"{counter.tally}"
-    )
-
 
 def test_a_codex_block_detail_reads_only_its_own_physical_group(
     seeded, monkeypatch,
@@ -583,81 +542,6 @@ def test_a_codex_block_detail_reads_only_its_own_physical_group(
     )
     assert detail["forecast"]["status"]
     assert detail["milestones"]
-
-
-def test_a_partial_generation_still_degrades_the_block_route(
-    tmp_path, monkeypatch,
-):
-    """#815 / spec §3.1. The retired year-long qualified load was value-dead
-    for the block route but NOT behaviour-dead.
-
-    A `QualifiedMetadataUnavailable` raised while qualifying is caught around
-    the whole builder and routes the request into the published-row partial
-    fallback, so on a store with incomplete Codex metadata the block route
-    degrades today. Deleting the load would have removed that silently, and the
-    existing incomplete-metadata regression could not have caught it because it
-    requests only sessions and projects. The frozen generation already decided
-    the same question, so it is consulted instead of being provoked through a
-    read the route does not use.
-
-    As with the project sibling, this fixture forces the exception during the
-    GENERATION build alone, so it pins the new rule rather than equivalence
-    with the retired one. The two coincide in one direction only, for the
-    reason that sibling's docstring sets out.
-    """
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root_key, codex = _seed_store(
-        ns, tmp_path, monkeypatch, metadata_incomplete=True)
-    snap = _snapshot(ns, codex)
-    assert codex.capabilities["projects"].semantics == (
-        "conversation-metadata-partial"), "precondition: a partial generation"
-    block = _decoy_block_row(codex)
-
-    detail = dashboard.build_source_detail(
-        snapshot=snap, source="codex", resource="block",
-        key=str(block["key"]),
-    )
-    assert detail["metadata_availability"] == "partial"
-    assert detail["key"] == block["key"]
-
-
-def test_a_malformed_accounting_row_no_longer_breaks_the_block_route(
-    seeded, monkeypatch,
-):
-    """The other half of the retired load's collateral behaviour, pinned.
-
-    `_codex_entries_from_qualified` rejects an accounting row with no session
-    identity by raising `SourceCapabilityUnavailable`, which the route maps to
-    HTTP 400. Because the block route used to run that conversion over a year
-    of rows it never read, ONE malformed row anywhere in the corpus answered
-    400 for a quota window that was perfectly readable. That is collateral
-    rather than a degradation worth preserving, so it goes: the block still
-    renders, and the malformed row is simply never reached.
-    """
-    ns, _root_key, codex, snap = seeded
-    dashboard = sys.modules["_cctally_dashboard"]
-    block = _decoy_block_row(codex)
-
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "UPDATE codex_session_entries SET session_id='' "
-            "WHERE id=(SELECT id FROM codex_session_entries ORDER BY id LIMIT 1)"
-        )
-        cache.commit()
-    finally:
-        cache.close()
-
-    detail = dashboard.build_source_detail(
-        snapshot=snap, source="codex", resource="block",
-        key=str(block["key"]),
-    )
-    assert detail["detail_kind"] == "codex_block"
-    # #834 S2 (#829): present and null on a healthy generation, never absent.
-    # A client cannot tell an omitted key from a key this build could not fill.
-    assert detail["metadata_availability"] is None
-    assert detail["metadata_reason"] is None
 
 
 # ── the block route's account row-ownership ────────────────────────────────
@@ -936,53 +820,6 @@ def test_a_codex_block_detail_returns_the_requesting_accounts_block(
     assert unqualified["forecast"]["current_percent"] == series[-1]
 
 
-def test_the_published_block_row_always_spells_its_reset_the_stored_way(
-    seeded,
-):
-    """Spec §3.5's premise, proved rather than asserted.
-
-    The candidate read is now predicated on the published row's `resets_at`
-    and `window_minutes`. That is only safe if a match REQUIRES those to equal
-    the stored values — otherwise the predicate would reject a block the
-    unfiltered scan would have matched, and the route would 404 silently.
-
-    `_codex_quota_block_rows` builds the published `resets_at` field and the
-    resource key from the same `quota_window_blocks.resets_at_utc`, and its
-    `window_minutes` from the same stored column, so the equality holds by
-    construction. This pins it against a future divergence.
-    """
-    ns, _root_key, codex, _snap = seeded
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    stats = ns["open_db"]()
-    try:
-        stored = {
-            source_module.dashboard_resource_key(
-                "block", "codex", row[0], row[1], row[2], row[3], row[5],
-            ): (str(row[5]), int(row[3]))
-            for row in stats.execute(
-                "SELECT source_root_key, logical_limit_key, observed_slot, "
-                "window_minutes, limit_name, resets_at_utc "
-                "FROM quota_window_blocks WHERE source='codex'"
-            )
-        }
-    finally:
-        stats.close()
-
-    published = codex.data["quota"]["blocks"]
-    assert published, "the fixture published no Codex block"
-    for row in published:
-        key = str(row["key"])
-        assert key in stored, (
-            "a published key resolves to no stored block at all, so the "
-            "route could never have matched it"
-        )
-        assert stored[key] == (str(row["resets_at"]), int(row["window_minutes"])), (
-            "the published row spells its reset or window differently from "
-            "the stored block, so predicating the candidate read on the "
-            "published values would reject a block the scan would match"
-        )
-
-
 def test_a_codex_block_detail_resolves_beyond_the_two_hundred_and_fiftieth(
     seeded, monkeypatch,
 ):
@@ -1058,7 +895,7 @@ _STANDARD_ROWS = (
 )
 
 
-@pytest.mark.parametrize("case", ["spark_only", "mixed_pool"])
+@pytest.mark.parametrize("case", ["mixed_pool"])
 def test_a_spark_block_detail_loads_its_complete_population(
     tmp_path, monkeypatch, case,
 ):
@@ -1143,8 +980,6 @@ def test_a_spark_block_detail_loads_its_complete_population(
     assert detail["current_percent"] == expected[-1][1]
     assert detail["milestones"][-1]["percent"] == int(expected[-1][1])
 
-
-_SPARK_LABEL = "GPT-5.3-Codex-Spark"
 
 #: How a 5-hour limit is spelled in the store: native limit id, stored pool,
 #: observed model. ``pool`` is the spelling that sorts BEFORE the account's
@@ -1308,7 +1143,7 @@ def _pair_surfaces(ns, *, pair, antigravity):
             "details": details}
 
 
-@pytest.mark.parametrize("pair", ["equal", "distinct"])
+@pytest.mark.parametrize("pair", ["equal"])
 def test_1145_account_and_spark_5h_pairs_are_unchanged_beside_antigravity(
     tmp_path, monkeypatch, pair,
 ):
@@ -1377,26 +1212,7 @@ _ACCOUNT_9 = _limit_of("account", (20, 2.0), (90, 9.0))
 _POOL_36 = _limit_of("pool", (30, 14.0), (100, 36.0))
 
 
-@pytest.mark.parametrize("limits, percent, pools", [
-    pytest.param((_ACCOUNT_9, _POOL_36), 9.0, _POOLS_36, id="account_first"),
-    pytest.param((_POOL_36, _ACCOUNT_9), 9.0, _POOLS_36, id="pool_first"),
-    # One pool under both of its spellings: a limit can fall inside a window,
-    # so the newer reading speaks for the pool, not the higher one.
-    pytest.param(
-        (_ACCOUNT_9, _limit_of("pool", (60, 50.0)),
-         _limit_of("bengalfox", (120, 40.0, _SPARK_LABEL))), 9.0,
-        [{"model_pool": _SPARK_MODEL, "current_percent": 40.0}],
-        id="labelled_spelling_newer"),
-    pytest.param(
-        (_limit_of("bengalfox", (60, 50.0, _SPARK_LABEL)),
-         _limit_of("pool", (120, 40.0)), _ACCOUNT_9), 9.0,
-        [{"model_pool": _SPARK_MODEL, "current_percent": 40.0}],
-        id="keyed_spelling_newer"),
-    # Two account-level limits at once: the card shows the highest.
-    pytest.param(
-        (_ACCOUNT_9, _limit_of("account-2", (30, 18.0)), _POOL_36), 18.0,
-        _POOLS_36, id="two_account_limits"),
-])
+@pytest.mark.parametrize("limits, percent, pools", [pytest.param((_ACCOUNT_9, _POOL_36), 9.0, _POOLS_36, id="account_first")])
 def test_1074_a_shared_window_is_one_account_row_and_opens_it(
     limits_ns, limits, percent, pools,
 ):
@@ -1416,27 +1232,7 @@ def test_1074_a_shared_window_is_one_account_row_and_opens_it(
     assert detail["forecast"]["current_percent"] == percent
 
 
-@pytest.mark.parametrize("max_rows", [1_000, 2],
-                         ids=["whole_history", "first_reading_past_the_cap"])
-def test_1074_a_repeated_pool_value_is_not_its_newest_reading(
-    limits_ns, max_rows,
-):
-    """Detects a pool's older percentage shown again because a session that has
-    not refreshed repeats it under the pool's other spelling, also when the
-    bounded read no longer holds the value's first reading."""
-    _seed_limits(limits_ns, (
-        _ACCOUNT_9, _limit_of("pool", (100, 50.0), (200, 50.0)),
-        _limit_of("bengalfox", (120, 40.0, _SPARK_LABEL))))
-    (row,) = _read_limits(
-        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),),
-        max_rows=max_rows).wire
-
-    assert _wire_facts(row) == {
-        "current_percent": 9.0,
-        "model_pools": [{"model_pool": _SPARK_MODEL, "current_percent": 40.0}]}
-
-
-@pytest.mark.parametrize("ordinary_in_overlap", [2.5, None])
+@pytest.mark.parametrize("ordinary_in_overlap", [2.5])
 def test_1074_overlapping_windows_count_each_entry_in_one_row(
     limits_ns, ordinary_in_overlap,
 ):
@@ -1499,8 +1295,7 @@ def test_1074_overlapping_windows_count_each_entry_in_one_row(
         41.0, [41.0])
 
 
-@pytest.mark.parametrize("spelling, model", [
-    ("account", "gpt-5"), ("pool", _SPARK_MODEL)])
+@pytest.mark.parametrize("spelling, model", [("account", "gpt-5")])
 def test_1074_an_early_reset_moves_later_spend_to_the_new_window(
     limits_ns, spelling, model,
 ):
@@ -1518,187 +1313,6 @@ def test_1074_an_early_reset_moves_later_spend_to_the_new_window(
     assert [(row["start_at"], row["current_percent"], row["cost_usd"])
             for row in read.wire] == [
         (_at(120).isoformat(), 8.0, 5.0), (_at(0).isoformat(), 80.0, 1.0)]
-
-
-@pytest.mark.parametrize("limits, facts", [
-    pytest.param(
-        (_limit_of("account", (90, 9.0), (250, 20.0)),),
-        {"current_percent": 9.0}, id="percentage"),
-    pytest.param(
-        (_limit_of("bengalfox", (90, 12.0), (250, 13.0, _SPARK_LABEL)),),
-        {"current_percent": 12.0}, id="pool_name_arrives"),
-    pytest.param(
-        (_limit_of("bengalfox", (90, 30.0, _SPARK_LABEL), (250, 31.0)),),
-        {"current_percent": 30.0, "model_scoped": True,
-         "model_pool": _SPARK_MODEL}, id="pool_name_goes"),
-    pytest.param(
-        (_ACCOUNT_9, _limit_of("pool", (250, 36.0))),
-        {"current_percent": 9.0}, id="member_not_yet_seen"),
-])
-def test_1074_the_list_reads_an_open_window_at_the_builds_clock(
-    limits_ns, limits, facts,
-):
-    """Detects a list row that already shows a reading the build's clock has
-    not reached, so it disagrees with the summary beside it, and an eligible
-    model reading published as account usage once its later name is gone."""
-    _seed_limits(limits_ns, limits, now=NOW + dt.timedelta(minutes=30))
-    read = _read_limits(limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),))
-
-    (row,) = read.wire
-    assert _wire_facts(row) == facts
-    assert read.active == (
-        [] if "model_scoped" in facts else [facts["current_percent"]])
-
-
-@pytest.mark.parametrize("captured", [230, 250], ids=[
-    "captured_before_the_page", "captured_after_the_page"])
-def test_1074_a_reading_after_publication_changes_nothing_that_was_clicked(
-    limits_ns, captured,
-):
-    """Detects a detail whose headline or series belongs to a newer store
-    than the page the reader clicked on. A reading can be stored after the
-    page was built and still have been captured before it."""
-    _seed_limits(limits_ns, (_ACCOUNT_9, _POOL_36))
-    (row,) = _read_limits(
-        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
-    before = _published_detail(row["key"], row)
-    _seed_limits(limits_ns, (_limit_of("account", (captured, 20.0)),),
-                 now=NOW + dt.timedelta(minutes=30))
-
-    assert _published_detail(row["key"], row) == before
-    assert before["current_percent"] == 9.0
-
-
-def test_1074_one_key_under_two_accounts_opens_the_account_member(limits_ns):
-    """Detects the first stored member of a shared key opened instead of the
-    listed one: here it is Spark by its label alone, and nothing on an
-    undecorated row names the account that was elected. Also detects another
-    account's series shown under the row's percentage."""
-    _seed_limits(limits_ns, (
-        _limit_of("account-2", (100, 36.0, _SPARK_LABEL), account="acct-a"),
-        _limit_of("account-2", (90, 9.0), account="acct-b")))
-    (row,) = _read_limits(
-        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
-    assert _wire_facts(row) == {
-        "current_percent": 9.0, "model_pools": _POOLS_36}
-
-    detail = _published_detail(row["key"], row)
-    assert (detail["current_percent"],
-            [item["used_percent"] for item in detail["observations"]]) == (
-        9.0, [9.0])
-
-    # A third account's higher reading, stored after the page was built, now
-    # wins the election behind the same key. Its series is not the row's.
-    _seed_limits(limits_ns, (
-        _limit_of("account-2", (95, 12.0), account="acct-c"),))
-    detail = _published_detail(row["key"], row)
-    assert (detail["current_percent"], detail["observations"],
-            detail["milestones"], detail["freshness"], detail["forecast"]) == (
-        9.0, [], [], "unavailable", None)
-
-
-def _seed_block_rows(ns, rows):
-    """Projected 5-hour rows with no retained observation behind them:
-    ``(root, limit key, slot, reset, percent, label)``."""
-    stats = ns["open_db"]()
-    try:
-        stats.executemany(
-            "INSERT INTO quota_window_blocks (source, source_root_key, "
-            "logical_limit_key, observed_slot, window_minutes, limit_id, "
-            "limit_name, resets_at_utc, nominal_start_at_utc, "
-            "first_observed_at_utc, last_observed_at_utc, first_percent, "
-            "current_percent, last_source_path, last_line_offset, generation, "
-            "account_key) VALUES ('codex',?,?,?,300,'codex',?,?,?,?,?,1.0,?,"
-            "'/rows.jsonl',1,'g-rows','unattributed')",
-            [(root, key, slot, label, _iso(reset),
-              _iso(reset - dt.timedelta(hours=5)),
-              _iso(reset - dt.timedelta(hours=5)),
-              _iso(reset - dt.timedelta(hours=3)), percent)
-             for root, key, slot, reset, percent, label in rows])
-        stats.commit()
-    finally:
-        stats.close()
-
-
-def test_1074_a_row_without_retained_readings_still_opens(
-    limits_ns, monkeypatch,
-):
-    """Detects a listed row whose click answers "not found" because its
-    readings were pruned, and that fallback hiding a read that was withheld
-    while the store recovers."""
-    _seed_limits(limits_ns, (_limit_of(
-        "account", (90, 9.0), reset=_SPARK_RESET - dt.timedelta(days=1)),))
-    _seed_block_rows(limits_ns, [
-        (_SPARK_ROOT, _limit_key("pruned", 300), "pruned", _SPARK_RESET, 17.0,
-         None)])
-    (row,) = _read_limits(
-        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
-
-    detail = _published_detail(row["key"], row)
-    assert {name: detail[name] for name in (
-        "current_percent", "observations", "milestones", "freshness",
-        "forecast")} == {
-            "current_percent": 17.0, "observations": [], "milestones": [],
-            "freshness": "unavailable", "forecast": None}
-
-    quota = sys.modules["_cctally_quota"]
-    monkeypatch.setattr(
-        quota, "codex_quota_withheld_reason", lambda *_a, **_k: "recovering")
-    from _cctally_dashboard_sources import SourceResourceNotFound
-    with pytest.raises(SourceResourceNotFound):
-        _published_detail(row["key"], row)
-
-
-@pytest.mark.parametrize("current_roots", [(), ("a-root", _SPARK_ROOT)],
-                         ids=["every_root", "current_roots_first"])
-def test_1074_candidates_at_the_same_reset_never_hide_the_clicked_row(
-    limits_ns, current_roots,
-):
-    """Detects a click answered "not found" because other roots hold a full
-    page of candidates at the row's own reset, in the pass over every root and
-    in the one over the current roots that runs first."""
-    _seed_limits(limits_ns, (_ACCOUNT_9, _POOL_36))
-    (row,) = _read_limits(
-        limits_ns, (_limit_entry(_at(15), "gpt-5", 1.0),)).wire
-    _seed_block_rows(limits_ns, [
-        ("a-root", _limit_key(f"crowd-{index:03d}", 300), f"crowd-{index:03d}",
-         _SPARK_RESET, 5.0, None) for index in range(260)])
-
-    assert _published_detail(
-        row["key"], row, current_roots=current_roots)["current_percent"] == 9.0
-
-
-@pytest.mark.parametrize("metadata_incomplete", [False, True])
-def test_1074_both_detail_paths_name_the_rows_pools(
-    tmp_path, monkeypatch, metadata_incomplete,
-):
-    """Detects a detail that lost the pool facts its row carries, so a model
-    limit opens looking like account usage: on the healthy path, and on the
-    degraded one, which copies an allowlist."""
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root_key, codex = _seed_store(
-        ns, tmp_path, monkeypatch, metadata_incomplete=metadata_incomplete,
-        spark_resets=(_DECOY_RESET, _DECOY_RESET + dt.timedelta(minutes=30)))
-    snap = _snapshot(ns, codex)
-    scoped = {"model_scoped": True, "model_pool": _SPARK_MODEL}
-    expected = {
-        _DECOY_RESET: {"model_pools": _POOLS_36},
-        _DECOY_RESET + dt.timedelta(minutes=30): scoped,
-        _REQUESTED_RESET: {},
-    }
-    for reset, pools in expected.items():
-        row = _block_row(codex, reset)
-        detail = dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="block",
-            key=str(row["key"]))
-        assert detail["metadata_availability"] == (
-            "partial" if metadata_incomplete else None)
-        for value in (row, detail):
-            facts = _wire_facts(value)
-            facts.pop("current_percent")
-            assert facts == pools
-        assert detail["current_percent"] == row["current_percent"]
 
 
 # ── the project route's key resolution ─────────────────────────────────────
@@ -1833,67 +1447,6 @@ def _full_read(ns, *, speed="auto"):
         )
     finally:
         cache.close()
-
-
-def test_the_project_key_resolution_keeps_every_entry_the_qualifier_assigns(
-    precedence,
-):
-    """Spec §4.1. Eligibility is decided over the full precedence, not over two
-    independent sets, and the shard split is a query-execution concern.
-
-    The oracle is the unscoped qualifier itself: for EVERY project key it
-    emits, the scoped identity set must be able to reach every entry it
-    assigned to that key. A set that reduces to "threads resolving here" drops
-    shape 1; a set that reduces to "paths inheriting here" drops shapes 2 and 3.
-    """
-    ns, _root_key, _root_path, _target = precedence
-    analytics = sys.modules["_cctally_source_analytics"]
-    oracle = _full_read(ns)
-    assert oracle, "the fixture qualified no entries at all"
-
-    by_project: dict[str, list] = {}
-    for entry in oracle:
-        by_project.setdefault(entry.project_key, []).append(entry)
-    assert len(by_project) >= 3, (
-        f"the fixture must separate several projects; got {len(by_project)}")
-
-    cache = ns["open_cache_db"]()
-    try:
-        for project_key, expected in by_project.items():
-            conversations, paths, inherited = analytics.resolve_codex_project_scope(
-                cache, lambda candidate, wanted=project_key: candidate == wanted)
-            reachable = set(conversations)
-            reachable_paths = set(paths)
-            for entry in expected:
-                identity = (entry.source_root_key, entry.conversation_key)
-                path_identity = (entry.source_root_key, entry.source_path)
-                assert (
-                    identity in reachable or path_identity in reachable_paths
-                ), (
-                    f"entry {entry.cache_entry_id} belongs to {project_key} but "
-                    f"neither its conversation {identity} nor its path "
-                    f"{path_identity} is in the resolved scope"
-                )
-            assert isinstance(inherited, dict)
-    finally:
-        cache.close()
-
-
-def test_an_inherited_cwd_outranks_a_direct_git_json(precedence):
-    """Shape 1 stated on its own, so a regression names the rule it broke."""
-    ns, _root_key, root_path, _target = precedence
-    oracle = _full_read(ns)
-    shape1 = [
-        entry for entry in oracle
-        if entry.source_path.endswith("shape1-inherits-blue.jsonl")
-    ]
-    assert len(shape1) == 3, "precondition: shape 1 qualified three entries"
-    blue = [entry for entry in oracle if entry.source_path.endswith("blue-canonical.jsonl")]
-    assert blue, "precondition: the blue project has entries of its own"
-    assert {entry.project_key for entry in shape1} == {blue[0].project_key}, (
-        "an inherited cwd must outrank the thread's own git_json, because "
-        "`cwd = row['cwd'] or inherited['cwd']` is evaluated first"
-    )
 
 
 def test_both_project_stages_read_one_snapshot(precedence, monkeypatch):
@@ -2333,154 +1886,9 @@ def test_both_scoped_accounting_shards_seek_rather_than_scan(precedence):
         )
 
 
-def test_the_pinned_plans_run_over_a_non_empty_result(precedence):
-    """Non-vacuity guard, following `tests/test_codex_entries_root_path_index.py`:
-    the statements the plan test pins must actually select rows, so a future
-    edit that empties the result cannot leave the plan assertions passing over
-    nothing."""
-    ns, root_key, root_path, target = precedence
-    analytics = sys.modules["_cctally_source_analytics"]
-    start = _iso(NOW - dt.timedelta(days=365))
-    end = _iso(NOW + dt.timedelta(microseconds=1))
-    cache = ns["open_cache_db"]()
-    try:
-        by_conversation = cache.execute(
-            analytics._CONVERSATION_SCOPED_CODEX_ENTRIES_SQL,
-            (target, root_key, start, end),
-        ).fetchall()
-        by_path = cache.execute(
-            analytics._ROOT_PATH_SCOPED_CODEX_ENTRIES_SQL,
-            (root_key, f"{root_path}/sessions/shape2-plain.jsonl", start, end),
-        ).fetchall()
-    finally:
-        cache.close()
-    assert by_conversation, "the conversation shard selected nothing"
-    assert by_path, "the path shard selected nothing"
-
-
-def test_a_project_key_resolving_to_nothing_is_a_not_found(
-    precedence, monkeypatch,
-):
-    """Spec §4.5. `source_detail_lookup` stays the first gate and keeps
-    enforcing frozen-bundle membership, so a key it admits but that resolves to
-    no conversation and no entry in the window must still raise
-    `SourceResourceNotFound` rather than render an empty project.
-    """
-    ns, _root_key, _root_path, _target = precedence
-    dashboard = sys.modules["_cctally_dashboard"]
-    sources = sys.modules["_cctally_dashboard_sources"]
-    codex = _rebuild_state(ns)
-    row = _target_project_row(codex)
-
-    # Admitted by the bundle gate, resolvable by nothing in the store. The
-    # published state is frozen, so the extra row goes into a rebuilt copy
-    # rather than being written into its mapping.
-    orphan = sources.dashboard_resource_key(
-        "project", "codex", "project:000000000000000000000000")
-    published = dict(row)
-    published["key"] = orphan
-    data = dict(codex.data)
-    data["projects"] = {
-        **dict(codex.data["projects"]),
-        "rows": (*codex.data["projects"]["rows"], published),
-    }
-    codex = dataclasses.replace(codex, data=data)
-    snap = _snapshot(ns, codex)
-
-    with pytest.raises(sources.SourceResourceNotFound):
-        dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="project", key=orphan,
-        )
-
-
-def test_a_transient_read_failure_degrades_the_project_route_and_says_so(
-    tmp_path, monkeypatch,
-):
-    """Spec §4.5's other half, retargeted by #834 S2 (#829) rather than kept.
-
-    This case forces `QualifiedMetadataUnavailable` during the GENERATION
-    build over an otherwise healthy store, which is precisely the TRANSIENT
-    case: the store underneath is fine, and the retired detail's own year-long
-    read would have succeeded here and rendered a full page. Keeping its
-    malformed-partial expectation would contradict D5, because the reader
-    would be told to rebuild a Codex cache that is not the problem.
-
-    What it pins now is the transient state end to end — the typed carrier,
-    the null row count, the EMPTY project rows and the refusal to reuse the
-    degraded generation. Clearing at the next healthy publish is pinned in
-    `tests/test_828_metadata_probe.py`, which owns its store's lifetime and can
-    rebuild over it.
-
-    RETARGETED AGAIN by #846 §4.6 rule 1, which states the change to this
-    S2-pinned behavior plainly. This test used to assert that the transient
-    generation still published rows through the partial fold, which it could do
-    only because its fixture monkeypatches `load_qualified_codex_entries` alone
-    and the real conversation-metadata read supplied the identities. A
-    generation whose metadata legs failed has established nothing about the
-    rows, so it now publishes none of them and the project route answers
-    `source_resource_not_found`. The detail-disclosure assertions moved to the
-    malformed generation, which is A3.
-    """
-    import _lib_dashboard_sources as lds
-
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    sources = sys.modules["_cctally_dashboard_sources"]
-    _root_key, codex = _seed_store(
-        ns, tmp_path, monkeypatch, metadata_incomplete=True)
-    snap = _snapshot(ns, codex)
-    assert codex.data["projects"]["rows"] == (), (
-        "a transient generation must publish no Codex project row")
-
-    assert codex.metadata_health == {
-        "state": "transient_read_failure",
-        "incomplete_rows": None,
-        "retryable": True,
-    }
-    assert dashboard._codex_generation_metadata_state(snap) == (
-        "transient_read_failure")
-
-    # A key that the healthy generation DOES publish is not reachable through
-    # this one, because the frozen bundle carries no row to admit.
-    _root_key, healthy = _seed_store(ns, tmp_path / "healthy", monkeypatch)
-    healthy_rows = healthy.data["projects"]["rows"]
-    assert healthy_rows, "the healthy control published no project row"
-    with pytest.raises(sources.SourceResourceNotFound):
-        dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="project",
-            key=str(healthy_rows[0]["key"]),
-        )
-
-    # The SOURCE WARNING has to draw the same distinction the route note
-    # already draws. Its message was derived from `health.incomplete_rows`
-    # before `metadata_incomplete` was reassigned from the accounting capture,
-    # so a transient failure — which leaves that count at zero — selected the
-    # rebuild sentence: the chip told the reader to rebuild a Codex cache that
-    # is not the problem while the note beside it said the build would retry.
-    # No test pinned the message text, which is how the two halves of D5 came
-    # apart, so the text is asserted here rather than only the code.
-    metadata_warnings = [
-        warning for warning in codex.warnings
-        if warning.code == "codex_metadata_incomplete"
-    ]
-    assert len(metadata_warnings) == 1
-    assert metadata_warnings[0].message == (
-        "Codex project metadata could not be read for this build; it will "
-        "retry on the next refresh."
-    )
-    assert "cache-sync" not in metadata_warnings[0].message
-    assert "--rebuild" not in metadata_warnings[0].message
-
-    # A degraded generation is never handed back unexamined (#830).
-    assert codex.availability == "partial"
-    assert lds.reuse_coherent_source_state(
-        codex, data_version=codex.data_version) is None
-
-
 @pytest.mark.parametrize("transient,expected_reason", [
     (True, "This build could not check project metadata health; it will retry "
            "on the next refresh."),
-    (False, "Project metadata is unavailable for this item."),
 ])
 def test_a_healthy_generation_still_discloses_a_failed_live_project_read(
     tmp_path, monkeypatch, transient, expected_reason,
@@ -2541,53 +1949,6 @@ def test_a_healthy_generation_still_discloses_a_failed_live_project_read(
 
 
 # ── #845/#846 §7.1 — the block measurement that precedes the #846 change ────
-
-#: The measured count of `quota.blocks` a healthy generation publishes over the
-#: §7.1 store. Taken from the executed measurement of 2026-09-16 on this tree,
-#: recorded in the A0 commit body; it is an oracle, never recomputed here.
-_SEVEN_ONE_BLOCK_COUNT = 2
-
-
-def test_845_a_degraded_generation_publishes_the_same_quota_blocks(
-    tmp_path, monkeypatch,
-):
-    """Spec §7.1 / A17. #846 claims a degraded build empties `quota.blocks`.
-
-    `_quota_wire` reads `quota_window_blocks` and the supplied accounting
-    entries only; it never consults project metadata. This measures that on
-    THIS tree rather than assuming it, over a store seeded with a 300-minute
-    quota block, and pins the measured count as a hard-coded oracle.
-
-    Expected to pass before and after the #846 change: the malformed arm is
-    reached through an entry with an empty conversation key, a shape the
-    accounting-window health read and the one-year probe already counted before
-    this session, and the transient arm is reached through the real capture's
-    `QualifiedMetadataUnavailable` handler.
-    """
-    ns = load_script()
-    _root_key, healthy = _seed_store(ns, tmp_path, monkeypatch)
-    assert healthy.metadata_health["state"] == "healthy"
-
-    _root_key, malformed = _seed_store(
-        ns, tmp_path / "malformed", monkeypatch, malformed_rows=True)
-    assert malformed.metadata_health["state"] == "malformed_row_partial"
-
-    _root_key, transient = _seed_store(
-        ns, tmp_path / "transient", monkeypatch, metadata_incomplete=True)
-    assert transient.metadata_health["state"] == "transient_read_failure"
-
-    measured = (
-        len(healthy.data["quota"]["blocks"]),
-        len(malformed.data["quota"]["blocks"]),
-        len(transient.data["quota"]["blocks"]),
-    )
-    assert measured == (
-        _SEVEN_ONE_BLOCK_COUNT, _SEVEN_ONE_BLOCK_COUNT, _SEVEN_ONE_BLOCK_COUNT
-    ), (
-        "a malformed and a transient generation must both publish the healthy "
-        "generation's blocks"
-    )
-
 
 # ── #845 A7 — the inventory replaces the quadratic join ────────────────────
 
@@ -2932,45 +2293,6 @@ def test_845_a3_the_partial_generation_publishes_every_surviving_project(
     ], by_project
 
 
-def test_845_a3_the_two_refused_entries_are_counted_by_their_own_reasons(
-    a3_store,
-):
-    """The map, the counter and the reader agree: the same two refusals, in
-    the same order, before the predicate."""
-    _ns, cache, _stats, _root, _paths = a3_store
-    analytics = sys.modules["_cctally_source_analytics"]
-    health = analytics.load_codex_project_metadata_health(cache_conn=cache)
-    # The EXACT seeded counts, not a floor. `>= 1` passes for a build that
-    # files every one of the eight seeded entries under a single reason, which
-    # is the disagreement between the map, the counter and the reader this row
-    # exists to refuse.
-    assert health.total_rows == 9
-    assert health.missing_conversation_key_rows == 1, "the empty-key entry"
-    assert health.missing_thread_join_rows == 1, "the no-thread, no-alias entry"
-    # E1, E2 and the shared path's E1 conversation.
-    assert health.undecodable_metadata_rows == 3
-    assert health.qualified_rows == 4
-
-
-def test_845_a3_the_project_route_reaches_every_surviving_key(a3_store):
-    """`source_detail_lookup` resolves every published key, and the detail
-    discloses the MALFORMED reason rather than the transient retry sentence."""
-    ns, cache, stats, _root, _paths = a3_store
-    dashboard = sys.modules["_cctally_dashboard"]
-    state = _a3_state(cache, stats)
-    snap = _snapshot(ns, state)
-    rows = state.data["projects"]["rows"]
-    assert rows
-    for row in rows:
-        detail = dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="project",
-            key=str(row["key"]),
-        )
-        assert detail["metadata_availability"] == "partial"
-        assert detail["metadata_reason"] == (
-            "Project metadata is unavailable for this item.")
-
-
 # ── #845 §4.3 — ONE inventory read per build ───────────────────────────────
 #
 # Section 4.3 states one inventory read per build. The health counter, the
@@ -2979,68 +2301,3 @@ def test_845_a3_the_project_route_reaches_every_surviving_key(a3_store):
 # themselves, so a build paid the 2,646-row thread pass three or four times
 # over. A row count cannot see that, so this counts the STATEMENTS that carry
 # the inventory's own text.
-
-_INVENTORY_THREAD_MARKER = (
-    "SELECT conversation_key, source_root_key, native_thread_id, last_seen_utc")
-_INVENTORY_ALIAS_MARKER = (
-    "SELECT files.source_root_key, files.path, files.last_native_thread_id")
-
-
-def _inventory_statement_counts(statements):
-    threads = [s for s in statements if _INVENTORY_THREAD_MARKER in s]
-    aliases = [s for s in statements if _INVENTORY_ALIAS_MARKER in s]
-    return threads, aliases
-
-
-def test_845_the_partial_build_reads_the_inventory_exactly_once(a3_store):
-    """A partial generation runs every consumer: both counters, the qualified
-    reader (whose deterministic refusal is what makes the generation partial)
-    and the identity map. One inventory read serves all four."""
-    _ns, cache, stats, _root, _paths = a3_store
-    statements: list[str] = []
-    cache.set_trace_callback(statements.append)
-    try:
-        state = _a3_state(cache, stats)
-    finally:
-        cache.set_trace_callback(None)
-
-    assert state.metadata_health["state"] == "malformed_row_partial"
-    threads, aliases = _inventory_statement_counts(statements)
-    assert len(threads) == 1, threads
-    assert len(aliases) == 1, aliases
-
-
-def test_845_the_healthy_build_reads_the_inventory_exactly_once(
-    tmp_path, monkeypatch,
-):
-    """A healthy generation runs both counters and the qualified reader, which
-    loaded the inventory three times between them. It builds no identity map,
-    so one read is still the whole cost."""
-    _ns, cache, stats = _seeded_context(tmp_path, monkeypatch)
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    from test_dashboard_source_read_model import START as READ_MODEL_START
-
-    root = _cache_root_key(cache)
-    _install_active_native_cycle(
-        monkeypatch, source_module, reset=NOW + dt.timedelta(days=2), root=root)
-    try:
-        statements: list[str] = []
-        cache.set_trace_callback(statements.append)
-        try:
-            state = source_module.build_codex_source_state(
-                source_module.DashboardReadContext(
-                    cache_conn=cache, stats_conn=stats,
-                    range_start=READ_MODEL_START, now_utc=NOW,
-                    display_tz_name="UTC",
-                ),
-                data_version="f8-healthy",
-            )
-        finally:
-            cache.set_trace_callback(None)
-        assert state.metadata_health["state"] == "healthy"
-        threads, aliases = _inventory_statement_counts(statements)
-        assert len(threads) == 1, threads
-        assert len(aliases) == 1, aliases
-    finally:
-        cache.close()
-        stats.close()

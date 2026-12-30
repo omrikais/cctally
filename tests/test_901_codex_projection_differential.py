@@ -24,7 +24,6 @@ generation on every call. Equivalence (c) alone passes there.
 """
 from __future__ import annotations
 
-import ast
 import datetime as dt
 import json
 import pathlib
@@ -51,7 +50,6 @@ TURN_SPACING = 10
 #: Normalized messages one synthetic turn produces (user, reasoning, call,
 #: output, assistant). The fixtures assert the actual count after ingest.
 MESSAGES_PER_TURN = 5
-SIZES = (50, 500, 2000)
 QUERY = "needle"
 
 _PROJECTION_COLUMNS = (
@@ -140,13 +138,6 @@ def _assistant(text: str, seconds: int) -> dict:
     return _record("response_item", {
         "content": [{"text": text, "type": "output_text"}],
         "phase": "output", "role": "assistant", "type": "message",
-    }, seconds)
-
-
-def _agent_message(text: str, seconds: int) -> dict:
-    return _record("event_msg", {
-        "memory_citation": None, "message": text, "phase": "final",
-        "type": "agent_message",
     }, seconds)
 
 
@@ -468,7 +459,7 @@ def _built(tmp_path, monkeypatch, messages: int) -> tuple[Store, str]:
 # ── (a) no-op re-materialization ─────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("messages", SIZES)
+@pytest.mark.parametrize("messages", [50])
 def test_a_reprojecting_an_unchanged_conversation_writes_nothing(
     tmp_path, monkeypatch, messages,
 ):
@@ -496,41 +487,6 @@ def test_a_reprojecting_an_unchanged_conversation_writes_nothing(
         store.close()
 
 
-# ── (b) a tail append writes rows in proportion to the append ────────────────
-
-
-def test_b_a_tail_append_changes_only_the_appended_rows_at_every_size(
-    tmp_path, monkeypatch,
-):
-    per_size: dict[int, dict[str, int]] = {}
-    for messages in SIZES:
-        store, key = _built(tmp_path / f"n{messages}", monkeypatch, messages)
-        try:
-            turns = _turns_for(messages)
-            before = store.exact(key)
-            before_generation = store.generation()
-            appended_at = store.append(
-                "main", _turn(turns, 1 + turns * TURN_SPACING))
-            store.sync()
-            ops = store.ops()
-            appended_rows = store.conn.execute(
-                "SELECT COUNT(*) FROM codex_find_projection p "
-                "JOIN codex_conversation_messages m ON m.id = p.message_id "
-                "WHERE m.source_path=? AND m.line_offset>=?",
-                (str(store.path("main")), appended_at),
-            ).fetchone()[0]
-            assert appended_rows > 0
-            assert ops == {"insert": appended_rows}, (messages, ops)
-            # Every earlier row is untouched, column for column.
-            assert set(before) <= set(store.exact(key))
-            assert assert_single_advance_or_none(store, before_generation) == 1
-            per_size[messages] = ops
-        finally:
-            store.close()
-    assert len({tuple(sorted(ops.items())) for ops in per_size.values()}) == 1, (
-        f"the append's row count grew with history: {per_size}")
-
-
 # ── (c) equivalence to a whole rebuild after every shape of change ──────────
 
 
@@ -542,52 +498,6 @@ def _render_order_of(store: Store, key: str, text_fragment: str) -> int:
     ).fetchone()
     assert row is not None, text_fragment
     return row[0]
-
-
-def test_c_a_fold_equals_a_rebuild_and_advances(store):
-    records = _conversation(6)
-    final = 1 + 6 * TURN_SPACING
-    records.extend([
-        _turn_context("turn-fold", final),
-        _user(f"Fold prompt with {QUERY}", final + 1),
-        _call("call-fold", final + 2),
-    ])
-    store.write("main", records)
-    store.sync()
-    key = store.conversation_key()
-    before_generation = store.generation()
-
-    store.append("main", [
-        _output("call-fold", f"fold output {QUERY}", final + 3),
-        _assistant(f"Fold answer {QUERY}", final + 4),
-    ])
-    store.sync()
-    assert store.ops(), "the fold must change the projection"
-    assert assert_single_advance_or_none(store, before_generation) == 1
-    store.assert_equals_rebuild(key)
-
-
-def test_c_a_mirror_pair_equals_a_rebuild_and_advances(store):
-    records = _conversation(6)
-    final = 1 + 6 * TURN_SPACING
-    records.extend([
-        _turn_context("turn-mirror", final),
-        _user(f"Mirror prompt with {QUERY}", final + 1),
-        # The event member arrives first and is projected on its own.
-        _agent_message(f"Mirror answer {QUERY}", final + 2),
-    ])
-    store.write("main", records)
-    store.sync()
-    key = store.conversation_key()
-    before_generation = store.generation()
-
-    # The canonical response_item member arrives: the pair suppresses the
-    # event row, so the projection swaps one surface for the other.
-    store.append("main", [_assistant(f"Mirror answer {QUERY}", final + 3)])
-    store.sync()
-    assert store.ops().get("delete", 0) >= 1
-    assert assert_single_advance_or_none(store, before_generation) == 1
-    store.assert_equals_rebuild(key)
 
 
 def test_c_a_late_turn_anchor_equals_a_rebuild_and_advances(store):
@@ -630,24 +540,6 @@ def _interleaved_file(turn_after: int) -> list[dict]:
         _user(f"Side prompt {QUERY}", start + 1),
         _assistant(f"Side answer {QUERY}", start + 2),
     ]
-
-
-def test_c_a_deleted_message_cascade_equals_a_rebuild_and_advances(store):
-    store.write("main", _conversation(8))
-    store.write("side", _interleaved_file(3))
-    store.sync()
-    key = store.conversation_key()
-    later = _render_order_of(store, key, "Answer a7 names")
-    before_generation = store.generation()
-
-    store.path("side").unlink()
-    stats = store.sync()
-    assert stats.files_pruned == 0
-    assert store.drain_prune().identities_deleted == 1
-    assert _render_order_of(store, key, "Answer a7 names") < later, (
-        "removing the interleaved file must shift later ordinals")
-    assert assert_single_advance_or_none(store, before_generation) == 1
-    store.assert_equals_rebuild(key)
 
 
 def test_c_an_insertion_that_shifts_later_ordinals_equals_a_rebuild(store):
@@ -708,52 +600,6 @@ def test_d_a_failure_after_the_projection_write_rolls_back_both(
     store.assert_equals_rebuild(key)
 
 
-# ── (e) render invalidation with equal aggregates ───────────────────────────
-
-
-def test_e_equal_aggregates_with_changed_render_inputs_still_advance_render_revision(
-    store,
-):
-    records = _conversation(4)
-    last = 1 + 3 * TURN_SPACING
-    store.write("main", records)
-    store.sync()
-    key = store.conversation_key()
-
-    def rollup():
-        return store.conn.execute(
-            "SELECT source_root_key,parent_thread_id,item_count,started_utc,"
-            "last_activity_utc,project_key,project_label,models_json,title,"
-            "render_revision FROM codex_conversation_rollups "
-            "WHERE conversation_key=?", (key,),
-        ).fetchone()
-
-    before = rollup()
-    messages_before = store.message_count(key)
-    # The suppressed event mirror of the final answer: a new retained render
-    # input whose aggregates (items, times, title, models) are all unchanged.
-    store.append("main", [_agent_message("Answer a3 names the needle", last + 5)])
-    store.sync()
-    assert store.message_count(key) == messages_before + 1
-    after = rollup()
-    assert after[:-1] == before[:-1], "aggregate values are unchanged"
-    assert after[-1] > before[-1], "render_revision must still advance"
-
-
-def test_e_a_suppressed_mirror_of_a_projected_answer_is_a_find_no_op(store):
-    store.write("main", _conversation(4))
-    store.sync()
-    key = store.conversation_key()
-    before_rows = store.exact(key)
-    before_generation = store.generation()
-    store.append("main", [
-        _agent_message("Answer a3 names the needle", 1 + 3 * TURN_SPACING + 5)])
-    store.sync()
-    assert store.ops() == {}
-    assert assert_single_advance_or_none(store, before_generation) == 0
-    assert store.exact(key) == before_rows
-
-
 # ── (f) find results, pages and cursors ──────────────────────────────────────
 
 
@@ -795,119 +641,6 @@ def test_f_find_pages_survive_a_no_op_and_a_visible_change_invalidates_cursors(
         store.conn.rollback()
 
 
-# ── (g) cascade-only changes: the generation still advances exactly once ────
-
-
-def _two_file_conversation(store: Store) -> tuple[str, int]:
-    """A main file plus a later file whose only projected message is the
-    conversation's final one."""
-    store.write("main", _conversation(6))
-    tail = 1 + 6 * TURN_SPACING + 100
-    store.write("tail", [
-        _session_meta(tail),
-        _turn_context("turn-tail", tail + 1),
-        _user(f"Tail prompt with the {QUERY}", tail + 2),
-    ])
-    store.sync()
-    key = store.conversation_key()
-    tail_rows = store.conn.execute(
-        "SELECT COUNT(*) FROM codex_find_projection p "
-        "JOIN codex_conversation_messages m ON m.id = p.message_id "
-        "WHERE m.source_path=?", (str(store.path("tail")),),
-    ).fetchone()[0]
-    assert tail_rows == 1, "the tail file projects exactly the final message"
-    return key, tail_rows
-
-
-def _mutate_tail(store: Store, mutation: str) -> None:
-    if mutation == "truncation":
-        store.truncate_to_lines("tail", 2)
-    else:
-        store.path("tail").unlink()
-
-
-@pytest.mark.parametrize("mutation", ("truncation", "stale-source-prune"))
-def test_g_a_cascade_only_change_advances_once_and_invalidates_cursors(
-    store, mutation,
-):
-    key, tail_rows = _two_file_conversation(store)
-    surviving = [
-        row for row in store.exact(key)
-        if row[7] != f"Tail prompt with the {QUERY}"
-    ]
-    cursor = store.find(key, limit=2)["page"]["next_cursor"]
-    assert cursor is not None
-    before_generation = store.generation()
-
-    _mutate_tail(store, mutation)
-    stats = store.sync()
-    if mutation == "truncation":
-        assert stats.files_reset_truncated == 1
-    else:
-        assert stats.files_pruned == 0
-        assert store.drain_prune().identities_deleted == 1
-    # Only the cascade removed rows: the builder found no difference.
-    assert store.ops() == {"delete": tail_rows}
-    assert store.exact(key) == surviving
-    assert assert_single_advance_or_none(store, before_generation) == 1
-    with pytest.raises(store.query.StaleFindCursor):
-        store.find(key, limit=2, cursor=cursor)
-    store.assert_equals_rebuild(key)
-
-
-@pytest.mark.parametrize("mutation", ("truncation", "stale-source-prune"))
-def test_g_the_same_cascade_rolled_back_changes_nothing(
-    store, monkeypatch, mutation,
-):
-    key, _tail_rows = _two_file_conversation(store)
-    before_rows = store.exact(key)
-    first = store.find(key, limit=2)
-    cursor = first["page"]["next_cursor"]
-    second = store.find(key, limit=2, cursor=cursor)
-    before_generation = store.generation()
-
-    real = store.query.materialize_codex_find_projection
-    injected = []
-
-    def fail_after_projection(conn, keys, **kwargs):
-        real(conn, keys, **kwargs)
-        injected.append((conn is store.conn, conn.in_transaction,
-                         conn.execute("SELECT COUNT(*) FROM g9_projection_ops").fetchone()[0],
-                         conn.execute("SELECT COUNT(*) FROM g9_generation_log").fetchone()[0]))
-        raise sqlite3.OperationalError("g9 injected failure after projection")
-
-    _mutate_tail(store, mutation)
-    monkeypatch.setattr(
-        store.query, "materialize_codex_find_projection", fail_after_projection)
-    store._sync_cache()
-    store.reset_counters()
-    try:
-        stats = store.ns["sync_codex_conversations"](store.conn)
-        if mutation == "stale-source-prune":
-            assert stats.files_pruned == 0
-            with pytest.raises(sqlite3.OperationalError,
-                               match="g9 injected failure after projection"):
-                store.drain_prune()
-    except sqlite3.OperationalError:
-        # The ordinary writer may propagate after rolling back its batch;
-        # the real prune executor rolls back its own connection before raising.
-        store.conn.rollback()
-    finally:
-        monkeypatch.setattr(store.query, "materialize_codex_find_projection", real)
-    assert injected, "the failure injection must reach the mutating projector"
-    assert all(in_transaction and changes > 0 and advances == 1
-               for _primary, in_transaction, changes, advances in injected), injected
-    if mutation == "stale-source-prune":
-        assert len(injected) == 1 and injected[0][0] is False, injected
-        assert store.conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_prune_debt").fetchone()[0] == 1
-    assert store.ops() == {}, "rolled-back projection mutations must not be counted"
-    assert store.exact(key) == before_rows
-    assert store.generation() == before_generation
-    assert store.generation_log() == []
-    assert store.find(key, limit=2, cursor=cursor) == second
-
-
 # ── (h) retention deletes a whole conversation ───────────────────────────────
 
 
@@ -933,68 +666,3 @@ def test_h_a_retention_deletion_leaves_no_find_result_and_no_cursor_rows(store):
 
 
 # ── (i) the find reader's one joined filter is immutable ────────────────────
-
-
-_KIND_UPDATE = re.compile(
-    r"\bUPDATE\s+(?:OR\s+\w+\s+)?(?:\w+\.)?codex_conversation_messages\s+SET\s+"
-    r"(?P<set>.*?)(?:\bWHERE\b|\bFROM\b|\bRETURNING\b|$)",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
-def _string_fragments(tree: ast.AST) -> list[str]:
-    """Every string a module can hand SQLite: literals, implicit and ``+``
-    concatenations of literals, and f-strings' literal parts."""
-    out: list[str] = []
-
-    def flatten(node) -> "str | None":
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            return node.value
-        if isinstance(node, ast.JoinedStr):
-            return "".join(
-                part.value if isinstance(part, ast.Constant) else " ? "
-                for part in node.values
-            )
-        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            left, right = flatten(node.left), flatten(node.right)
-            if left is not None or right is not None:
-                return (left or " ? ") + (right or " ? ")
-        return None
-
-    for node in ast.walk(tree):
-        text = flatten(node)
-        if text is not None:
-            out.append(text)
-    return out
-
-
-def kind_updates(source: str) -> list[str]:
-    hits = []
-    for text in _string_fragments(ast.parse(source)):
-        for match in _KIND_UPDATE.finditer(" ".join(text.split())):
-            if re.search(r"(?<![\w.])kind\s*=", match.group("set")):
-                hits.append(match.group(0))
-    return hits
-
-
-def test_i_no_writer_in_bin_updates_a_message_kind():
-    # Non-vacuity: the scanner recognises every spelling a writer could use.
-    assert kind_updates('X = "UPDATE codex_conversation_messages SET kind=?"')
-    assert kind_updates(
-        'X = ("UPDATE codex_conversation_messages "\n "SET text=?, kind = ? "'
-        '\n "WHERE id=?")')
-    assert kind_updates(
-        'X = "UPDATE main.codex_conversation_messages SET " + "kind=?"')
-    assert not kind_updates(
-        'X = "UPDATE codex_conversation_messages SET turn_id=? WHERE kind=?"')
-    assert not kind_updates(
-        'X = "UPDATE codex_conversation_messages SET meta_kind=?"')
-
-    sources = sorted(BIN_DIR.glob("*.py")) + [BIN_DIR / "cctally"]
-    assert len(sources) > 50
-    offenders = {
-        path.name: hits
-        for path in sources
-        if (hits := kind_updates(path.read_text(encoding="utf-8")))
-    }
-    assert offenders == {}

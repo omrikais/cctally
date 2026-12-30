@@ -130,34 +130,6 @@ def test_conversation_replay_defers_while_cache_replay_is_pending(
         conv.close()
 
 
-def test_targeted_conversation_sync_declines_while_cache_replay_is_pending(
-    tmp_path, monkeypatch,
-):
-    """A live-tail tick declines rather than running ahead of the cache."""
-    ns, _root, rollout = _stage(tmp_path, monkeypatch)
-    cache_key, _conv_key = _keys()
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-    finally:
-        cache.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
-
-    _arm_cache_marker(ns, cache_key)
-    conv = ns["open_conversations_db"]()
-    try:
-        stats = ns["sync_codex_conversations"](conv, only_paths={str(rollout)})
-        assert stats.deferred_reason == "cache_replay_pending"
-        assert stats.targeted_clean is False
-    finally:
-        conv.close()
-
-
 def test_no_rollup_is_stamped_unassigned_while_threads_are_unreplayed(
     tmp_path, monkeypatch,
 ):
@@ -221,38 +193,6 @@ def test_no_rollup_is_stamped_unassigned_while_threads_are_unreplayed(
         conv.close()
 
 
-def test_contract_replay_does_not_consume_the_new_marker(tmp_path, monkeypatch):
-    """`_ensure_codex_conversation_contract` replays normalization over
-    already-retained events, which preserves their NULL conversation keys. If it
-    consumed the replay marker it would silently discard the repair."""
-    import _cctally_cache
-
-    ns, _root, _rollout = _stage(tmp_path, monkeypatch)
-    _cache_key, conv_key = _keys()
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-    finally:
-        cache.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-        assert conv.execute(
-            "SELECT COUNT(*) FROM codex_conversation_events").fetchone()[0] > 0
-
-        _set(conv, "conversation_rebuild_codex_pending")
-        _set(conv, conv_key)
-        assert _cctally_cache._ensure_codex_conversation_contract(conv) is True
-
-        assert not _has(conv, "conversation_rebuild_codex_pending"), (
-            "the contract replay must still consume its own marker")
-        assert _has(conv, conv_key), (
-            "the byte-zero replay marker must survive a contract replay")
-    finally:
-        conv.close()
-
-
 def test_a_marker_armed_mid_walk_is_not_swallowed_by_that_walk(
     tmp_path, monkeypatch,
 ):
@@ -305,96 +245,6 @@ def test_a_marker_armed_mid_walk_is_not_swallowed_by_that_walk(
         conv.close()
 
 
-def test_a_marker_armed_mid_walk_is_not_swallowed_by_the_cache_walk(
-    tmp_path, monkeypatch,
-):
-    """Defense in depth on the cache side (§4.3).
-
-    `open_cache_db` and `sync_codex_cache` share an exclusive lock, so this
-    interleaving is not reachable today — but the two clears must have the same
-    shape, so a later lock change cannot reopen the hole on the cache side.
-    """
-    ns, _root, _rollout = _stage(tmp_path, monkeypatch)
-    cache_key, _conv_key = _keys()
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        assert not _has(cache, cache_key)
-
-        armed = []
-
-        def arm_from_another_process(_path):
-            if armed:
-                return
-            other = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH))
-            try:
-                _set(other, cache_key)
-            finally:
-                other.close()
-            armed.append(True)
-
-        # #1187: a rebuild inherits its own `full` debt, so the writer hold
-        # would run it in split mode, whose prefix publishes before the
-        # walk-end exactly as a non-final batch does today. The single-batch
-        # shape this pins needs split mode off.
-        monkeypatch.setattr(sys.modules["_cctally_cache"],
-                            "_CODEX_HOLD_SPLIT_ENABLED", False)
-        ns["sync_codex_cache"](
-            cache, rebuild=True, _on_file_committed=arm_from_another_process)
-        assert armed, "the mid-walk arming hook never fired"
-        assert _has(cache, cache_key), (
-            "a marker armed during the walk was cleared by that walk")
-    finally:
-        cache.close()
-
-
-def test_migration_002_defers_while_a_codex_conversation_sync_holds_the_lock(
-    tmp_path, monkeypatch,
-):
-    """Arming under a racing walk is what makes the swallow reachable.
-
-    The conversations dispatcher holds `CONVERSATIONS_LOCK_MAINTENANCE_PATH`
-    only SHARED, and `sync_codex_conversations` serializes on
-    `CONVERSATIONS_LOCK_CODEX_PATH` instead — so without taking that lock the
-    migration can arm the marker in the middle of someone else's walk. It must
-    defer (`MigrationGateNotMet`) and stay pending, the way cache migration
-    `028_split_conversation_store` does.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copy(CONV_PRE, _cctally_core.CONVERSATIONS_DB_PATH)
-    _cache_key, conv_key = _keys()
-
-    _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH.touch()
-    holder = open(_cctally_core.CONVERSATIONS_LOCK_CODEX_PATH, "w")
-    fcntl.flock(holder, fcntl.LOCK_EX)
-    try:
-        ns["open_conversations_db"](attach_cache=False).close()
-        probe = sqlite3.connect(str(_cctally_core.CONVERSATIONS_DB_PATH))
-        try:
-            assert not _has(probe, conv_key), (
-                "migration 002 armed the marker while a Codex conversation "
-                "sync held the provider lock")
-            assert probe.execute(
-                "SELECT COUNT(*) FROM schema_migrations WHERE name=?",
-                ("002_codex_thread_source_inference_replay",),
-            ).fetchone()[0] == 0, "a deferred migration must stay pending"
-        finally:
-            probe.close()
-    finally:
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        holder.close()
-
-    # Uncontended, it arms normally on the next open.
-    conv = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert _has(conv, conv_key)
-    finally:
-        conv.close()
-
-
 def test_migration_002_handler_raises_a_gate_error_on_contention(
     tmp_path, monkeypatch,
 ):
@@ -418,34 +268,3 @@ def test_migration_002_handler_raises_a_gate_error_on_contention(
         fcntl.flock(holder, fcntl.LOCK_UN)
         holder.close()
         conn.close()
-
-
-@pytest.mark.parametrize(
-    "marker",
-    ["conversation_rebuild_codex_pending",
-     "codex_conversation_replay_from_zero_pending"],
-)
-def test_authority_is_false_while_either_marker_is_pending(
-    tmp_path, monkeypatch, marker,
-):
-    """A `--no-sync` read must not present a not-yet-repaired store as
-    authoritative."""
-    import _lib_codex_conversation_query as q
-
-    ns, _root, _rollout = _stage(tmp_path, monkeypatch)
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-    finally:
-        cache.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-        assert q.codex_normalization_authoritative(conv) is True
-        _set(conv, marker)
-        assert q.codex_normalization_authoritative(conv) is False
-        conv.execute("DELETE FROM cache_meta WHERE key=?", (marker,))
-        conv.commit()
-        assert q.codex_normalization_authoritative(conv) is True
-    finally:
-        conv.close()

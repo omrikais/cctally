@@ -8,6 +8,10 @@ unrecognized Codex model is *approximated* via the `gpt-5` fallback. This
 command surfaces those gaps proactively instead of waiting for someone to
 reconcile by hand.
 
+An installed cctally can also use [downloaded prices](config.md#model-price-updates).
+While it does, every leg below checks those instead of the built-in tables, and
+the text output names them.
+
 It is the network-aware counterpart to the offline
 [`doctor`](doctor.md) `pricing.coverage` check, and the entry point for the
 weekly `pricing-freshness` CI workflow.
@@ -112,6 +116,7 @@ only and does not affect the exit code.
 | `status` | `"ok"` \| `"degraded"` | `degraded` whenever ≥1 leg could not complete: a network leg failed, or `cache.db` exists but could not be read. Orthogonal to the exit code. |
 | `degraded_components` | `string[]` | Which legs degraded: `"cache"` (`cache.db` exists but could not be read, so the coverage leg is unavailable and the text output says `Coverage: unavailable (cache.db could not be read).`), `"litellm"` and/or `"models_api"`. Empty when complete. Under `--offline` only `"cache"` can appear. A missing `cache.db` is not a degradation: there is no cached usage to assess. |
 | `snapshotDate` | ISO date | `PRICING_SNAPSHOT_DATE` — the date of the latest pricing sync of the embedded tables. A targeted sync re-verifies only the models it changes. |
+| `revision` | object | The prices this run used. `revision` has the dates `claudeCodex` and `antigravity`, `source` is `"built-in"` or `"downloaded"`, and `lastFetch` is the last download attempt (`attemptedAt`, `outcome`, `detail`, `succeededAt`) or `null`. `outcome` is `updated`, `current`, `needs_upgrade`, `rejected` or `failed`. Absent where price updates are off. |
 | `litellmSource` | URL | The LiteLLM snapshot the drift leg compares against. |
 | `coverage` | `CoverageGap[]` | `{provider, model, kind, entry_count, token_total}`. `kind` ∈ `{"unpriced", "fallback"}`. |
 | `drift.value_drift` | `DriftRow[]` | `{model, field, ours, theirs}` — a shared model whose price field differs beyond a tiny epsilon. |

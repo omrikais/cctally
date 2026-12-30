@@ -60,14 +60,11 @@ recompute migration silently defers, the seeded value survives, ``verify()``
 below refuses to write the corpus, and the harness never sees a green built on
 an unmigrated store.
 
-NOT cache-wired
----------------
-This builder is invoked directly by ``bin/cctally-reconcile-test``, never
-through ``build_fixtures_cached``. It runs the real ingest, the real dispatcher
-and the real cutover, each of which stamps wall-clock instants into both stores
-and into the journal segments the cutover exports, so its output is not
-byte-reproducible and it cannot satisfy the cache's content-manifest contract
-(``tests/test_fixture_cache.py``). ``bin/build-codex-reader-fixtures.py`` and
+Not byte-reproducible
+---------------------
+It runs the real ingest, the real dispatcher and the real cutover, each of
+which stamps wall-clock instants into both stores and into the journal segments
+the cutover exports. ``bin/build-codex-reader-fixtures.py`` and
 ``bin/build-bench-fixtures.py`` are the same class of builder for the same
 reason.
 

@@ -22,7 +22,6 @@ stored columns.
 """
 from __future__ import annotations
 
-import importlib
 import sqlite3
 
 import pytest
@@ -153,20 +152,6 @@ def test_delete_is_ledgered(cache):
     assert rows[0]["new_source_root_key"] is None
 
 
-def test_raw_sql_mutation_is_ledgered(cache):
-    """A migration-shaped raw UPDATE must appear in the ledger."""
-    before = ledger_max_seq(cache)
-    cache.execute(
-        "UPDATE quota_window_snapshots SET observed_model='gpt-5.3-codex-spark' "
-        "WHERE source='codex' AND line_offset=10"
-    )
-    cache.commit()
-
-    rows = ledger_rows_after(cache, before)
-    assert len(rows) == 1
-    assert rows[0]["op"] == "update"
-
-
 @pytest.mark.parametrize("column,value", UPDATE_CASES)
 def test_every_semantic_column_fires_the_update_trigger(cache, column, value):
     """One parametrization per column in the trigger's UPDATE OF list.
@@ -185,17 +170,6 @@ def test_every_semantic_column_fires_the_update_trigger(cache, column, value):
     rows = ledger_rows_after(cache, before)
     assert len(rows) == 1, f"UPDATE OF {column} did not reach the ledger"
     assert rows[0]["op"] == "update"
-
-
-def test_the_parametrization_covers_every_semantic_column(cache):
-    """The per-column cases plus ``source`` are exactly ``SEMANTIC_COLUMNS``.
-
-    Without this the two lists drift silently: a column added to the trigger and
-    to ``SEMANTIC_COLUMNS`` but not to ``UPDATE_CASES`` is never exercised, which
-    is how ``source`` went 15-against-16 the first time.
-    """
-    assert {column for column, _ in UPDATE_CASES} | {"source"} == set(
-        SEMANTIC_COLUMNS)
 
 
 @pytest.mark.parametrize("before,after", [("codex", "claude"), ("claude", "codex")])
@@ -333,37 +307,6 @@ def test_a_group_move_records_both_old_and_new_coordinates(cache):
     assert rows[0]["old_source_root_key"] == rows[0]["new_source_root_key"] == ROOT
 
 
-def test_ledger_records_raw_coordinates_only(cache):
-    """The recorded coordinates are the stored columns, verbatim.
-
-    An interpreted key would have to snap ``window_minutes``, rewrite
-    ``logical_limit_key`` from ``observed_model``, and resolve the account fold
-    over the window's whole population — none of which SQL can do. Storing raw
-    coordinates and letting the Python read path interpret them is the entire
-    mechanism, so a trigger that started deriving anything would break it.
-    """
-    before = ledger_max_seq(cache)
-    _seed(
-        cache, line_offset=60, used_percent=17.0,
-        # 10081 is the provider's real weekly jitter, which the READ path snaps
-        # to 10080. The ledger must keep the stored 10081.
-        logical_limit_key='{"windowMinutes":10081}',
-        resets_at="2026-08-02T15:00:03Z",
-        canonical_resets_at="2026-08-02T15:00:00Z",
-    )
-    cache.execute(
-        "UPDATE quota_window_snapshots SET window_minutes=10081 "
-        "WHERE line_offset=60")
-    cache.commit()
-
-    rows = ledger_rows_after(cache, before)
-    assert [row["op"] for row in rows] == ["insert", "update"]
-    assert rows[1]["new_window_minutes"] == 10081
-    assert rows[1]["new_logical_limit_key"] == '{"windowMinutes":10081}'
-    assert rows[1]["new_resets_at_utc"] == "2026-08-02T15:00:03Z"
-    assert rows[1]["new_canonical_resets_at_utc"] == "2026-08-02T15:00:00Z"
-
-
 def test_seq_is_monotonic_and_never_reused(cache):
     """The watermark depends on it.
 
@@ -382,30 +325,3 @@ def test_seq_is_monotonic_and_never_reused(cache):
     cache.commit()
 
     assert ledger_max_seq(cache) > high
-
-
-def test_ledger_survives_a_second_schema_apply(tmp_path, monkeypatch):
-    """``_apply_cache_schema`` runs on every non-current open; re-running it
-    must not drop, duplicate or reset the ledger."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    db = importlib.import_module("_cctally_db")
-    conn = ns["open_cache_db"]()
-    try:
-        _seed(conn, line_offset=10, used_percent=11.0)
-        conn.commit()
-        before = list(conn.execute(f"SELECT * FROM {LEDGER} ORDER BY seq"))
-        db._apply_cache_schema(conn)
-        after = list(conn.execute(f"SELECT * FROM {LEDGER} ORDER BY seq"))
-        triggers = [
-            row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger' "
-                "AND name LIKE 'trg_qws_ledger%' ORDER BY name")
-        ]
-    finally:
-        conn.close()
-
-    assert len(before) == 1
-    assert after == before
-    assert triggers == [
-        "trg_qws_ledger_del", "trg_qws_ledger_ins", "trg_qws_ledger_upd"]

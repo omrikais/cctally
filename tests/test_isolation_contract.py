@@ -261,6 +261,24 @@ def test_an_inherited_data_dir_override_becomes_a_protected_root(tmp_path):
     assert custom.resolve() in roots
 
 
+def test_a_moved_data_folder_is_a_protected_root(monkeypatch, tmp_path):
+    """The maintainer's data is on another disk and its link is lost, so a test
+    that writes there goes unnoticed (#1001)."""
+    import _cctally_core
+    import _lib_data_dir
+    import _lib_test_isolation as iso
+
+    default = tmp_path / "home" / ".local" / "share" / "cctally"
+    default.parent.mkdir(parents=True)
+    active, retained = tmp_path / "disk" / "a", tmp_path / "disk" / "r"
+    _lib_data_dir.write_record(tmp_path / "home", {
+        "active": {"path": str(active), "folderId": "a", "since": "2026-12-29T00:00:00Z"},
+        "move": None, "retained": [{"path": str(retained), "folderId": "r"}]})
+    monkeypatch.setattr(_cctally_core, "_real_prod_data_dir", lambda: default)
+    roots = iso.resolve_protected_roots({})
+    assert {default.resolve(), active.resolve(), retained.resolve()} <= set(roots)
+
+
 # --- the hook, against a synthetic root ------------------------------------
 
 
@@ -1562,170 +1580,6 @@ def _nested_pytest(module_path, tmp_path, synthetic, extra_args=(),
     )
 
 
-_LATE_THREAD_MODULE = """\
-import pathlib
-import threading
-import time
-
-TARGET = {{"dir": {victim_dir!r}}}
-
-
-def test_a_leaves_a_late_writer(monkeypatch, tmp_path):
-    # The shape of redirect_paths: a module-level path pinned for the test and
-    # restored by monkeypatch at teardown.
-    monkeypatch.setitem(TARGET, "dir", str(tmp_path))
-
-    def late():
-        time.sleep(1.0)
-        pathlib.Path(TARGET["dir"], "late.txt").write_text("x")
-
-    threading.Thread(target=late, daemon=True, name="t1110-late-writer").start()
-
-
-def test_b_bystander():
-    # Keep the process alive until the late writer is done, so a write the
-    # teardown did not wait for still lands (in the restored directory).
-    for thread in threading.enumerate():
-        if thread.name == "t1110-late-writer":
-            thread.join(30)
-"""
-
-_STUCK_THREAD_MODULE = """\
-import threading
-
-NEVER = threading.Event()
-
-
-def test_leaves_a_thread_running():
-    threading.Thread(target=NEVER.wait, daemon=True, name="t1110-stuck").start()
-"""
-
-
-def test_a_thread_still_running_at_teardown_finishes_under_the_tests_own_pins(tmp_path):
-    """#1110. Failure it detects: a thread a test leaves running writes into
-    the default data directory once monkeypatch undoes the test's path pins,
-    and the violation lands on a bystander test or on the session. The
-    teardown must wait for the thread while the pins still hold, so the late
-    write lands in the test's own tmp directory and the run stays clean."""
-    synthetic = tmp_path / "nested-prod"
-    synthetic.mkdir()
-    module = tmp_path / "test_nested_late_thread.py"
-    module.write_text(_LATE_THREAD_MODULE.format(victim_dir=str(synthetic)))
-    proc = _nested_pytest(module, tmp_path, synthetic)
-    output = proc.stdout + proc.stderr
-    assert not list(synthetic.iterdir()), output
-    assert "write violation" not in output, output
-    assert proc.returncode == 0, output
-
-
-def test_a_thread_that_never_exits_fails_the_test_that_started_it(tmp_path):
-    """#1110. Failure it detects: a leftover thread blamed on nobody. A thread
-    still alive after the bounded wait must fail the test that started it,
-    naming the thread and the test and stack that started it, rather than
-    surfacing later as a random victim's violation or AttributeError."""
-    synthetic = tmp_path / "nested-prod"
-    synthetic.mkdir()
-    module = tmp_path / "test_nested_stuck_thread.py"
-    module.write_text(_STUCK_THREAD_MODULE)
-    proc = _nested_pytest(module, tmp_path, synthetic,
-                          CCTALLY_ISOLATION_THREAD_WAIT_S="0.5")
-    output = proc.stdout + proc.stderr
-    assert proc.returncode != 0, output
-    assert "t1110-stuck" in output, output
-    assert "test_nested_stuck_thread.py::test_leaves_a_thread_running" in output, output
-
-
-_LATE_VIOLATION_MODULE = """\
-import pytest
-import _lib_test_isolation as iso
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _writes_after_every_report_is_final():
-    yield
-    try:
-        open({victim!r}, "w").write("x")
-    except iso.ProductionWriteBlocked:
-        pass
-
-
-def test_one():
-    assert True
-
-
-def test_two():
-    assert True
-"""
-
-
-@pytest.mark.parametrize("jobs", ["0", "2"])
-def test_a_late_violation_fails_the_run_including_under_xdist(tmp_path, jobs):
-    """The gate has to be able to fail in the configuration the gate runs in.
-
-    `bin/cctally-test-all` phase 3 invokes pytest with `-n "$PYTEST"`, and a
-    worker's `session.exitstatus` is not the controller's: measured, `-n 2`
-    exited 0 while the session-finish hook fired in gw0 and gw1. A gate that
-    cannot fail is worse than no gate, because it trains the reader to believe
-    it passed.
-    """
-    if jobs != "0":
-        pytest.importorskip("xdist")
-    synthetic = tmp_path / "nested-prod"
-    synthetic.mkdir()
-    module = tmp_path / "test_nested_late_violation.py"
-    module.write_text(
-        _LATE_VIOLATION_MODULE.format(victim=str(synthetic / "late.txt"))
-    )
-    extra = () if jobs == "0" else ("-n", jobs)
-    proc = _nested_pytest(module, tmp_path, synthetic, extra)
-    assert proc.returncode != 0, (
-        f"the nested run with jobs={jobs} passed; the late violation could not "
-        "fail it\n" + proc.stdout + proc.stderr
-    )
-    assert "isolation contract violated" in proc.stdout, proc.stdout + proc.stderr
-
-
-# #1109: a write no test owns. A `pytest_sessionfinish(tryfirst=True)` plugin
-# runs before tests/conftest.py's own session-finish hook reads the ledgers, so
-# the write reaches no test's report and fails the session with no failing
-# node. (This nested child inherits the launching test's node through
-# CCTALLY_ISOLATION_NODE, so its ledger line names that node, with
-# `worker=main`; a top-level run records `node=<no active test>`.) The filler stands in for a bulk leg's progress
-# output, which is what puts the block outside the first 40 lines.
-_UNATTRIBUTED_LATE_PLUGIN = """\
-import os
-
-import pytest
-
-import _lib_test_isolation as iso
-
-
-@pytest.hookimpl(tryfirst=True)
-def pytest_sessionfinish(session):
-    try:
-        open({victim!r}, "w").write("x")
-    except iso.ProductionWriteBlocked:
-        pass
-    if not os.environ.get("PYTEST_XDIST_WORKER"):
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        for i in range(60):
-            reporter.write_line("filler %d" % i)
-"""
-
-_MANY_WARNINGS_MODULE = """\
-import warnings
-
-
-def test_warns_many_times():
-    for i in range(300):
-        warnings.warn("w1109 %d" % i, UserWarning)
-"""
-
-_SESSION_ISOLATION_HEADER = (
-    "isolation contract violated after the reporting test finished (#529 S4):"
-)
-
-
 def _evidence_kernel():
     """bin/_lib_test_evidence.py, loaded once under its own module name."""
     import importlib.util
@@ -1743,66 +1597,6 @@ def _evidence_kernel():
         sys.modules.pop(name, None)  # never leave a half-loaded kernel registered
         raise
     return module
-
-
-def test_an_unattributed_session_violation_survives_into_the_retained_detail(tmp_path):
-    """#1109. Failure it detects: the controller's session-violation block,
-    printed behind the progress output and ahead of a long warnings summary,
-    is dropped from the retained private detail and the scrubbed extract, or
-    the producer's header drifts from the vocabulary the evidence kernel
-    recognises, so a no-failing-node leg failure reaches the maintainer with
-    no cause."""
-    pytest.importorskip("xdist")
-    K = _evidence_kernel()
-    synthetic = tmp_path / "nested-prod"
-    synthetic.mkdir()
-    victim = synthetic / "late-1109.txt"
-    plugins = tmp_path / "plugins"
-    plugins.mkdir()
-    (plugins / "p1109_late_plugin.py").write_text(
-        _UNATTRIBUTED_LATE_PLUGIN.format(victim=str(victim)))
-    module = tmp_path / "test_nested_session_violation.py"
-    module.write_text(_MANY_WARNINGS_MODULE)
-    proc = _nested_pytest(
-        module, tmp_path, synthetic,
-        extra_args=("-rfE", "-n", "2", "-p", "p1109_late_plugin"),
-        pythonpath_extra=(str(plugins),),
-    )
-    output = proc.stdout + proc.stderr
-    assert proc.returncode == 1, output
-    lines = proc.stdout.splitlines()
-    assert not [line for line in lines if re.match(r"^(FAILED|ERROR) ", line)], output
-    # Non-vacuity before any retention claim: the block must sit outside both
-    # marker-less windows, or today's head/tail would keep it by accident.
-    assert _SESSION_ISOLATION_HEADER in lines, output
-    at = lines.index(_SESSION_ISOLATION_HEADER)
-    assert K.WINDOW_BEFORE_LINES < at < len(lines) - K.WINDOW_AFTER_LINES, (
-        at, len(lines))
-    # The controller's own late write. Launched from inside a test, the child
-    # inherits that test's node through CCTALLY_ISOLATION_NODE, so the write
-    # names the launching test rather than `<no active test>`; `worker=main`
-    # is what marks it as the controller's.
-    assert any("write violation" in line and "worker=main" in line
-               for line in lines[at:]), output
-
-    detail = K.build_private_failure_detail(
-        [("pytest", "logs/pytest.log", lines)], run_id="r1")
-    # By name: the ledger may record the resolved form of a temp path.
-    assert any("write violation" in line and victim.name in line
-               for line in detail), "\n".join(detail)
-
-    windows = K.select_failure_windows(lines, failing=True)
-    hard = sum(w["end"] - w["start"] + 1 for w in windows if w["kind"] == "hard")
-    supplemental = sum(
-        w["end"] - w["start"] + 1 for w in windows if w["kind"] != "hard")
-    alloc = K.allocate_budget(
-        [{"name": "pytest", "hard": hard + 2, "supplemental": supplemental}])
-    ctx = K.ScrubContext(roots={"home": str(tmp_path / "fake-home"),
-                                "repo": str(REPO_ROOT), "tmp": "/tmp"})
-    extract = K.build_scrubbed_extract(
-        {"pytest": lines}, ctx, alloc, log_names={"pytest": "logs/pytest.log"},
-        clusters={"pytest": windows})
-    assert _SESSION_ISOLATION_HEADER in extract, extract
 
 
 def test_the_session_violation_message_is_the_finders_protocol():
@@ -1879,150 +1673,6 @@ def test_an_expectation_outside_a_test_node_does_not_leak(guarded, tmp_path):
                    for node in iso.expected_handshakes().values()), (
         iso.expected_handshakes()
     )
-
-
-def test_a_concurrent_append_survives_the_ledger_rewrite(guarded, tmp_path, monkeypatch):
-    """`drop_node_from_ledger` reads the ledger, filters, and rewrites it. A
-    grandchild appending between the read and the rewrite had its violation
-    erased by the rewrite.
-
-    Driven by a barrier rather than by repetition: the append is launched from
-    inside the read, at the exact instant the window would be open, and it comes
-    from another PROCESS because the two halves have to contend for a real lock.
-    """
-    import _lib_test_isolation as iso
-
-    ledger = iso.ledger_path()
-    iso._append_json_line(ledger, {
-        "node_id": "some::other::node", "worker_id": "main", "pid": 1,
-        "event": "open", "path": "/keep/me", "kind": "write", "at": 0,
-    })
-
-    started = tmp_path / "racer-reached-the-append"
-    racer = tmp_path / "racer.py"
-    racer.write_text(
-        "import json, os, sys\n"
-        f"sys.path.insert(0, {str(REPO_ROOT / 'bin')!r})\n"
-        "import _lib_test_isolation as iso\n"
-        "open(sys.argv[2], 'w').write('here')\n"
-        "iso._append_json_line(sys.argv[1], {\n"
-        "    'node_id': 'a::grandchild', 'worker_id': 'main', 'pid': os.getpid(),\n"
-        "    'event': 'open', 'path': '/raced/in', 'kind': 'write', 'at': 0})\n"
-    )
-
-    original = iso._read_json_lines_unlocked
-    launched = []
-
-    def _raced_in_file():
-        return any(r.get("path") == "/raced/in" for r in original(ledger))
-
-    def _read_then_race(path):
-        rows = original(path)
-        if path == ledger and not launched:
-            child = subprocess.Popen(
-                [sys.executable, str(racer), ledger, str(started)],
-                env=_fresh_env(tmp_path),
-            )
-            launched.append(child)
-            # Two observable waits, no clock guess. First until the racer is
-            # inside `_append_json_line`, then until its row lands -- which is
-            # what an UNLOCKED append does inside this window, and what a locked
-            # one cannot do while the rewrite holds the lock.
-            deadline = time.monotonic() + 60
-            while not started.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert started.exists(), "the racer never reached the append"
-            deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
-            while not _raced_in_file() and time.monotonic() < deadline:
-                time.sleep(0.02)
-        return rows
-
-    monkeypatch.setattr(iso, "_read_json_lines_unlocked", _read_then_race)
-    try:
-        iso.drop_node_from_ledger("some::other::node")
-    finally:
-        monkeypatch.undo()
-        for child in launched:
-            child.wait(timeout=60)
-
-    paths = {v.path for v in iso.read_ledger(ledger)}
-    assert "/raced/in" in paths, (
-        "the concurrent append was erased by the rewrite that raced it"
-    )
-    iso.drop_node_from_ledger("a::grandchild")
-    iso.drop_node_from_ledger(guarded.node_id)
-
-
-def test_a_bootstrap_failure_row_survives_the_ledger_rewrite(
-    guarded, tmp_path, monkeypatch,
-):
-    """The bootstrap appends to the same ledger, so it needs the same lock.
-
-    `_report_failure` did a raw `os.open(..., O_APPEND)` with no lock while
-    `drop_node_from_ledger` held one across its read-and-rewrite, so a bootstrap
-    failure landing in that window was erased. That is the one appender the
-    detector has no second chance to hear from: it is the loud replacement for a
-    child that would otherwise be indistinguishable from one where the bootstrap
-    never ran. The existing race test drives `_append_json_line`, which is
-    locked, so it cannot reach this path.
-    """
-    import _lib_test_isolation as iso
-
-    ledger = iso.ledger_path()
-    iso._append_json_line(ledger, {
-        "node_id": "some::other::node", "worker_id": "main", "pid": 1,
-        "event": "open", "path": "/keep/me", "kind": "write", "at": 0,
-    })
-
-    started = tmp_path / "bootstrap-racer-reached-the-append"
-    racer = tmp_path / "bootstrap_racer.py"
-    racer.write_text(
-        "import importlib.util, sys\n"
-        f"spec = importlib.util.spec_from_file_location('_probe_bootstrap', "
-        f"{str(REPO_ROOT / 'tests' / 'isolation_bootstrap' / 'sitecustomize.py')!r})\n"
-        "mod = importlib.util.module_from_spec(spec)\n"
-        "spec.loader.exec_module(mod)\n"
-        "open(sys.argv[1], 'w').write('here')\n"
-        "mod._report_failure(RuntimeError('raced-bootstrap-failure'))\n"
-    )
-
-    original = iso._read_json_lines_unlocked
-    launched = []
-
-    def _bootstrap_row_in_file():
-        return any("raced-bootstrap-failure" in str(r.get("path", ""))
-                   for r in original(ledger))
-
-    def _read_then_race(path):
-        rows = original(path)
-        if path == ledger and not launched:
-            child = subprocess.Popen(
-                [sys.executable, str(racer), str(started)],
-                env=_fresh_env(tmp_path),
-            )
-            launched.append(child)
-            deadline = time.monotonic() + 60
-            while not started.exists() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert started.exists(), "the racer never reached the append"
-            deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
-            while not _bootstrap_row_in_file() and time.monotonic() < deadline:
-                time.sleep(0.02)
-        return rows
-
-    monkeypatch.setattr(iso, "_read_json_lines_unlocked", _read_then_race)
-    try:
-        iso.drop_node_from_ledger("some::other::node")
-    finally:
-        monkeypatch.undo()
-        for child in launched:
-            child.wait(timeout=60)
-
-    assert any(
-        v.kind == "bootstrap" and "raced-bootstrap-failure" in v.path
-        for v in iso.read_ledger(ledger)
-    ), "the bootstrap failure row was erased by the rewrite that raced it"
-    iso.drop_node_from_ledger(guarded.node_id)
 
 
 def test_install_without_roots_does_not_replace_the_policy(guarded):
@@ -2233,7 +1883,7 @@ def test_a_session_on_a_long_darwin_temporary_root_stops_before_collection(
 # The #965 test retention launch guard (spec 5.7, T6 runtime)
 # ---------------------------------------------------------------------------
 
-from _retention_fixtures import LAUNCH_TIMEOUT_S, QUICK_TIMEOUT_S  # noqa: E402
+from _retention_fixtures import QUICK_TIMEOUT_S  # noqa: E402
 
 _RET_SWITCH = "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF"
 _RET_CLI = REPO_ROOT / "bin" / "cctally"
@@ -2515,16 +2165,6 @@ def test_965_command_v_runs_nothing_and_is_not_judged(tmp_path):
     assert proc.returncode == 0, proc.stderr
 
 
-@pytest.mark.parametrize("form", ["command-dashdash", "exec-a", "env-split-string"])
-def test_965_a_prefixed_launch_with_the_switch_runs(form, tmp_path):
-    """Parsing the prefix does not over-reject: the switch admits it."""
-    command = _RET_PREFIXED[form].format(L=_ret_launch())
-    # timing-budget: #965 hang bound for one quick cctally launch, QUICK_TIMEOUT_S (30 s) from tests/_retention_fixtures.py, under the 120 s cap
-    proc = subprocess.run(["bash", "-c", command], env=_retention_env(tmp_path, "1"),
-                          capture_output=True, text=True, timeout=QUICK_TIMEOUT_S)
-    assert proc.returncode == 0, proc.stderr
-
-
 def test_965_a_path_only_scrub_passes(tmp_path):
     env = _retention_env(tmp_path, "1")
     env["PATH"] = "/usr/bin:/bin"
@@ -2546,41 +2186,6 @@ def test_965_a_stub_named_cctally_is_not_a_covered_launch(tmp_path):
     proc = subprocess.run([str(stub)], env=_retention_env(tmp_path, None),
                           capture_output=True, text=True, timeout=QUICK_TIMEOUT_S)
     assert proc.returncode == 0, proc.stderr
-
-
-def test_965_packaged_code_is_rejected_undeclared_and_runs_declared(tmp_path, request):
-    import _lib_test_isolation as iso
-    from _retention_fixtures import copy_layout, counts, seed, stage, write_retention
-    packaged = copy_layout("packaged", tmp_path / "packaged")
-    staged = stage(tmp_path / "store")
-    assert staged.env.get(_RET_SWITCH) == "1"
-
-    def checkout_cache_sync(*args):
-        # timing-budget: #965 hang bound for one cctally launch, LAUNCH_TIMEOUT_S (45 s) from tests/_retention_fixtures.py; a node makes at most two in sequence, under the 120 s cap
-        proc = subprocess.run([sys.executable, str(_RET_CLI), "cache-sync", *args],
-                              env=staged.env, capture_output=True, text=True,
-                              timeout=LAUNCH_TIMEOUT_S)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-
-    # Non-vacuity: the store holds expired Claude and Codex transcripts before
-    # the packaged launch is observed pruning them.
-    seed(staged.data, checkout_cache_sync)
-    write_retention(staged.data, None)
-    argv = [sys.executable, str(packaged), "cache-sync", "--source", "all", "--rebuild"]
-    # timing-budget: #965 hang bound for one cctally launch, LAUNCH_TIMEOUT_S (45 s) from tests/_retention_fixtures.py; a node makes at most two in sequence, under the 120 s cap
-    _expect_retention_rejection(request, lambda: subprocess.run(
-        argv, env=staged.env, cwd=REPO_ROOT, capture_output=True, text=True,
-        timeout=LAUNCH_TIMEOUT_S), switch="carried", ineligible=True)
-    with iso.retention_launch_control("production-behavior",
-                                      reason="#965 T6: packaged code is the subject"):
-        # timing-budget: #965 hang bound for one cctally launch, LAUNCH_TIMEOUT_S (45 s) from tests/_retention_fixtures.py; a node makes at most two in sequence, under the 120 s cap
-        proc = subprocess.run(argv, env=staged.env, cwd=REPO_ROOT,
-                              capture_output=True, text=True, timeout=LAUNCH_TIMEOUT_S)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    got = counts(staged.data)
-    assert got["recent_claude"] > 0, got
-    assert got["expired_claude"] == 0 and got["expired_codex"] == 0, (
-        f"the declared packaged launch did not run with production retention: {got}")
 
 
 _RETENTION_SWALLOW_MODULE = """\

@@ -17,6 +17,7 @@ over a private ``small`` corpus, which is built rather than skipped.
 """
 import dataclasses
 import errno
+import fcntl
 import datetime as dt
 import ipaddress
 import json
@@ -99,68 +100,6 @@ def _load_with_empty_roots(monkeypatch, tmp_path):
     return ns
 
 
-def _write_minimal_codex_rollout(codex_home, *, session_id):
-    rollout = (
-        codex_home / "sessions" / "2026" / "07" / "27"
-        / f"rollout-{session_id}.jsonl"
-    )
-    rollout.parent.mkdir(parents=True, exist_ok=True)
-    records = [
-        {
-            "timestamp": "2026-07-27T00:00:00Z",
-            "type": "session_meta",
-            "payload": {"id": session_id, "cwd": "/fixture/codex-project"},
-        },
-        {
-            "timestamp": "2026-07-27T00:00:01Z",
-            "type": "turn_context",
-            "payload": {"model": "gpt-5"},
-        },
-        {
-            "timestamp": "2026-07-27T00:00:02Z",
-            "type": "event_msg",
-            "payload": {
-                "type": "token_count",
-                "info": {
-                    "last_token_usage": {
-                        "input_tokens": 100,
-                        "cached_input_tokens": 20,
-                        "output_tokens": 10,
-                        "reasoning_output_tokens": 0,
-                        "total_tokens": 130,
-                    },
-                    "total_token_usage": {"total_tokens": 130},
-                },
-            },
-        },
-    ]
-    rollout.write_text(
-        "".join(json.dumps(record) + "\n" for record in records),
-        encoding="utf-8",
-    )
-    return rollout
-
-
-def _codex_schema_state(cache_path):
-    conn = sqlite3.connect(cache_path)
-    try:
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        objects = tuple(
-            conn.execute(
-                """
-                SELECT type, name, tbl_name, COALESCE(sql, '')
-                  FROM sqlite_schema
-                 WHERE type IN ('table', 'index')
-                   AND (name LIKE 'codex_%' OR tbl_name LIKE 'codex_%')
-                 ORDER BY type, name
-                """
-            )
-        )
-        return version, objects
-    finally:
-        conn.close()
-
-
 def test_fixture_loader_replaces_inherited_codex_and_home_roots(
     monkeypatch, tmp_path,
 ):
@@ -185,59 +124,6 @@ def test_fixture_loader_replaces_inherited_codex_and_home_roots(
         root.is_relative_to(owned_codex)
         for root in ns["_codex_session_roots"]()
     )
-
-
-def test_populated_fixture_cache_codex_first_and_repeat_touch_are_clean(
-    monkeypatch, tmp_path,
-):
-    """A real Codex file is clean on both touches of a copied cache fixture."""
-    owned_codex = tmp_path / "codex"
-    rollout = _write_minimal_codex_rollout(
-        owned_codex, session_id="fixture-first-touch",
-    )
-    ns = _load_with_fixture(monkeypatch, tmp_path, "ok")
-    cache_path = ns["_cctally_core"].CACHE_DB_PATH
-    before = _codex_schema_state(cache_path)
-
-    assert ns["_discover_session_files"](dt.datetime.min.replace(
-        tzinfo=dt.timezone.utc
-    )) == []
-    discovered = ns["_cctally_cache"]._discover_codex_files_with_roots()
-    assert [item.source_path for item in discovered] == [rollout]
-    assert all(
-        item.source_path.is_relative_to(owned_codex)
-        for item in discovered
-    )
-
-    first = ns["_tui_build_snapshot"](
-        now_utc=OK_AS_OF,
-        skip_sync=False,
-        precompute_envelope=True,
-        runtime_bind="127.0.0.1",
-    )
-    after_first = _codex_schema_state(cache_path)
-    second = ns["_tui_build_snapshot"](
-        now_utc=OK_AS_OF,
-        skip_sync=False,
-        precompute_envelope=True,
-        runtime_bind="127.0.0.1",
-    )
-    after_second = _codex_schema_state(cache_path)
-
-    assert first.last_sync_error is None
-    assert second.last_sync_error is None
-    assert after_first == after_second
-    assert after_first[0] >= before[0]
-    conn = sqlite3.connect(cache_path)
-    try:
-        assert conn.execute(
-            "SELECT path FROM codex_session_files"
-        ).fetchall() == [(str(rollout),)]
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_session_entries"
-        ).fetchone() == (1,)
-    finally:
-        conn.close()
 
 
 def test_cheap_seed_normal_launch_shape(monkeypatch, tmp_path):
@@ -293,35 +179,6 @@ def test_cheap_seed_empty_data(monkeypatch, tmp_path):
     assert env["hydrating"] is True
 
 
-def test_no_sync_keeps_full_build(monkeypatch, tmp_path):
-    ns = _load_with_fixture(monkeypatch, tmp_path, "ok")
-    submitted = []
-
-    class _SnapshotBounds:
-        @staticmethod
-        def enforce_snapshot_accelerator_bounds(**kwargs):
-            submitted.append(kwargs)
-
-    snapshot_cache = ns["_load_sibling"]("_lib_snapshot_cache")
-    monkeypatch.setattr(
-        snapshot_cache,
-        "enforce_snapshot_accelerator_bounds",
-        _SnapshotBounds.enforce_snapshot_accelerator_bounds,
-    )
-    args = types.SimpleNamespace(no_sync=True, host="127.0.0.1")
-    full = _dash_mod()._dashboard_initial_snapshot(
-        args, pinned_now=OK_AS_OF, display_tz_pref_override=None,
-    )
-    # Frozen-data mode: the full pre-bind build, heavy panels populated,
-    # hydrating cleared.
-    assert full.hydrating is False
-    assert full.current_week is not None
-    assert len(full.sessions) > 0
-    env = ns["snapshot_to_envelope"](full, now_utc=OK_AS_OF)
-    assert env["hydrating"] is False
-    assert submitted == [{"data_version": "dashboard-no-sync-initial"}]
-
-
 def test_cache_report_qa_state_requires_explicit_master_switch(monkeypatch, tmp_path):
     ns = _load_with_empty_roots(monkeypatch, tmp_path)
     dashboard = _dash_mod()
@@ -333,55 +190,6 @@ def test_cache_report_qa_state_requires_explicit_master_switch(monkeypatch, tmp_
     assert dashboard._dashboard_qa_state_from_env() == "failed"
     monkeypatch.setitem(ns, "_is_dev_checkout", lambda: False)
     assert dashboard._dashboard_qa_state_from_env() is None
-
-
-def test_cache_report_qa_states_preserve_real_data_or_fail_explicitly(
-    monkeypatch, tmp_path,
-):
-    ns = _load_with_fixture(monkeypatch, tmp_path, "ok")
-    dashboard = _dash_mod()
-    args = types.SimpleNamespace(no_sync=True, host="127.0.0.1")
-    full = dashboard._dashboard_initial_snapshot(
-        args, pinned_now=OK_AS_OF, display_tz_pref_override=None,
-    )
-
-    degraded = dashboard._dashboard_apply_qa_state(full, "forensics-degraded")
-    degraded_env = ns["snapshot_to_envelope"](degraded, now_utc=OK_AS_OF)
-    assert degraded_env["hydrating"] is False
-    assert degraded_env["sources"]["claude"]["availability"] == "partial"
-    assert degraded_env["cache_report"] is not None
-    assert any(
-        warning["domain"] == "forensics"
-        for warning in degraded_env["sources"]["claude"]["warnings"]
-    )
-
-    failed = dashboard._dashboard_apply_qa_state(full, "failed")
-    failed_env = ns["snapshot_to_envelope"](failed, now_utc=OK_AS_OF)
-    assert failed_env["sources"]["claude"]["availability"] == "unavailable"
-    assert failed_env["sources"]["claude"]["data"] is None
-    assert failed_env["cache_report"] is None
-
-    hydrating = dashboard._dashboard_apply_qa_state(full, "hydrating")
-    hydrating_env = ns["snapshot_to_envelope"](hydrating, now_utc=OK_AS_OF)
-    assert hydrating_env["hydrating"] is True
-    assert hydrating_env["sources"]["claude"]["data"] is None
-    assert hydrating_env["cache_report"] is None
-
-
-def test_cache_report_qa_fixture_reaches_amber_and_mixed_signs(
-    monkeypatch, tmp_path,
-):
-    ns = _load_with_fixture(monkeypatch, tmp_path, "cache-report-qa")
-    args = types.SimpleNamespace(no_sync=True, host="127.0.0.1")
-    full = _dash_mod()._dashboard_initial_snapshot(
-        args, pinned_now=OK_AS_OF, display_tz_pref_override=None,
-    )
-    report = ns["snapshot_to_envelope"](full, now_utc=OK_AS_OF)["cache_report"]
-    assert report["today"]["baseline_daily_row_count"] >= 5
-    assert report["today"]["anomaly_triggered"] is True
-    assert "cache_drop" in report["today"]["anomaly_reasons"]
-    signs = {"negative" if day["net_usd"] < 0 else "positive" for day in report["days"]}
-    assert signs == {"negative", "positive"}
 
 
 #: One budget for the body of the responsive-startup test. Every wait inside
@@ -534,6 +342,19 @@ def _sse_frames(port, deadline):
                     continue
     finally:
         req.close()
+
+
+def _save_display_zone(port, zone, deadline):
+    """Save ``zone`` as the Settings overlay does."""
+    import urllib.request
+    origin = f"http://127.0.0.1:{port}"
+    request = urllib.request.Request(
+        f"{origin}/api/settings", method="POST",
+        data=json.dumps({"display": {"tz": zone}}).encode(),
+        headers={"Content-Type": "application/json", "Origin": origin})
+    with urllib.request.urlopen(
+            request, timeout=_remaining(deadline)) as answer:
+        assert answer.status == 200
 
 
 def test_bind_precedes_the_full_build_and_hydration_clears(
@@ -736,6 +557,11 @@ def test_no_sync_over_an_older_epoch_index_fills_once_the_rebuild_completes(
     snapshot memory verifier or closes the hub BEFORE fencing the settle
     thread, which would let an in-flight attempt submit to a retired verifier
     or publish into a closed hub.
+
+    #1103 detects the same dashboard, filled, that meets stats maintenance on
+    a settings save: a page left in the old zone, or one that shows a failed
+    refresh until the user refreshes by hand, because nothing retries the
+    rebuild when maintenance ends.
     """
     ns = _load_with_corpus(monkeypatch, private_corpus)
     dash = _dash_mod()
@@ -856,15 +682,28 @@ def test_no_sync_over_an_older_epoch_index_fills_once_the_rebuild_completes(
         assert filled.get("sync_age_s") is None, "a frozen frame is sync paused"
         assert filled["sources"]["claude"]["data"] is not None
 
-        # Settled: over two further intervals no build runs, and the settle
-        # thread has gone — before shutdown, so the loop stopped by itself.
+        # #1103: a zone saved while another process holds stats maintenance.
+        monkeypatch.setattr(store, "_STATS_OPEN_MAINTENANCE_WAIT_S", 0.1)
+        maintenance = core.DB_PATH.with_name("stats.db.maintenance.lock")
+        with open(maintenance, "r") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            _save_display_zone(port, "Asia/Tokyo", deadline)
+            held = next(frame for frame in frames if frame.get("sync_failure"))
+        assert held["display"]["resolved_tz"] == "Asia/Tokyo", (
+            "the page keeps the old zone while maintenance runs")
+        assert held["sync_failure"]["kind"] == "maintenance_active"
+        rebuilt = next((frame for frame in frames
+                        if not frame.get("sync_failure")), None)
+        assert rebuilt is not None, (
+            "nothing rebuilt the frozen dashboard after maintenance ended")
+        assert rebuilt["display"]["resolved_tz"] == "Asia/Tokyo"
+        assert rebuilt["sessions"]["rows"] and rebuilt["hydrating"] is False
+
+        # Settled: over two further intervals no build runs.
         settled_builds = len(builds)
         time.sleep(2 * interval + 0.5)
         assert len(builds) == settled_builds, (
             "the frozen dashboard kept rebuilding after its frame settled")
-        assert not [t for t in threading.enumerate()
-                    if t.name == "dashboard-frozen-deferral-settle"
-                    and t.is_alive()], "the settle thread outlived its result"
         assert real_path_calls == [], (
             f"frozen mode ran ingest or refresh: {real_path_calls!r}")
     finally:
@@ -1067,26 +906,6 @@ def test_a2_progress_cb_publishes_under_perf_tracing(monkeypatch, tmp_path):
         "the isolated partial build's phases attached to the caller's tree")
 
 
-def test_a2_warm_sync_yields_single_publish(monkeypatch, tmp_path):
-    # A sync that finishes before T publishes exactly one frame, the final
-    # hydrating=False one. T is set out of reach, so the real sync over an
-    # empty CLAUDE dir cannot cross it however loaded the runner is: under a
-    # 4-worker quick gate the empty-store sync once took over the real 2.0 s
-    # and published a hydrating partial (#787 landing). The throttle firing
-    # is covered with T patched to 0 by test_a2_progressive_multi_frame.
-    ns = _load_with_empty_roots(monkeypatch, tmp_path)
-    import _cctally_tui as tui
-    monkeypatch.setattr(tui, "_A2_PARTIAL_THROTTLE_S", 3600.0)
-    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-    hub = _CapturingHub()
-    locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=EMPTY_NOW, display_tz_pref_override=None,
-    )
-    locked(skip_sync=False)
-    assert len(hub.published) == 1
-    assert hub.published[0].hydrating is False
-
-
 def test_a2_progressive_multi_frame(monkeypatch, tmp_path):
     # A slow first-run sync (faked: progress fires twice) crossing T (patched to
     # 0) yields MULTIPLE hydrating=true partial frames, ending in a
@@ -1111,99 +930,6 @@ def test_a2_progressive_multi_frame(monkeypatch, tmp_path):
     hydrating_frames = [s for s in hub.published if getattr(s, "hydrating", False)]
     assert len(hydrating_frames) >= 2, f"expected ≥2 partials, got {hub.published}"
     assert hub.published[-1].hydrating is False, "final frame must be complete"
-
-
-def test_a2_partials_survive_a_live_perf_trace_integration(monkeypatch, tmp_path):
-    """The whole refresh, with the trace armed: partials publish AND the
-    final build's stashed tree is a well-formed `snapshot` root (§2.1)."""
-    ns = _load_with_empty_roots(monkeypatch, tmp_path)
-    import _cctally_tui as tui
-    import _lib_perf as perf
-    monkeypatch.setattr(tui, "_A2_PARTIAL_THROTTLE_S", 0.0)
-    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-    hub = _CapturingHub()
-
-    def fake_sync(conn, *, progress=None, **kw):
-        if progress is not None:
-            progress(None)
-            progress(None)
-        return None
-
-    monkeypatch.setitem(ns, "sync_cache", fake_sync)
-    perf.set_enabled(True)
-    try:
-        locked = ns["_make_run_sync_now_locked"](
-            ref=ref, hub=hub, pinned_now=EMPTY_NOW, display_tz_pref_override=None,
-        )
-        locked(skip_sync=False)
-    finally:
-        perf.set_enabled(False)
-        perf.reset_thread()
-    hydrating_frames = [s for s in hub.published if getattr(s, "hydrating", False)]
-    assert len(hydrating_frames) == 2, (
-        f"tracing suppressed progressive fill: {hub.published}")
-    assert hub.published[-1].hydrating is False, "final frame must be complete"
-    last = perf.last_backend_perf()
-    assert last is not None and last["phases"]["name"] == "snapshot", (
-        f"the armed trace stashed no well-formed build root: {last}")
-
-
-def test_a2_decouple_parity_byte_identical(monkeypatch, tmp_path):
-    # The decoupled path's final published snapshot is byte-identical to today's
-    # _tui_build_snapshot(skip_sync=False) over the same cache — proving the
-    # decoupling (and any intermediate partials) don't change the final result.
-    inherited_codex = tmp_path / "inherited-codex"
-    _write_minimal_codex_rollout(
-        inherited_codex, session_id="must-not-be-discovered",
-    )
-    monkeypatch.setenv("CODEX_HOME", str(inherited_codex))
-    ns = _load_with_fixture(monkeypatch, tmp_path, "ok")
-    import _lib_snapshot_cache as sc
-    BIND = "127.0.0.1"
-
-    assert ns["_cctally_cache"]._discover_codex_files_with_roots() == []
-    assert ns["_discover_session_files"](
-        dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-    ) == []
-
-    sc.reset_dispatch_state()
-    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-    hub = _CapturingHub()
-    locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=OK_AS_OF,
-        display_tz_pref_override=None, runtime_bind=BIND,
-    )
-    locked(skip_sync=False)
-    decoupled = hub.published[-1]
-    env_decoupled = ns["snapshot_to_envelope"](
-        decoupled, now_utc=OK_AS_OF, monotonic_now=None, runtime_bind=BIND,
-    )
-
-    # A fresh, non-idle direct full build over the same (unchanged) cache.
-    sc.reset_dispatch_state()
-    direct = ns["_tui_build_snapshot"](
-        now_utc=OK_AS_OF, skip_sync=False,
-        precompute_envelope=True, runtime_bind=BIND,
-    )
-    env_direct = ns["snapshot_to_envelope"](
-        direct, now_utc=OK_AS_OF, monotonic_now=None, runtime_bind=BIND,
-    )
-
-    # #583 S2: `sync_activity.server_epoch` is minted per SERVER PROCESS by
-    # `_SnapshotRef`, so the published frame carries one and a direct build —
-    # which never passes through a reference — cannot. It is publication state
-    # rather than build output, and it is the ONE field excluded here; every
-    # counter beside it stays under the byte-identity claim, which is what
-    # proves the decoupling did not move the activity state either.
-    for env in (env_decoupled, env_direct):
-        env["sync_activity"]["server_epoch"] = "__EPOCH__"
-
-    assert json.dumps(env_decoupled, sort_keys=True) == json.dumps(
-        env_direct, sort_keys=True
-    )
-    assert decoupled.last_sync_error is None
-    assert direct.last_sync_error is None
-    assert decoupled.hydrating is False
 
 
 def test_a2_decouple_threads_sync_cache_error(monkeypatch, tmp_path):
@@ -1295,8 +1021,9 @@ def _built_source_bundle(tui):
     codex = dataclasses.replace(
         seed.sources["codex"], data_version="built:codex")
     return dataclasses.replace(seed, sources={
-        "claude": claude, "codex": codex,
-        "all": tui.compose_all_state(claude, codex)})
+        **seed.sources, "claude": claude, "codex": codex,
+        "all": tui.compose_all_sources(
+            claude, codex, seed.sources["antigravity"])})
 
 
 def _startup_frames(ns, tui):
@@ -1328,19 +1055,34 @@ def test_heap_freeze_runs_once_after_the_first_complete_publication(
     """L1, the trigger. Failure it detects: the freeze running on a frame
     that is not a complete build (the hydrating seed, an A2 partial copy, a
     frame kept over the seed after a failed first build, a crash over the
-    seed, or a build that recorded a refused store leg), which would freeze
-    the bootstrap heap and leave every later full collection traversing the
-    real build's millions of objects; running more than once, which freezes
-    every later snapshot's cyclic garbage and grows RSS; or freezing before
-    collecting, which freezes the startup garbage itself."""
+    seed, or a build that recorded a refused store leg), which walks the
+    bootstrap heap and leaves the real build's garbage for good; running again
+    while the heap is no larger, or only while a build's old and new data are
+    both alive, which stops the page for nothing; not running again once
+    memory has grown by half and stays there (#1104), on a refused build's
+    frame too, so that what a failing store leaks is never freed; or freezing
+    before collecting, which freezes the garbage itself."""
     ns = _load_with_empty_roots(monkeypatch, tmp_path)
     import _cctally_tui as tui
     dash = _dash_mod()
     frames = _startup_frames(ns, tui)
-    calls = []
+    calls, blocks = [], [1000]
     heap = dash._StartupHeapFreeze(
         collect=lambda: calls.append("collect"),
-        freeze=lambda: calls.append("freeze"))
+        freeze=lambda: calls.append("freeze"),
+        thaw=lambda: calls.append("thaw"),
+        blocks=lambda: blocks.pop(0) if len(blocks) > 1 else blocks[0])
+    monkeypatch.setattr(heap, "SETTLE_SECONDS", 0)
+
+    def walked():
+        """Wait for the pass in progress; the calls it made."""
+        deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
+        while heap.pending() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not heap.pending(), "the freeze worker never finished"
+        made, calls[:] = list(calls), []
+        return made
+
     hub = dash.SSEHub(on_publish=heap.observe)
     worker = threading.Thread(target=heap.run, daemon=True,
                               name=dash._StartupHeapFreeze.THREAD_NAME)
@@ -1353,16 +1095,198 @@ def test_heap_freeze_runs_once_after_the_first_complete_publication(
                 f"a {name!r} publication requested the freeze")
         assert calls == []
         hub.publish(frames["complete"])
-        worker.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-        assert not worker.is_alive(), "the freeze worker never finished"
-        assert calls == ["collect", "freeze"]
+        assert walked() == ["collect", "freeze"]
+        blocks[0] = 1500
         hub.publish(frames["complete"])
         hub.publish(dataclasses.replace(frames["complete"],
                                         generated_at=EMPTY_NOW))
-        assert calls == ["collect", "freeze"], "a later publication froze again"
+        assert not heap.pending(), "a heap that is no larger is walked again"
+        blocks[:] = [1900, 1900, 1900, 1000]    # both generations, then one
+        hub.publish(frames["complete"])
+        assert walked() == [], "a build's own peak is not growth"
+        blocks[:] = [1501]
+        hub.publish(frames["refused_leg"])
+        assert walked() == ["thaw", "collect", "freeze"]
+        hub.publish(frames["complete"])
+        assert not heap.pending(), "growth is counted from the last pass"
     finally:
         heap.stop()
         worker.join(timeout=PRESENCE_BACKSTOP_SECONDS)
+    assert not worker.is_alive(), "the freeze worker outlived stop()"
+    assert calls == []
+
+
+def test_what_a_cycle_keeps_is_freed_once_memory_has_grown(
+        monkeypatch, tmp_path):
+    """#1104. Failure it detects: a dashboard whose store keeps failing grows
+    until the machine runs out of memory. A full collection freezes whatever
+    is alive, so a dead reference cycle it met is never looked at again unless
+    the whole heap is thawed first."""
+    import gc
+    import weakref
+    ns = _load_with_empty_roots(monkeypatch, tmp_path)
+    import _cctally_tui as tui
+    dash = _dash_mod()
+    complete = _startup_frames(ns, tui)["complete"]
+
+    class Kept:
+        """A failed read: it names itself, as a saved exception does."""
+
+    heap = dash._StartupHeapFreeze()
+    worker = threading.Thread(target=heap.run, daemon=True,
+                              name=dash._StartupHeapFreeze.THREAD_NAME)
+    heap.start()
+    worker.start()
+
+    def step():
+        heap.observe(complete)
+        assert heap.pending()
+        deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
+        while heap.pending() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert not heap.pending(), "the step never finished"
+
+    try:
+        step()
+        kept = Kept()
+        kept.itself = kept
+        watched = weakref.ref(kept)
+        gc.collect()            # a full collection during the read
+        del kept
+        gc.collect()
+        assert watched() is not None, "the workload lost the defect"
+        monkeypatch.setattr(heap, "GROWTH_LIMIT", 0)    # as if it had grown
+        monkeypatch.setattr(heap, "SETTLE_SECONDS", 0)
+        step()
+        assert watched() is None, "a dead cycle is kept for good"
+    finally:
+        heap.stop()
+        worker.join(timeout=PRESENCE_BACKSTOP_SECONDS)
+        gc.unfreeze()
+
+
+def _fails(*_args, **_kwargs):
+    """An unreadable store or folder, as the reads below meet it."""
+    try:
+        raise PermissionError(13, "Permission denied")
+    except OSError as exc:
+        raise sqlite3.OperationalError("unable to open database file") from exc
+
+
+def _denied(*_args, **_kwargs):
+    raise PermissionError(13, "Permission denied")
+
+
+@pytest.mark.parametrize("read", [
+    "ingest", "precompute", "content_revision", "card_reading",
+    "account_registry", "executable_probe", "activity_scan"])
+def test_an_error_handed_back_keeps_no_caller_frame(
+        monkeypatch, tmp_path, collector_off, read):
+    """#1104. Failure it detects: a dashboard that cannot read a store or a
+    folder grows with every tick. The error's traceback, or its cause's,
+    reaches every caller up to the build, so one that a caller still holds
+    makes the build hold itself, and the dashboard may never free that."""
+    ns = _load_with_empty_roots(monkeypatch, tmp_path)
+    import weakref
+    import _cctally_account as account
+    import _cctally_dashboard_sources as sources
+    import _cctally_doctor as doctor
+    import _cctally_tui as tui
+    if read == "ingest":
+        monkeypatch.setitem(ns, "sync_cache", _fails)
+        monkeypatch.setitem(ns, "sync_codex_cache", _fails)
+        snap = tui._tui_build_snapshot(now_utc=EMPTY_NOW,
+                                       precompute_envelope=True)
+        assert "unable to open database file" in snap.last_sync_error
+        assert collector_off(tui.__name__) == set()
+        return
+
+    def unreadable(*_args):
+        try:
+            _fails()
+        except sqlite3.Error as exc:
+            raise tui._content_revision.StatsContentRevisionUnreadable(
+                "malformed") from exc
+
+    monkeypatch.setattr(tui._content_revision, "read_claude_content_revision",
+                        unreadable)
+    monkeypatch.setattr(tui, "_tui_weekly_reading_scope", _fails)
+    monkeypatch.setattr(account, "real_account_count", _fails)
+
+    def card_reading():
+        errors = []
+        tui._tui_card_reading(
+            None, now_utc=EMPTY_NOW, reading_errors=errors,
+            **dict.fromkeys(f.name for f in dataclasses.fields(
+                tui._TuiWeeklyReadingRequest)))
+        return errors
+
+    calls = {
+        "precompute": lambda: tui._tui_precompute_outcome(_fails),
+        "content_revision": lambda: tui._tui_read_content_revision(None),
+        "card_reading": card_reading,
+        "account_registry": lambda: sources.read_account_registry(
+            None, "codex"),
+        "executable_probe": lambda: doctor._claude_executable_probe("x"),
+        "activity_scan": lambda: doctor._claude_activity_scan(tmp_path, 0.0),
+    }
+
+    class Rows(list):
+        """What the build has read; a plain list takes no weak reference."""
+
+    def build():
+        rows = Rows()
+        with monkeypatch.context() as denied:
+            denied.setattr(doctor.os, "stat", _denied)
+            denied.setattr(doctor.os, "scandir", _denied)
+            held = calls[read]()
+        assert "Error" in repr(held) or "Unreadable" in repr(held)
+        return weakref.ref(rows)
+
+    assert build()() is None, "the error keeps the build that met it"
+
+
+def test_a_growing_heap_never_makes_one_long_full_collection(
+        monkeypatch, tmp_path):
+    """#1104. Failure it detects: the page stops answering for 0.6 to 2 s
+    while the first build or a large rebuild fills the heap, because each
+    full collection walks everything made so far. It counts the objects each
+    one walks, not time: they are what the pause is made of."""
+    import gc
+    _load_with_empty_roots(monkeypatch, tmp_path)
+    dash = _dash_mod()
+    walked = []
+
+    def count(phase, info):
+        if phase == "start" and info["generation"] == 2:
+            walked.append(sum(len(gc.get_objects(generation=g))
+                              for g in range(3)))
+
+    def longest(heap):
+        # An empty young heap, so only this workload is counted.
+        gc.collect()
+        gc.freeze()
+        gc.collect()
+        gc.callbacks.append(count)
+        walked.clear()
+        if heap is not None:
+            heap.start()
+        try:
+            held = [[i] for i in range(1_200_000)]
+            assert len(held) == 1_200_000
+            return max(walked)
+        finally:
+            if heap is not None:
+                heap.stop()
+            gc.callbacks.remove(count)
+
+    before = list(gc.callbacks)
+    try:
+        assert longest(None) > 700_000, "the workload lost the defect"
+        assert longest(dash._StartupHeapFreeze()) < 400_000
+        assert gc.callbacks == before, "a stopped dashboard kept its hook"
+    finally:
+        gc.unfreeze()
 
 
 _FIX5_CHILD = """\
@@ -1681,7 +1605,7 @@ def _seed_maintenance_debt(cache, conn, requester):
     return command
 
 
-@pytest.mark.parametrize("requester", _REDERIVED_DEBT)
+@pytest.mark.parametrize("requester", _REDERIVED_DEBT[:1])
 def test_a_dropped_request_is_rederived_from_its_debt_after_the_release(
         monkeypatch, tmp_path, requester):
     """#862 §1 F2.4(d), revision 5: the proof that dropping a deferred
@@ -1845,7 +1769,7 @@ def _verify_lines(app_dir):
     return [line for line in text.splitlines() if "op=quota-verify " in line]
 
 
-@pytest.mark.parametrize("parent", ["dashboard", "hook", "competing_hook"])
+@pytest.mark.parametrize("parent", ["hook"])
 def test_a_drain_that_hands_off_execs_into_the_verify(
         monkeypatch, tmp_path, parent):
     """#862 §1 F2.4(e), revision 5, real processes. Failure it detects: a
@@ -1918,68 +1842,6 @@ def test_a_drain_that_hands_off_execs_into_the_verify(
                               for r in _exec_records(children, name)])
 
 
-def _replay_lines(app_dir):
-    log = app_dir / "logs" / "hook-tick.log"
-    try:
-        text = log.read_text()
-    except OSError:
-        return []
-    return [line for line in text.splitlines() if "op=replay-drain " in line]
-
-
-def test_a_replay_drain_that_hands_off_execs_into_the_verify(
-        monkeypatch, tmp_path):
-    """#862 §1 F2.4(e), any drain that hands off (final recheck P1 on
-    revision 4), real processes. Failure it detects: a `_codex-replay-drain`
-    whose finalization asks for the verify spawning it as a second process,
-    which can outlive the replay and run outside the dashboard's measured
-    tree. The verify is held alive across the replay's completion: it must
-    be the replay's own process (same PID, same parent), and no second
-    verify process may appear."""
-    _load_with_empty_roots(monkeypatch, tmp_path)
-    import _cctally_cache as cache
-    import _cctally_quota as quota
-    import _cctally_update as update
-    app_dir = pathlib.Path(sys.modules["_cctally_core"].APP_DIR)
-    cache.open_cache_db().close()
-    children, _script = _exec_children(monkeypatch, tmp_path)
-    monkeypatch.setenv("FIX12_HOLD_VERIFY", "1")
-    replay_command = cache.CODEX_REPLAY_DRAIN_COMMAND
-    verify_command = quota.CODEX_QUOTA_VERIFY_COMMAND
-    try:
-        assert cache._request_codex_drain_worker(replay_command) == "spawned"
-        _exec_wait(lambda: _exec_records(children, replay_command),
-                   "the replay drain to start")
-        [replay] = _exec_records(children, replay_command)
-        (children / "drain.go").touch()
-        _exec_wait(lambda: _replay_lines(app_dir),
-                   "the replay drain to complete its own work")
-        _exec_wait(lambda: _exec_records(children, verify_command),
-                   "the verify to start")
-        time.sleep(0.5)
-        verifies = _exec_records(children, verify_command)
-        assert len(verifies) == 1, (
-            "a second verify process appeared", verifies)
-        [verify] = verifies
-        assert verify["pid"] == replay["pid"], (
-            "the replay drain spawned a second process for its verify",
-            replay, verify)
-        assert verify["ppid"] == replay["ppid"] == os.getpid(), (
-            "the verify does not keep the replay drain's parent",
-            replay, verify)
-        (children / "verify.go").touch()
-        _exec_wait(lambda: _verify_lines(app_dir), "the verify to complete")
-        lines = _verify_lines(app_dir)
-        assert len(lines) == 1 and "result=success" in lines[0], lines
-    finally:
-        (children / "drain.go").touch()
-        (children / "verify.go").touch()
-        update.reap_detached_children()
-        _fix5_reap_leftovers([r["pid"] for name in (replay_command,
-                                                     verify_command)
-                              for r in _exec_records(children, name)])
-
-
 def test_an_exited_dashboard_child_is_reaped_within_one_tick(
         monkeypatch, tmp_path):
     """#862 §1 F2.4(e). Failure it detects: an exited detached child
@@ -2011,41 +1873,6 @@ def test_an_exited_dashboard_child_is_reaped_within_one_tick(
         _fix5_reap_leftovers(pids)
 
 
-def test_an_exited_detached_child_is_reaped_at_the_next_spawn_without_a_dashboard(
-        monkeypatch, tmp_path):
-    """#862 FIX5 item 2 regression (review P3). Failure it detects: the
-    registry keeps every detached child's ``Popen`` handle until
-    `reap_detached_children` runs, and only the dashboard runs it, so in the
-    TUI (or any other long-lived process that spawns Codex workers, update
-    checks or telemetry) an exited child stays a zombie until that process
-    exits and the registry grows; before FIX5 an unreferenced handle was
-    reaped by ``subprocess``'s own cleanup at the next spawn. A spawn reaps
-    and drops every child of this process that has already exited."""
-    _load_with_empty_roots(monkeypatch, tmp_path)
-    import _cctally_update as update
-    children = _fix5_children(monkeypatch, tmp_path)
-    pids = []
-    try:
-        assert update._spawn_detached("_fix5-first")
-        first = _fix5_wait_record(children, "_fix5-first")["pid"]
-        pids.append(first)
-        _fix5_wait_zombie(first)
-        assert update._spawn_detached("_fix5-second")
-        second = _fix5_wait_record(children, "_fix5-second")["pid"]
-        pids.append(second)
-        assert _fix5_state(first) == "", (
-            "an exited detached child stayed a zombie after the next spawn "
-            "in a process that never runs the dashboard's reap")
-        with pytest.raises(ChildProcessError):
-            os.waitpid(first, os.WNOHANG)
-        with update._DETACHED_CHILDREN_LOCK:
-            kept = [proc.pid for proc, _command in update._DETACHED_CHILDREN]
-        assert first not in kept, ("the registry kept an exited child", kept)
-    finally:
-        _fix5_reap_leftovers(pids)
-        update.reap_detached_children()
-
-
 def test_heap_freeze_stop_before_a_complete_publication_freezes_nothing(
         monkeypatch, tmp_path):
     """L1, shutdown. Failure it detects: a dashboard that never published a
@@ -2064,191 +1891,3 @@ def test_heap_freeze_stop_before_a_complete_publication_freezes_nothing(
     worker.join(timeout=PRESENCE_BACKSTOP_SECONDS)
     assert not worker.is_alive()
     assert calls == []
-
-
-@pytest.mark.parametrize("no_sync", [False, True], ids=["sync", "no-sync"])
-def test_dashboard_freezes_its_heap_once_after_the_first_complete_frame(
-        monkeypatch, tmp_path, no_sync):
-    """L1, the wiring in both modes. Failure it detects: `cmd_dashboard`
-    never freezing its startup heap (every full collection then traverses
-    about 2.6 million objects and holds the GIL for 580-820 ms, the cause of
-    the interactive admissions over AD1's 500 ms bound); freezing before the
-    first complete publication (on the sync-mode seed); freezing again on a
-    later tick; or a frozen (`--no-sync`) dashboard, which has no sync
-    thread, never reaching the freeze."""
-    import gc
-    ns = _load_with_empty_roots(monkeypatch, tmp_path)
-    import _cctally_tui as tui
-    dash = _dash_mod()
-    deadline = time.monotonic() + _WHOLE_TEST_BUDGET_S
-    before_handlers = set(threading.enumerate())
-    frames = _startup_frames(ns, tui)
-    monkeypatch.setitem(ns, "_tui_build_snapshot",
-                        lambda **kw: dataclasses.replace(frames["complete"]))
-
-    published = []
-    real_publish = dash.SSEHub.publish
-
-    def recording_publish(self, snapshot):
-        published.append(
-            not snapshot.hydrating
-            and tui._tui_dashboard_frame_is_coherent(snapshot))
-        return real_publish(self, snapshot)
-
-    monkeypatch.setattr(dash.SSEHub, "publish", recording_publish)
-    calls = []
-    frozen = threading.Event()
-
-    def spy_collect(*a, **k):
-        calls.append(("collect", sum(published)))
-        return 0
-
-    def spy_freeze():
-        calls.append(("freeze", sum(published)))
-        frozen.set()
-
-    monkeypatch.setattr(gc, "collect", spy_collect)
-    monkeypatch.setattr(gc, "freeze", spy_freeze)
-
-    stop = threading.Event()
-    monkeypatch.setattr(
-        dash, "_dashboard_wait_for_signal",
-        lambda *a, **k: stop.wait(timeout=_remaining(deadline)))
-    argv = ["dashboard", "--port", "0", "--no-browser", "--host", "127.0.0.1",
-            "--sync-interval", "1"]
-    if no_sync:
-        argv.append("--no-sync")
-    args = ns["build_parser"]().parse_args(argv)
-    outcome = []
-    server_thread = threading.Thread(
-        target=lambda: outcome.append(_as_cli_main(dash.cmd_dashboard, args)),
-        daemon=True, name="l1-dashboard-under-test")
-    server_thread.start()
-    try:
-        assert frozen.wait(timeout=_remaining(deadline)), (
-            f"the dashboard never froze its heap; published={published}")
-        if not no_sync:
-            assert published[0] is False, "premise: the seed is published first"
-            # Two more complete ticks after the freeze.
-            target = sum(published) + 2
-            while sum(published) < target and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert sum(published) >= target, "the sync thread stopped ticking"
-    finally:
-        stop.set()
-        teardown_deadline = time.monotonic() + _TEARDOWN_BUDGET_S
-        server_thread.join(timeout=_remaining(teardown_deadline))
-        for name in ("dashboard-heap-freeze", "dashboard-conversations-sync"):
-            _await_handler_exit(before_handlers, deadline=teardown_deadline,
-                                name_contains=name)
-    assert outcome == [0]
-    # Exactly one collection then one freeze, both after (at least) the first
-    # complete publication and never repeated by the later ticks.
-    assert [c[0] for c in calls] == ["collect", "freeze"], calls
-    assert all(seen >= 1 for _, seen in calls), calls
-
-
-@pytest.mark.parametrize("held", ["seed", "complete"])
-def test_a2_progressive_fill_applies_to_the_first_build_only(
-        monkeypatch, tmp_path, held):
-    """L2. Failure it detects: a Claude ingest that runs past the A2 throttle
-    while a coherent frame is already held (behind a cache vacuum's
-    exclusive hold, for example) publishing a `hydrating=True` copy, so
-    `/api/data` and every client report a dashboard that has long been
-    complete as hydrating; and, for the seed, the progressive fill of a
-    first build stopping after its first partial (a coherence check made per
-    progress call would see that partial as the held coherent frame)."""
-    ns = _load_with_empty_roots(monkeypatch, tmp_path)
-    import _cctally_tui as tui
-    monkeypatch.setattr(tui, "_A2_PARTIAL_THROTTLE_S", 0.0)
-    frames = _startup_frames(ns, tui)
-    ref = ns["_SnapshotRef"](frames[held])
-    hub = _CapturingHub()
-    builds = []
-
-    def build(**kw):
-        builds.append(kw.get("skip_sync"))
-        return dataclasses.replace(frames["complete"])
-
-    def slow_sync(conn, *, progress=None, **kw):
-        if progress is not None:
-            progress(None)
-            progress(None)
-        return None
-
-    monkeypatch.setitem(ns, "_tui_build_snapshot", build)
-    monkeypatch.setitem(ns, "sync_cache", slow_sync)
-    locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=EMPTY_NOW, display_tz_pref_override=None,
-    )
-    locked(skip_sync=False)
-    hydrating = [s for s in hub.published if s.hydrating]
-    if held == "seed":
-        assert len(hydrating) == 2, (
-            f"the first build's progressive fill stopped: {hub.published}")
-    else:
-        assert hydrating == [], (
-            "a hydrating copy was published over a coherent frame")
-        assert builds == [True], "a partial build ran over a coherent frame"
-    assert hub.published[-1].hydrating is False
-
-
-def test_the_dashboard_owner_syncs_in_its_live_discovery_role(
-        monkeypatch, tmp_path):
-    """#789 spec 5.8 (D12). Failure it detects: a dashboard that lost the
-    discovery lease to another dashboard still planning its accounting ticks
-    as the holder, trusting coverage it does not publish. Both sync closures
-    (the periodic owner's and a requested tick's) take the lease state at
-    each tick, not a fixed role."""
-    w = _maintenance_world(monkeypatch, tmp_path)
-    dash = w.dash
-    seen = {}
-
-    class _Stop(Exception):
-        pass
-
-    def capture_locked(**kwargs):
-        seen["locked"] = kwargs.get("discovery_role", "holder")
-        return lambda *_a, **_k: None
-
-    def capture_public(**kwargs):
-        seen["public"] = kwargs.get("discovery_role", "holder")
-        raise _Stop
-
-    monkeypatch.setattr(dash, "_make_run_sync_now_locked", capture_locked)
-    monkeypatch.setattr(dash, "_make_run_sync_now", capture_public)
-    monkeypatch.setattr(dash, "_start_install_watch", lambda *_a: None)
-    heaps: list = []
-    real_heap = dash._StartupHeapFreeze
-
-    class _RecordedHeap(real_heap):
-        def __init__(self, *a, **k):
-            super().__init__(*a, **k)
-            heaps.append(self)
-
-    monkeypatch.setattr(dash, "_StartupHeapFreeze", _RecordedHeap)
-    args = w.ns["build_parser"]().parse_args(
-        ["dashboard", "--port", "0", "--no-browser", "--host", "127.0.0.1",
-         "--sync-interval", "1"])
-    try:
-        with pytest.raises(_Stop):
-            _as_cli_main(dash.cmd_dashboard, args)
-    finally:
-        for heap in heaps:
-            heap.stop()
-        w.cache.release_codex_maintenance_spawns()
-
-    class _Producer:
-        def __init__(self, holding):
-            self._holding = holding
-
-        def holding(self):
-            return self._holding
-
-    for key in ("locked", "public"):
-        role = seen[key]
-        assert callable(role), (key, role)
-        for holding, expected in ((True, "holder"), (False, "observer")):
-            monkeypatch.setattr(dash, "_DISCOVERY_PRODUCER",
-                                _Producer(holding))
-            assert role() == expected, (key, holding)

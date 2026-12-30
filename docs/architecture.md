@@ -126,7 +126,9 @@ The dashboard applies this per request and per thread:
 | `/api/conversation/events` (live-tail) | `request_writer` | Read phase narrows to `query`; growth runs the request ingest entries |
 | `/api/doctor` | `process` | The Doctor gather at `process`, its DB legs through diagnostic sessions, then an owner step |
 | `POST /api/sync`, `POST /api/settings` | `process` | Today's refresh and persistence |
-| Sync, conversation-sync, schema-wake, frozen-settle, update-check, obligation threads | `process` | Each pass in its own `operation_boundary`; a violation is logged and the pass's publication skipped |
+| Sync, conversation-sync, Antigravity-ingest, schema-wake, frozen-settle, update-check, obligation threads | `process` | Each pass in its own `operation_boundary`; a violation is logged and the pass's publication skipped |
+
+**The Antigravity ingest worker (#1146).** One daemon thread of a syncing dashboard, `AntigravityIngestWorker` in `bin/_cctally_dashboard_antigravity.py`. It checks the stores' metadata, and reads them into `cache.db` with `sync_antigravity_cache` at most once for each rebuild that ingests; the grant comes from `_make_run_sync_now_locked` after the Claude and Codex operations. Decoding runs in the snapshot child, and writes take the global flock and then the Antigravity flock. Builds never start a read: they publish only a settled store and otherwise ask the worker for one. Under `--no-sync` the thread does not exist. Rules: `docs/antigravity-gotchas.md` § "The dashboard's ingest worker (#1146 S3)".
 
 **The Doctor block (AD28).** Every caller gathers Doctor the same way: at `process`, with only its database legs narrowed to diagnostic sessions. The TUI and dashboard builds run their owner precomputes (Doctor and stats readiness) at `process` outside the build's narrowed reads, and every owner publication carries a Doctor block: the computed one, or a FAIL block when the gather fails (the memo is bypassed). The next build recomputes a FAIL block; under `--no-sync` the obligation thread does, replacing only `doctor_payload` and republishing, on its backoff.
 

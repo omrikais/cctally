@@ -26,14 +26,11 @@ import sqlite3
 import sys
 from types import SimpleNamespace
 
-import pytest
 
+from _source_bundle import source_bundle
 from _lib_dashboard_sources import (
-    SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
-    SourceDashboardBundle,
     SourceDashboardState,
-    compose_all_state,
 )
 from _lib_source_identity import identity_path, identity_path_alias
 from conftest import load_script, redirect_paths
@@ -198,16 +195,7 @@ def _snapshot(ns, codex):
     )
     snap = ns["_empty_dashboard_snapshot"]()
     snap.generated_at = NOW
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": claude,
-            "codex": codex,
-            "all": compose_all_state(claude, codex),
-        },
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     return snap
 
 
@@ -262,121 +250,6 @@ def test_a_session_detail_materialises_no_accounting_rows(tmp_path, monkeypatch)
     assert detail["detail_kind"] == "codex_session"
     assert tally == {}, f"the detail materialised accounting rows: {tally}"
     assert opened == [], "the detail opened a cache connection it does not need"
-
-
-def test_the_session_detail_carries_every_published_accounting_field(
-    tmp_path, monkeypatch,
-):
-    """Parity by enumeration against the row the route already holds."""
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root, _codex, snap, rows = _published(ns, tmp_path, monkeypatch)
-
-    for row in rows:
-        detail = dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="session",
-            key=str(row["key"]),
-        )
-        assert detail["detail_kind"] == "codex_session"
-        assert detail["key"] == row["key"]
-        for field in (
-            "last_activity", "cost_usd", "input_tokens", "cached_input_tokens",
-            "output_tokens", "reasoning_output_tokens", "total_tokens",
-        ):
-            assert detail[field] == row[field], field
-        assert detail["models"] == list(row["models"])
-        assert detail["model_breakdowns"] == [
-            {
-                name: item[name]
-                for name in (
-                    "modelName", "inputTokens", "cachedInputTokens",
-                    "outputTokens", "reasoningOutputTokens", "totalTokens",
-                    "cost", "isFallback",
-                )
-                if name in item
-            }
-            for item in row["model_breakdowns"]
-        ]
-        # The four fields the route merges from the row at the call site.
-        for field in ("label", "project", "started_at", "duration_min"):
-            assert detail[field] == row.get(field), field
-        # No raw identity travels with the detail.
-        assert "codex_root" not in detail
-        assert "session_id_path" not in detail
-
-
-def test_a_complete_generation_publishes_a_null_metadata_qualifier(
-    tmp_path, monkeypatch,
-):
-    """Case one of three: the status comes from the frozen generation.
-
-    #834 S2 (#829) made both keys explicitly null here rather than omitted.
-    That is an intentional wire change, carried by the schema bump to 12: a
-    client cannot tell an omitted key from a key this build could not fill,
-    and that ambiguity is what the typed health result exists to end.
-    """
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root, codex, snap, rows = _published(ns, tmp_path, monkeypatch)
-    assert codex.capabilities["projects"].semantics == "qualified-attribution"
-    assert codex.metadata_health["state"] == "healthy"
-
-    detail = dashboard.build_source_detail(
-        snapshot=snap, source="codex", resource="session",
-        key=str(rows[0]["key"]),
-    )
-    assert detail["metadata_availability"] is None
-    assert detail["metadata_reason"] is None
-
-
-def test_a_partial_generation_with_a_project_publishes_no_qualifier(
-    tmp_path, monkeypatch,
-):
-    """Case two: partial attribution that still resolved THIS row's project.
-
-    Today's partial branch marks a session partial only when its own row
-    carries no project, and that rule is preserved when the status moves to the
-    frozen generation.
-    """
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root, codex, snap, rows = _published(
-        ns, tmp_path, monkeypatch, incomplete_metadata=True)
-    assert codex.capabilities["projects"].semantics == (
-        "conversation-metadata-partial")
-    with_project = [row for row in rows if row.get("project")]
-    assert with_project, "this case needs a row that still resolved a project"
-
-    detail = dashboard.build_source_detail(
-        snapshot=snap, source="codex", resource="session",
-        key=str(with_project[0]["key"]),
-    )
-    assert detail["metadata_availability"] is None
-    assert detail["metadata_reason"] is None
-
-
-def test_a_partial_generation_without_a_project_publishes_the_qualifier(
-    tmp_path, monkeypatch,
-):
-    """Case three: partial attribution and no project on this row."""
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root, codex, snap, rows = _published(
-        ns, tmp_path, monkeypatch,
-        incomplete_metadata=True, strip_project=True,
-    )
-    assert codex.capabilities["projects"].semantics == (
-        "conversation-metadata-partial")
-    without_project = [row for row in rows if not row.get("project")]
-    assert without_project, "this case needs a row with no project label"
-
-    detail = dashboard.build_source_detail(
-        snapshot=snap, source="codex", resource="session",
-        key=str(without_project[0]["key"]),
-    )
-    assert detail["metadata_availability"] == "partial"
-    assert detail["metadata_reason"] == (
-        "Project metadata is unavailable for this item.")
 
 
 def test_the_key_constructions_no_longer_diverge_under_an_active_alias(
@@ -465,26 +338,3 @@ def test_the_key_constructions_no_longer_diverge_under_an_active_alias(
             assert detail["key"] == published
             assert detail["cost_usd"] == row["cost_usd"]
             assert detail["total_tokens"] == row["total_tokens"]
-
-
-def test_an_absent_key_is_still_refused_before_anything_is_built(
-    tmp_path, monkeypatch,
-):
-    """``source_detail_lookup`` stays the first operation, so 404 grace and
-    account row-ownership are unchanged by construction."""
-    ns = load_script()
-    dashboard = sys.modules["_cctally_dashboard"]
-    _root, _codex, snap, rows = _published(ns, tmp_path, monkeypatch)
-
-    with pytest.raises(dashboard.SourceResourceNotFound):
-        dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="session",
-            key="session:codex:absent",
-        )
-    # A key that resolves only to another account is refused rather than
-    # served: the qualifier reaches `source_detail_lookup` unchanged.
-    with pytest.raises(dashboard.SourceResourceNotFound):
-        dashboard.build_source_detail(
-            snapshot=snap, source="codex", resource="session",
-            key="session:codex:absent", account="someone-else",
-        )

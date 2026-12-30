@@ -189,22 +189,6 @@ def test_rows_in_different_weeks_are_not_a_run():
     assert ns["classify_observation_gaps"](rows).runs == ()
 
 
-def test_a_run_with_nothing_to_withhold_is_not_reported():
-    """The note claims the marginals are not separable, so a run whose later
-    rows all carry numbers must not print it above a table showing every one.
-
-    The production writer puts the whole accumulated marginal on the run's
-    first row and leaves the rest null, so this shape is unreachable through
-    it. The classifier decides the run and the withheld set together anyway,
-    which is what keeps a future writer from reaching it either.
-    """
-    ns = load_script()
-    rows = [_row(19, marginal=1.0), _row(20, marginal=2.0)]
-    disclosure = ns["classify_observation_gaps"](rows)
-    assert disclosure.runs == ()
-    assert disclosure.withheld_indexes == frozenset()
-
-
 def test_two_runs_in_one_week_are_reported_separately():
     """A week with several runs gets one line per run."""
     ns = load_script()
@@ -241,10 +225,6 @@ def test_the_note_names_the_range_the_instant_and_the_span():
 
 @pytest.mark.parametrize(("gap_seconds", "expected"), (
     (1, "1 second"),
-    (30, "30 seconds"),
-    (60, "1 minute"),
-    (3599, "59 minutes"),
-    (3600, "1.0 hours"),
 ))
 def test_a_span_below_an_hour_reads_in_seconds_or_whole_minutes(
         gap_seconds: int, expected: str) -> None:

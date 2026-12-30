@@ -10,6 +10,7 @@ import {
 } from '../store/store';
 import { useModalFocus } from '../hooks/useModalFocus';
 import { useScrollLock } from '../hooks/useScrollLock';
+import type { SourceSelection } from '../lib/providers';
 import { ModalHeader } from './ModalHeader';
 
 interface ModalProps {
@@ -39,7 +40,7 @@ interface ModalProps {
   // change it. `e2e/period-vocabulary-convergence.spec.ts` asserts exactly that,
   // and it is the only direct observable of the binding — #556 S4 F7 removed
   // this prop as unread, which turned that assertion red on main.
-  dataSource?: 'claude' | 'codex' | 'all';
+  dataSource?: SourceSelection;
   onClose?: () => void;
   focusLayer?: Exclude<StoreFocusLayer, null>;
   rootId?: string;

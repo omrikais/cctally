@@ -1,4 +1,5 @@
 import type { ProviderReadState } from '../lib/dashboardPresentation';
+import { PROVIDER_LABEL } from '../lib/providers';
 import type { SourceName } from '../types/envelope';
 
 // #1179 — the one sentence for a panel read that failed, in the panel's own
@@ -25,7 +26,7 @@ export function PanelReadFailure({
 }) {
   const subject = source == null
     ? noun
-    : `${source === 'claude' ? 'Claude' : 'Codex'} ${noun}`;
+    : `${PROVIDER_LABEL[source]} ${noun}`;
   return (
     <div className={className} role="status" data-read-failure={source ?? ''}>
       {`${sentence ?? `Couldn't ${hasRows ? 'refresh' : 'read'} ${subject}.`} ${

@@ -52,9 +52,11 @@ from _cctally_core import (
     _BudgetConfigError,
     _budget_alerts_active,
     _get_alerts_config,
+    _get_antigravity_budget_config,
     _get_budget_config,
 )
 from _lib_dashboard_sources import (
+    SOURCE_ORDER,
     SOURCE_SCHEMA_VERSION,
     alerted_at_order_key as _alerted_at_order_key,
     alerted_at_order_key_sql as _alerted_at_order_key_sql,
@@ -1037,6 +1039,9 @@ def _source_state_to_wire(state: object, *, lazy: bool = False) -> dict:
             for name, capability in capabilities.items()
         },
         "data": _source_wire_tree(getattr(state, "data", None), lazy),
+        # #1146 §6.10: only Antigravity has a check of its own to report.
+        **({"sync": _source_wire_tree(sync, False)}
+           if (sync := getattr(state, "sync", None)) is not None else {}),
         # #834 S2 (#828, #829): published from the state's carrier and from
         # nowhere else, so the value the detail routes decide from and the
         # value the client normalizes are the same object. `None` on a
@@ -1056,22 +1061,26 @@ def _source_bundle_to_envelope(bundle: object | None, *,
     ``lazy`` (#862 §1 F1.1) leaves each state's ``data`` and
     ``metadata_health`` trees in place as ``FrozenTreeWire`` nodes, which only
     the streaming encoder and the delivery bound read."""
-    unavailable = {source: _unavailable_source_wire() for source in ("claude", "codex", "all")}
+    unread = {
+        "source_schema_version": SOURCE_SCHEMA_VERSION,
+        "default_source": "claude",
+        # #1146 §6.9: nothing was read, so the first visit's tab is open.
+        "default_source_pending": True,
+        "source_order": list(SOURCE_ORDER),
+        "sources": {source: _unavailable_source_wire() for source in SOURCE_ORDER},
+    }
     if bundle is None:
-        return {
-            "source_schema_version": SOURCE_SCHEMA_VERSION,
-            "default_source": "claude",
-            "source_order": ["claude", "codex", "all"],
-            "sources": unavailable,
-        }
+        return unread
     try:
         order = tuple(bundle.source_order)
         sources = bundle.sources
-        if order != ("claude", "codex", "all") or set(sources) != set(order):
+        if order != SOURCE_ORDER or set(sources) != set(order):
             raise ValueError("invalid published source bundle")
         return {
             "source_schema_version": bundle.source_schema_version,
             "default_source": bundle.default_source,
+            **({"default_source_pending": True}
+               if bundle.default_source_pending else {}),
             "source_order": list(order),
             "sources": {
                 source: _source_state_to_wire(sources[source], lazy=lazy)
@@ -1079,12 +1088,7 @@ def _source_bundle_to_envelope(bundle: object | None, *,
             },
         }
     except Exception:  # Never turn an unexpected snapshot shape into request-thread I/O.
-        return {
-            "source_schema_version": SOURCE_SCHEMA_VERSION,
-            "default_source": "claude",
-            "source_order": ["claude", "codex", "all"],
-            "sources": unavailable,
-        }
+        return unread
 
 
 #: How many rate-change events the envelope publishes. A metering-rate
@@ -1982,6 +1986,9 @@ def _current_week_wire(cw, *, percent_milestones, five_hour_milestones,
                     None if m.marginal_cost_usd is None
                     else round(m.marginal_cost_usd, 4),
                 "five_hour_pct_at_cross": m.five_hour_pct_at_crossing,
+                **sys.modules["cctally"].retired_crossing_wire(
+                    m.five_hour_retired,
+                    m.effective_five_hour_pct_at_crossing),
             }
             for m in _checked(percent_milestones)
         ],
@@ -2509,6 +2516,10 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         _budget_cfg = {"weekly_usd": None, "alerts_enabled": True,
                        "alert_thresholds": [], "projected_enabled": False,
                        "projects": {}, "project_alerts_enabled": False}
+    try:
+        _ag_budget = _get_antigravity_budget_config(_cfg_for_alerts)
+    except _BudgetConfigError:
+        _ag_budget = None
     alerts_settings = {
         "enabled":              _alerts_cfg["enabled"],
         "weekly_thresholds":    list(_alerts_cfg["weekly_thresholds"]),
@@ -2546,6 +2557,11 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         "codex_budget_configured":     _budget_cfg.get("codex") is not None,
         "codex_budget_alerts_enabled": bool((_budget_cfg.get("codex") or {}).get("alerts_enabled")),
         "codex_projected_enabled":     bool((_budget_cfg.get("codex") or {}).get("projected_enabled")),
+        # #1146 §6.10: the one Antigravity toggle. Its block has a validator
+        # of its own, so a malformed one reads as not configured and leaves
+        # the mirrors above alone.
+        "antigravity_budget_configured": _ag_budget is not None,
+        "antigravity_budget_alerts_enabled": bool((_ag_budget or {}).get("alerts_enabled")),
         # Alert-dispatch notifier mirror (Phase B). `notifier` is the
         # validated backend selector ("auto"/"command"/etc.). The raw
         # `command_template` is NEVER mirrored — it routinely holds secrets
@@ -2597,7 +2613,10 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     if _precomp is not None:
         _update_state_envelope = _precomp["update_state"]
         _update_suppress_envelope = _precomp["update_suppress"]
+        _pricing_notice = _precomp.get("pricing_notice")
     else:
+        _pricing_notice = (
+            sys.modules["cctally"]._cctally_pricing_pack.pending_notice())
         try:
             _update_state_envelope = sys.modules["cctally"]._load_update_state()
         except sys.modules["cctally"].UpdateError:
@@ -2918,6 +2937,9 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         # dashboard client's existing coerceUpdateState/Suppress logic
         # consumes both surfaces uniformly.
         "update":           update_envelope,
+        # #1185: absent unless new model prices are in use and the user has
+        # not dismissed the notice.
+        **({"pricing": {"notice": _pricing_notice}} if _pricing_notice else {}),
 
         # Doctor aggregate-only block (spec §5.5). Full per-check
         # report fetched lazily via GET /api/doctor.

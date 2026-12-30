@@ -14,6 +14,7 @@ import pytest
 
 import _lib_dashboard_sources as lds
 import _lib_source_retry as retry
+from _source_bundle import source_bundle
 
 
 UTC = dt.timezone.utc
@@ -544,18 +545,7 @@ def _idle_bundle(codex_health, monkeypatch):
 
     claude = provider("claude")
     codex = provider("codex", codex_health)
-    bundle = lds.SourceDashboardBundle(
-        source_schema_version=lds.SOURCE_SCHEMA_VERSION,
-        default_source=lds.DEFAULT_SOURCE,
-        source_order=lds.SOURCE_ORDER,
-        sources={
-            "claude": claude,
-            "codex": codex,
-            # The bundle requires all three selections, and the idle gate reads
-            # only the two physical ones.
-            "all": lds.compose_all_state(claude, codex),
-        },
-    )
+    bundle = source_bundle(claude, codex)
     return tui, bundle
 
 

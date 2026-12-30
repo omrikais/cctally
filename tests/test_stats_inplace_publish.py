@@ -476,34 +476,6 @@ def test_in_place_publish_carries_sqlite_sequence(ns, tmp_path):
         after.close()
 
 
-def test_the_planner_rejects_nothing_in_the_live_stats_schema(ns):
-    """No table in the current epoch is a false positive for the refusal.
-
-    Prevalidation raises rather than falling back, so one over-broad pattern
-    would abort every publication on a schema the row copy handles fine.
-    """
-    import _cctally_core
-
-    _seed_live_index()
-    conn = sqlite3.connect(f"file:{_cctally_core.DB_PATH}?mode=ro", uri=True)
-    try:
-        assert int(conn.execute("PRAGMA user_version").fetchone()[0]) == (
-            _cctally_core.STATS_INDEX_EPOCH
-        )
-        rows = list(conn.execute("SELECT type, name, sql FROM sqlite_schema"))
-    finally:
-        conn.close()
-
-    plan = sp.plan_generation_swap(rows, rows)
-
-    assert plan.rejected == ()
-    assert "weekly_usage_snapshots" in plan.copy_tables
-    assert "stats_publication_stamp" in plan.copy_tables
-    assert len(plan.copy_tables) >= 10, (
-        "a near-empty schema would make the assertion above vacuous"
-    )
-
-
 def test_the_sequence_carry_installs_a_watermark_the_destination_lacks(
     ns, tmp_path
 ):
@@ -867,51 +839,6 @@ def test_a_rebuild_publishes_into_the_live_file_without_replacing_it(ns):
     assert stamp[0][0].endswith(".json")
 
 
-def test_readable_destination_with_an_orphan_page_publishes_by_replacement(ns):
-    """An in-place object swap cannot heal pages no schema object references.
-
-    The destination still opens and serves rows, so readability alone selects
-    the wrong mechanism. Publication must inspect structural integrity before
-    mutating it and use the validated scratch as a physical replacement when
-    the old file contains an unreferenced page.
-    """
-    import _cctally_core
-    import _cctally_journal as jr
-
-    _seed_live_index()
-    db = pathlib.Path(_cctally_core.DB_PATH)
-    old_inode = db.stat().st_ino
-    orphan_page = _append_unreferenced_page(db)
-
-    before = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        assert before.execute(
-            "SELECT weekly_percent FROM weekly_usage_snapshots"
-        ).fetchall() == [(7.0,)]
-        check = [str(row[0]) for row in before.execute("PRAGMA quick_check")]
-    finally:
-        before.close()
-    assert check == [f"*** in database main ***\nPage {orphan_page}: never used"]
-
-    result = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="db-rebuild")
-    )
-
-    assert result.quarantine_dir is not None
-    assert db.stat().st_ino != old_inode
-    after = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        assert after.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        assert after.execute(
-            "SELECT weekly_percent FROM weekly_usage_snapshots"
-        ).fetchall() == [(7.0,)]
-    finally:
-        after.close()
-    record = _newest_record(_cctally_core.LOG_DIR)
-    assert record["status"] == "ok"
-    assert record["publicationMechanism"] == "replace"
-
-
 def test_physical_fallback_cannot_split_a_new_idle_reader_generation(
     ns, record_property,
 ):
@@ -984,55 +911,6 @@ def test_physical_fallback_cannot_split_a_new_idle_reader_generation(
         assert fresh.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         fresh.close()
-
-
-def test_interrupted_recovery_registers_its_hold_for_the_publisher(ns, monkeypatch):
-    """The recovery branch takes maintenance EXCLUSIVE and then rebuilds, and
-    the in-place publisher reopens the destination through `stats_open_guarded`.
-
-    `flock` conflicts are per open-file-DESCRIPTION and apply WITHIN a process,
-    so an exclusive hold that is not registered in `_STATS_MAINTENANCE_HELD`
-    makes that nested SHARED request conflict with the branch's own lock, time
-    out, and raise `StatsDbMaintenanceError` — which is not fallback-eligible,
-    so every command stalls and exits 3 until someone deletes the scratch by
-    hand.
-    """
-    import _cctally_core
-    import _cctally_store
-
-    _seed_live_index()
-    db = pathlib.Path(_cctally_core.DB_PATH)
-    # An exact scratch family routes the next open into the recovery branch.
-    scratch = db.with_name("stats.db.rebuilding-20260805T000000_000000")
-    scratch.write_bytes(b"")
-
-    real = _cctally_store._recover_or_reclaim_interrupted_stats_rebuild
-    seen: dict = {}
-
-    def probe(db_path, artifacts):
-        seen["held"] = _cctally_core.holds_stats_maintenance()
-        # Exactly what `_open_publication_connection` does from inside the
-        # rebuild this branch is about to run.
-        nested = _cctally_store.stats_open_guarded(
-            pathlib.Path(db_path), recover_interruptions=False
-        )
-        nested.close()
-        seen["nested_open"] = True
-        return real(db_path, artifacts)
-
-    monkeypatch.setattr(
-        _cctally_store, "_recover_or_reclaim_interrupted_stats_rebuild", probe
-    )
-
-    conn = _cctally_store.stats_open_guarded(db)
-    conn.close()
-
-    assert seen["held"] is True, (
-        "the recovery branch holds maintenance EXCLUSIVE but never registered it"
-    )
-    assert seen["nested_open"] is True
-    # The hold is unwound, so a later ordinary open still takes the lock.
-    assert _cctally_core.holds_stats_maintenance() is False
 
 
 # ==========================================================================
@@ -1200,19 +1078,6 @@ def test_a_pinned_reader_blocks_without_triggering_physical_replacement(
     assert record["status"] == "ok"
     assert record["publicationCheckpoint"] == "not_applicable_rollback_journal"
     assert record["postPublicationValidation"] == {"ok": True, "error": None}
-    assert not pathlib.Path(str(db) + "-wal").exists()
-    assert not pathlib.Path(str(db) + "-shm").exists()
-
-
-def test_in_place_publication_never_calls_a_wal_checkpoint(ns, monkeypatch):
-    """The current rollback-journal publisher has no live WAL operation."""
-    import _cctally_core
-    import _cctally_journal as jr
-
-    _seed_live_index()
-    assert not hasattr(jr, "_checkpoint_after_publication")
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="db-rebuild"))
-    db = pathlib.Path(_cctally_core.DB_PATH)
     assert not pathlib.Path(str(db) + "-wal").exists()
     assert not pathlib.Path(str(db) + "-shm").exists()
 

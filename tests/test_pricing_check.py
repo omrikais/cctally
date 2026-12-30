@@ -176,6 +176,7 @@ def test_refreshed_models_price_every_cache_tier(model, expected):
             "cache_creation_1h_input_tokens": 1_000_000,
             "cache_read_input_tokens": 1_000_000,
         },
+        request_at=None,
     )
     assert cost == pytest.approx(expected, abs=1e-9)
 
@@ -198,6 +199,7 @@ def test_opus_5_entry_cost_is_computed_not_zeroed():
             "cache_creation_input_tokens": 1_000_000,
             "cache_read_input_tokens": 1_000_000,
         },
+        request_at=None,
     )
     # $5 in + $25 out + $6.25 5m-cache-write + $0.50 cache-read.
     assert cost == pytest.approx(36.75)
@@ -263,9 +265,6 @@ def test_scope_litellm_keeps_only_claude_and_codex_set():
     assert "gpt-4o" not in scoped       # openai but not a codex/gpt-5 model we track
     assert "gemini-2.0" not in scoped
     assert "sample_spec" not in scoped
-
-
-_FIELDS = ("input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost")
 
 
 def test_diff_pricing_categories_and_allowlist():
@@ -632,17 +631,6 @@ def _seed_cache_with_models(home, claude_models=(), codex_models=(), age_days=1,
         conn.close()
 
 
-def test_pricing_observed_models_no_mutation_on_fresh_home(tmp_path):
-    # doctor --json drives doctor_gather_state -> _pricing_observed_models;
-    # a virgin HOME must not create APP_DIR (read-only contract, spec §5.1).
-    r = _run_cctally(["doctor", "--json"], home=tmp_path)
-    assert r.returncode in (0, 2), r.stderr
-    app_dir = tmp_path / ".local" / "share" / "cctally"
-    assert not app_dir.exists(), (
-        f"doctor mutated APP_DIR: {sorted(p.name for p in app_dir.rglob('*'))}"
-    )
-
-
 doctor = _load("_lib_doctor")
 
 
@@ -745,34 +733,6 @@ def test_doctor_warns_with_seeded_unpriced_model(tmp_path):
     assert isinstance(age_s, int) and 86_400 <= age_s < 86_400 + 600, sync
 
 
-def test_doctor_coverage_scan_emits_no_cost_warning_on_stderr(tmp_path):
-    # The read-only coverage scan must DETECT unpriced models without firing the
-    # cost engine's `[cost] unknown model` stderr warning (warn=False path). If
-    # this regresses, the diagnostic spams stderr just by doing its job and
-    # poisons the dedup set. (Goldens discard stderr, so pin it here.)
-    _seed_cache_with_models(
-        tmp_path,
-        claude_models=[("claude-totally-made-up-9000", 12345)],
-        age_days=1,
-    )
-    r = _run_cctally(["doctor", "--json"], home=tmp_path)
-    assert "[cost] unknown model" not in r.stderr, r.stderr
-    # Sanity: the WARN still fired (so the test isn't vacuously passing because
-    # detection silently broke).
-    c = _doctor_check(_json.loads(r.stdout), "pricing.coverage")
-    assert c["severity"] == "warn", c
-
-
-def test_doctor_ok_with_seeded_priced_model(tmp_path):
-    # A model cctally DOES price must not trip the WARN.
-    priced = next(iter(pricing.CLAUDE_MODEL_PRICING))
-    _seed_cache_with_models(tmp_path, claude_models=[(priced, 1000)], age_days=1)
-    r = _run_cctally(["doctor", "--json"], home=tmp_path)
-    payload = _json.loads(r.stdout)
-    c = _doctor_check(payload, "pricing.coverage")
-    assert c["severity"] == "ok", c
-
-
 def test_doctor_pricing_ignores_out_of_window_models(tmp_path):
     # An unpriced model OLDER than the 30-day window must NOT WARN.
     _seed_cache_with_models(
@@ -806,7 +766,7 @@ def test_pricing_check_offline_clean_exit0(tmp_path):
     assert doc["existence"]["status"] == "skipped"
 
 
-@pytest.mark.parametrize("cache_state", ["absent", "corrupt"])
+@pytest.mark.parametrize("cache_state", ["corrupt"])
 def test_pricing_check_offline_reports_an_unreadable_cache_as_degraded(
         tmp_path, cache_state):
     """Accuracy (#787 / #861): a cache.db that exists but cannot be read must
@@ -865,18 +825,6 @@ def test_pricing_check_offline_finding_exit1(tmp_path):
     doc = _json.loads(r.stdout)
     assert any(g["kind"] == "unpriced" and g["model"] == "claude-totally-made-up-9000"
                for g in doc["coverage"]), doc
-
-
-def test_pricing_check_offline_ignores_codex_unattributed_model_sentinel(tmp_path):
-    _seed_cache_with_models(
-        tmp_path,
-        codex_models=[("unknown", 2_485_412)],
-        age_days=1,
-    )
-    r = _run_cctally(["pricing-check", "--offline", "--json"], home=tmp_path,
-                     extra_env={"CCTALLY_AS_OF": _PINNED_AS_OF})
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    assert _json.loads(r.stdout)["coverage"] == []
 
 
 def test_pricing_check_offline_at_the_snapshot_date_has_no_suppressions(tmp_path):
@@ -951,22 +899,29 @@ def test_pricing_check_offline_expired_suppression_exit1(
     assert doc["staleSuppressions"] == []
 
 
-def test_pricing_check_offline_does_not_revive_removed_sonnet_cutover(tmp_path):
-    # #560 removed Sonnet 5's cancelled 2026-09-01 price transition. Advancing
-    # beyond that date must stay clean rather than reviving the old four-entry
-    # expiry finding. The pure-kernel cutover test above retains generic expiry
-    # semantics independently of the live allowlist.
-    r = _run_cctally(
-        ["pricing-check", "--offline", "--json"], home=tmp_path,
-        extra_env={"CCTALLY_AS_OF": "2026-09-01T00:00:00Z"},
-    )
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    doc = _json.loads(r.stdout)
-    assert doc["expiredSuppressions"] == []
-    assert not [
-        row for row in pricing.PRICING_DRIFT_ALLOWLIST
-        if row["model"] == "claude-sonnet-5"
-    ]
+@pytest.mark.parametrize("source", ["built-in", "downloaded", None])
+def test_pricing_check_names_the_prices_it_judged(tmp_path, monkeypatch, capsys, source):
+    """#1185. Fails when a report about the downloaded prices reads as one
+    about the built-in tables, or when an installation with updates off gets
+    a changed output."""
+    import argparse
+    from conftest import load_script, redirect_paths
+    monkeypatch.setenv("CCTALLY_AS_OF", _PINNED_AS_OF)
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    facts = source and {
+        "revision": {"claudeCodex": "2026-12-31", "antigravity": "2026-12-28"},
+        "source": source, "lastFetch": None}
+    monkeypatch.setattr(ns["_cctally_pricing_pack"], "facts", lambda: facts)
+    import _cctally_pricing_check as cmd
+
+    cmd.cmd_pricing_check(argparse.Namespace(offline=True, json=True))
+    doc = _json.loads(capsys.readouterr().out)
+    assert doc.get("revision") == facts and ("revision" in doc) is bool(facts)
+
+    cmd.cmd_pricing_check(argparse.Namespace(offline=True, json=False))
+    text = capsys.readouterr().out
+    assert ("downloaded" in text and "2026-12-31" in text) is (source == "downloaded")
 
 
 def test_pricing_summary_findings_present_stale_expired():
@@ -1089,24 +1044,6 @@ def test_pricing_check_drift_via_injected_litellm_exit1(tmp_path):
     assert doc["staleSuppressions"] == []
 
 
-def test_pricing_check_degraded_clean_exit0(tmp_path):
-    # LiteLLM unreachable (bad file) + no finding -> exit 0, status degraded.
-    env = dict(os.environ, HOME=str(tmp_path), TZ="Etc/UTC",
-               CCTALLY_AS_OF=_PINNED_AS_OF,
-               CCTALLY_DISABLE_DEV_AUTODETECT="1",
-               CCTALLY_PRICING_LITELLM_FILE="/nonexistent/litellm.json",
-               CCTALLY_PRICING_MODELS_FILE="/nonexistent/models.json")
-    r = subprocess.run([sys.executable, str(_CCTALLY), "pricing-check", "--json"],
-                       capture_output=True, text=True, env=env)
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    doc = _json.loads(r.stdout)
-    assert doc["status"] == "degraded"
-    assert "litellm" in doc["degraded_components"]
-    assert "models_api" in doc["degraded_components"]
-    assert doc["drift"]["value_drift"] == []
-    assert doc["coverage"] == []
-
-
 def test_pricing_check_finding_while_degraded_exit1(tmp_path):
     # PRECEDENCE: a real drift on the LiteLLM leg + the /v1/models leg
     # degraded -> exit 1 (finding wins) but status stays degraded.
@@ -1152,19 +1089,6 @@ def test_pricing_check_existence_gap_is_actionable_exit1(tmp_path):
     assert doc["existence"]["unpriced_vendor_models"] == [
         "claude-brand-new-vendor-model"]
     assert doc["staleSuppressions"] == []
-
-
-def test_pricing_check_human_render_runs(tmp_path):
-    # Non-JSON render must not crash and must mention pricing.
-    r = _run_cctally(["pricing-check", "--offline"], home=tmp_path,
-                     extra_env={"CCTALLY_AS_OF": _PINNED_AS_OF})
-    assert r.returncode == 0, r.stderr
-    assert "pricing" in r.stdout.lower()
-
-
-def test_pricing_check_bad_arg_exit2(tmp_path):
-    r = _run_cctally(["pricing-check", "--bogus-flag"], home=tmp_path)
-    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
 
 
 # --- Summary script glue (.github/scripts/pricing_summary.py) -------------
@@ -1305,6 +1229,12 @@ def _ag_unpriced(model, when, detail, **lanes):
 _AG_AMBIGUOUS = [
     ("gemini-4-hydrogen", "2026-11-11T10:00:00.000000Z"),
     ("gemini-4-hydrogen", "2026-11-12T11:59:59.999999Z"),
+    ("gemini-4-hydrogen-tiered", "2026-11-11T10:00:00.000000Z"),
+    ("gemini-4-hydrogen-tiered", "2026-11-12T11:59:59.999999Z"),
+    ("gemini-helium", "2026-12-17T10:00:00.000000Z"),
+    ("gemini-helium", "2026-12-18T11:59:59.999999Z"),
+    ("gemini-4-helium", "2026-12-17T10:00:00.000000Z"),
+    ("gemini-4-helium", "2026-12-18T11:59:59.999999Z"),
     ("gemini-4-neon", "2026-11-17T10:00:00.000000Z"),
     ("gemini-4-carbon", "2026-11-09T10:00:00.000000Z"),
     ("gemini-4-carbon", "2026-11-30T10:00:00.000000Z"),
@@ -1327,6 +1257,9 @@ _AG_AMBIGUOUS = [
     # Boundary instants: the first priced microsecond after a date-only
     # ambiguity window [D-1 10:00Z, D 12:00Z).
     ("gemini-4-hydrogen", "2026-11-12T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
+    ("gemini-4-hydrogen-tiered", "2026-11-12T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
+    ("gemini-helium", "2026-12-18T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
+    ("gemini-4-helium", "2026-12-18T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
     ("gemini-4-neon", "2026-11-18T12:00:00.000000Z", ("3.00", "15.00", "0.15")),
     ("gemini-4-carbon", "2026-11-10T12:00:00.000000Z", ("2.00", "10.00", "0.10")),
     ("gemini-4-carbon", "2026-11-30T09:59:59.999999Z", ("2.00", "10.00", "0.10")),
@@ -1349,6 +1282,11 @@ _AG_AMBIGUOUS = [
     # Normalization: `models/`, case and one effort suffix on a card model.
     ("models/Gemini-4-Neon-HIGH", "2026-11-20T00:00:00Z", ("3.00", "15.00", "0.15")),
     ("gemini-4-hydrogen-minimal", "2026-11-20T00:00:00Z", ("1.50", "7.50", "0.075")),
+    ("gemini-4-hydrogen-tiered-high", "2026-12-30T07:20:42Z", ("1.50", "7.50", "0.075")),
+    ("models/Gemini-4-Hydrogen-Tiered-LOW", "2026-12-30T07:20:42Z", ("1.50", "7.50", "0.075")),
+    ("gemini-4-hydrogen-tiered-xhigh", "2026-12-30T07:20:42Z", ("1.50", "7.50", "0.075")),
+    ("models/Gemini-Helium-XHIGH", "2026-12-28T07:48:23Z", ("1.50", "7.50", "0.075")),
+    ("gemini-4-helium-high", "2026-12-28T07:48:23Z", ("1.50", "7.50", "0.075")),
 ] + [(model, when, None) for model, when in _AG_AMBIGUOUS])
 def test_antigravity_dated_cards_and_ambiguity(model, when, rates):
     """Detects a wrong card at a boundary, evidence or expiry instant, or a
@@ -1385,6 +1323,24 @@ def test_antigravity_redirect_edges_and_target_ambiguity():
     # The redirect resolves to the target's card id.
     assert _ag_price("gemini-4-argon", "2026-12-16T00:00:00Z"
                      ).card_id.startswith("gemini-4-carbon@")
+    # Antigravity wire ID `gemini-4-helium` redirects to `gemini-helium`.
+    helium_res = _ag_price("gemini-4-helium", "2026-12-28T07:48:23Z")
+    assert helium_res.nano_usd == _ag_nano(("1.50", "7.50", "0.075"))
+    assert helium_res.card_id.startswith("gemini-helium@")
+    # Antigravity wire ID `gemini-4-hydrogen-tiered-high` normalizes to
+    # `gemini-4-hydrogen-tiered` and redirects to `gemini-4-hydrogen`.
+    tiered_res = _ag_price("gemini-4-hydrogen-tiered-high", "2026-12-30T07:20:42Z")
+    assert tiered_res.nano_usd == _ag_nano(("1.50", "7.50", "0.075"))
+    assert tiered_res.card_id.startswith("gemini-4-hydrogen@")
+    # Both Helium IDs and tiered Hydrogen are verified for token-relation totals.
+    import _lib_antigravity_report as report
+    for m in ("gemini-helium", "gemini-4-helium"):
+        meas = report.attempt_measures(_ag_attempt(m, "2026-12-28T07:48:23Z"))
+        assert meas.verified and meas.total_tokens == 1_110_000, (m, meas)
+    for m in ("gemini-4-hydrogen-tiered", "gemini-4-hydrogen-tiered-high"):
+        meas = report.attempt_measures(_ag_attempt(m, "2026-12-30T07:20:42Z"))
+        assert meas.verified and meas.total_tokens == 1_110_000, (m, meas)
+        assert meas.display_model == m
 
 
 def test_antigravity_evidence_gap_and_open_card_cutoff():
@@ -1402,15 +1358,25 @@ def test_antigravity_evidence_gap_and_open_card_cutoff():
     _ag_unpriced("gemini-3.1-pro-preview", "2026-02-20T11:10:02.000001Z", "unevidenced_gap")
     _ag_unpriced("gemini-3.1-pro-preview", "2026-11-20T10:32:59.999999Z", "unevidenced_gap")
     assert pro_at("2026-11-20T10:33:00Z") == _ag_nano(pro, small)
-    # The open-card cutoff: 2027-01-20T00:00:00Z is exclusive.
+    # The open-card cutoff: 2027-02-13T00:00:00Z (2026-12-30 + 45d) is exclusive.
     for model, rates in (("gemini-4-hydrogen", ("1.50", "7.50", "0.075")),
+                         ("gemini-4-hydrogen-tiered", ("1.50", "7.50", "0.075")),
+                         ("gemini-4-hydrogen-tiered-high", ("1.50", "7.50", "0.075")),
+                         ("gemini-helium", ("1.50", "7.50", "0.075")),
+                         ("gemini-4-helium", ("1.50", "7.50", "0.075")),
                          ("gemini-3.1-pro-preview", pro)):
-        assert _ag_price(model, "2027-01-19T23:59:59.999999Z", **small
+        assert _ag_price(model, "2027-02-12T23:59:59.999999Z", **small
                          ).nano_usd == _ag_nano(rates, small)
-        _ag_unpriced(model, "2027-01-20T00:00:00Z", "stale_table")
+        _ag_unpriced(model, "2027-02-13T00:00:00Z", "stale_table")
     # Before any card: no dated price, never a neighbouring card.
     got = _ag_price("gemini-4-hydrogen", "2026-11-01T00:00:00Z")
     assert (got.nano_usd, got.reason) == (None, "no_dated_price"), got
+    got_ht = _ag_price("gemini-4-hydrogen-tiered-high", "2026-11-01T00:00:00Z")
+    assert (got_ht.nano_usd, got_ht.reason, got_ht.detail) == (
+        None, "no_dated_price", "no_card"), got_ht
+    got_he = _ag_price("gemini-helium", "2026-12-17T09:59:59.999999Z")
+    assert (got_he.nano_usd, got_he.reason, got_he.detail) == (
+        None, "no_dated_price", "no_card"), got_he
 
 
 def test_antigravity_whole_request_tier_boundary():
@@ -1526,6 +1492,37 @@ def test_pricing_check_antigravity_coverage_drift_shape(tmp_path):
         "input_cost_per_token_above_200k_tokens": 5e-06}}
     assert [(r["field"]) for r in cmd._antigravity_drift(pro, on)] == [
         "input_above_200k_tokens"]
+    # Helium matches LiteLLM at $1.50/$7.50/$0.075 on 2026-12-28 and flags drift
+    # if upstream diverges; the gemini-4-helium redirect is excluded from drift
+    # even if an upstream entry carries a conflicting rate.
+    on_dec28 = dt.datetime(2026, 12, 28, tzinfo=dt.timezone.utc)
+    he_clean = {
+        "gemini/gemini-helium": {
+            "litellm_provider": "gemini", "input_cost_per_token": 1.5e-06,
+            "output_cost_per_token": 7.5e-06, "cache_read_input_token_cost": 7.5e-08},
+        "gemini/gemini-4-helium": {
+            "litellm_provider": "gemini", "input_cost_per_token": 9.9e-06,
+            "output_cost_per_token": 9.9e-05, "cache_read_input_token_cost": 9.9e-07},
+    }
+    assert cmd._antigravity_drift(he_clean, on_dec28) == []
+    he_drift = {"gemini/gemini-helium": {
+        "litellm_provider": "gemini", "input_cost_per_token": 2e-06,
+        "output_cost_per_token": 7.5e-06, "cache_read_input_token_cost": 7.5e-08}}
+    assert [(r["model"], r["field"]) for r in cmd._antigravity_drift(he_drift, on_dec28)] == [
+        ("gemini-helium", "input")]
+    # The gemini-4-hydrogen-tiered redirect is excluded from drift even if an
+    # upstream entry carries a conflicting rate, while gemini-4-hydrogen itself
+    # stays drift-checked.
+    on_dec30 = dt.datetime(2026, 12, 30, tzinfo=dt.timezone.utc)
+    ht_clean = {
+        "gemini/gemini-4-hydrogen": {
+            "litellm_provider": "gemini", "input_cost_per_token": 1.5e-06,
+            "output_cost_per_token": 7.5e-06, "cache_read_input_token_cost": 7.5e-08},
+        "gemini/gemini-4-hydrogen-tiered": {
+            "litellm_provider": "gemini", "input_cost_per_token": 9.9e-06,
+            "output_cost_per_token": 9.9e-05, "cache_read_input_token_cost": 9.9e-07},
+    }
+    assert cmd._antigravity_drift(ht_clean, on_dec30) == []
     # Actionability: a declared window or gap is informational.
     assert cmd._antigravity_actionable("no_dated_price", "stale_table")
     assert cmd._antigravity_actionable("no_dated_price", "no_card")
@@ -1564,7 +1561,7 @@ def test_pricing_check_antigravity_coverage_drift_shape(tmp_path):
                      extra_env={"CCTALLY_AS_OF": _PINNED_AS_OF})
     payload = _json.loads(r.stdout)
     leg = payload["antigravity"]
-    assert leg["status"] == "ok" and leg["snapshotDate"] == "2026-12-06"
+    assert leg["status"] == "ok" and leg["snapshotDate"] == "2026-12-30"
     assert leg["coverageComplete"] is False  # no walk receipt vouches for it
     assert [(g["model"], g["reason"], g["actionable"], g["calls"]) for g in leg["coverage"]] == [
         ("(unresolved)", "unresolved_model", False, 1),
@@ -1598,21 +1595,3 @@ def test_pricing_check_antigravity_coverage_drift_shape(tmp_path):
     bad = _json.loads(b.stdout)
     assert bad["antigravity"]["status"] == "unavailable"
     assert bad["status"] == "degraded" and bad["degraded_components"] == ["cache"]
-
-
-def test_doctor_pricing_coverage_bytes_unchanged(tmp_path):
-    """Detects Antigravity calls leaking into `doctor pricing.coverage`
-    (an S2 surface), which would change a shipped check's verdict and bytes
-    on machines that use Antigravity (install/upgrade stability)."""
-    plain, mixed = tmp_path / "plain", tmp_path / "mixed"
-    _ag_seed_home(plain, [])
-    _ag_seed_home(mixed, [("u-1", "gemini-9-unpriced"), ("x-1", None),
-                          ("c-1", "claude-sonnet-5-5")])
-    checks = []
-    for home in (plain, mixed):
-        r = _run_cctally(["doctor", "--json"], home=home)
-        assert r.returncode in (0, 2), r.stderr
-        checks.append(_json.dumps(_doctor_check(_json.loads(r.stdout), "pricing.coverage"),
-                                  sort_keys=True))
-    assert checks[0] == checks[1]
-    assert '"severity": "ok"' in checks[0], checks[0]

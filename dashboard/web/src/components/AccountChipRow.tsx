@@ -7,6 +7,7 @@ import {
   focusSlotFor,
   resolveViewAccountFocus,
   sourceAccounts,
+  type AccountProvider,
 } from '../store/accountFocus';
 import { selectClaudeAccountWeek } from '../store/claudeWeek';
 import type {
@@ -14,7 +15,6 @@ import type {
   DashboardSelection,
   Envelope,
   SourceEntry,
-  SourceName,
 } from '../types/envelope';
 
 // #341 Task 4 — the per-account chip row (Q6 Option A, spec §5).
@@ -34,12 +34,12 @@ import type {
 // `aria-label`, because finding B5 in this epic was a state word reachable only
 // by tooltip. The two effects genuinely differ: only Codex publishes
 // `account_scopes`, while Claude scopes its cycle and forecast together.
-const ROW_QUALIFIER: Record<SourceName, string> = {
+const ROW_QUALIFIER: Record<AccountProvider, string> = {
   claude: 'cycle, forecast and alerts',
   codex: 'filters every panel',
 };
 
-const ROW_PROVIDER_LABEL: Record<SourceName, string> = {
+const ROW_PROVIDER_LABEL: Record<AccountProvider, string> = {
   claude: 'Claude accounts',
   codex: 'Codex accounts',
 };
@@ -54,7 +54,7 @@ interface Chip {
 // #960 — a Claude hint comes from the account's own current cycle, so an ended
 // cycle's percentage is never printed as if it were live.
 function weeklyPercent(
-  env: Envelope | null, provider: SourceName, card: AccountCard,
+  env: Envelope | null, provider: AccountProvider, card: AccountCard,
 ): number | null {
   return provider === 'claude'
     ? selectClaudeAccountWeek(env, card.accountKey).currentWeek?.used_pct ?? null
@@ -62,7 +62,7 @@ function weeklyPercent(
 }
 
 function buildChips(
-  env: Envelope | null, provider: SourceName, accounts: AccountCard[],
+  env: Envelope | null, provider: AccountProvider, accounts: AccountCard[],
 ): Chip[] {
   const chips: Chip[] = [{ key: ALL_ACCOUNTS, label: 'All accounts', hint: null, dimmed: false }];
   for (const a of accounts) {
@@ -82,7 +82,7 @@ function AccountChipProviderRow({
   selection,
   labelled,
 }: {
-  provider: SourceName;
+  provider: AccountProvider;
   selection: DashboardSelection;
   // True only under All, where two rows can be on screen at once and each
   // therefore needs its own accessible name and its own visible effect

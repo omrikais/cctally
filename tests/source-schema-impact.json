@@ -42,7 +42,6 @@
       "tests/test_discovery_scheduling.py",
       "tests/test_five_hour_block_envelope.py",
       "tests/test_forecast_quota_envelope.py",
-      "tests/test_snapshot_measure_oracle.py",
       "tests/test_web_fixture_generator.py"
     ],
     "fixtures": [

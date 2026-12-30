@@ -193,7 +193,7 @@ class _FakePricing:
     def __init__(self):
         self.calls = []
 
-    def claude_cost(self, model, usage, mode, cost_usd):
+    def claude_cost(self, model, usage, mode, cost_usd, *, request_at):
         self.calls.append(("claude", mode))
         if mode == "display":
             return cost_usd if cost_usd is not None else 0.0
@@ -205,7 +205,7 @@ class _FakePricing:
         return model != "mystery"
 
     def claude_cache_dollars(self, model, create, read, *, input_tokens,
-                             cache_1h_tokens, speed):
+                             cache_1h_tokens, speed, request_at):
         return (read * 1e-7, create * 3e-8, read * 1e-7 - create * 3e-8)
 
     def codex_cost(self, model, input_tokens, cached, output, reasoning,
@@ -334,7 +334,8 @@ def test_default_pricing_lanes_equal_the_product_kernels():
     usage = pr.claude_usage_dict(
         cache_1h_tokens=25, speed=None, input_tokens=10, output_tokens=20,
         cache_creation_tokens=40, cache_read_tokens=30)
-    expected = pr._calculate_entry_cost(row["model"], usage, "calculate", None)
+    expected = pr._calculate_entry_cost(
+        row["model"], usage, "calculate", None, request_at=None)
     assert m.money["calculate"].value("fsum") == expected
     _, c = rm.codex_contrib(CODEX_ROW, pricing)
     assert c.money["fast"].value("fsum") == pr._calculate_codex_entry_cost(

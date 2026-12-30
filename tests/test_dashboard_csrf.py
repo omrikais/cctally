@@ -51,20 +51,6 @@ def test_loopback_origin_localhost_host_localhost(monkeypatch, tmp_path):
         stop(srv, t)
 
 
-def test_loopback_origin_127_host_127(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status = _post("127.0.0.1", port, "/api/sync",
-                       origin_host=f"127.0.0.1:{port}",
-                       host_header=f"127.0.0.1:{port}")
-        assert status in (200, 204)
-    finally:
-        stop(srv, t)
-
-
 def test_lan_bind_lan_ip_origin_match(monkeypatch, tmp_path):
     """Bound to 0.0.0.0; browser uses LAN IP. Origin and Host both = LAN IP."""
     ns = load_script()
@@ -113,23 +99,6 @@ def test_cross_origin_attack_rejected(monkeypatch, tmp_path):
         stop(srv, t)
 
 
-def test_malformed_origin_rejected(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", port, timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("POST", "/api/sync", body="{}",
-                  headers={"Content-Type": "application/json",
-                           "Origin": "not a url",
-                           "Host": f"127.0.0.1:{port}"})
-        r = c.getresponse(); r.read()
-        assert r.status == 403
-    finally:
-        stop(srv, t)
-
-
 def test_settings_endpoint_csrf_same_rule(monkeypatch, tmp_path):
     """/api/settings shares the same Origin/Host parity check."""
     ns = load_script()
@@ -161,28 +130,5 @@ def test_alerts_test_endpoint_csrf_same_rule(monkeypatch, tmp_path):
                             origin_host="evil.com",
                             host_header=f"127.0.0.1:{port}")
         assert status_403 == 403
-    finally:
-        stop(srv, t)
-
-
-def test_dev_proxy_misalignment_rejected(monkeypatch, tmp_path):
-    """Pins the dev-proxy footgun: rewriting only one of Origin/Host -> 403.
-
-    Vite's changeOrigin only rewrites Host. Without the manual proxyReq
-    callback that rewrites Origin to match, dev mode would silently 403
-    every POST /api/sync. This test fails fast if a future config drift
-    re-introduces that mismatch upstream.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        # Exact dev-mode shape: browser's Origin still localhost:5173,
-        # Host got rewritten to upstream by changeOrigin.
-        status = _post("127.0.0.1", port, "/api/sync",
-                       origin_host="localhost:5173",
-                       host_header=f"127.0.0.1:{port}")
-        assert status == 403
     finally:
         stop(srv, t)

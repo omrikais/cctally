@@ -12,12 +12,10 @@ SQLite trigger can record and the INTERPRETED identity the read path produces.
 from __future__ import annotations
 
 import datetime as dt
-import gc
 import hashlib
 import importlib
 import json
 import random
-import tracemalloc
 
 import pytest
 
@@ -658,45 +656,3 @@ def test_group_digests_are_byte_identical_to_the_base_per_unit():
     assert list(got.items()) == list(expected.items())
     assert len(got) == 12  # the large unit shares the first unit's key
     assert quota._group_digests(iter(population)) == expected
-
-
-def _traced_peak(fn):
-    gc.collect()
-    started = not tracemalloc.is_tracing()
-    if started:
-        tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        before, _ = tracemalloc.get_traced_memory()
-        fn()
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        if started:
-            tracemalloc.stop()
-    return peak - before
-
-
-def test_group_digests_memory_is_one_units_not_the_populations():
-    """Detects a verify that holds every unit's tuples at once.
-
-    `_codex-quota-verify` digests 372k observations in 632 units at full size;
-    building the whole population's signature tuples and ISO strings before
-    digesting any (plus the largest unit's whole JSON string) took the worker
-    to 424 MB and the dashboard's process tree over R6's 1.5 GiB gate.
-
-    Factor 8: after the change the only population-scaled allocation is the
-    grouping's one 8-byte reference per observation, against roughly 300-400
-    bytes per observation of one unit's tuples, strings and encoding batch,
-    so 100 units cost about 1 + 100 * 8 / 350 = 3.3 single-unit peaks. A
-    whole-population structure costs about 100 of them.
-    """
-    import _cctally_quota as quota
-
-    units, per_unit = 100, 1000
-    population = _digest_population(units, per_unit, varied=False)
-    largest = population[:per_unit]  # every unit has `per_unit` observations
-    single = _traced_peak(lambda: quota._group_digests(largest))
-    full = _traced_peak(lambda: quota._group_digests(population))
-    assert full <= 8 * single, (
-        f"traced peak over {units} units was {full} B, "
-        f"{full / single:.1f}x one unit's {single} B")

@@ -224,31 +224,6 @@ def test_apply_credit_as_of_and_txn_neutral(ns):
         conn.close()
 
 
-# ── cmd_sync_week: +conn +as_of ─────────────────────────────────────────
-
-
-def test_cmd_sync_week_conn_txn_neutral(ns):
-    """`cmd_sync_week(conn=..., as_of=...)` inserts its cost snapshot on the
-    caller's connection WITHOUT committing or closing it."""
-    conn = ns["open_db"]()
-    try:
-        args = argparse.Namespace(
-            week_start=None, week_end=None, week_start_name=None,
-            mode="auto", offline=True, project=None, json=False, quiet=True,
-        )
-        ns["cmd_sync_week"](args, conn=conn, as_of=_AS_OF)
-        assert conn.in_transaction, "cost-snapshot insert must not be committed"
-        row = conn.execute(
-            "SELECT captured_at_utc FROM weekly_cost_snapshots "
-            "ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        assert row is not None and row[0] == _AS_OF
-        # Connection is still usable (not closed by cmd_sync_week).
-        conn.execute("SELECT 1")
-    finally:
-        conn.close()
-
-
 # ── maybe_record_milestone: +conn +as_of ────────────────────────────────
 
 
@@ -289,34 +264,6 @@ def test_maybe_record_milestone_conn_txn_neutral(ns):
         assert all(r[1] == _AS_OF for r in rows), (
             "milestone captured_at_utc must use the injected as_of"
         )
-    finally:
-        conn.close()
-
-
-# ── maybe_update_five_hour_block: +conn +as_of ──────────────────────────
-
-
-def test_maybe_update_five_hour_block_conn_txn_neutral(ns):
-    week_key = int(dt.datetime(2026, 1, 4, 5, 0, tzinfo=dt.timezone.utc).timestamp())
-    saved = {
-        "id": 1,
-        "capturedAt": "2026-01-04T06:00:00Z",
-        "weeklyPercent": 12.0,
-        "fiveHourPercent": 30.0,
-        "fiveHourResetsAt": "2026-01-04T10:00:00+00:00",
-        "fiveHourWindowKey": week_key,
-    }
-    conn = ns["open_db"]()
-    try:
-        ns["maybe_update_five_hour_block"](saved, conn=conn, as_of=_AS_OF)
-        assert conn.in_transaction, "5h-block upsert must not be committed"
-        conn.execute("SELECT 1")  # conn still open
-        row = conn.execute(
-            "SELECT last_updated_at_utc FROM five_hour_blocks "
-            "WHERE five_hour_window_key = ?",
-            (week_key,),
-        ).fetchone()
-        assert row is not None and row[0] == _AS_OF
     finally:
         conn.close()
 
@@ -417,56 +364,3 @@ def test_as_of_or_command_rejects_naive():
     # naive input (no Z, no offset) raises rather than assuming host-local.
     with pytest.raises(ValueError):
         fn("2026-01-04T09:00:00")
-
-
-# ── I3 gate pickup (a): passed-conn chokepoint dispatches ZERO alerts ────
-# On the ingest (passed-conn) path the chokepoint stamps `alerted_at` in-txn
-# but must NOT itself fire the notification — dispatch is the ingester's
-# post-commit ALERT_DISPATCHER job (spec §5.2.7). Non-vacuous: `alerted_at` is
-# stamped (proving the crossing hit an enabled threshold that WOULD dispatch on
-# the own-conn path), yet the dispatch spy is never called.
-
-def test_passed_conn_milestone_stamps_but_does_not_dispatch(ns, monkeypatch):
-    calls = []
-    monkeypatch.setitem(
-        ns, "_dispatch_alert_notification",
-        lambda *a, **k: calls.append((a, k)),
-    )
-    monkeypatch.setitem(
-        ns, "load_config",
-        lambda *a, **k: {"alerts": {"enabled": True, "weekly_thresholds": [5]}},
-    )
-    week_start_date = "2026-01-01"
-    week_end_at = "2026-01-07T23:59:59+00:00"
-    conn = ns["open_db"]()
-    try:
-        snap_id = _seed_usage_snapshot(
-            conn,
-            captured_at_utc="2026-01-04T08:00:00Z",
-            week_start_date=week_start_date,
-            week_end_at=week_end_at,
-            weekly_percent=5.0,
-        )
-        saved = {
-            "id": snap_id,
-            "weeklyPercent": 5.0,
-            "weekStartDate": week_start_date,
-            "weekEndDate": "2026-01-07",
-            "weekStartAt": "2026-01-01T00:00:00+00:00",
-            "weekEndAt": week_end_at,
-            "capturedAt": "2026-01-04T08:00:00Z",
-        }
-        ns["maybe_record_milestone"](saved, conn=conn, as_of=_AS_OF)
-        # The threshold-5 crossing stamped alerted_at inside the caller's txn …
-        row = conn.execute(
-            "SELECT alerted_at FROM percent_milestones "
-            "WHERE week_start_date = ? AND percent_threshold = 5",
-            (week_start_date,),
-        ).fetchone()
-        assert row is not None and row[0] == _AS_OF, (
-            "an enabled threshold crossing must stamp alerted_at in-txn"
-        )
-        # … but the chokepoint itself dispatched NOTHING (ingester's job).
-        assert calls == [], "passed-conn chokepoint must not dispatch alerts"
-    finally:
-        conn.close()

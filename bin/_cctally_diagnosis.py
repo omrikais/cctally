@@ -931,14 +931,67 @@ def _is_week_token(args) -> bool:
     return token in ("this-week", "last-week") or bool(dk._DIFF_NW_AGO_RE.match(token))
 
 
-def _antigravity_explain_leg(sources, scope, tz_name: str):
+def resolve_source_window(args, source: str, now_utc: dt.datetime, tz_name: str,
+                          config, *, sources, settled_only: bool = False):
+    """``(window, basis, leg)`` for one ``explain`` question, on either
+    surface (#1144 S1 §6.11.2 / U8(g)).
+
+    A direct Antigravity week token resolves on calendar weeks and never
+    reads stats.db. Under ``all`` a genuinely missing anchor falls back to
+    calendar weeks only when the Antigravity leg is not absent; ``leg`` is
+    then that leg, already built over the calendar window. ``basis`` is
+    ``calendar`` in both cases, else None. Raises as `_resolve_window`."""
+    exact = getattr(args, "start_at", None) or getattr(args, "end_at", None)
+    if source == "antigravity" and not exact and _is_week_token(args):
+        return _calendar_window(args, now_utc, tz_name, config), "calendar", None
+    dk = _cctally()._load_sibling("_lib_diff_kernel")
+    try:
+        return _resolve_window(args, now_utc, tz_name), None, None
+    except dk.NoAnchorError:
+        if source != "all":
+            raise
+        calendar = _calendar_window(args, now_utc, tz_name, config)
+        leg = _antigravity_explain_leg(
+            sources, _antigravity_scope(sources, calendar, tz_name, None),
+            tz_name, settled_only=settled_only)
+        if leg[0].state == "absent":
+            raise
+        return calendar, "calendar", leg
+
+
+def compose_all_report(report, leg):
+    """The two-provider ``report`` with the Antigravity ``leg`` after it, and
+    whether the result means no store could be read. An absent leg changes
+    neither the verdict, the class counts nor that answer."""
+    if leg.state == "absent":
+        return (dataclasses.replace(report, results=report.results + (leg.result,)),
+                kernel.unreadable_store_is_terminal(report))
+    composed = kernel.build_report(report.measured_at, report.window,
+                                   report.results + (leg.result,))
+    return composed, kernel.unreadable_store_is_terminal(composed)
+
+
+def antigravity_report(leg, scope, now_utc: dt.datetime):
+    """The one-result report of a direct Antigravity question."""
+    return kernel.build_report(_sources()._iso_z(now_utc), scope.window(), [leg.result])
+
+
+def antigravity_extras(leg) -> dict:
+    """The wire keys only the Antigravity result carries."""
+    return {"antigravity": {"antigravityCoverage": leg.coverage.as_json()}}
+
+
+def _antigravity_explain_leg(sources, scope, tz_name: str, *,
+                             settled_only: bool = False):
     """One Antigravity explain leg over a cache-only query session.
 
     Never syncs and never opens stats.db or conversations. Absence needs no
     receipt here: through the shared §6.10 rule (``antigravity_coverage``'s
     live root check, ``roots_absent_now``), a selection whose roots are all
     absent on disk right now with nothing retained is `absent`, so a machine
-    without Antigravity keeps its legacy explain bytes. Returns
+    without Antigravity keeps its legacy explain bytes. With
+    ``settled_only`` a store that no finished read vouches for is
+    ``unavailable`` and ``unsettled``. Returns
     ``(AntigravityDiagnosis, notes)``."""
     import dataclasses
     from zoneinfo import ZoneInfo
@@ -960,11 +1013,11 @@ def _antigravity_explain_leg(sources, scope, tz_name: str):
             sources.antigravity_absent_result(scope), coverage),
             [report.ABSENT_LINE])
 
-    def unavailable(detail: str):
+    def unavailable(detail: str, *, unsettled: bool = False):
         coverage = report.CoverageResult.unavailable(detail)
         return (sources.AntigravityDiagnosis(
-            sources.antigravity_unavailable_result(scope, detail), coverage),
-            [])
+            sources.antigravity_unavailable_result(scope, detail), coverage,
+            unsettled), [])
 
     phase = contextlib.ExitStack()
     try:
@@ -980,6 +1033,9 @@ def _antigravity_explain_leg(sources, scope, tz_name: str):
                 "accounting_unadmitted", command="explain").args[0])
         try:
             selection = ingest.resolve_selection(conn, discovery)
+            if settled_only and not ingest.settled_read(conn, selection, discovery).ok:
+                return unavailable("Antigravity data is still being read",
+                                   unsettled=True)
             end = scope.window_end - dt.timedelta(microseconds=1)
             rows = ingest.read_attempts(conn, selection, scope.window_start, end)
             coverage = report.antigravity_coverage(
@@ -1242,29 +1298,12 @@ def cmd_explain(args) -> int:
     tz_name = resolve_tz_name(args, config)
 
     dk = c._load_sibling("_lib_diff_kernel")
-    # #1144 S1 §6.11.2 / U8(g): a direct Antigravity week token resolves on
-    # calendar weeks and never reads stats.db; under All a genuinely missing
-    # anchor falls back to calendar weeks only when the Antigravity leg is
-    # not absent. `ag_leg` is then already built over that calendar window.
-    window_basis = None
-    ag_leg = None
     try:
-        if (source == "antigravity" and not (start_raw or end_raw)
-                and _is_week_token(args)):
-            parsed = _calendar_window(args, now_utc, tz_name, config)
-            window_basis = "calendar"
-        else:
-            parsed = _resolve_window(args, now_utc, tz_name)
+        parsed, window_basis, ag_leg = resolve_source_window(
+            args, source, now_utc, tz_name, config, sources=sources)
     except dk.NoAnchorError as exc:
-        if source == "all":
-            calendar = _calendar_window(args, now_utc, tz_name, config)
-            ag_leg = _antigravity_explain_leg(
-                sources, _antigravity_scope(sources, calendar, tz_name, None),
-                tz_name)
-        if ag_leg is None or ag_leg[0].state == "absent":
-            print(f"explain: {exc}", file=sys.stderr)
-            return 2
-        parsed, window_basis = calendar, "calendar"
+        print(f"explain: {exc}", file=sys.stderr)
+        return 2
     except ValueError as exc:
         # Exactly the two argument-shaped failures: a token the grammar cannot
         # parse, and one that needs a week anchor this machine cannot supply.
@@ -1348,16 +1387,9 @@ def cmd_explain(args) -> int:
         # #1144 S1 §6.11.2: the CLI composer appends the Antigravity task,
         # built in the query phase above, after the Claude and Codex results.
         leg, leg_notes = ag_leg
-        if leg.state == "absent":
-            # Excluded: the legacy verdict, class counts and exit status are
-            # the Claude and Codex results' alone.
-            report = dataclasses.replace(
-                report, results=report.results + (leg.result,))
-        else:
-            report = kernel.build_report(report.measured_at, report.window,
-                                         report.results + (leg.result,))
-            exit_code = 3 if kernel.unreadable_store_is_terminal(report) else 0
-        extras = {"antigravity": {"antigravityCoverage": leg.coverage.as_json()}}
+        report, terminal = compose_all_report(report, leg)
+        exit_code = 3 if terminal else 0
+        extras = antigravity_extras(leg)
         notes = {"antigravity": leg_notes}
     scopes = {result.source: _scope_for(sources, scope, result.source)
               for result in report.results}
@@ -1392,13 +1424,12 @@ def _explain_antigravity_direct(args, sources, parsed, tz_name: str,
         print(f"explain: {exc.code}: {exc.message}", file=sys.stderr)
         return 3
     leg, leg_notes = _antigravity_explain_leg(sources, scope, tz_name)
-    report = kernel.build_report(sources._iso_z(now_utc), scope.window(),
-                                 [leg.result])
+    report = antigravity_report(leg, scope, now_utc)
     exit_code = 3 if kernel.unreadable_store_is_terminal(report) else 0
     return _emit_explain(
         args, report, scopes={"antigravity": scope},
         reveal=bool(getattr(args, "reveal_projects", False)),
-        extras={"antigravity": {"antigravityCoverage": leg.coverage.as_json()}},
+        extras=antigravity_extras(leg),
         notes={"antigravity": leg_notes}, window_basis=window_basis,
         exit_code=exit_code)
 

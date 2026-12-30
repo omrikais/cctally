@@ -21,6 +21,8 @@ import {
   presentationPeriodRows,
   type AggregateWithheld,
 } from '../lib/dashboardPresentation';
+import { emptyCopy } from '../lib/antigravity';
+import { SELECTION_LABEL } from '../lib/providers';
 import { withheldMessage } from '../lib/withheldCopy';
 import type { DashboardSelection, Envelope, PeriodRow } from '../types/envelope';
 import type { SharePanelId } from '../share/types';
@@ -53,6 +55,9 @@ const UNIT_PLURAL: Record<Variant, string> = { day: 'days', week: 'weeks', month
 const DETAIL_VARIANT: Record<Variant, 'daily' | 'weekly' | 'monthly'> = { day: 'daily', week: 'weekly', month: 'monthly' };
 
 function weeklyVocabulary(source: DashboardSelection) {
+  if (source === 'antigravity') {
+    return { plural: 'weeks', noun: 'week', window: 'Calendar week', column: 'Week', nav: 'week' as const };
+  }
   if (source === 'codex') {
     return { plural: 'cycles', noun: 'cycle', window: 'Reset cycle', column: 'Cycle', nav: 'cycle' as const };
   }
@@ -88,6 +93,11 @@ interface Keyed { key: string; nav: PeriodNavRow; period: PeriodRow; }
 // panel. The Projects modal already carried this state; Daily did not.
 interface KeyedResult { rows: Keyed[]; withheld: AggregateWithheld | null; }
 
+// A period with calls but no known cost is not an empty one.
+function isEmpty(row: { cost_usd: number | null; antigravity?: unknown; cost_partial?: boolean }): boolean {
+  return row.antigravity == null && !row.cost_partial && (row.cost_usd ?? 0) <= 0;
+}
+
 function buildKeyed(variant: Variant, env: Envelope | null, source: DashboardSelection): KeyedResult {
   if (variant === 'day') {
     const daily = presentationDailyRows(env, source);
@@ -95,7 +105,7 @@ function buildKeyed(variant: Variant, env: Envelope | null, source: DashboardSel
     const rows = daily.rows;
     return { rows: rows.map((r, i) => ({
       key: r.date,
-      nav: { key: r.date, label: r.label, cost: r.cost_usd, isCurrent: r.is_today, isEmpty: r.cost_usd <= 0 },
+      nav: { key: r.date, label: r.label, cost: r.cost_usd, isCurrent: r.is_today, isEmpty: isEmpty(r) },
       period: dailyToPeriodRow(r, rows[i + 1]),
     })), withheld: null };
   }
@@ -108,11 +118,11 @@ function buildKeyed(variant: Variant, env: Envelope | null, source: DashboardSel
       // #556 S2 §5.4 — the navigator qualifies BOTH period kinds now, for the
       // same reason the table does: unmerged monthly rows can share a label.
       label: source === 'all' && r.source != null
-        ? `${r.source === 'claude' ? 'Claude' : 'Codex'} · ${r.label}`
+        ? `${SELECTION_LABEL[r.source]} · ${r.label}`
         : r.label,
       cost: r.cost_usd,
       isCurrent: r.is_current,
-      isEmpty: r.cost_usd <= 0,
+      isEmpty: isEmpty(r),
     },
     period: r,
   })) };
@@ -192,7 +202,7 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
         ? `${panelLabel} · ${navRows.length} ${monthlyPlural}`
         : `${panelLabel} · last ${navRows.length} ${variant === 'week'
             ? (navRows.length === 1 ? vocabulary.noun : vocabulary.plural)
-            : UNIT_PLURAL[variant]}`
+            : navRows.length === 1 ? variant : UNIT_PLURAL[variant]}`
     : panelLabel;
 
   // #556 S2 §6.3 — the modal owns SELECTION, so it resolves the legs for the
@@ -228,7 +238,7 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
         </div>
       ) : navRows.length === 0 ? failedSources(reads).length > 0 ? null
         : reads.some((read) => read.status === 'loading') ? <PanelSkeleton /> : (
-        <div className="panel-empty">No usage history yet.</div>
+        <div className="panel-empty">{emptyCopy(env, source, 'No usage history yet.')}</div>
       ) : (
         <>
           <PeriodMiniBars

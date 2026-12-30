@@ -2501,7 +2501,7 @@
           "beforeDate": null
         },
         "priceBasis": "api-equivalent-list-price",
-        "pricingSnapshotDate": "2026-12-06",
+        "pricingSnapshotDate": "2026-12-30",
         "lastSyncUtc": null,
         "warnings": [
           "antigravity_store_absent"

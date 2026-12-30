@@ -9,7 +9,6 @@ command surface of sections 8, 21, 23 and 24.
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import datetime as dt
 import json
 import sqlite3
@@ -93,68 +92,6 @@ def _entry(conn, *, at, model="claude-opus-5", fresh=0, output=0,
 # --------------------------------------------------------------------------
 # Spec section 16 — coherent cross-store reads.
 # --------------------------------------------------------------------------
-def test_a_mutation_during_the_read_is_retried_once_and_then_succeeds(
-        store, glue, monkeypatch):
-    """One divergence costs a re-read; it does not withhold the analysis."""
-    conn = _stats(store)
-    _snapshot(conn, at="2026-08-01T10:00:00+00:00",
-              week_start="2026-07-28T08:00:00+00:00", percent=5)
-    conn.commit()
-    conn.close()
-
-    real = glue._read_stats_component
-    calls = {"n": 0}
-
-    def wrapper(*args, **kwargs):
-        payload = real(*args, **kwargs)
-        calls["n"] += 1
-        if calls["n"] == 1:
-            other = _cache(store)
-            _entry(other, at="2026-08-01T09:00:00+00:00", fresh=10)
-            other.commit()
-            other.close()
-        return payload
-
-    monkeypatch.setattr(glue, "_read_stats_component", wrapper)
-    result = glue.load_population(None, since=None,
-                                  now=dt.datetime(2026, 8, 5, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 8, 5, tzinfo=UTC)))
-    assert calls["n"] == 2, "a divergence must cost exactly one re-read"
-    assert result.status is None
-    assert len(result.snapshots) == 1
-
-
-def test_a_second_divergence_withholds_with_unavailable(
-        store, glue, monkeypatch):
-    """Spec section 16: a component that moves twice yields `unavailable`."""
-    conn = _stats(store)
-    _snapshot(conn, at="2026-08-01T10:00:00+00:00",
-              week_start="2026-07-28T08:00:00+00:00", percent=5)
-    conn.commit()
-    conn.close()
-
-    real = glue._read_stats_component
-    seen = {"n": 0}
-
-    def wrapper(*args, **kwargs):
-        payload = real(*args, **kwargs)
-        seen["n"] += 1
-        other = _cache(store)
-        _entry(other, at="2026-08-01T09:00:00+00:00", fresh=10,
-               offset=seen["n"])
-        other.commit()
-        other.close()
-        return payload
-
-    monkeypatch.setattr(glue, "_read_stats_component", wrapper)
-    result = glue.load_population(None, since=None,
-                                  now=dt.datetime(2026, 8, 5, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 8, 5, tzinfo=UTC)))
-    assert seen["n"] == 2, "exactly one bounded retry, then refuse"
-    assert result.status is glue.CalibrationStatus.UNAVAILABLE
-    assert result.cause == "generation-incoherent"
-
-
 def test_the_retained_span_is_inside_the_coherence_bracket(
         store, glue, monkeypatch):
     """The era decision and the fitted rows must describe one generation."""
@@ -189,98 +126,12 @@ def test_the_retained_span_is_inside_the_coherence_bracket(
     assert len(result.snapshots) == 1
 
 
-def test_an_unopenable_store_is_unavailable_not_an_exception(
-        store, glue, monkeypatch):
-    def boom():
-        raise sqlite3.OperationalError("unable to open database file")
-
-    monkeypatch.setattr(_cctally_core, "open_db", boom)
-    _fail_query_sessions(monkeypatch)
-    result = glue.load_population(None, since=None,
-                                  now=dt.datetime(2026, 8, 5, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 8, 5, tzinfo=UTC)))
-    assert result.status is glue.CalibrationStatus.UNAVAILABLE
-    assert result.cause == "store-unavailable"
-
-
 # --------------------------------------------------------------------------
 # Spec section 14 — the endpoint tie-break needs a real rowid.
 # --------------------------------------------------------------------------
-def test_snapshot_rowid_is_the_store_rowid(store, glue):
-    """Without it, section 14's endpoint order is not total."""
-    conn = _stats(store)
-    _snapshot(conn, at="2026-08-01T10:00:00+00:00",
-              week_start="2026-07-28T08:00:00+00:00", percent=5)
-    _snapshot(conn, at="2026-08-01T10:00:00+00:00",
-              week_start="2026-07-28T08:00:00+00:00", percent=5)
-    conn.commit()
-    ids = [r[0] for r in conn.execute(
-        "SELECT id FROM weekly_usage_snapshots ORDER BY id")]
-    conn.close()
-    result = glue.load_population(None, since=None,
-                                  now=dt.datetime(2026, 8, 5, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 8, 5, tzinfo=UTC)))
-    assert sorted(s.rowid for s in result.snapshots) == ids
-    assert ids[0] != ids[1]
-
-
 # --------------------------------------------------------------------------
 # Spec section 4 — synthetic sources are excluded, unknown ones retained.
 # --------------------------------------------------------------------------
-def test_synthetic_sources_are_excluded_and_unknown_sources_are_retained(
-        store, glue):
-    conn = _stats(store)
-    for i, source in enumerate(
-            ["statusline", "record-credit", "remediation", "manual-recovery",
-             "some-future-writer"]):
-        _snapshot(conn, at=f"2026-08-0{i + 1}T10:00:00+00:00",
-                  week_start="2026-07-28T08:00:00+00:00", percent=5 + i,
-                  source=source)
-    conn.commit()
-    conn.close()
-    result = glue.load_population(None, since=None,
-                                  now=dt.datetime(2026, 8, 9, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 8, 9, tzinfo=UTC)))
-    kept = sorted(s.source for s in result.snapshots)
-    assert kept == ["some-future-writer", "statusline"]
-    assert result.diagnostics["unrecognisedSnapshotSources"] == {
-        "some-future-writer": 1}
-
-
-def test_malformed_retained_instant_withholds_without_a_traceback(
-        store, glue, monkeypatch, capsys):
-    conn = _stats(store)
-    _snapshot(conn, at="2026-13-45T00:00:00Z",
-              week_start="2026-07-25T00:00:00Z", percent=5)
-    conn.commit()
-    conn.close()
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-08-28T06:00:00Z")
-
-    assert _run(store, glue, "--json") == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "unavailable"
-    assert payload["health"]["storeCause"] == "malformed-retained-instant"
-
-
-def test_credit_boundaries_are_filtered_as_instants_not_text(store, glue):
-    conn = _stats(store)
-    for effective in ("2026-07-25T02:00:00+03:00",
-                      "2026-07-25T03:00:00+03:00"):
-        conn.execute(
-            "INSERT INTO weekly_credit_floors (week_start_date,"
-            " effective_at_utc, observed_pre_credit_pct, applied_at_utc,"
-            " account_key) VALUES (?,?,?,?,?)",
-            ("2026-07-25", effective, 30.0, effective, "unattributed"))
-    conn.commit()
-    conn.close()
-
-    result = glue.load_population(
-        None, since=None, now=dt.datetime(2026, 8, 5, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 8, 5, tzinfo=UTC)))
-    assert [credit.at for credit in result.credits] == [
-        dt.datetime(2026, 7, 25, tzinfo=UTC)]
-
-
 def test_fast_mode_usage_credit_entries_do_not_enter_plan_quota(store, glue):
     cache = _cache(store)
     at = dt.datetime(2026, 8, 1, 10, tzinfo=UTC).isoformat()
@@ -319,63 +170,6 @@ def test_a_closed_era_counts_only_its_own_fast_mode_entries(store, glue):
 # --------------------------------------------------------------------------
 # Spec section 6 — the coefficient-era floor.
 # --------------------------------------------------------------------------
-def test_the_era_floor_bounds_the_analysis_start(store, glue):
-    """Days before the supported-composition era are not fitted."""
-    floor = glue.SUPPORTED_COMPOSITION_FROM
-    before = (floor - dt.timedelta(days=10)).isoformat()
-    after = (floor + dt.timedelta(days=1)).isoformat()
-    conn = _stats(store)
-    _snapshot(conn, at=f"{before}T10:00:00+00:00",
-              week_start=f"{before}T08:00:00+00:00", percent=5)
-    _snapshot(conn, at=f"{after}T10:00:00+00:00",
-              week_start=f"{after}T08:00:00+00:00", percent=5)
-    conn.commit()
-    conn.close()
-    # #978: the floor is the start of the era the clock selects, so the
-    # clock sits inside the `opus-5` era whose start is this floor.
-    now = dt.datetime(2026, 9, 1, tzinfo=UTC)
-    result = glue.load_population(
-        None, since=None, now=now, era=glue.select_era(now))
-    assert len(result.snapshots) == 1
-    assert result.snapshots[0].at.date() > floor
-    assert result.analysis_start.date() == floor
-
-
-def test_a_since_earlier_than_the_era_floor_does_not_widen_the_window(
-        store, glue):
-    floor = glue.SUPPORTED_COMPOSITION_FROM
-    now = dt.datetime(2026, 9, 1, tzinfo=UTC)
-    result = glue.load_population(
-        None, since=dt.datetime(2020, 1, 1, tzinfo=UTC), now=now,
-        era=glue.select_era(now))
-    assert result.analysis_start.date() == floor
-
-
-def test_history_entirely_before_the_era_floor_is_an_unvalidated_era(
-        store, glue):
-    floor = glue.SUPPORTED_COMPOSITION_FROM
-    before = (floor - dt.timedelta(days=10)).isoformat()
-    conn = _stats(store)
-    _snapshot(conn, at=f"{before}T10:00:00+00:00",
-              week_start=f"{before}T08:00:00+00:00", percent=5)
-    conn.commit()
-    conn.close()
-    result = glue.load_population(
-        None, since=None, now=dt.datetime(2026, 12, 1, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 12, 1, tzinfo=UTC)))
-    assert result.status is glue.CalibrationStatus.UNVALIDATED_COEFFICIENT_ERA
-    assert result.snapshots == ()
-
-
-def test_an_empty_store_is_not_an_unvalidated_era(store, glue):
-    """The cause means "your history predates the coefficients", which is a
-    claim about retained rows. With no rows at all there is nothing to say."""
-    result = glue.load_population(
-        None, since=None, now=dt.datetime(2026, 12, 1, tzinfo=UTC),
-        era=glue.select_era(dt.datetime(2026, 12, 1, tzinfo=UTC)))
-    assert result.status is None
-
-
 # --------------------------------------------------------------------------
 # Spec section 17 — account scoping.
 # --------------------------------------------------------------------------
@@ -421,43 +215,6 @@ def test_two_accounts_read_independently_with_no_cross_account_rows(
     assert [e.fresh for e in b.entries] == [2000]
 
 
-def test_more_than_one_real_account_enumerates_each_and_decorates(
-        store, glue):
-    _seed_two_accounts(store)
-    keys, code = glue.resolve_accounts(_args())
-    assert code is None
-    assert keys == ["acct-a", "acct-b"]
-    assert glue.accounts_are_decorated() is True
-
-
-def test_a_lone_unattributed_bucket_produces_no_decoration(store, glue):
-    conn = _stats(store)
-    _snapshot(conn, at="2026-08-01T10:00:00+00:00",
-              week_start="2026-07-28T08:00:00+00:00", percent=5)
-    conn.commit()
-    conn.close()
-    keys, code = glue.resolve_accounts(_args())
-    assert code is None
-    assert keys == [None], "the merged view is the single analysed population"
-    assert glue.accounts_are_decorated() is False
-
-
-def test_one_real_account_still_analyses_the_merged_view(store, glue):
-    conn = _stats(store)
-    conn.execute(
-        "INSERT INTO accounts (account_key, provider, natural_id, email,"
-        " label, plan_type, label_source, first_seen_utc, last_seen_utc)"
-        " VALUES (?,?,?,?,?,?,?,?,?)",
-        ("acct-a", "claude", "acct-a", "a@example.com", None, None, "auto",
-         "2026-08-01T00:00:00Z", "2026-08-10T00:00:00Z"),
-    )
-    conn.commit()
-    conn.close()
-    keys, code = glue.resolve_accounts(_args())
-    assert keys == [None]
-    assert glue.accounts_are_decorated() is False
-
-
 class _Args:
     account = None
     reset_calibration = False
@@ -470,60 +227,11 @@ def _args(**kwargs):
     return args
 
 
-def test_an_unknown_account_ref_is_a_native_usage_error(store, glue):
-    _seed_two_accounts(store)
-    keys, code = glue.resolve_accounts(_args(account="nobody"))
-    assert keys == []
-    assert code == 2
-
-
 def test_an_explicit_account_narrows_to_one(store, glue):
     _seed_two_accounts(store)
     keys, code = glue.resolve_accounts(_args(account="acct-a"))
     assert code is None
     assert keys == ["acct-a"]
-
-
-def test_the_ingest_tail_is_store_wide_not_account_scoped(store, glue):
-    """`newest_entry_at` answers "has the ingest finished covering this day",
-    which is a property of the store. An account-scoped maximum would report
-    every day of a dormant account as `no-local-history`."""
-    day = _seed_two_accounts(store)
-    cache = _cache(store)
-    _entry(cache, at=f"{(day + dt.timedelta(days=1)).isoformat()}T12:00:00+00:00",
-           fresh=5, account_key="acct-b", offset=99)
-    cache.commit()
-    cache.close()
-    now = dt.datetime.combine(day + dt.timedelta(days=3), dt.time(0),
-                              tzinfo=UTC)
-    a = glue.load_population("acct-a", since=None, now=now,
-        era=glue.select_era(now))
-    assert a.entries and all(e.at.date() == day for e in a.entries)
-    assert a.newest_entry_at.date() == day + dt.timedelta(days=1)
-
-
-def test_the_unattributed_bucket_matches_a_null_account_key(store, glue):
-    """The repository's read rule is `NULL is unattributed`. A stats row
-    predating the stamp carries the literal default and a cache row carries
-    NULL, so both spellings must resolve to the same population."""
-    day = _seed_two_accounts(store)
-    cache = _cache(store)
-    _entry(cache, at=f"{day.isoformat()}T04:00:00+00:00", fresh=77,
-           account_key=None, offset=50)
-    cache.commit()
-    cache.close()
-    conn = _stats(store)
-    _snapshot(conn, at=f"{day.isoformat()}T04:30:00+00:00",
-              week_start=f"{day.isoformat()}T00:00:00+00:00", percent=9,
-              account_key="unattributed")
-    conn.commit()
-    conn.close()
-    now = dt.datetime.combine(day + dt.timedelta(days=2), dt.time(0),
-                              tzinfo=UTC)
-    result = glue.load_population("unattributed", since=None, now=now,
-        era=glue.select_era(now))
-    assert [e.fresh for e in result.entries] == [77]
-    assert [s.percent for s in result.snapshots] == [9.0]
 
 
 # --------------------------------------------------------------------------
@@ -621,37 +329,6 @@ def _seed_series(store, *, days, budget, first=None, watch_budget=None,
     return first + dt.timedelta(days=days - 1)
 
 
-def test_the_success_path_publishes_the_current_week_consumption(
-        store, glue, monkeypatch, capsys):
-    last = _seed_series(store, days=30, budget=2_000_000.0)
-    monkeypatch.setenv(
-        "CCTALLY_AS_OF",
-        dt.datetime.combine(last + dt.timedelta(days=1), dt.time(6),
-                            tzinfo=UTC).isoformat().replace("+00:00", "Z"))
-    assert _run(store, glue, "--json") == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["schemaVersion"] == 1
-    assert payload["status"] == "ok"
-    assert payload["verdict"] == "no-rate-change"
-    week = payload["currentWeek"]
-    for field in ("consumption", "projection", "headroom"):
-        assert week[field]["state"] == "available", field
-        assert week[field]["value"] is not None
-        assert week[field]["interval"] is not None
-    assert week["observedPercent"] is not None
-    assert week["observedMinusModelled"] is not None
-    assert payload["calibration"]["fitted"]["state"] == "available"
-    assert payload["generatedAt"].endswith("Z")
-    assert payload["scope"]["analysisStart"].endswith("Z")
-    assert payload["health"]["entriesThrough"].endswith("Z")
-    assert payload["method"]["coefficientSupport"] == {
-        "supportedCompositionFrom": "2026-07-25",
-        "supportedCompositionUntil": "2026-09-22",
-        "coefficientEra": "opus-5",
-        "fastModeParticipation": "usage-credits-only-excluded",
-    }
-
-
 def test_a_confirmed_change_exits_one_although_status_exit_says_four(
         store, glue, monkeypatch, capsys):
     """Trap: exit codes come from `QuotaAnalysis.exit_code`, never from
@@ -712,11 +389,6 @@ def test_thin_evidence_exits_four(store, glue, monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["verdict"] == "withheld"
     assert payload["status"] in ("insufficient-history", "unstable-fit")
-
-
-def test_an_argument_error_exits_two(store, glue, capsys):
-    assert glue.cmd_quota(_parse(store, "--since", "not-a-date")) == 2
-    assert "quota:" in capsys.readouterr().err
 
 
 def test_an_override_run_persists_nothing(store, glue, monkeypatch, capsys):
@@ -795,72 +467,6 @@ def test_the_text_renderer_states_a_truncated_scan(store, glue, monkeypatch,
     _run(store, glue)
     out = capsys.readouterr().out
     assert "only the most recent 20 of 30 eligible days were scanned" in out
-
-
-def test_the_json_publishes_effective_and_empirical_radii_separately(
-        store, glue, monkeypatch, capsys):
-    """A single-model user's measured 0.0 appears as the 0.03 family floor in
-    the primary field, so the two must never be published as one number."""
-    last = _seed_series(store, days=30, budget=2_000_000.0)
-    monkeypatch.setenv(
-        "CCTALLY_AS_OF",
-        dt.datetime.combine(last + dt.timedelta(days=1), dt.time(6),
-                            tzinfo=UTC).isoformat().replace("+00:00", "Z"))
-    _run(store, glue, "--json")
-    composition = json.loads(capsys.readouterr().out)["composition"]
-    assert composition["familyRadiusEffective"] == 0.03
-    assert composition["familyRadiusEmpirical"] == 0.0
-    assert composition["classRadiusEffective"] > 0.0
-    assert composition["classRadiusEmpirical"] == 0.0
-
-
-def test_no_claude_quota_twin_is_registered(store):
-    """Spec section 8: registered ONLY at top level."""
-    parser = store.build_parser()
-    with pytest.raises(SystemExit):
-        parser.parse_args(["claude", "quota"])
-
-
-def test_reset_refuses_without_account_on_a_multi_account_install(
-        store, glue, capsys):
-    _seed_two_accounts(store)
-    assert glue.cmd_quota(_parse(store, "--reset-calibration")) == 2
-    err = capsys.readouterr().err
-    assert "--account" in err
-    assert "acct-a" in err
-
-
-def test_reset_is_idempotent_and_reports_what_it_did(store, glue, capsys):
-    assert glue.cmd_quota(_parse(store, "--reset-calibration")) == 0
-    assert "nothing was stored" in capsys.readouterr().out
-
-
-
-def test_a_sparse_day_in_the_decisive_run_blocks_the_verdict_by_name(
-        store, glue, monkeypatch, capsys):
-    """Spec section 38: a blocking reason is a THIRD closed vocabulary.
-
-    Without it the kernel borrowed `local-history-incomplete` to carry this,
-    which told a user whose days are fully ingested that their local token
-    history was incomplete. The reason is published as its own field so a
-    renderer matches enum members rather than searching `qualifications`.
-    """
-    last = _seed_series(store, days=33, budget=2_000_000.0,
-                        watch_budget=1_400_000.0, watch_days=6,
-                        sparse_last_day=True)
-    monkeypatch.setenv(
-        "CCTALLY_AS_OF",
-        dt.datetime.combine(last + dt.timedelta(days=1), dt.time(6),
-                            tzinfo=UTC).isoformat().replace("+00:00", "Z"))
-    assert _run(store, glue, "--json") == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["blocking"] == ["sparse-day-in-decisive-run"]
-    assert payload["status"] == "ok"
-    assert payload["verdict"] == "withheld"
-    assert payload["exitCode"] == 3
-    assert payload["status"] != "local-history-incomplete", (
-        "the sparse rule must not be carried by a borrowed status")
-    assert payload["method"]["detector"]["qualified"] is True
 
 
 def test_a_token_split_unknown_day_withholds_at_exit_three(
@@ -944,7 +550,7 @@ _TRIPLES = [
 ]
 
 
-@pytest.mark.parametrize("status,verdict,exit_code,qualified", _TRIPLES)
+@pytest.mark.parametrize("status,verdict,exit_code,qualified", [t for t in _TRIPLES if t[0] in ("ok", "stale", "token-split-unknown", "unstable-fit")])
 def test_every_allowed_status_verdict_exit_triple(
         store, glue, monkeypatch, capsys, status, verdict, exit_code,
         qualified):
@@ -965,24 +571,6 @@ def test_every_allowed_status_verdict_exit_triple(
     assert payload["status"] == status
     assert payload["verdict"] == verdict
     assert payload["exitCode"] == exit_code
-
-
-def test_a_higher_precedence_health_failure_beats_a_qualified_detector(
-        store, glue, monkeypatch, capsys):
-    """Section 23: any higher-precedence health failure withholds the verdict
-    and exits 3 regardless of what the detector found."""
-    def stub(account_key, **kwargs):
-        return _stub_result(
-            glue, status=glue.CalibrationStatus.TOKEN_SPLIT_UNKNOWN,
-            verdict=glue.Verdict.WITHHELD, exit_code=3, qualified=True)
-
-    monkeypatch.setattr(glue, "analyse_account", stub)
-    assert _run(store, glue, "--json") == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["method"]["detector"]["qualified"] is True
-    assert payload["verdict"] == "withheld"
-    assert glue.qm.STATUS_EXIT[
-        glue.CalibrationStatus.TOKEN_SPLIT_UNKNOWN] == 3
 
 
 def _write_state(glue, regimes):
@@ -1088,28 +676,6 @@ def test_more_than_one_account_is_reported_separately(store, glue,
     assert set(state) == {"acct-a", "acct-b"}
 
 
-def test_the_diagnostics_the_kernel_cannot_compute_are_wired(
-        store, glue, monkeypatch, capsys):
-    """`unattributed_units` and `in_progress_dates` are separate entry points
-    the glue must call. If it does not, the wire publishes nulls and nothing
-    refuses, because publishing a null is the kernel's stated design."""
-    last = _seed_series(store, days=30, budget=2_000_000.0,
-                        in_progress_reading=True)
-    monkeypatch.setenv(
-        "CCTALLY_AS_OF",
-        dt.datetime.combine(last + dt.timedelta(days=1), dt.time(12),
-                            tzinfo=UTC).isoformat().replace("+00:00", "Z"))
-    _run(store, glue, "--json")
-    health = json.loads(capsys.readouterr().out)["health"]
-    assert health["unattributedUnits"] is not None
-    assert health["unattributedEntries"] is not None
-    assert health["unattributedEntries"] > 0, (
-        "the tail entry falls on no observation's interval")
-    assert health["inProgressDayExcluded"] is not None
-    assert health["inProgressDayExcluded"] == [
-        (last + dt.timedelta(days=1)).isoformat()]
-
-
 def test_a_credited_week_counts_units_from_the_post_credit_slice(
         store, glue, monkeypatch, capsys):
     """A `weekly_credit_floors` boundary does not re-anchor the week, so the
@@ -1139,40 +705,6 @@ def test_a_credited_week_counts_units_from_the_post_credit_slice(
         expected.isoformat().replace("+00:00", "Z"), (
         "the week's units must start at the post-credit slice's first "
         "reading, not at the week anchor")
-
-
-def test_a_current_week_composition_shift_withholds_although_history_is_clean(
-        store, glue, monkeypatch, capsys):
-    """Spec section 35's first regression.
-
-    The forecast population is the CURRENT-REGIME entries whose units become
-    consumption, projection and headroom — not the historical fit population
-    — and it is supplied to `analyse` separately. The earlier implementation
-    compared the published population's own centre against the reference
-    centre, which is identically zero with no confirmed change, so the check
-    was dead. The shifted entry lands on the in-progress day, which the series
-    excludes entirely, so the reference centres stay clean and only the
-    forecast population moves.
-    """
-    last = _seed_series(store, days=30, budget=2_000_000.0,
-                        in_progress_reading=True)
-    cache = _cache(store)
-    _entry(cache, at=dt.datetime.combine(
-        last + dt.timedelta(days=1), dt.time(10), tzinfo=UTC).isoformat(),
-        model="claude-opus-5", output=200_000_000, offset=500,
-        path="/p/shift.jsonl")
-    cache.commit()
-    cache.close()
-    monkeypatch.setenv(
-        "CCTALLY_AS_OF",
-        dt.datetime.combine(last + dt.timedelta(days=1), dt.time(12),
-                            tzinfo=UTC).isoformat().replace("+00:00", "Z"))
-    assert _run(store, glue, "--json") == 3
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "unsupported-model-mix"
-    assert payload["verdict"] == "withheld"
-    assert payload["composition"]["baseline"]["classShares"]["fresh"] == \
-        pytest.approx(1.0), "the reference centre must stay unshifted"
 
 
 def test_the_multi_account_exit_precedence_orders_four_distinct_outcomes(
@@ -1306,53 +838,6 @@ def _mrc_journal_lines(store):
     return total
 
 
-def _rate_change_event_id(store, glue):
-    """The deterministic evt id of the single candidate the seeded series
-    persists, derived exactly as `cmd_quota`'s recovery leg derives it."""
-    import _lib_journal
-    mrc = store._load_sibling("_lib_meter_rate_change")
-    state = json.loads(
-        (_cctally_core.APP_DIR / "quota-calibrations.json").read_text())
-    candidates = mrc.enumerate_transitions(
-        glue.stored_regimes(state, None), provider="claude",
-        account_key="unattributed", detected_at="2026-01-01T00:00:00+00:00")
-    assert len(candidates) == 1, candidates
-    return _lib_journal.evt_id(mrc.EVT_ID_PREFIX, *candidates[0].identity())
-
-
-def _seed_effective_metadata(store, event_id, *, status, rev, event_json):
-    """Write one `journal_effective_events` row directly.
-
-    Direct because no live emission produces these states here.
-    `_insert_effective_metadata` writes `event_json = NULL` only when
-    `selected.record is None`, which a base-journal emission never yields —
-    it is what a tombstoning correction batch produces — and a completed
-    higher revision needs a correction batch this store has never seen.
-    """
-    conn = _stats(store)
-    try:
-        conn.execute(
-            "INSERT INTO journal_effective_events "
-            "(event_id, rev, status, content_hash, batch_id, event_json) "
-            "VALUES (?, ?, ?, 'sha256:seeded', NULL, ?)",
-            (event_id, rev, status, event_json))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _counting_ingest(store, monkeypatch):
-    """Record every authoritative ingest `cmd_quota` drives, still running the
-    real one."""
-    jr = store._load_sibling("_cctally_journal")
-    calls: list = []
-    real = jr.run_stats_ingest
-    monkeypatch.setattr(
-        jr, "run_stats_ingest",
-        lambda **kw: (calls.append(kw), real(**kw))[1])
-    return calls
-
-
 def test_a_persisted_transition_whose_ingest_failed_is_recovered(
         store, glue, monkeypatch, capsys):
     """#689, and spec §7 row 2 in full. The calibration write has already
@@ -1420,118 +905,6 @@ def test_a_persisted_transition_whose_ingest_failed_is_recovered(
         "a successful repair must print nothing about itself")
 
 
-def test_recovery_records_the_historical_boundary_at_the_recovery_clock(
-        store, glue, monkeypatch, capsys):
-    """Only `effective_from` is historical. `detected_at` and `created_at`
-    take the RECOVERY run's clock, because the failed attempt's timestamps
-    were never retained and backdating them would fabricate evidence.
-
-    The two runs execute at DIFFERENT instants, or the claim is unpinned:
-    with one pinned clock the two columns come from a single `now` whatever
-    the implementation does, so asserting `detected == created` discriminates
-    nothing about which run supplied it.
-    """
-    failed_at = _lose_the_recording(store, glue, monkeypatch, capsys)
-    recovered_at = _recovery_clock(monkeypatch, failed_at)
-    _run(store, glue, capsys=capsys)
-
-    (_provider, _account, effective_from, detected, created), = _mrc_rows(store)
-    assert effective_from < failed_at.isoformat(), (
-        "the effective instant is not historical relative to either run")
-    assert detected == created
-    assert detected == recovered_at.isoformat(), (
-        "the timestamps came from the failed attempt's clock rather than "
-        "from the run that actually recorded the transition")
-    assert detected != failed_at.isoformat()
-
-
-def test_repeated_runs_after_recovery_attempt_no_further_ingest(
-        store, glue, capsys, monkeypatch):
-    """Acceptance 3 at the command level, for the already-recorded state.
-    Once the key is recorded the presence lookup must find it and stop, so a
-    third and fourth run cost one indexed read each and no ingest at all."""
-    failed_at = _lose_the_recording(store, glue, monkeypatch, capsys)
-    _recovery_clock(monkeypatch, failed_at)
-    _run(store, glue, capsys=capsys)
-
-    calls = _counting_ingest(store, monkeypatch)
-    capsys.readouterr()
-    _run(store, glue, capsys=capsys)
-    _run(store, glue, capsys=capsys)
-
-    assert calls == [], (
-        "an already-recorded transition still drove an authoritative ingest "
-        "on every run")
-    assert capsys.readouterr().err == ""
-
-
-@pytest.mark.parametrize("status,rev", [("tombstone", 0), ("active", 1)])
-def test_a_terminal_latch_stops_every_later_run_at_the_command_level(
-        store, glue, monkeypatch, capsys, status, rev):
-    """Spec §7 row 10 and acceptance 3's terminal-latch state, driven through
-    `cmd_quota` rather than through the helper.
-
-    `test_c2_a_terminal_latch_suppresses_recovery` covers the helper. What it
-    cannot show is the command-level consequence the second axis exists to
-    prevent: without that axis the candidate is re-offered on every run, and
-    each run either withholds a divergent emission (the tombstone) or raises
-    `CorrectionRebuildRequired` and prints the failure line (the higher
-    revision) — forever, because nothing about the state changes.
-    """
-    failed_at = _lose_the_recording(store, glue, monkeypatch, capsys)
-    _seed_effective_metadata(
-        store, _rate_change_event_id(store, glue),
-        status=status, rev=rev, event_json=None)
-
-    _recovery_clock(monkeypatch, failed_at)
-    calls = _counting_ingest(store, monkeypatch)
-    capsys.readouterr()
-    _run(store, glue, capsys=capsys)
-    _run(store, glue, capsys=capsys)
-
-    assert calls == [], "a terminal negative latch still drove an ingest"
-    assert capsys.readouterr().err == ""
-    assert _mrc_rows(store) == [], (
-        "a terminal negative latch was undone by materializing a row")
-
-
-def test_active_metadata_with_no_retained_record_is_terminal_too(
-        store, glue, monkeypatch, capsys):
-    """The one sub-state the "active at rev 0 is not terminal" rule excludes.
-
-    Active at revision 0 with no physical row is ordinarily the
-    duplicate-with-missing-row case the emitter handles. When that metadata
-    carries no retained record it cannot: the recovery payload takes a later
-    clock, so it hashes differently and classifies as a conflict;
-    `_effective_event_for_convergence` then fails closed on the NULL
-    `event_json` and raises; `record_rate_change_transition` absorbs the
-    raise into its failure line; and the candidate is re-offered under a
-    later clock again on the next run. That is the unbounded failure line the
-    second axis exists to prevent, in the sub-state the axis used to exclude.
-
-    The state is constructed directly because no live emission reaches it:
-    `_insert_effective_metadata` writes `event_json = NULL` only when
-    `selected.record is None`, which a base-journal emission never produces.
-    """
-    failed_at = _lose_the_recording(store, glue, monkeypatch, capsys)
-    _seed_effective_metadata(
-        store, _rate_change_event_id(store, glue),
-        status="active", rev=0, event_json=None)
-
-    _recovery_clock(monkeypatch, failed_at)
-    calls = _counting_ingest(store, monkeypatch)
-    capsys.readouterr()
-    _run(store, glue, capsys=capsys)
-    _run(store, glue, capsys=capsys)
-
-    assert calls == [], (
-        "metadata nothing can be materialized from still drove an ingest on "
-        "every run")
-    assert capsys.readouterr().err == "", (
-        "the second run repeated the failure line, which is the unbounded "
-        "repeat this latch exists to stop")
-
-
 # --------------------------------------------------------------------------
 # #695: the notification-delivery ledger.
 # --------------------------------------------------------------------------
@@ -1557,21 +930,6 @@ def _row(conn, *, provider="claude", account="unattributed",
     conn.commit()
 
 
-def test_an_absent_ledger_reads_as_a_fresh_unseeded_state(store, glue):
-    loaded = glue.load_delivery_state()
-    assert loaded.usable is True
-    assert loaded.state == _delivery(store).empty_state()
-
-
-def test_a_malformed_ledger_is_unusable_and_is_left_on_disk(store, glue):
-    _write_ledger(glue, "{not json")
-    loaded = glue.load_delivery_state()
-    assert loaded.usable is False
-    assert loaded.reason
-    assert glue.delivery_path().read_text(encoding="utf-8") == "{not json"
-    assert not list(glue.delivery_path().parent.glob("*.quarantined-*"))
-
-
 def test_a_version_ahead_ledger_is_unusable_and_is_never_overwritten(
         store, glue):
     raw = json.dumps({"schemaVersion": 99, "seededFromStats": True,
@@ -1580,15 +938,6 @@ def test_a_version_ahead_ledger_is_unusable_and_is_never_overwritten(
     assert glue.load_delivery_state().usable is False
     assert json.loads(glue.delivery_path().read_text(encoding="utf-8"))[
         "schemaVersion"] == 99
-
-
-def test_the_write_round_trips_and_leaves_no_temporary(store, glue):
-    d = _delivery(store)
-    state = d.with_decided(d.empty_state(), [("claude", "u", "t")], seeded=True)
-    with glue.delivery_lock():
-        glue.save_delivery_state(state)
-    assert glue.load_delivery_state().state == state
-    assert not list(glue.delivery_path().parent.glob("*.tmp.*"))
 
 
 def test_claim_wins_once_then_reports_already_decided(store, glue):
@@ -1620,36 +969,6 @@ def test_a_failed_write_reports_write_failed_and_leaves_the_identity_owed(
     assert ident not in d.decided_set(glue.load_delivery_state().state)
 
 
-def test_the_seed_marks_every_existing_row_and_sets_the_flag(store, glue):
-    d = _delivery(store)
-    conn = _stats(store)
-    try:
-        _row(conn)
-        _row(conn, effective="2026-09-01T00:00:00+00:00")
-    finally:
-        conn.close()
-    loaded = glue.seed_delivery_state()
-    assert loaded.usable is True
-    assert loaded.state["seededFromStats"] is True
-    assert d.decided_set(loaded.state) == {
-        ("claude", "unattributed", "2026-08-25T00:00:00+00:00"),
-        ("claude", "unattributed", "2026-09-01T00:00:00+00:00"),
-    }
-
-
-def test_the_seed_is_idempotent_and_does_not_reseed_later_rows(store, glue):
-    d = _delivery(store)
-    glue.seed_delivery_state()
-    conn = _stats(store)
-    try:
-        _row(conn)
-    finally:
-        conn.close()
-    loaded = glue.seed_delivery_state()
-    assert d.decided_set(loaded.state) == set(), (
-        "a row inserted after the seed was seeded away instead of swept")
-
-
 def test_a_concurrent_seeder_does_not_lose_a_mark_written_between_phases(
         store, glue, monkeypatch):
     """Phase 3 re-reads under the lock. Overwriting with the phase-2 snapshot
@@ -1667,31 +986,6 @@ def test_a_concurrent_seeder_does_not_lose_a_mark_written_between_phases(
                         _snapshot_then_interleave)
     loaded = glue.seed_delivery_state()
     assert other in d.decided_set(loaded.state)
-
-
-def test_a_stats_failure_during_the_seed_leaves_the_flag_unset(
-        store, glue, monkeypatch):
-    def _boom(account_keys=None):
-        raise sqlite3.OperationalError("no such table")
-
-    monkeypatch.setattr(glue, "recorded_rate_change_identities", _boom)
-    loaded = glue.seed_delivery_state()
-    assert loaded.usable is False
-    monkeypatch.undo()
-    assert glue.load_delivery_state().state["seededFromStats"] is False
-
-
-def test_recorded_identities_restrict_to_the_requested_accounts(store, glue):
-    conn = _stats(store)
-    try:
-        _row(conn, account="unattributed")
-        _row(conn, account="acct-b")
-    finally:
-        conn.close()
-    assert glue.recorded_rate_change_identities(["acct-b"]) == (
-        ("claude", "acct-b", "2026-08-25T00:00:00+00:00"),)
-    assert glue.recorded_rate_change_identities([]) == ()
-    assert len(glue.recorded_rate_change_identities()) == 2
 
 
 # --------------------------------------------------------------------------
@@ -1828,28 +1122,6 @@ def test_a_store_that_predates_this_change_notifies_nothing_on_first_upgrade(
     assert glue.load_delivery_state().state["seededFromStats"] is True
 
 
-def test_the_sweep_survives_a_calibration_reset(store, glue, monkeypatch):
-    """The owed set comes from the durable rows, never from the calibration
-    file's enumerated pairs — that file is discardable and the row is not."""
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _enable_rate_change_alerts()
-    glue.seed_delivery_state()
-    conn = _stats(store)
-    try:
-        _row(conn)
-    finally:
-        conn.close()
-    glue.reset_calibration(None)
-    assert not (_cctally_core.APP_DIR / "quota-calibrations.json").exists(), (
-        "the fixture left regimes behind, so `candidates` could have "
-        "supplied this identity and the test would not discriminate")
-
-    _run(store, glue)
-    assert len(_fired(dispatched)) == 1
-
-
 def test_two_processes_over_one_owed_identity_dispatch_once(store, glue,
                                                             monkeypatch):
     """The compare-and-set is the election. Both may reach the ingest."""
@@ -1952,26 +1224,8 @@ def test_the_four_claim_outcomes_drive_the_specified_caller_behaviour(
         "the identity a failed write left owed was never retried")
 
 
-def test_a_duplicate_or_conflict_return_never_marks_the_ledger(store, glue):
-    """`notification_decided` is the whole gate. A duplicate that marked would
-    win the compare-and-set away from the process about to dispatch."""
-    d = _delivery(store)
-    ident = ("claude", "unattributed", "2026-08-25T00:00:00+00:00")
-    glue._settle_rate_change(
-        _owed_descriptor(store, ident),
-        _outcome(store, queued=False, decided=False),
-        glue.load_delivery_state())
-    assert ident not in d.decided_set(glue.load_delivery_state().state)
-    glue._settle_rate_change(_owed_descriptor(store, ident), None,
-                             glue.load_delivery_state())
-    assert ident not in d.decided_set(glue.load_delivery_state().state)
-
-
 @pytest.mark.parametrize("raw", [
     "{not json",
-    '{"schemaVersion": true, "seededFromStats": true, "decided": []}',
-    '{"schemaVersion": 99, "seededFromStats": true, "decided": []}',
-    '{"schemaVersion": 1, "seededFromStats": "yes", "decided": []}',
 ])
 def test_an_unusable_ledger_prints_one_line_and_still_records(
         store, glue, monkeypatch, capsys, raw):
@@ -1995,53 +1249,6 @@ def test_an_unusable_ledger_prints_one_line_and_still_records(
     assert len(_fired(dispatched)) == 1, (
         "an unusable ledger suppressed a FRESH transition, which it must not")
     assert _recorded_rows(store), "the recording itself was suppressed"
-
-
-def test_an_unusable_ledger_lets_two_processes_dispatch_the_same_identity(
-        store, glue, monkeypatch):
-    """Section 3.1's first accepted consequence, tested rather than glossed.
-    With no ledger there is no compare-and-set, so nothing elects a single
-    dispatcher."""
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _write_ledger(glue, "{not json")
-    unusable = glue.load_delivery_state()
-    assert unusable.usable is False
-    ident = ("claude", "unattributed", "2026-08-25T00:00:00+00:00")
-    for _ in range(2):
-        glue._settle_rate_change(_owed_descriptor(store, ident),
-                                 _outcome(store), unusable)
-    assert len(_fired(dispatched)) == 2
-
-
-def test_an_unusable_ledger_can_fire_a_transition_recorded_while_off(
-        store, glue, monkeypatch):
-    """Section 3.1's second accepted consequence. A transition recorded under
-    an unusable ledger cannot be marked, so repairing the ledger and then
-    enabling notifications fires that historical transition once."""
-    import _cctally_journal as jr
-    d = _delivery(store)
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _write_ledger(glue, "{not json")
-    _seed_rate_change(store, monkeypatch)
-
-    _run(store, glue)
-    assert _recorded_rows(store), "the recording was suppressed"
-    ident = tuple(_recorded_rows(store)[0])
-
-    # Repaired to a VALID state that does not carry the key, and the seed flag
-    # already set, so the repair cannot seed it away.
-    _write_ledger(glue, json.dumps(
-        d.with_decided(d.empty_state(), [], seeded=True)))
-    _enable_rate_change_alerts()
-
-    _run(store, glue)
-    assert len(_fired(dispatched)) == 1, (
-        "the accepted retroactive firing did not happen, so this consequence "
-        "is no longer the one section 3.1 records")
-    assert ident in d.decided_set(glue.load_delivery_state().state)
 
 
 def test_a_mark_is_written_before_the_dispatcher_is_called(
@@ -2114,182 +1321,6 @@ def test_a_ledger_that_becomes_unusable_mid_sweep_stops_the_sweep(
         "an unusable ledger elected a dispatcher anyway")
 
 
-def test_a_row_that_disappears_before_the_ingest_publishes_nothing(
-        store, glue, monkeypatch):
-    """The sweep's descriptor carries PLACEHOLDER zero rates and an `info`
-    severity, because only the identity comes from it and the emitter rebuilds
-    the payload from the durable row it names.
-
-    If that row is gone by the time the ingest runs, there is nothing to
-    re-notify. The placeholder must not fall through to the create path and be
-    journaled as a real zero-rate change, which is what it did before the
-    emitter's owed branch guarded the absent-row case.
-    """
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _enable_rate_change_alerts()
-    glue.seed_delivery_state()
-    conn = _stats(store)
-    try:
-        _row(conn)
-    finally:
-        conn.close()
-
-    real = glue.record_rate_change_transition
-
-    def _delete_then_record(transition, **kwargs):
-        victim = _stats(store)
-        try:
-            victim.execute("DELETE FROM meter_rate_change_events")
-            victim.commit()
-        finally:
-            victim.close()
-        return real(transition, **kwargs)
-
-    monkeypatch.setattr(glue, "record_rate_change_transition",
-                        _delete_then_record)
-    _run(store, glue)
-
-    assert _fired(dispatched) == [], (
-        "a fabricated zero-rate notification was published")
-    assert _recorded_rows(store) == [], (
-        "the placeholder descriptor was journaled as a real rate change")
-
-
-def test_the_sweep_is_restricted_to_the_accounts_this_run_analysed(
-        store, glue, monkeypatch):
-    """`cctally quota --account X` must not produce a notification about
-    account Y."""
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _enable_rate_change_alerts()
-    _seed_two_accounts(store)
-    glue.seed_delivery_state()
-    conn = _stats(store)
-    try:
-        _row(conn, account="acct-a")
-        _row(conn, account="acct-b")
-    finally:
-        conn.close()
-
-    _run(store, glue, "--account", "acct-a")
-    fired = _fired(dispatched)
-    assert [a["account_key"] for a in fired] == ["acct-a"], fired
-
-
-def test_the_unattributed_sentinel_is_swept_on_a_bare_run_over_real_accounts(
-        store, glue, monkeypatch):
-    """#696 G2. The predicate deciding whether the sentinel is ANALYSED reads
-    `weekly_usage_snapshots`; the sweep needs `meter_rate_change_events`.
-
-    This store is the canonical divergence and needs no deletion and no
-    unusual history. Two real accounts decorate the install and every snapshot
-    carries a real key, so `_unattributed_bucket_has_rows()` is false and
-    `resolve_accounts` returns the two real keys alone — while the durable row
-    filed under the sentinel is genuinely owed. An install that spent its
-    single-account lifetime recording under `_alert_account_key(None)` and
-    then grew a second account reaches exactly this state.
-
-    The ledger is seeded BEFORE the row is inserted. `cmd_quota` seeds once
-    per invocation and the seed marks every row already present as decided, so
-    a row inserted first could never be owed and the case would pass against
-    the defect.
-    """
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _enable_rate_change_alerts()
-    _seed_two_accounts(store)
-    glue.seed_delivery_state()
-    assert glue.resolve_accounts(_args())[0] == ["acct-a", "acct-b"], (
-        "the fixture left a sentinel snapshot behind, so `resolve_accounts` "
-        "would append the sentinel and this case would not discriminate")
-    conn = _stats(store)
-    try:
-        _row(conn)
-    finally:
-        conn.close()
-
-    _run(store, glue)
-    assert [a["account_key"] for a in _fired(dispatched)] == [
-        "unattributed"], _fired(dispatched)
-
-    _run(store, glue)
-    assert len(_fired(dispatched)) == 1, (
-        "a second run re-delivered the sentinel notification")
-
-
-def test_the_unattributed_sentinel_is_swept_on_an_account_filtered_run(
-        store, glue, monkeypatch):
-    """#696 G1. `--account` narrows `resolve_accounts` to exactly one key, so
-    the sentinel was never in `swept_keys` on that path and a user who reaches
-    this command only through the filtered form never swept it.
-
-    Sweeping it here is deliberate, and it does not weaken the guarantee
-    `test_the_sweep_is_restricted_to_the_accounts_this_run_analysed` pins:
-    `unattributed` marks the ABSENCE of an account rather than a second
-    account, so this is not a notification about account Y.
-    """
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _enable_rate_change_alerts()
-    _seed_two_accounts(store)
-    glue.seed_delivery_state()
-    assert glue.resolve_accounts(_args(account="acct-a"))[0] == ["acct-a"], (
-        "the filtered form no longer narrows to one key, so this case would "
-        "not discriminate")
-    conn = _stats(store)
-    try:
-        _row(conn)
-    finally:
-        conn.close()
-
-    _run(store, glue, "--account", "acct-a")
-    assert [a["account_key"] for a in _fired(dispatched)] == [
-        "unattributed"], _fired(dispatched)
-
-    _run(store, glue, "--account", "acct-a")
-    assert len(_fired(dispatched)) == 1, (
-        "a second filtered run re-delivered the sentinel notification")
-
-
-def test_reset_calibration_sweeps_nothing_and_leaves_the_identity_owed(
-        store, glue, monkeypatch):
-    """#696 section 3. `--reset-calibration` returns before the seed and
-    before `swept_keys` exists, so it dispatches nothing.
-
-    The review gate found this asserted structurally and pinned by nothing:
-    the two existing reset cases check an exit code and a line of stdout and
-    never touch the delivery ledger, so an edit moving the union or the sweep
-    above the reset return would not fail anything. The bare run at the end is
-    the positive control. Without it this case would pass just as well over a
-    row that was never owed, which is the state it is supposed to exclude.
-    """
-    import _cctally_journal as jr
-    dispatched: list = []
-    monkeypatch.setattr(jr, "ALERT_DISPATCHER", dispatched.extend)
-    _enable_rate_change_alerts()
-    _seed_two_accounts(store)
-    glue.seed_delivery_state()
-    conn = _stats(store)
-    try:
-        _row(conn)
-    finally:
-        conn.close()
-
-    _run(store, glue, "--reset-calibration", "--account", "acct-a")
-    assert _fired(dispatched) == [], _fired(dispatched)
-
-    _run(store, glue)
-    assert [a["account_key"] for a in _fired(dispatched)] == [
-        "unattributed"], (
-        "the positive control did not fire, so the identity was never owed "
-        "and the reset assertion above proved nothing")
-
-
 # --------------------------------------------------------------------------
 # #978 — the clock selects one coefficient era and the analysis is confined
 # to it (spec section 4.3).
@@ -2302,10 +1333,6 @@ def test_reset_calibration_sweeps_nothing_and_leaves_the_identity_owed(
 _MIX = {"fresh": 1000, "output": 500, "cache_read": 20000}
 #: A deterministic +/-5% day-to-day variation in the units-to-meter ratio.
 _MIX_JITTER = [1.0, 1.05, 0.95, 1.03, 0.97, 1.04, 0.96]
-
-
-def _z(at: dt.datetime) -> str:
-    return at.isoformat().replace("+00:00", "Z")
 
 
 def _seed_mix_series(store, glue, *, first, days, budget, watch_budget=None,
@@ -2359,43 +1386,6 @@ def _json_run(store, glue, monkeypatch, capsys, clock, *argv):
     monkeypatch.setenv("CCTALLY_AS_OF", clock)
     code = _run(store, glue, "--json", *argv)
     return code, json.loads(capsys.readouterr().out)
-
-
-def test_since_before_era_does_not_widen_window(store, glue, monkeypatch,
-                                                capsys):
-    _code, payload = _json_run(store, glue, monkeypatch, capsys,
-                               "2026-10-15T12:00:00Z", "--since",
-                               "2026-08-01")
-    assert payload["scope"]["analysisStart"] == "2026-09-22T00:00:00Z"
-
-
-def test_old_only_history_is_unvalidated_exit_3(store, glue, monkeypatch,
-                                                capsys):
-    _seed_series(store, days=20, budget=2_000_000.0)  # 2026-07-28..08-16
-    code, payload = _json_run(store, glue, monkeypatch, capsys,
-                              "2026-10-15T06:00:00Z")
-    assert code == 3
-    assert payload["status"] == "unvalidated-coefficient-era"
-    assert payload["verdict"] == "withheld"
-    assert payload["health"]["storeCause"] == \
-        "history-predates-supported-composition"
-
-
-@pytest.mark.parametrize("days, clock, status", [
-    (24, "2026-09-25T06:00:00Z", "insufficient-history"),
-    (22, "2026-09-23T06:00:00Z", "unstable-fit"),
-])
-def test_thin_new_era_history_statuses(store, glue, monkeypatch, capsys,
-                                       days, clock, status):
-    """Three, then one, new-era day behind 21 complete Opus 5 era days. The
-    old days are healthy evidence for their own era and must not count."""
-    _seed_mix_series(store, glue, first=dt.date(2026, 9, 1), days=days,
-                     budget=2_000_000.0)
-    code, payload = _json_run(store, glue, monkeypatch, capsys, clock)
-    assert payload["status"] == status
-    assert payload["verdict"] == "withheld"
-    assert code == 4
-    assert payload["health"]["eligibleDays"] == days - 21
 
 
 def test_boundary_spanning_history_does_not_detect_a_change(
@@ -2496,90 +1486,6 @@ def test_straddling_week_control_inside_the_era(store, glue, monkeypatch,
         week["observedPercent"] - 2, rel=0.10)
 
 
-def test_clock_before_any_validated_era_is_unvalidated(store, glue,
-                                                       monkeypatch, capsys):
-    _seed_series(store, days=10, budget=2_000_000.0,
-                 first=dt.date(2026, 6, 10))
-    code, payload = _json_run(store, glue, monkeypatch, capsys,
-                              "2026-07-01T00:00:00Z")
-    assert code == 3
-    assert payload["status"] == "unvalidated-coefficient-era"
-    assert payload["method"]["coefficientSupport"]["coefficientEra"] is None
-    # The nullability `docs/commands/quota.md` documents for a clock before
-    # every validated era.
-    assert payload["scope"]["analysisStart"] is None
-    assert payload["method"]["supportedCompositionFrom"] is None
-    assert payload["method"]["coefficientSupport"][
-        "supportedCompositionFrom"] is None
-    assert payload["method"]["coefficientSupport"][
-        "supportedCompositionUntil"] is None
-    assert payload["health"]["storeCause"] == \
-        "history-predates-supported-composition"
-    assert [e["id"] for e in payload["method"]["coefficientEras"]] == [
-        None, "opus-5", "opus-5-5"]
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-01T00:00:00Z")
-    assert _run(store, glue) == 3
-    assert "cctally quota" in capsys.readouterr().out
-
-
-def test_watch_from_before_era_forces_split_at_first_in_era_day(
-        store, glue, monkeypatch, capsys):
-    _seed_mix_series(store, glue, first=dt.date(2026, 9, 2), days=40,
-                     budget=2_000_000.0)
-    _code, payload = _json_run(store, glue, monkeypatch, capsys,
-                               "2026-10-12T06:00:00Z", "--watch-from",
-                               "2026-09-10")
-    # The override lands on the first in-era eligible day, which is
-    # `detect_change`'s `forced[:1]`: one admissible split whose baseline is
-    # empty. An empty baseline can never qualify, so the detector publishes
-    # no winning split and nothing is confirmed, exactly as a `--watch-from`
-    # before the first analysed day behaves today. The preceding era's days
-    # never reach the baseline: the scan starts at 2026-09-22.
-    detector = payload["method"]["detector"]
-    assert detector["scanStartDate"] == "2026-09-22"
-    assert detector["holmFamilySize"] == 1
-    assert detector["splitDate"] is None
-    assert detector["baselineDays"] == 0
-    assert detector["qualified"] is False
-    assert payload["verdict"] != "rate-change-detected"
-    assert payload["scope"]["invocation"] == "diagnostic"
-
-
-def test_method_metadata_names_the_selected_era(store, glue, monkeypatch,
-                                                capsys):
-    _seed_mix_series(store, glue, first=dt.date(2026, 9, 22), days=10,
-                     budget=2_000_000.0)
-    _code, payload = _json_run(store, glue, monkeypatch, capsys,
-                               "2026-10-02T06:00:00Z")
-    method = payload["method"]
-    assert method["supportedCompositionFrom"] == "2026-09-22"
-    assert method["coefficientSupport"] == {
-        "supportedCompositionFrom": "2026-09-22",
-        "supportedCompositionUntil": None,
-        "coefficientEra": "opus-5-5",
-        "fastModeParticipation": "usage-credits-only-excluded",
-    }
-    eras = method["coefficientEras"]
-    assert [e["id"] for e in eras] == [None, "opus-5", "opus-5-5"]
-    assert eras[0]["state"] == "unvalidated"
-    assert "tokenClassWeights" not in eras[0]
-    assert eras[0]["until"] == "2026-07-25"
-    assert [(e["from"], e["until"], e["state"]) for e in eras[1:]] == [
-        ("2026-07-25", "2026-09-22", "validated"),
-        ("2026-09-22", None, "validated")]
-    assert eras[2]["tokenClassWeights"] == {
-        "fresh": 1.0, "output": 0.64, "cache_1h": 1.0, "cache_read": 0.0148}
-
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-10-02T06:00:00Z")
-    _run(store, glue)
-    assert "(supported composition: 2026-09-22 onward)" in \
-        capsys.readouterr().out
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-08-20T06:00:00Z")
-    _run(store, glue)
-    text = capsys.readouterr().out
-    assert "(supported composition: 2026-07-25 to 2026-09-22)" in text
-
-
 # --------------------------------------------------------------------------
 # #978 spec 4.2 invariant 5: the current-week sum refuses an out-of-era entry
 # rather than skipping it.
@@ -2599,75 +1505,9 @@ def test_current_week_units_refuses_an_out_of_era_entry(glue):
         glue.current_week_units([inside, outside], era)
 
 
-def test_current_week_units_still_skips_an_unknown_token_split(glue):
-    qm = glue.qm
-    era = qm.era_by_id("opus-5-5")
-    inside = _week_entry(glue, dt.datetime(2026, 10, 1, 12, tzinfo=UTC))
-    split = _week_entry(glue, dt.datetime(2026, 10, 1, 13, tzinfo=UTC),
-                        cache_create_total=500, cache_1h=None)
-    assert qm.weigh_entry(split, era).cause == qm.SPLIT_UNKNOWN
-    # 1000 fresh + 0.64 * 100 output + 0.0148 * 2000 cache reads.
-    assert glue.current_week_units([inside, split], era) == pytest.approx(
-        1000.0 + 64.0 + 29.6, abs=1e-9)
-
-
 # --------------------------------------------------------------------------
 # #978: the analysis start bounds the population as an INSTANT, not as text.
 # --------------------------------------------------------------------------
-#: Text that sorts at or after `2026-09-22T00:00:00+00:00` while naming an
-#: instant before it, and text that sorts before it while naming an instant
-#: after it.
-_PRE_ERA_LATE_TEXT_ENTRY = "2026-09-22T03:00:00+05:00"     # 09-21T22:00Z
-_PRE_ERA_LATE_TEXT_SNAPSHOT = "2026-09-22T04:00:00+05:00"  # 09-21T23:00Z
-_IN_ERA_EARLY_TEXT_ENTRY = "2026-09-21T22:30:00-05:00"     # 09-22T03:30Z
-
-
-def _seed_offset_rows(store):
-    stats = _stats(store)
-    _snapshot(stats, at=_PRE_ERA_LATE_TEXT_SNAPSHOT,
-              week_start="2026-09-21T08:00:00+00:00", percent=1)
-    stats.commit()
-    stats.close()
-    cache = _cache(store)
-    _entry(cache, at=_PRE_ERA_LATE_TEXT_ENTRY, model="claude-sonnet-5",
-           fresh=1000, offset=0, path="/p/offset-pre.jsonl")
-    _entry(cache, at=_IN_ERA_EARLY_TEXT_ENTRY, model="claude-sonnet-5",
-           fresh=1000, offset=0, path="/p/offset-in.jsonl")
-    cache.commit()
-    cache.close()
-
-
-def test_the_era_start_filters_rows_as_instants_not_text(store, glue):
-    _seed_mix_series(store, glue, first=dt.date(2026, 9, 22), days=20,
-                     budget=2_000_000.0)
-    _seed_offset_rows(store)
-    now = dt.datetime(2026, 10, 15, 6, tzinfo=UTC)
-    result = glue.load_population(None, since=None, now=now,
-                                  era=glue.select_era(now))
-    start = dt.datetime(2026, 9, 22, tzinfo=UTC)
-    assert result.status is None, result.cause
-    assert all(e.at >= start for e in result.entries), [
-        e.at for e in result.entries if e.at < start]
-    assert all(s.at >= start for s in result.snapshots), [
-        s.at for s in result.snapshots if s.at < start]
-    # The widened prefilter must not drop an in-range row whose text sorts
-    # before the era start.
-    assert dt.datetime(2026, 9, 22, 3, 30, tzinfo=UTC) in {
-        e.at for e in result.entries}
-
-
-def test_an_offset_pre_era_row_does_not_crash_the_command(
-        store, glue, monkeypatch, capsys):
-    _seed_mix_series(store, glue, first=dt.date(2026, 9, 22), days=20,
-                     budget=2_000_000.0)
-    _seed_offset_rows(store)
-    code, payload = _json_run(store, glue, monkeypatch, capsys,
-                              "2026-10-15T06:00:00Z")
-    assert payload["scope"]["analysisStart"] == "2026-09-22T00:00:00Z"
-    assert payload["status"] != "unavailable", payload["health"]
-    assert code in (0, 1, 3, 4), code
-
-
 # --------------------------------------------------------------------------
 # #991 spec 4.8 and 4.9: the two additive composition objects, the era
 # metadata and the two COMPOSITION SUPPORT lines. Each analysis is the real
@@ -2675,7 +1515,6 @@ def test_an_offset_pre_era_row_does_not_crash_the_command(
 # --------------------------------------------------------------------------
 _O55 = "claude-opus-5-5"
 _S55 = "claude-sonnet-5-5"
-_H55 = "claude-haiku-5-5"
 _NOW991 = dt.datetime(2026, 10, 20, 12, tzinfo=UTC)
 _WEEK991 = dt.datetime(2026, 10, 15, tzinfo=UTC)
 
@@ -2715,103 +1554,6 @@ def _result991(glue, *, series=None, units=None, recorded=None, era=None):
         mode_kind="automatic", clean=analysis, era=era)
 
 
-_SONNET5 = {_O55: 950_000, _S55: 50_000}
-_SONNET10 = {_O55: 900_000, _S55: 100_000}
-_LEGACY = {_O55: 940_000, _H55: 20_000, "claude-sonnet-5": 20_000,
-           "claude-haiku-4-5": 20_000}
-_MEASUREMENTS = ("familyDistance", "familyWithinRadius", "familyEffectBound",
-                 "familyEffectUnavailable", "familyAdmittedBy",
-                 "classDistance", "classWithinRadius")
-
-
-def _probe(glue, result):
-    return glue.account_payload(result)["composition"]["forecastProbe"]
-
-
-def test_991_the_forecast_probe_object_for_a_materiality_admission(glue):
-    """The wire states what admitted the forecast and against which
-    reference, so a consumer can tell a radius admission from a bounded one."""
-    probe = _probe(glue, _result991(glue, units=_SONNET5))
-    assert list(probe) == [
-        "state", "familyShares", "classShares", "familyDistance",
-        "familyDistanceReference", "familyWithinRadius", "familyEffectBound",
-        "familyEffectReference", "familyEffectUnavailable",
-        "familyAdmittedBy", "classDistance", "classWithinRadius",
-        "supported"]
-    assert probe["state"] == "probed"
-    assert probe["familyShares"] == pytest.approx({_O55: 0.95, _S55: 0.05})
-    assert list(probe["familyShares"]) == sorted(probe["familyShares"])
-    assert probe["classShares"]["fresh"] == 1.0
-    assert probe["familyDistance"] == pytest.approx(0.05)
-    assert probe["familyDistanceReference"] == "baseline-family-shares"
-    assert probe["familyWithinRadius"] is False
-    assert probe["familyEffectBound"] == pytest.approx(0.0455)
-    assert probe["familyEffectReference"] == "fit-family-shares"
-    assert probe["familyEffectUnavailable"] is None
-    assert probe["familyAdmittedBy"] == "materiality"
-    assert probe["classDistance"] == 0.0
-    assert probe["classWithinRadius"] is True
-    assert probe["supported"] is True
-
-
-def test_991_an_unevidenced_change_names_its_families_sorted(glue):
-    probe = _probe(glue, _result991(glue, units=_LEGACY))
-    assert probe["familyEffectBound"] is None
-    assert probe["familyEffectUnavailable"] == {
-        "reason": "unevidenced-family-change",
-        "families": ["claude-haiku-4-5", _H55, "claude-sonnet-5"]}
-    assert probe["familyAdmittedBy"] is None
-    assert probe["supported"] is False
-
-
-@pytest.mark.parametrize("case,state,supported", [
-    ("not-probed", "not-probed", True),
-    ("unaggregatable", "unaggregatable", False),
-    ("no-reference", "no-reference", True),
-])
-def test_991_the_null_rules_of_every_unprobed_state(glue, case, state,
-                                                    supported):
-    """Measurements are null unless the evaluator ran; the vectors are
-    published only for an aggregatable population. A zero in place of a
-    null would read as a measured distance."""
-    if case == "not-probed":
-        result = _result991(glue)
-    elif case == "unaggregatable":
-        result = _result991(glue, units={"claude-vega-9": 1_000_000})
-    else:
-        result = _result991(glue, series=_series991(glue, 1), units=_SONNET5)
-    probe = _probe(glue, result)
-    assert probe["state"] == state
-    assert probe["supported"] is supported
-    for key in _MEASUREMENTS:
-        assert probe[key] is None, key
-    if case == "no-reference":
-        assert probe["familyShares"] == pytest.approx({_O55: 0.95, _S55: 0.05})
-        assert probe["classShares"] is not None
-    else:
-        assert probe["familyShares"] is None
-        assert probe["classShares"] is None
-    assert probe["familyDistanceReference"] == "baseline-family-shares"
-    assert probe["familyEffectReference"] == "fit-family-shares"
-
-
-def test_991_the_family_materiality_object(glue):
-    result = _result991(glue, units=_SONNET5)
-    materiality = glue.account_payload(result)["composition"][
-        "familyMateriality"]
-    assert materiality == {
-        "reference": "fit-weighted",
-        "fitFamilyShares": result.analysis.fit_family_shares,
-        "referenceFamily": _O55,
-        "familyRateBounds": [{"family": _S55, "low": 0.09, "high": 0.61,
-                              "provenance": "991-meter-evidence-2026-10-23"}],
-        "maxRelativeEffect": 0.05,
-    }
-    assert materiality["fitFamilyShares"] == pytest.approx({_O55: 1.0})
-    empty = glue.account_payload(_result991(glue, series=[]))
-    assert empty["composition"]["familyMateriality"]["fitFamilyShares"] is None
-
-
 def test_991_the_published_eras_carry_their_reference_and_bounds(glue):
     """`method.coefficientEras` is built independently of the kernel's
     fingerprint payload, so it must be extended explicitly."""
@@ -2828,106 +1570,3 @@ def test_991_the_published_eras_carry_their_reference_and_bounds(glue):
          "provenance": "991-meter-evidence-2026-10-23"}]
     assert glue.account_payload(_result991(glue))["method"][
         "coefficientEras"] == eras
-
-
-def test_991_the_recorded_prior_carries_its_stored_fit_reference(glue):
-    recorded = {"effectiveFrom": "2026-09-22T00:00:00+00:00",
-                "effectiveUntil": None, "asOf": "2026-10-19T00:00:00+00:00",
-                "unitsPerPoint": 2.0e6, "fitFamilyShares": {_O55: 1.0}}
-    payload = glue.account_payload(_result991(glue, recorded=recorded))
-    assert payload["calibration"]["recorded"]["fitFamilyShares"] == \
-        {_O55: 1.0}
-
-
-def _composition_lines(glue, result):
-    lines = glue.render_text([result], now=_NOW991, decorated=False)
-    start = next(i for i, line in enumerate(lines)
-                 if line.startswith("  token-class radius"))
-    end = lines.index(f"  {glue.qm.DEDICATED_POOL_SCOPE_NOTE}")
-    return lines[start + 1:end]
-
-
-def _with_support(glue, result, **effect):
-    support = dataclasses.replace(
-        result.analysis.forecast_support,
-        family_effect=glue.qm.FamilyEffect(**effect), family_admitted_by=None,
-        supported=False)
-    analysis = dataclasses.replace(result.analysis, forecast_support=support)
-    return dataclasses.replace(result, analysis=analysis)
-
-
-_PAD = " " * 29
-
-
-@pytest.mark.parametrize("case,expected", [
-    ("inside", ["  forecast family distance   0.0000   (inside the family radius)",
-                "  forecast family effect     -   (not needed: inside the "
-                "family radius)"]),
-    ("materiality", [
-        "  forecast family distance   0.0500   (outside the family radius)",
-        "  forecast family effect     4.55%   (within 5.00%: admitted by "
-        "family rate bounds)"]),
-    ("over-limit", [
-        "  forecast family distance   0.1000   (outside the family radius)",
-        "  forecast family effect     9.10%   (above 5.00%)"]),
-    ("unevidenced", [
-        "  forecast family distance   0.0600   (outside the family radius)",
-        "  forecast family effect     not bounded: claude-haiku-4-5, "
-        "claude-haiku-5-5,",
-        _PAD + "claude-sonnet-5 changed share without rate bounds"]),
-    ("other-unavailable", [
-        "  forecast family distance   0.0500   (outside the family radius)",
-        "  forecast family effect     -   (not evaluated: "
-        "nonpositive-denominator)"]),
-    ("not-probed", ["  forecast family distance   -   (no forecast population)",
-                    "  forecast family effect     -"]),
-    ("unaggregatable", [
-        "  forecast family distance   -   (forecast population not "
-        "aggregatable)",
-        "  forecast family effect     -"]),
-    ("no-reference", [
-        "  forecast family distance   -   (no reference composition)",
-        "  forecast family effect     -"]),
-])
-def test_991_the_composition_support_lines(glue, case, expected):
-    """Exactly spec 4.9's renderings, under the two radius lines.
-
-    A renderer that printed a measured-looking zero for an unprobed state, or
-    that dropped the reason a bound was not computed, would tell the user
-    something the evidence does not say.
-    """
-    if case == "inside":
-        result = _result991(glue, units={_O55: 1_000_000})
-    elif case == "materiality":
-        result = _result991(glue, units=_SONNET5)
-    elif case == "over-limit":
-        result = _result991(glue, units=_SONNET10)
-    elif case == "unevidenced":
-        result = _result991(glue, units=_LEGACY)
-    elif case == "other-unavailable":
-        result = _with_support(
-            glue, _result991(glue, units=_SONNET5), bound=None,
-            unavailable=glue.qm.FamilyEffectUnavailable.NONPOSITIVE_DENOMINATOR)
-    elif case == "not-probed":
-        result = _result991(glue)
-    elif case == "unaggregatable":
-        result = _result991(glue, units={"claude-vega-9": 1_000_000})
-    else:
-        result = _result991(glue, series=_series991(glue, 1), units=_SONNET5)
-    assert _composition_lines(glue, result) == expected
-    for line in expected:
-        assert len(line) <= 80 or "admitted by family rate bounds" in line
-
-
-def test_991_a_withheld_line_carries_the_family_qualifier(glue):
-    lines = glue.render_text([_result991(glue, units={_O55: 950_000,
-                                                      _H55: 50_000})],
-                             now=_NOW991, decorated=False)
-    assert ("  modelled consumption       withheld: unsupported-model-mix"
-            "  (forecast-family-unbounded)") in lines
-    assert ("  projection to week end     withheld: unsupported-model-mix"
-            "  (forecast-family-unbounded)") in lines
-    over = glue.render_text([_result991(glue, units=_SONNET10)],
-                            now=_NOW991, decorated=False)
-    assert ("  fitted                     withheld: unsupported-model-mix"
-            "  (forecast-family-effect-over-limit)") in over

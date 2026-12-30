@@ -266,6 +266,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import functools
+import gc
 import gzip
 import hashlib
 import hmac
@@ -566,7 +567,7 @@ class _DiagnosisAdmission:
                     _cctally_core.check_publishable()
             except TimeoutError as exc:
                 if callable(getattr(exc, "wait", None)):
-                    pending = exc.wait
+                    pending = _cctally_core.without_tracebacks(exc).wait
                 self._finish(key, flight, error=_DiagnosisTimedOut())
             except BaseException as exc:
                 self._finish(
@@ -593,6 +594,7 @@ class _DiagnosisAdmission:
                 self._release_after(waits)
             else:
                 self._admission.release()
+            del flight      # as in `run`
 
     def _release_after(self, waits) -> None:
         def retire():
@@ -636,7 +638,9 @@ class _DiagnosisAdmission:
                         name="cctally-diagnosis", daemon=True,
                     ).start()
                 except BaseException as exc:
-                    self._finish(key, flight, error=exc)
+                    self._finish(
+                        key, flight,
+                        error=_cctally_core.without_tracebacks(exc))
             while not flight.done.is_set():
                 if peer_gone is not None and peer_gone():
                     raise _DiagnosisClientGone()
@@ -655,6 +659,9 @@ class _DiagnosisAdmission:
                 flight.callers -= 1
                 self._callers -= 1
                 self._changed.notify_all()
+            # The flight keeps the error raised here, whose traceback holds
+            # this frame (#1104).
+            del flight
 
 
 _DIAGNOSIS_ADMISSION = _DiagnosisAdmission()
@@ -740,6 +747,7 @@ def _quota_projection_incomplete_cls():
 # Y = _cctally_*) import from their natural home. These bypass the
 # legacy shim pattern entirely.
 import _cctally_core
+import _lib_data_dir
 from _cctally_core import (
     eprint,
     now_utc_iso,
@@ -776,7 +784,11 @@ from _lib_subscription_weeks import (
     WeekEvidence, _compute_subscription_weeks, _subscription_anchor_rows,
     _subweek_reset_event_rows,
 )
-from _lib_blocks import _group_entries_into_blocks
+from _lib_blocks import (
+    _group_entries_into_blocks,
+    pack_recorded_anchors,
+    unpack_recorded_anchors,
+)
 # #279 S2 F3: stdlib-logging chokepoint — server errors reach stderr via
 # the real log_error override below (leaf import, no cycle).
 import _lib_log
@@ -1054,8 +1066,10 @@ _ensure_sibling_loaded("_cctally_dashboard_sources")
 from _cctally_dashboard_sources import (
     SourceCapabilityUnavailable,
     SourceResourceNotFound,
+    SourceResourceStale,
     shutdown_codex_source_memory_worker,
     source_detail_lookup,
+    source_rows_for_key,
 )
 from _lib_dashboard_sources import dashboard_resource_key
 
@@ -1901,6 +1915,12 @@ def _owner_resolved_refusal(exc: BaseException) -> bool:
             and exc.reason in _cctally_core.OWNER_RESOLVED_REASONS)
 
 
+def _source_rebuilding_cls():
+    """The refusal a read raises for a provider with no finished read."""
+    import _cctally_read_model_serving as serving
+    return serving.SourceRebuilding
+
+
 def _send_source_rebuilding(handler, exc=None) -> None:
     """#862 §5.6: the answer of a route whose provider is being refilled —
     the detail-unavailable shape (503, ``Retry-After``) carrying the
@@ -2232,53 +2252,96 @@ def _claude_block_start_for_published_row(row: Mapping, key: str) -> dt.datetime
     return start_at.astimezone(dt.timezone.utc)
 
 
-def _block_detail_anchor_range(snapshot, start_at: dt.datetime,
-                               end_at: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
-    """The interval a Claude block detail selects its recorded 5h anchors over.
+class _ClaudeBlockListing(NamedTuple):
+    """The listing a Claude block detail is answered for (#1168): its packed
+    recorded anchors, None for a lookup of today's readings, and, when the
+    listing is no longer current, the row the detail must still match."""
+
+    anchors: "tuple | None"
+    retained_row: "Mapping | None"
+
+
+def _claude_block_listing(snapshot, start_at: dt.datetime,
+                          key: "str | None" = None) -> _ClaudeBlockListing:
+    """The listing that names the Claude block starting at ``start_at``.
 
     ``_load_recorded_five_hour_windows`` resolves conflicting recorded resets
-    with a weighted non-overlap selection over the interval it is given, so
-    the selection is not local: resets outside a block can change which
-    anchor wins inside it, and with it which window owns an entry. The
-    Blocks panel selects over its week widened by one block
-    (`_dashboard_build_blocks_view`); a detail that selected over only the
-    block widened by one block could choose differently and fail to regroup
-    a block the panel lists (#1153 review P1-1: the listed block answered
-    404 on both `/api/block` and the qualified route). A block the
-    snapshot's current panel lists therefore selects over that panel's
-    interval (`_current_panel_week_bounds`), so the detail regroups what the
-    panel shows. Every other start keeps one block on each side, as before:
-    a historical block, a deep link, an alert's old block, or a row a
-    retained source bundle still shows after the panel lost it. Widening by
-    a predicate on the nominal ``start + 5h`` end would hand a historical
-    block the next week's anchors, and re-reading a retained bundle's
-    published week against today's reset evidence can regroup a block the
-    narrow lookup still serves (#1153 reviews of revisions 4 and 6). The
-    loader binds the bounds in UTC, so the host zone the week was parsed
-    into does not change the selection.
-    """
-    bounds = _current_panel_week_bounds(snapshot, start_at)
-    if bounds is None:
-        return start_at - BLOCK_DURATION, end_at + BLOCK_DURATION
-    week_start, week_end = bounds
-    return week_start - BLOCK_DURATION, week_end + BLOCK_DURATION
+    with a selection that depends on the interval it is given and on every
+    reading recorded so far, so selecting again at request time can regroup
+    a listed block (#1153, #1168). A listed block is therefore grouped with
+    the anchors its own listing was grouped with.
+
+    ``key`` names a row of the published (All view) listing. A build that
+    could not refresh Claude keeps the prior listing beside a newer panel;
+    the row is then answered from its own listing's anchors, or
+    `SourceResourceStale` is raised. Without a key only the current panel is
+    asked: a start it does not show is looked up in the readings around the
+    block, whatever a retained listing shows, so a saved link or an alert
+    keeps its meaning."""
+    current_rows = [
+        row for row in getattr(snapshot, "blocks_panel", ()) or ()
+        if _utc_instant_or_none(getattr(row, "start_at", None)) == start_at]
+    current = _ClaudeBlockListing(
+        getattr(snapshot, "blocks_panel_anchors", None)
+        if current_rows else None, None)
+    if key is None:
+        return current
+    bundle = getattr(snapshot, "source_bundle", None)
+    rows = source_rows_for_key(bundle, "claude", "block", key)
+    if not rows or _utc_instant_or_none(rows[0].get("start_at")) != start_at:
+        raise SourceResourceStale()
+    row = rows[0]
+    if ("claude" not in getattr(snapshot, "retained_providers", ())
+            and any(_claude_block_identity(vars(shown))
+                    == _claude_block_identity(row)
+                    and shown.cost_usd == row["cost_usd"]
+                    for shown in current_rows)):
+        return current
+    anchors = (bundle.sources["claude"].clock_data or {}).get(
+        _cctally()._cctally_tui._CLAUDE_BLOCK_ANCHORS_KEY)
+    # Rows that share a start share their key, so it does not say which one
+    # was opened.
+    if anchors is None or len(rows) > 1:
+        raise SourceResourceStale()
+    return _ClaudeBlockListing(anchors, row)
 
 
-def _current_panel_week_bounds(snapshot, start_at: dt.datetime
-                               ) -> tuple[dt.datetime, dt.datetime] | None:
-    """``snapshot.current_week``'s bounds when the snapshot's current Blocks
-    panel has a row starting at ``start_at`` (the panel and the week it was
-    built over are carried together), else None."""
-    current_week = getattr(snapshot, "current_week", None)
-    week = (getattr(current_week, "week_start_at", None),
-            getattr(current_week, "week_end_at", None))
-    if not all(isinstance(value, dt.datetime) for value in week):
-        return None
-    if not any(
-            _utc_instant_or_none(getattr(row, "start_at", None)) == start_at
-            for row in getattr(snapshot, "blocks_panel", ()) or ()):
-        return None
-    return week
+def _claude_block_anchors(listing: _ClaudeBlockListing, start_at: dt.datetime,
+                          end_at: dt.datetime) -> dict:
+    """The anchor arguments to group ``listing``'s block with."""
+    if listing.anchors is not None:
+        return unpack_recorded_anchors(listing.anchors)
+    recorded_windows, block_start_overrides, canonical_intervals = (
+        _load_recorded_five_hour_windows(
+            start_at - BLOCK_DURATION, end_at + BLOCK_DURATION,
+            raise_refusal=True))
+    return {
+        "recorded_windows": recorded_windows,
+        "block_start_overrides": block_start_overrides,
+        "canonical_intervals": canonical_intervals,
+    }
+
+
+def _claude_block_identity(block: Mapping) -> tuple:
+    """A listed or detailed block's start and end instants and its anchor
+    kind."""
+    return (_utc_instant_or_none(block["start_at"]),
+            _utc_instant_or_none(block["end_at"]), block["anchor"])
+
+
+def _require_block_as_listed(detail: Mapping, row: "Mapping | None") -> None:
+    """Raise `SourceResourceStale` unless ``detail`` is the block the
+    retained ``row`` states (None: the listing is current, nothing to check).
+
+    The entries are read at request time, and the total is the one figure the
+    row states about them. A row published as active may have grown since:
+    another process ingests into the open block all the time."""
+    if row is None:
+        return
+    growth = detail["cost_usd"] - row["cost_usd"]
+    if (_claude_block_identity(detail) != _claude_block_identity(row)
+            or not (abs(growth) <= 1e-9 or (row["is_active"] and growth > 0))):
+        raise SourceResourceStale()
 
 
 def _utc_instant_or_none(raw: object) -> dt.datetime | None:
@@ -2374,25 +2437,18 @@ def _build_claude_source_detail(
     start_at = _claude_block_start_for_published_row(row, key)
     if start_at is None:
         raise SourceResourceNotFound()
+    listing = _claude_block_listing(snapshot, start_at, key)
     end_at = start_at + BLOCK_DURATION
     cache_conn = open_cache_query_counted()
     try:
         entries = list(iter_entries(cache_conn, start_at, end_at))
     finally:
         cache_conn.close()
-    recorded_windows, block_start_overrides, canonical_intervals = (
-        _load_recorded_five_hour_windows(
-            *_block_detail_anchor_range(snapshot, start_at, end_at),
-            raise_refusal=True,
-        )
-    )
     entry_membership: dict[int, list[UsageEntry]] = {}
     blocks = _group_entries_into_blocks(
         entries,
         mode="auto",
-        recorded_windows=recorded_windows,
-        block_start_overrides=block_start_overrides,
-        canonical_intervals=canonical_intervals,
+        **_claude_block_anchors(listing, start_at, end_at),
         now=now_utc,
         _entry_membership=entry_membership,
     )
@@ -2401,19 +2457,18 @@ def _build_claude_source_detail(
         None,
     )
     if target is None:
-        raise SourceResourceNotFound()
+        raise SourceResourceStale()
     block_entries = entry_membership[id(target)]
     # #1153: the same retained facts `/api/block` serves, so a frozen block's
     # issued key answers the accounting its panel row and modal show rather
     # than a recomputation over cache contents that grew after the close.
-    return _source_safe_claude_block_detail(
-        _build_block_detail(
-            target, block_entries,
-            frozen_facts=_retained_block_facts_or_none(
-                target, raise_refusal=True),
-        ),
-        key=key,
+    detail = _build_block_detail(
+        target, block_entries,
+        frozen_facts=_retained_block_facts_or_none(
+            target, raise_refusal=True),
     )
+    _require_block_as_listed(detail, listing.retained_row)
+    return _source_safe_claude_block_detail(detail, key=key)
 
 
 def build_source_detail(*, snapshot, source: str, resource: str,
@@ -2890,7 +2945,7 @@ def _dashboard_sync_loop(
     exempted = False
     due_at = None
     due_latched = False
-    while not stop.is_set():
+    while not stop.is_set() and _data_dir_usable():
         prepare = None
         if (pending_request is not None and capture_batch is not None
                 and pending_request()):
@@ -3171,9 +3226,10 @@ def _frozen_deferral_settle_loop(
     retries the dashboard's existing locked publisher with ``skip_sync=True``
     (the same no-ingest build a manual ``POST /api/sync`` runs: no ingest, no
     OAuth refresh, no derivations) only while the held frame still awaits
-    stats.db (``is_deferred``, `_tui_snapshot_awaits_stats`: an explicit
-    deferral, or since #1199 a data-less frame a refused read left), and exits
-    for good on any other outcome — a populated or empty success, a crash, an
+    stats.db (``is_deferred``, `_tui_snapshot_retries_stats`: an explicit
+    deferral, since #1199 a data-less frame a refused read left, or since
+    #1103 older rows kept because another process held stats.db), and returns
+    on any other outcome — a populated or empty success, a crash, an
     exhausted corruption retry.
 
     Cadence: one ``interval`` before the first attempt, then
@@ -3188,7 +3244,8 @@ def _frozen_deferral_settle_loop(
         wait = stop.wait
     deadline = monotonic() + interval
     while True:
-        if wait(max(0.0, deadline - monotonic())) or stop.is_set():
+        if (wait(max(0.0, deadline - monotonic())) or stop.is_set()
+                or not _data_dir_usable()):
             return
         if not is_deferred(ref.get()):
             return   # settled elsewhere (a manual sync): no extra build
@@ -3230,30 +3287,46 @@ def _frozen_deferral_settle_loop(
 
 
 def _make_frozen_deferral_settle_thread(
-    *, stop, interval, ref, hub, sync_lock, run_sync_now_locked,
+    *, stop, wanted, interval, ref, hub, sync_lock, run_sync_now_locked,
 ) -> threading.Thread:
-    """The daemon thread running `_frozen_deferral_settle_loop` (#932)."""
+    """The daemon thread running `_frozen_deferral_settle_loop` (#932) each
+    time ``wanted`` is set: at startup, and after every rebuild a request ran
+    (#1103), because a `--no-sync` dashboard has nothing else to finish one
+    that stats.db maintenance refused. It sleeps in between."""
     collaborators = _make_sync_loop_collaborators(ref=ref, hub=hub)
     tui = _cctally()._cctally_tui
+
+    def settle_when_wanted() -> None:
+        while True:
+            wanted.wait()
+            # Cleared first: a request that publishes while the loop below is
+            # ending sets it again and is served by the next pass.
+            wanted.clear()
+            if stop.is_set():
+                return
+            _frozen_deferral_settle_loop(
+                stop=stop,
+                interval=float(interval),
+                ref=ref,
+                sync_lock=sync_lock,
+                run_locked=run_sync_now_locked,
+                mark_rebuilding=collaborators["mark_rebuilding"],
+                is_deferred=tui._tui_snapshot_retries_stats,
+            )
+
     return threading.Thread(
-        target=_owner_thread_target(lambda: _frozen_deferral_settle_loop(
-            stop=stop,
-            interval=float(interval),
-            ref=ref,
-            sync_lock=sync_lock,
-            run_locked=run_sync_now_locked,
-            mark_rebuilding=collaborators["mark_rebuilding"],
-            is_deferred=tui._tui_snapshot_awaits_stats,
-        )),
+        target=_owner_thread_target(settle_when_wanted),
         daemon=True,
         name="dashboard-frozen-deferral-settle",
     )
 
 
-def _retire_frozen_deferral_settle(*, stop, sync_lock, thread) -> None:
+def _retire_frozen_deferral_settle(
+        *, stop, wanted, sync_lock, thread) -> None:
     """Retire the settle thread before the resources its attempts use (#932).
 
-    A lock fence, not a timed join: set ``stop``, then acquire and release
+    A lock fence, not a timed join: set ``stop``, end the thread's sleep
+    (``wanted``), then acquire and release
     ``sync_lock`` (blocking, no timeout), which waits out any attempt already
     in flight — its build, verifier submission, ``set_final`` and publish all
     run under the lock — and no attempt can start after it, because each
@@ -3264,6 +3337,7 @@ def _retire_frozen_deferral_settle(*, stop, sync_lock, thread) -> None:
     whichever holder has the lock.
     """
     stop.set()
+    wanted.set()
     sync_lock.acquire()
     sync_lock.release()
     thread.join()
@@ -3542,8 +3616,9 @@ def _snapshot_next_due_at(snapshot, now_wall: float, *, display_tz=None,
     ``snapshot`` goes stale with no source change (#789 spec 5.9, D8), or
     None: the idle gate's period boundaries and evidence maturity (the same
     helpers `_snapshot_period_rolled_over` and `_tui_evidence_matured` read),
-    the Codex decision deadline, rolling-membership exits (coalesced to
-    whole minutes) and the reading-freshness label thresholds."""
+    the Codex decision deadline, Antigravity's next own change (#1146),
+    rolling-membership exits (coalesced to whole minutes) and the
+    reading-freshness label thresholds."""
     if snapshot is None:
         return None
     tui = sys.modules.get("_cctally_tui") or _cctally()._cctally_tui
@@ -3561,9 +3636,10 @@ def _snapshot_next_due_at(snapshot, now_wall: float, *, display_tz=None,
         # #888 S2 (W3): a published `SourceDashboardState` freezes its
         # `clock_data` into a `MappingProxyType`, which is no `dict`.
         if isinstance(clock, Mapping):
-            decision = clock.get("codex_next_decision_at")
-            if isinstance(decision, dt.datetime):
-                candidates.append(decision)
+            for key in ("codex_next_decision_at", "antigravity_next_due_at"):
+                decision = clock.get(key)
+                if isinstance(decision, dt.datetime):
+                    candidates.append(decision)
     # #888 S2 (review F1): coalesced, at most one wake per quantum.
     candidates.extend(_coalesced_rolling_exit(instant)
                       for instant in _snapshot_rolling_exits(bundle))
@@ -3735,6 +3811,8 @@ class _DiscoveryProducer:
         return int(counts.get("changes", 0)) + int(counts.get("rescans", 0))
 
     def step(self) -> None:
+        if not _data_dir_usable():
+            return
         import _lib_fsevents as _fse
         now = self._clock()
         if not _fse.available():
@@ -3866,7 +3944,12 @@ class _DiscoveryProducer:
         producer, self._producer = self._producer, None
         self.role = "none"
         if producer is not None:
-            producer.release()
+            if _lib_data_dir.still_admitted():
+                producer.release()
+            else:
+                # Its last publication would be written into the folder that
+                # took the place of ours (#1001 §4.4).
+                producer._stop_streams()
 
     def run(self, stop) -> None:
         import _lib_fsevents as _fse
@@ -3913,6 +3996,23 @@ def _debug_discovery_defaults() -> dict:
                  "sourceStats": {"claude": 0, "codex": 0},
                  "cursorRows": {}, "rollupChecks": 0},
     }
+
+
+def _antigravity_dashboard():
+    """The Antigravity source module, loaded when first asked for."""
+    import _cctally_dashboard_antigravity
+    return _cctally_dashboard_antigravity
+
+
+#: What `POST /api/sync` can be asked to read (#1146 §6.10).
+_SYNC_SOURCES = ("claude", "codex", "antigravity", "all")
+
+
+def _debug_antigravity_ingest() -> "dict | None":
+    """The `/api/debug/backend` ``antigravity_ingest`` object (#1146 §6.10):
+    the ingest worker's counts, or None for a server that reads nothing."""
+    worker = _antigravity_dashboard().active_worker()
+    return None if worker is None else worker.debug()
 
 
 def _debug_discovery() -> dict:
@@ -4305,6 +4405,8 @@ def _dashboard_obligation_loop(*, stop, attention, interval, drain,
             return True
 
     def _pass(body) -> bool:
+        if not _data_dir_usable():
+            return False    # The shutdown that this reports ends the loop.
         try:
             with _cctally_core.operation_boundary("obligation-pass"):
                 body()
@@ -5421,7 +5523,7 @@ def _conversation_sync_loop_body(
     seq = 0
     evaluator_failed = False
     exempted = False
-    while not stop.is_set():
+    while not stop.is_set() and _data_dir_usable():
         if wake is not None:
             wake.clear()        # this pass consumes only its own wake (§5.9)
         t0 = monotonic()
@@ -5745,6 +5847,12 @@ def _build_alert_payload_codex_budget(*args, **kwargs):
     )
 
 
+def _build_alert_payload_antigravity_budget(*args, **kwargs):
+    import _cctally_alerts
+    return _cctally_alerts._build_alert_payload_antigravity_budget(
+        *args, **kwargs)
+
+
 def _dispatch_alert_notification(*args, **kwargs):
     return sys.modules["cctally"]._dispatch_alert_notification(*args, **kwargs)
 
@@ -5890,6 +5998,38 @@ def _classify_settings_payload(payload: dict) -> tuple:
     for block, block_value in payload.items():
         walk(block, block_value)
     return rejection, sorted(ignored)
+
+
+def _merge_antigravity_alerts(merged: dict, submitted) -> tuple:
+    """Apply a submitted ``budget.antigravity`` to ``merged`` (#1146 §6.10):
+    ``(refusal, arming)``, where ``refusal`` is a 400 body or None and
+    ``arming`` says the alert switch goes from off to on. Only the switch can
+    be set here; a budget is never invented."""
+    import _cctally_config
+    block = "budget.antigravity"
+
+    def refuse(message: str, field: str = block) -> tuple:
+        return {"error": message, "field": field}, False
+
+    if not isinstance(submitted, dict):
+        return refuse(f"{block} must be an object")
+    if "alerts_enabled" not in submitted:
+        return None, False
+    wanted = submitted["alerts_enabled"]
+    if not isinstance(wanted, bool):
+        return refuse(f"{block}.alerts_enabled must be a boolean",
+                      f"{block}.alerts_enabled")
+    try:
+        before = _cctally_core._get_antigravity_budget_config(merged)
+        if before is None:
+            return refuse(
+                "no Antigravity budget configured — set one via the CLI first "
+                "(cctally budget set <amount> --vendor antigravity)")
+        _cctally_config.apply_antigravity_budget(
+            merged, f"{block}.alerts_enabled", "true" if wanted else "false")
+    except _BudgetConfigError as exc:
+        return refuse(str(exc), exc.field or block)
+    return None, wanted and not before["alerts_enabled"]
 
 
 def _settings_missing_required_leaf(payload: dict) -> "str | None":
@@ -6952,53 +7092,99 @@ class SSEHub:
 
 
 class _StartupHeapFreeze:
-    """One full collection, then `gc.freeze()`, after the dashboard's first
-    complete publication (#787 / #861 revision 34 L1).
+    """The dashboard's collector policy: no full collection walks the whole
+    heap (#1104), and the first complete publication ends with one collection
+    and `gc.freeze()` (#787 / #861 revision 34 L1).
 
     A dashboard tracks about 2.6 million objects once its first real build is
-    held, so each full (generation 2) collection holds the GIL for 580-820 ms,
-    and most of them free nothing. Those pauses were every process-wide stall
-    of 250 ms or more, and the cause of the interactive admissions over AD1's
-    500 ms bound. Freezing the heap that first build leaves moves it into the
-    permanent generation, so a later full collection traverses only what
-    changed since. It runs once: freezing after every build would also freeze
-    each build's cyclic garbage and grow RSS without bound. Raising the
-    threshold instead does not help, because each pass still traverses the
-    whole heap.
+    held, and a large rebuild makes most of them again. A full (generation 2)
+    collection walks every object that is not frozen while it holds the GIL,
+    so one pass over that heap stopped every thread for 0.6 to 2.3 s, most of
+    the time to free nothing.
 
-    `observe` is the hub's publication observer and reads attributes only. A
-    frame qualifies when it is not hydrating and
-    `_tui_dashboard_frame_is_coherent` holds: the sync-mode seed, a deferral
-    frame and an A2 partial copy are hydrating, and a frame kept over the
-    seed, a crash over it and a build that recorded a refused store leg are
-    not coherent, so a first build that fails or keeps a pending frame
-    freezes nothing until a complete publication follows. Both modes publish
-    through the same hub, so a `--no-sync` dashboard freezes after its
-    initial build, or after the publication that settles it.
+    `start` therefore freezes what each full collection leaves. The next one
+    walks only the objects made since, about a quarter of a million, while the
+    sync thread's first build fills the heap as well as in every rebuild after
+    it. (A `--no-sync` dashboard makes its first build before `start`, when
+    nothing is served yet.) Freezing is a constant-time list merge. Raising
+    the threshold instead does not help: each pass still walks the whole heap.
 
-    The work runs on its own thread (`run`), started by `cmd_dashboard`, so
-    the publisher returns at once: a request thread that publishes the first
+    A frozen object still dies by reference count, so a replaced snapshot is
+    freed as before. Only a reference cycle that dies after it was frozen
+    stays, on whichever thread it was made: a request's as well as a build's.
+    Code this process runs must therefore break its own cycles. The usual ones
+    are a nested function that calls itself (`retained_size_bytes`), two
+    objects that name each other (`CutHandle.release`) and a kept exception
+    (`_cctally_core.without_tracebacks`). `gc.unfreeze()` followed by a
+    collection under `gc.DEBUG_SAVEALL` lists what leaked.
+
+    `run` is the step that walks the whole heap. The first one frees the
+    garbage the first build made after its last full collection. A later one
+    thaws the heap first, and runs only when a publication finds more than
+    `GROWTH_LIMIT` times the blocks the last one left and they stay for ten
+    seconds: a cycle that nobody broke must not fill the machine's memory. It
+    stops the page once, for as long as every full collection did before this
+    policy.
+
+    `observe` is the hub's publication observer. It reads attributes and
+    counts blocks (about 0.1 ms for 10 million). A frame requests the first
+    step when it is not hydrating and `_tui_dashboard_frame_is_coherent`
+    holds: the sync-mode seed, a deferral frame and an A2 partial copy are
+    hydrating, and a frame kept over the seed, a crash over it and a build
+    that recorded a refused store leg are not coherent, so a first build that
+    fails or keeps a pending frame requests nothing until a complete
+    publication follows. Both modes publish through the same hub, so a
+    `--no-sync` dashboard takes the step after its initial build, or after the
+    publication that settles it.
+
+    Each step runs on one thread, started by `cmd_dashboard`, so the
+    publisher returns at once: a request thread that publishes the first
     complete frame (a settings rebuild, a frozen dashboard's manual sync)
-    never answers late on its account. The collection still pauses the
-    process once, as every full collection does. The TUI publishes through no
-    hub and is unchanged (bugfix-only maintenance). One instance per
-    `cmd_dashboard`, which runs once per process.
+    never answers late on its account. The TUI publishes through no hub and is
+    unchanged (bugfix-only maintenance). One instance per `cmd_dashboard`,
+    which runs once per process.
     """
 
     THREAD_NAME = "dashboard-heap-freeze"
 
-    def __init__(self, *, collect=None, freeze=None) -> None:
+    #: A build's old and new data are both alive around its publication (up to
+    #: 2.3 times what the first step left), so one count proves nothing. In
+    #: the ten seconds after a publication the lowest count of a healthy
+    #: dashboard was at most 1.2 times, on both corpora and in eight runs.
+    GROWTH_LIMIT = 1.5
+    SETTLE_COUNTS = 10
+    SETTLE_SECONDS = 1.0
+
+    def __init__(self, *, collect=None, freeze=None, thaw=None,
+                 blocks=None) -> None:
         # Resolved at run time, so the process's `gc` is the default.
         self._collect = collect
         self._freeze = freeze
+        self._thaw = thaw
+        self._blocks = blocks or sys.getallocatedblocks
         self._wake = threading.Event()
         self._requested = False
-        self._stopped = False
+        self._stopped = threading.Event()
+        #: Allocated blocks when the last step ended; None before the first.
+        self.left: "int | None" = None
+
+    def start(self) -> None:
+        """Freeze what every full collection leaves, until `stop`."""
+        gc.callbacks.append(self._collected)
+
+    def _collected(self, phase, info) -> None:
+        # A collection can start inside any allocation: take no lock here.
+        if phase == "stop" and info["generation"] == 2:
+            (self._freeze or gc.freeze)()
 
     def observe(self, snapshot) -> None:
-        if self._requested or getattr(snapshot, "hydrating", False):
+        if self.pending() or getattr(snapshot, "hydrating", False):
             return
-        if not _cctally()._cctally_tui._tui_dashboard_frame_is_coherent(
+        if self.left is not None:
+            # Whatever the frame: a failing store is what leaks most.
+            if not self._grown():
+                return
+        elif not _cctally()._cctally_tui._tui_dashboard_frame_is_coherent(
                 snapshot):
             return
         self._requested = True
@@ -7007,21 +7193,43 @@ class _StartupHeapFreeze:
     def requested(self) -> bool:
         return self._requested
 
+    def pending(self) -> bool:
+        return self._wake.is_set()
+
+    def _grown(self) -> bool:
+        return self._blocks() > self.left * self.GROWTH_LIMIT
+
+    def _stays_grown(self) -> bool:
+        for _ in range(self.SETTLE_COUNTS):
+            if self._stopped.wait(self.SETTLE_SECONDS) or not self._grown():
+                return False
+        return True
+
     def run(self) -> None:
-        import gc
-        self._wake.wait()
-        if self._stopped:
-            return
         perf = _cctally()._load_sibling("_lib_perf")
-        # #862 §1 F3.2 (Q2c): coordinated with the owner's installs — it
-        # waits for the install in progress, and installs defer while it is
-        # pending or running.
-        with DELIVERY_GATE.collection(), perf.phase("dashboard.heap_freeze"):
-            (self._collect or gc.collect)()
-            (self._freeze or gc.freeze)()
+        while not self._stopped.is_set():
+            self._wake.wait()
+            if self._stopped.is_set():
+                return
+            if self.left is not None and not self._stays_grown():
+                self._wake.clear()
+                continue
+            # #862 §1 F3.2 (Q2c): coordinated with the owner's installs — it
+            # waits for the install in progress, and installs defer while it
+            # is pending or running.
+            with DELIVERY_GATE.collection(), \
+                    perf.phase("dashboard.heap_freeze"):
+                if self.left is not None:
+                    (self._thaw or gc.unfreeze)()
+                (self._collect or gc.collect)()
+                (self._freeze or gc.freeze)()
+            self.left = self._blocks()
+            self._wake.clear()
 
     def stop(self) -> None:
-        self._stopped = True
+        if self._collected in gc.callbacks:
+            gc.callbacks.remove(self._collected)
+        self._stopped.set()
         self._wake.set()
 
 
@@ -8027,6 +8235,7 @@ def _build_block_detail(block: "Block",
     for e in sorted_entries:
         c = _calculate_entry_cost(
             e.model, e.usage, mode="auto", cost_usd=e.cost_usd,
+            request_at=e.timestamp,
         )
         running = _lib_exact_sum.money_add(running, c)
         per_model_acc[e.model] = _lib_exact_sum.money_add(
@@ -8234,6 +8443,10 @@ def _dashboard_build_blocks_view(conn: "sqlite3.Connection",
         mode="auto",
         **precomputed,
     )
+    # #1168: a detail opened from these rows regroups with these anchors, so
+    # they stay with the rows.
+    view = dataclasses.replace(view, recorded_anchors=pack_recorded_anchors(
+        recorded_windows, block_start_overrides, canonical_intervals))
     view = _blocks_view_with_retained_facts(conn, view)
     return _blocks_view_overlapping_week(
         view, week_start_at=week_start_at, week_end_at=week_end_at,
@@ -9319,6 +9532,7 @@ def _shared_range_row_to_priced_usage_entry(row):
             entry.usage,
             mode="auto",
             cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         ),
         source_path=entry.source_path,
     )
@@ -9513,6 +9727,7 @@ def _fold_projects_entry(
             usage,
             mode="auto",
             cost_usd=cost_raw,
+            request_at=ts,
         )
     else:
         usage = priced_entry.usage
@@ -10233,8 +10448,12 @@ def build_cached_claude_range_aggregates_from_capture(
         _cctally()._load_sibling("_lib_snapshot_cache")._assert_owner()
         _CLAUDE_RANGE_AGGREGATE_MEMO["state"] = state
 
-    if failures and not tolerate_leg_failures:
-        raise next(iter(failures.values()))
+    try:
+        if failures and not tolerate_leg_failures:
+            raise next(iter(failures.values()))
+    finally:
+        # Each error's traceback holds this frame, and so its rows (#1104).
+        failures.clear()
     if tolerate_leg_failures:
         return payload, outcomes
     return payload
@@ -10956,6 +11175,7 @@ def _build_projects_envelope(
                 ),
                 mode="auto",
                 cost_usd=cost_raw,
+                request_at=ts,
             )
 
             # Project-key identity (`git_root` mode = production default).
@@ -11640,6 +11860,7 @@ def _project_detail_for_window(
             ),
             mode="auto",
             cost_usd=cost_raw,
+            request_at=ts,
         )
         window_cost = _money_add(window_cost, entry_cost)
         window_input_t += int(input_tok or 0)
@@ -13265,6 +13486,8 @@ _ROUTE_CEILINGS = {
     "_handle_get_debug_backend": "diagnostic",
     "_handle_get_debug_backend_write_io": "diagnostic",
     "_handle_post_alerts_test": "diagnostic",
+    # Writes one small file and opens no store (#1185).
+    "_handle_post_pricing_dismiss": "query",
     # Live-tail: the read phase narrows to `query(interactive)` per cycle,
     # the ingest phase runs the request entries at this ceiling (5.9).
     "_handle_get_conversation_events": "request_writer",
@@ -13281,6 +13504,7 @@ _POST_ROUTES = (
     ("exact", "/api/alerts/test", "_handle_post_alerts_test", None, False),
     ("exact", "/api/update", "_handle_post_update", None, False),
     ("exact", "/api/update/dismiss", "_handle_post_update_dismiss", None, False),
+    ("exact", "/api/pricing/dismiss", "_handle_post_pricing_dismiss", None, False),
     ("exact", "/api/share/render", "_handle_share_render_post", None, False),
     ("exact", "/api/share/compose", "_handle_share_compose_post", None, False),
     ("exact", "/api/share/presets", "_handle_share_presets_post", None, False),
@@ -13433,7 +13657,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             _request_cpu_begin(name)
             try:
                 with self._route_ceiling(name), _route_money(name):
-                    if self._refuse_rebuilding_route(name, path):
+                    if (self._refuse_rebuilding_route(name, path)
+                            or self._refuse_antigravity_conversation(name, path)):
                         return True
                     if perf is None:
                         fn(*args)
@@ -13471,6 +13696,29 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             _send_source_rebuilding(self, exc)
             return True
         return False
+
+    def _refuse_antigravity_conversation(self, name: str, path: str) -> bool:
+        """Answer a conversation route asked for Antigravity with the typed
+        refusal (#1146 §6.10): that provider has no conversation reader yet.
+        A request the transcript gate refuses is left to its handler's 403.
+        True when it answered."""
+        if "conversation" not in name:
+            return False
+        import _lib_conversation_dispatch as dispatch
+        asked = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.path).query).get("source") == ["antigravity"]
+        if not asked:
+            key = urllib.parse.unquote(
+                path.removeprefix("/api/conversation/").split("/", 1)[0])
+            identity = dispatch._decode_identity_v1(key) or {}
+            asked = identity.get("source") == "antigravity"
+        if not asked or not self._transcripts_visible_to_request():
+            return False
+        self._respond_json(400, {
+            "error": "Antigravity conversations aren't available here yet.",
+            "code": "antigravity_conversations_unavailable",
+        })
+        return True
 
     @contextlib.contextmanager
     def _route_ceiling(self, name: str):
@@ -13753,13 +14001,48 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         Refresh failures DO NOT cause 500 - they surface as warnings in the
         200 envelope and the rebuild still runs so the snapshot stays
         fresh. Only an unexpected rebuild crash produces 500.
+
+        ``?source=`` (#1146 §6.10): absent, ``claude`` and ``codex`` are the
+        flow above. ``antigravity`` never refreshes usage: it asks the ingest
+        worker for a check and answers 202 with that request's number, whose
+        result arrives in ``sources.antigravity.sync``; with no worker
+        (``--no-sync``) it is the rebuild alone. ``all`` is the flow above
+        plus such a request, whose number joins the answer.
         """
         if not self._check_origin_csrf():
             return
         cls = type(self)
         sync_lock = cls.sync_lock
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        do_refresh = query.get("refresh", ["1"])[0] != "0"
+        query = urllib.parse.parse_qs(
+            urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+        named = query.get("source", ["claude"])
+        if len(named) != 1 or named[0] not in _SYNC_SOURCES:
+            self._respond_json(400, {
+                "code": "unknown_source",
+                "error": "source must be " + ", ".join(_SYNC_SOURCES[:-1])
+                         + f" or {_SYNC_SOURCES[-1]}",
+            })
+            return
+        antigravity_only = named[0] == "antigravity"
+        worker = (_antigravity_dashboard().active_worker()
+                  if named[0] in ("antigravity", "all") else None)
+        antigravity_request = None if worker is None else worker.request_check()
+        if antigravity_only and worker is not None:
+            self._respond_json(202, {
+                "source": "antigravity",
+                "request_id": antigravity_request,
+                "server_epoch": cls.snapshot_ref.server_epoch,
+            })
+            return
+
+        def answer(status, payload):
+            """Today's answer, with the Antigravity request under ``all``."""
+            if antigravity_request is not None:
+                payload["antigravity_request_id"] = antigravity_request
+            self._respond_json(status, payload)
+
+        do_refresh = (not antigravity_only
+                      and query.get("refresh", ["1"])[0] != "0")
         is_machine_nudge = query.get("queue", ["0"])[0] == "1"
 
         if is_machine_nudge and cls.no_sync:
@@ -13782,7 +14065,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 # A wedged rebuild, not ordinary contention: the holder in this
                 # mode is one short synchronous rebuild. Say so instead of
                 # pinning this thread for the life of the process.
-                self._respond_json(200, {
+                answer(200, {
                     "status": "ok",
                     "warnings": [{"code": "sync_busy"}],
                 })
@@ -13805,7 +14088,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             )
             _OWNER_ATTENTION_EVENT.set()    # end the loop's wait (#1218)
             cls.publish_activity()          # acknowledge before responding
-            self._respond_json(202, {
+            answer(202, {
                 "status": "queued",
                 "request_id": request_id,
                 "server_epoch": cls.snapshot_ref.server_epoch,
@@ -13814,6 +14097,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         try:
             with _rebuilding_claim(cls.mark_rebuilding):
                 warnings: list = []
+                if antigravity_only:
+                    warnings.append({"code": "antigravity_sync_skipped_no_sync"})
                 frame = None
                 if do_refresh:
                     if cls.no_sync:
@@ -13849,12 +14134,14 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             }
             if warnings:
                 queued["warnings"] = warnings
-            self._respond_json(202, queued)
+            answer(202, queued)
             return
         if getattr(frame, "last_sync_error", None):
             warnings.append({"code": "sync_failed"})
         if warnings:
-            self._respond_json(200, {"status": "ok", "warnings": warnings})
+            answer(200, {"status": "ok", "warnings": warnings})
+        elif antigravity_request is not None:
+            answer(200, {"status": "ok"})       # a 204 has no body for it
         else:
             self.send_response(204)
             self.end_headers()
@@ -14086,6 +14373,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # recent walk extension and where it ran out. Additive camelCase.
             "cpuPacer": _lib_cpu_pacer.PACER.stats(),
             "discovery": _debug_discovery(),
+            "antigravity_ingest": _debug_antigravity_ingest(),
         }
         if (last or {}).get("phases") is None:
             body["note"] = "tracing_disabled"
@@ -14556,6 +14844,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         with config_writer_lock():
             config = _load_config_unlocked()
             merged = dict(config)
+            arm_antigravity = False
 
             if display_canonical is not None:
                 merged_display = dict(merged.get("display") or {})
@@ -14674,6 +14963,15 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                             merged_codex[sub] = incoming_codex[sub]
                     merged_budget["codex"] = merged_codex
                 merged["budget"] = merged_budget
+                if "antigravity" in budget_in:
+                    # #1146 §6.10: one toggle, over the config writer's own
+                    # validation. It re-reads nothing and takes no lock, so
+                    # it can run in this hold.
+                    refusal, arm_antigravity = _merge_antigravity_alerts(
+                        merged, budget_in["antigravity"])
+                    if refusal is not None:
+                        self._respond_json(400, refusal)
+                        return
                 # Final validation against the merged block.
                 # _BudgetConfigError → 400 (no partial write — save_config
                 # has not yet been called).
@@ -14760,6 +15058,21 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 merged_dash.update(dashboard_validated)
                 merged["dashboard"] = merged_dash
 
+            # Nothing after this can refuse the save. The thresholds already
+            # crossed are recorded BEFORE the switch is on, in the hold that
+            # turns it on, so no reader of the config can announce them.
+            if arm_antigravity and not _antigravity_dashboard().latch_before_arming(
+                    merged, now_utc=_command_as_of()):
+                self._respond_json(409, {
+                    "error": (
+                        "What Antigravity already spent this period is not "
+                        "known yet, so its alerts were not turned on. Try "
+                        "again in a moment, or run `cctally cache-sync "
+                        "--source antigravity`."),
+                    "code": "antigravity_not_read",
+                    "field": "budget.antigravity.alerts_enabled",
+                })
+                return
             save_config(merged)
 
         # Build the response: subset of touched blocks.
@@ -14782,6 +15095,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             # SettingsOverlay can repaint without a follow-up GET.
             validated_budget = _get_budget_config(merged)
             out["budget"] = validated_budget
+            if "antigravity" in payload["budget"]:
+                out["budget"] = {
+                    **validated_budget,
+                    "antigravity": _cctally_core._get_antigravity_budget_config(merged)}
             # Forward-only reconcile (mirrors `budget set` / `config set
             # budget.*`): enabling/raising a budget while already past a
             # threshold records the crossed thresholds as already-alerted so
@@ -14934,7 +15251,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         dispatch status string in the JSON response.
 
         Body (all fields optional): ``{"axis":
-        "weekly"|"five_hour"|"budget"|"projected"|"project_budget",
+        "weekly"|"five_hour"|"budget"|"projected"|"project_budget"|
+        "codex_budget"|"antigravity_budget",
         "threshold": 1..100, "metric": "weekly_pct"|"budget_usd"}``. Defaults:
         axis="weekly", threshold=90, metric="weekly_pct". ``metric`` is only
         consulted for the ``projected`` axis (mirrors the CLI ``alerts test
@@ -14981,13 +15299,14 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         axis = body.get("axis", "weekly")
         if axis not in (
             "weekly", "five_hour", "budget", "projected", "project_budget",
-            "codex_budget",
+            "codex_budget", "antigravity_budget",
         ):
             self._respond_json(
                 400,
                 {"error": (
                     "axis must be 'weekly', 'five_hour', 'budget', "
-                    "'projected', 'project_budget' or 'codex_budget', "
+                    "'projected', 'project_budget', 'codex_budget' or "
+                    "'antigravity_budget', "
                     f"got {axis!r}"
                 )},
             )
@@ -15081,6 +15400,22 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 spent_usd=200.0 * threshold / 100.0,
                 consumption_pct=float(threshold),
             )
+        elif axis == "antigravity_budget":
+            # Mirrors the CLI ``alerts test --axis antigravity-budget``
+            # branch: a $50 calendar month, no DB write, no real budget.
+            today = dt.datetime.now(dt.timezone.utc)
+            payload = _build_alert_payload_antigravity_budget(
+                threshold=threshold,
+                crossed_at_utc=now_utc_iso(),
+                period_start_at=today.replace(
+                    day=1, hour=0, minute=0, second=0, microsecond=0,
+                ).isoformat(timespec="seconds"),
+                period="calendar-month",
+                budget_usd=50.0,
+                spent_usd=50.0 * threshold / 100.0,
+                consumption_pct=float(threshold),
+                coverage="complete",
+            )
         elif axis == "projected":
             # Synthetic projected-pace payload — mirrors the CLI
             # cmd_alerts_test projected branch (NO DB writes, test/real
@@ -15128,7 +15463,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         provider = (
             "codex" if axis == "codex_budget" or (
                 axis == "projected" and metric == "codex_budget_usd"
-            ) else "claude"
+            ) else "antigravity" if axis == "antigravity_budget" else "claude"
         )
         if _cctally_core.DB_PATH.exists():
             try:
@@ -15531,7 +15866,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def _diagnosis_selectors(self, query):
-        """Resolve one request's selectors into a `DiagnosisScope`.
+        """Resolve one request's selectors into ``(DiagnosisScope, now,
+        reveal, window basis)``.
 
         Raises `_DiagnosisSelectorError` for anything the caller got wrong and
         `EstablishmentFailure` for anything that could not be established. Both
@@ -15545,10 +15881,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         kernel = c._load_sibling("_lib_diagnosis")
 
         source = _qs_str(query, "source", "claude") or "claude"
-        if source not in ("claude", "codex", "all"):
+        if source not in ("claude", "codex", "antigravity", "all"):
             raise _DiagnosisSelectorError(
                 "invalid_selector",
-                f"source must be claude, codex or all, not {source!r}")
+                f"source must be claude, codex, antigravity or all, not {source!r}")
         account = _qs_str(query, "account", None)
         if account is not None and source == "all":
             # Account keys are provider-scoped, so one selector cannot address
@@ -15577,6 +15913,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             raise _DiagnosisSelectorError("invalid_selector", str(exc)) from exc
 
         now_utc = _command_as_of()
+        window_basis = None
         start_raw = _qs_str(query, "start_at", None)
         end_raw = _qs_str(query, "end_at", None)
         if start_raw or end_raw:
@@ -15601,8 +15938,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             token = _qs_str(query, "window", "this-week") or "this-week"
             diff_kernel = c._load_sibling("_lib_diff_kernel")
             try:
-                parsed = diagnosis._resolve_window(
-                    argparse.Namespace(window=token), now_utc, tz_name,
+                parsed, window_basis, _leg = diagnosis.resolve_source_window(
+                    argparse.Namespace(window=token), source, now_utc, tz_name,
+                    config, sources=sources, settled_only=True,
                 )
             except diff_kernel.NoAnchorError as exc:
                 # A week token this machine holds no anchor for is an
@@ -15617,7 +15955,17 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                                        parsed.label)
 
         account_key = None
-        if account is not None:
+        if source == "antigravity":
+            # No fast tier, and no call carries an account: `unattributed`
+            # names every one of them, and nothing else names any (U7(d)).
+            speed = None
+            if account not in (None, "unattributed"):
+                raise kernel.EstablishmentFailure(
+                    kernel.EstablishmentError.ACCOUNT_UNRESOLVED.value,
+                    f"account {account!r} is unknown: Antigravity calls carry "
+                    "no account")
+            account_key = account
+        elif account is not None:
             account_key = self._resolve_diagnosis_account(
                 sources, account,
                 source if source in ("claude", "codex") else "claude",
@@ -15633,7 +15981,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             effective_speed=speed,
             display_tz=tz_name,
             label=label,
-        ), now_utc, _qs_flag(query, "reveal_projects")
+        ), now_utc, _qs_flag(query, "reveal_projects"), window_basis
 
     @staticmethod
     def _resolve_diagnosis_account(sources, ref: str, provider: str):
@@ -15707,7 +16055,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         # only valid recovery is log + close.
         try:
             try:
-                scope, now_utc, reveal = self._diagnosis_selectors(query)
+                scope, now_utc, reveal, window_basis = (
+                    self._diagnosis_selectors(query))
                 # Evaluated ONCE, before the plan is resolved, and threaded
                 # into plan stage 1. A class denied there is settled: the
                 # store it would have needed is never opened, probed or
@@ -15719,8 +16068,14 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 flight_key = _diagnosis_flight_key(
                     scope, transcripts_visible, reveal,
                 )
+                if window_basis is not None:
+                    # Published in the body, so part of what is shared.
+                    flight_key += (window_basis,)
 
-                def _project_diagnosis(report):
+                def _project_diagnosis(answer):
+                    report = answer.report
+                    if answer.unsettled:
+                        raise _antigravity_dashboard().not_read_refusal()
                     scopes = {
                         result.source: diagnosis._scope_for(
                             sources, scope, result.source,
@@ -15731,6 +16086,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                         report,
                         scopes=scopes,
                         reveal_projects=reveal,
+                        result_extras=answer.extras,
+                        window_basis=window_basis,
                     )
                     status = (
                         503
@@ -15740,7 +16097,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     return status, body
 
                 def _prepare_diagnosis():
-                    return _project_diagnosis(sources.build_diagnosis(
+                    return _project_diagnosis(sources.build_dashboard_diagnosis(
                         scope,
                         measured_at=now_utc,
                         transcripts_visible=transcripts_visible,
@@ -15764,6 +16121,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     bounded_build=_prepare_bounded_diagnosis,
                 )
             except _DiagnosisClientGone:
+                return
+            except _source_rebuilding_cls() as exc:
+                _send_source_rebuilding(self, exc)
                 return
             except _DiagnosisOverloaded:
                 self._send_diagnosis_json(503, {
@@ -15887,7 +16247,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             return
         source, resource, raw_key = parts
         if (
-            source not in ("claude", "codex")
+            source not in ("claude", "codex", "antigravity")
             or resource not in ("session", "project", "block")
             or not raw_key
             or re.search(r"%(?![0-9A-Fa-f]{2})", raw_key)
@@ -15948,12 +16308,31 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     return
                 detail_kwargs["window_weeks"] = int(raw_weeks[0])
         try:
-            detail_kwargs["snapshot"] = self.snapshot_ref.get()
-            detail = build_source_detail(**detail_kwargs)
+            if source == "antigravity":
+                # Its calls and readings are vendor-wide here: no row belongs
+                # to a named account, and the window is the shared range.
+                if detail_kwargs.get("account", "*") not in ("*", "unattributed"):
+                    raise SourceResourceNotFound(resource)
+                detail = self._antigravity_detail(resource, key)
+                if detail is None:
+                    raise SourceResourceNotFound(resource)
+                detail = {"detail_kind": f"antigravity_{resource}", **detail}
+            else:
+                detail_kwargs["snapshot"] = self.snapshot_ref.get()
+                detail = build_source_detail(**detail_kwargs)
+        except _source_rebuilding_cls() as exc:
+            _send_source_rebuilding(self, exc)
+            return
         except SourceResourceNotFound:
             self._respond_json(404, {
                 "code": "source_resource_not_found",
                 "error": "source resource not found",
+            })
+            return
+        except SourceResourceStale:
+            self._respond_json(409, {
+                "code": "source_resource_stale",
+                "error": "source resource no longer matches its listing",
             })
             return
         except SourceCapabilityUnavailable:
@@ -16006,6 +16385,32 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             "data": detail,
         })
 
+
+    def _antigravity_detail(self, resource: str, key: str) -> "dict | None":
+        """One Antigravity row's detail over the published frame's range and
+        instant (#1146 §6.10), or None for a key it does not know. Raises
+        ``SourceRebuilding`` while no finished read vouches for the store."""
+        snapshot = self.snapshot_ref.get()
+        config = _apply_display_tz_override(
+            load_config(), type(self).display_tz_pref_override)
+        display_tz = _resolve_display_tz_obj(config)
+        source = _antigravity_dashboard()
+        stats_conn = _query_held("stats")
+        try:
+            with source.read_context(
+                    stats_conn=stats_conn, now_utc=snapshot.generated_at,
+                    range_start=sys.modules["_cctally_tui"]._tui_common_source_range_start(
+                        snapshot.daily_panel, now_utc=snapshot.generated_at,
+                        display_tz=display_tz),
+                    display_tz_name=getattr(display_tz, "key", None),
+                    week_start_idx=_cctally().WEEKDAY_MAP[
+                        _cctally_core.get_week_start_name(config)],
+                    raw_config=config) as ctx:
+                return source.antigravity_detail(ctx, resource, key)
+        except KeyError:
+            return None
+        finally:
+            stats_conn.close()
 
     # ---- conversation viewer (spec §6) — thin delegators to the F4 sibling ----
     # Bodies live in bin/_cctally_dashboard_conversation.py as *_impl(handler, …)
@@ -16128,7 +16533,11 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         """Return BlockDetail JSON for the block whose start_time equals
         the URL-encoded ISO-8601 UTC datetime in the path tail.
 
-        Bad-datetime → 400. Unknown block → 404. Builder exceptions → 500.
+        ``?key=<opaque key>`` names the block's row in the published (All
+        view) listing, which can be older than the current panel (#1168).
+
+        Bad-datetime → 400. Unknown block → 404. A keyed block that no longer
+        matches its row → 409. Builder exceptions → 500.
         ``now`` flows through ``_command_as_of()`` (not
         ``snap.generated_at`` like ``_handle_get_session_detail``) so the
         CCTALLY_AS_OF env override pins this endpoint deterministically
@@ -16152,18 +16561,13 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         else:
             start_at = start_at.astimezone(dt.timezone.utc)
         end_at = start_at + BLOCK_DURATION
+        key = _urlparse.parse_qs(
+            _urlparse.urlsplit(self.path).query).get("key", [None])[0]
         try:
             now_utc = _command_as_of()
-            # The panel's anchor interval for a block the panel lists, else
-            # one block on each side (#1153, `_block_detail_anchor_range`).
-            recorded_windows, block_start_overrides, canonical_intervals = (
-                _load_recorded_five_hour_windows(
-                    *_block_detail_anchor_range(
-                        _held_snapshot_or_none(self), start_at, end_at,
-                    ),
-                    raise_refusal=True,
-                )
-            )
+            listing = _claude_block_listing(
+                _held_snapshot_or_none(self), start_at, key)
+            anchors = _claude_block_anchors(listing, start_at, end_at)
             # Entries: only the window we care about. Mirrors the panel's
             # discipline of pre-filtering before grouping (cf.
             # _dashboard_build_blocks_panel) so a cross-week-boundary
@@ -16186,9 +16590,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             entry_membership: dict[int, list[UsageEntry]] = {}
             blocks = _group_entries_into_blocks(
                 entries_in_window, mode="auto",
-                recorded_windows=recorded_windows,
-                block_start_overrides=block_start_overrides,
-                canonical_intervals=canonical_intervals,
+                **anchors,
                 now=now_utc,
                 _entry_membership=entry_membership,
             )
@@ -16197,6 +16599,8 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                  if (not b.is_gap) and b.start_time == start_at),
                 None,
             )
+            if target is None and key is not None:
+                raise SourceResourceStale()
             if target is None:
                 status = 404
                 body = encode_dashboard_json_bytes({"error": "block not found"})
@@ -16222,8 +16626,15 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                     frozen_facts=_retained_block_facts_or_none(
                         target, raise_refusal=True),
                 )
+                _require_block_as_listed(detail, listing.retained_row)
                 status = 200
                 body = encode_dashboard_json_bytes(detail, ensure_ascii=False)
+        except SourceResourceStale:
+            status = 409
+            body = encode_dashboard_json_bytes({
+                "code": "block_stale",
+                "error": "block no longer matches its listing",
+            })
         except Exception as exc:
             if _answer_detail_refusal(self, exc, "/api/block",
                                       "block detail"):
@@ -16289,7 +16700,7 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             self._send_milestones_json(400, {"error": "invalid path"})
             return
         source, raw_key = parts[0], parts[1]
-        if source not in ("claude", "codex"):
+        if source not in ("claude", "codex", "antigravity"):
             self._send_milestones_json(400, {"error": "invalid source"})
             return
         key = _urlparse.unquote(raw_key)
@@ -16307,6 +16718,19 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             account_key = raw_account[0]
         c = sys.modules["cctally"]
         try:
+            if source == "antigravity":
+                # One weekly pool's cycle. Its readings carry their own
+                # account inside the key, so no other account can own one.
+                detail = (self._antigravity_detail("milestones", key)
+                          if account_key in (None, "unattributed") else None)
+                if detail is None:
+                    self._send_milestones_json(404, {
+                        "error": "unknown cycle", "code": "unknown_key",
+                        "reason": "unknown",
+                    })
+                    return
+                self._send_milestones_json(200, {**detail, "source": source, "key": key})
+                return
             if source == "claude":
                 # Reset-defined Claude cycles use the same opaque server-issued
                 # resource-key contract as Codex; the storage date never rides
@@ -16806,6 +17230,44 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
+    def _handle_post_pricing_dismiss(self) -> None:
+        """POST /api/pricing/dismiss — the user has read the notice that new
+        model prices are in use (#1185).
+
+        Body: ``{"revision": "<claudeCodex>/<antigravity>"}``, the one that was
+        shown. CSRF-gated. 204, or 409 when that notice is not pending, so an
+        old tab cannot dismiss a newer one."""
+        if not self._check_origin_csrf():
+            return
+        payload = self._read_update_post_body()
+        if payload is None:
+            return
+        revision = payload.get("revision")
+        if not isinstance(revision, str):
+            self._respond_json(400, {"error": "revision must be a string"})
+            return
+        try:
+            dismissed = _cctally()._cctally_pricing_pack.dismiss_notice(revision)
+        except OSError:
+            self._respond_json(500, {"error": "could not save the dismissal"})
+            return
+        if not dismissed:
+            self._respond_json(409, {"error": "this notice is not shown any more"})
+            return
+        # Other open tabs drop it now. A build that holds the lock publishes
+        # by itself, and the next tick reads the file again.
+        cls = type(self)
+        if cls.sync_lock.acquire(timeout=0.5):
+            try:
+                held = dict(cls.snapshot_ref.get().envelope_precompute or {})
+                if held.pop("pricing_notice", None) is not None:
+                    cls.hub.publish(cls.snapshot_ref.replace_fields(
+                        envelope_precompute=held))
+            finally:
+                cls.sync_lock.release()
+        self.send_response(204)
+        self.end_headers()
+
     def _handle_get_update_status(self) -> None:
         """GET /api/update/status — return state + suppress + worker status.
 
@@ -16889,6 +17351,92 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
 # === cmd_dashboard (dashboard subcommand entry point) =====================
 # Pre-extract location: bin/cctally L21478.
 
+#: How often a dashboard checks a data folder that another disk can hold.
+_DATA_DIR_WATCH_S = 5.0
+#: How long its ordinary shutdown may take once that folder is gone.
+_DATA_DIR_LOSS_EXIT_S = 10.0
+
+
+class _DataDirLoss:
+    """The end of a dashboard whose data folder is gone or was replaced (#1001
+    §4.4). The first report prints the reason and wakes the main wait, which
+    then shuts down in order. A shutdown that is still blocked on the lost disk
+    ends by direct exit."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._read_fd, self._write_fd = os.pipe()
+        self.reported = False
+
+    def fileno(self) -> int:
+        return self._read_fd
+
+    def report(self) -> None:
+        with self._lock:
+            if self.reported or self._write_fd is None:
+                return
+            self.reported = True
+            os.write(self._write_fd, b"x")
+        # First: the text looks at the lost disk, which can block too.
+        threading.Thread(target=self._exit_when_blocked, daemon=True,
+                         name="dashboard-data-dir-exit").start()
+        eprint(_lib_data_dir.lost_text())
+        _stop_install_watch()
+
+    @staticmethod
+    def _exit_when_blocked() -> None:
+        time.sleep(_DATA_DIR_LOSS_EXIT_S)
+        with contextlib.suppress(Exception):
+            sys.stderr.flush()
+        os._exit(3)
+
+    def close(self) -> None:
+        global _DATA_DIR_LOSS
+        _DATA_DIR_LOSS = None
+        with self._lock:
+            fds = (self._read_fd, self._write_fd)
+            self._read_fd = self._write_fd = None
+        for fd in fds:
+            if fd is not None:
+                os.close(fd)
+
+
+#: The running dashboard's, set by `cmd_dashboard`.
+_DATA_DIR_LOSS: "_DataDirLoss | None" = None
+
+
+def _data_dir_usable() -> bool:
+    """Whether an owner thread may start its next cycle (#1001 §4.4)."""
+    if _lib_data_dir.still_admitted():
+        return True
+    loss = _DATA_DIR_LOSS
+    if loss is not None:
+        loss.report()
+    return False
+
+
+def _start_data_dir_watch(stop, on_lost) -> "threading.Thread | None":
+    """Call ``on_lost`` once the data folder fails two checks in a row (#1001
+    §4.4). Only a folder that the default path links to can leave with a disk,
+    so an ordinary one starts no thread."""
+    state = _cctally_core.data_dir_location(scan=False).state
+    if state not in ("link", "recorded"):
+        return None
+
+    def watch() -> None:
+        failures = 0
+        while failures < 2:
+            if stop.wait(_DATA_DIR_WATCH_S):
+                return
+            failures = 0 if _lib_data_dir.still_admitted() else failures + 1
+        on_lost()
+
+    thread = threading.Thread(target=watch, daemon=True,
+                              name="dashboard-data-dir-watch")
+    thread.start()
+    return thread
+
+
 def _dashboard_wait_for_signal(
     signals,
     *,
@@ -16916,7 +17464,8 @@ def _dashboard_wait_for_signal(
     ``None`` (block forever) in production; tests pass a finite bound so a
     regressed mechanism fails loudly instead of hanging.
 
-    Returns ``True`` if woken by a signal, ``False`` if ``timeout`` elapsed.
+    Returns ``True`` if woken by a signal, or by the loss of the data folder
+    (`_DataDirLoss`), ``False`` if ``timeout`` elapsed.
     MUST be called from the main thread (``set_wakeup_fd`` / ``signal.signal``
     both require it). Restores the prior signal dispositions and wakeup fd on
     return, so it is safe to call repeatedly and inside a test process.
@@ -16942,6 +17491,8 @@ def _dashboard_wait_for_signal(
 
     sel = selectors.DefaultSelector()
     sel.register(read_fd, selectors.EVENT_READ)
+    if _DATA_DIR_LOSS is not None:
+        sel.register(_DATA_DIR_LOSS, selectors.EVENT_READ)
     try:
         for sig in signals:
             signal.signal(sig, _handler)
@@ -17318,8 +17869,9 @@ def _dashboard_apply_qa_state(snapshot, state: str | None):
                 },
                 data_version=f"{current.data_version}:qa-failed",
             )
-    physical["all"] = tui.compose_all_state(
-        physical["claude"], physical["codex"],
+    physical["antigravity"] = bundle.sources["antigravity"]
+    physical["all"] = tui.compose_all_sources(
+        physical["claude"], physical["codex"], physical["antigravity"],
     )
     return dataclasses.replace(
         snapshot,
@@ -17372,6 +17924,14 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # SIGUSR1 is unavailable (Windows).
     _register_faulthandler_sigusr1()
 
+    # #1001 §4.4: before any thread that can find the data folder gone.
+    global _DATA_DIR_LOSS
+    data_dir_loss = _DATA_DIR_LOSS = _DataDirLoss()
+    data_dir_watch_stop = threading.Event()
+    _CMD_DASHBOARD_CLEANUPS.append(data_dir_loss.close)
+    _CMD_DASHBOARD_CLEANUPS.append(data_dir_watch_stop.set)
+    _start_data_dir_watch(data_dir_watch_stop, data_dir_loss.report)
+
     # #496 S5b §4.7: a long-lived server, and the surface on which a gated
     # quota projection is most visible, so it may resume that recovery. One
     # attempt per throttle interval — see
@@ -17393,6 +17953,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # #868: captured before any thread starts; the install watch compares every
     # later poll against what this process booted from.
     _install_boot = capture_install_boot_state()
+    _c_boot._cctally_pricing_pack.note_dashboard_start()
 
     # Load config for the bind-host + expose-transcripts resolution below. (#217
     # S1 / U7b: dropped the dead ``args._resolved_tz = resolve_display_tz(...)``
@@ -17554,8 +18115,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     ref = _SnapshotRef(initial)
     # #787 / #861 revision 34 L1: armed before the seed publishes, so every
     # publication in either mode is observed; the worker waits for the first
-    # complete one.
+    # complete one. #1104: the collector policy covers the sync thread's first
+    # build too.
     heap_freeze = _StartupHeapFreeze()
+    _CMD_DASHBOARD_CLEANUPS.append(heap_freeze.stop)
+    heap_freeze.start()
     hub = SSEHub(on_publish=heap_freeze.observe)
     heap_freeze_thread = threading.Thread(
         target=heap_freeze.run, daemon=True,
@@ -17608,6 +18172,21 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         periodic_locked = getattr(_run_sync_now, "_locked_owner", None)
         if periodic_locked is not None:
             periodic_locked.startup_publication = startup_publication
+    # #1146 S3 §6.2: the one thread that reads Antigravity data, granted one
+    # sync by each rebuild of either closure that ingested. `--no-sync`
+    # constructs none. Started with the server serving, below.
+    antigravity_worker = None
+    if not args.no_sync:
+        import _cctally_dashboard_antigravity
+        antigravity_worker = (
+            _cctally_dashboard_antigravity.AntigravityIngestWorker(
+                notify=_OWNER_ATTENTION_EVENT.set, usable=_data_dir_usable))
+        _run_sync_now_locked.on_ingested = antigravity_worker.mint_grant
+        if periodic_locked is not None:
+            periodic_locked.on_ingested = antigravity_worker.mint_grant
+        _cctally_dashboard_antigravity.set_worker(antigravity_worker)
+        _CMD_DASHBOARD_CLEANUPS.append(
+            lambda: _cctally_dashboard_antigravity.set_worker(None))
 
     # Wire the class-level handles for the handler.
     DashboardHTTPHandler.hub = hub
@@ -17629,11 +18208,21 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     DashboardHTTPHandler.cctally_expose_transcripts = bool(
         _config_known_value(config, "dashboard.expose_transcripts")
     )
+    # #1103: wakes the `--no-sync` settle thread after a requested rebuild.
+    # In sync mode nothing waits on it; the next tick is the retry.
+    frozen_settle_wanted = threading.Event()
+
+    def _requested(rebuild, **kwargs):
+        try:
+            return rebuild(skip_sync=args.no_sync, **kwargs)
+        finally:
+            frozen_settle_wanted.set()
+
     DashboardHTTPHandler.run_sync_now = staticmethod(
-        lambda: _run_sync_now(skip_sync=args.no_sync, separate_walks=False)
+        lambda: _requested(_run_sync_now, separate_walks=False)
     )
     DashboardHTTPHandler.run_sync_now_locked = staticmethod(
-        lambda: _run_sync_now_locked(skip_sync=args.no_sync)
+        lambda: _requested(_run_sync_now_locked)
     )
     def _main_frontier_stats():
         periodic_owner = getattr(_run_sync_now, "_locked_owner", None)
@@ -17711,6 +18300,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     _lib_write_io.register_local_instance(
         instance_id=write_instance_id, host=args.host,
         port=_resolve_dashboard_port(args.port))
+    # #938: a `--no-sync` dashboard takes no regular samples, so its
+    # disk-writes statistic is withheld for the whole run.
+    _lib_write_io.set_sync_disabled(bool(args.no_sync))
+    _CMD_DASHBOARD_CLEANUPS.append(
+        lambda: _lib_write_io.set_sync_disabled(False))
     # #939 D5: hold warm admission through the startup catch-up. Placed before
     # the main sync thread can publish a non-cold snapshot, and only when the
     # conversation loop (which releases it) will run.
@@ -17893,15 +18487,16 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 
     # #932: a frozen dashboard whose first build DEFERRED (an older-epoch
     # index or a detached heal), or was refused by stats.db (#1199), has no
-    # sync thread to replace that frame, so a one-shot settle loop retries the
-    # no-ingest build until one can read it. Started after the server objects
-    # exist and immediately before the shutdown-managed region below.
+    # sync thread to replace that frame, and neither has a later rebuild that
+    # maintenance refused (#1103), so a settle loop retries the no-ingest
+    # build until one can read it. Started after the server objects exist and
+    # immediately before the shutdown-managed region below.
     frozen_settle_stop = threading.Event()
     frozen_settle_thread = None
-    if args.no_sync and _cctally()._cctally_tui._tui_snapshot_awaits_stats(
-            initial):
+    if args.no_sync:
+        frozen_settle_wanted.set()      # look at the startup frame once
         frozen_settle_thread = _make_frozen_deferral_settle_thread(
-            stop=frozen_settle_stop,
+            stop=frozen_settle_stop, wanted=frozen_settle_wanted,
             interval=float(args.sync_interval),
             ref=ref, hub=hub, sync_lock=sync_lock,
             run_sync_now_locked=_run_sync_now_locked,
@@ -17925,6 +18520,8 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     try:
         if discovery_thread is not None:
             discovery_thread.start()
+        if antigravity_worker is not None:
+            antigravity_worker.start()
         _dashboard_wait_for_signal((_signal.SIGINT, _signal.SIGTERM))
     finally:
         # First, so a shutdown can never be followed by an automatic restart.
@@ -17932,6 +18529,10 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         # #1157 §3.3: end every bulk child (and its process group) and admit
         # no new high-memory child before the owner threads are torn down.
         _bulk_shutdown_fence()
+        # #1146 S3 §6.2: kills the worker's reader child before anything
+        # else waits; the child holds no lock.
+        if antigravity_worker is not None:
+            antigravity_worker.stop()
         if write_descriptor_written:
             try:
                 _lib_write_io.remove_instance_descriptor(
@@ -17945,7 +18546,8 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
         # verifiers, their completion locks, the server and the hub retire.
         if frozen_settle_thread is not None:
             _retire_frozen_deferral_settle(
-                stop=frozen_settle_stop, sync_lock=sync_lock,
+                stop=frozen_settle_stop, wanted=frozen_settle_wanted,
+                sync_lock=sync_lock,
                 thread=frozen_settle_thread)
         conversation_sync_stop.set()
         _CONVERSATION_WAKE_EVENT.set()          # end its wait now (#1218)
@@ -17993,4 +18595,4 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
                 + "; ".join(str(exc) for exc in memory_shutdown_errors)
             )
         print("dashboard: stopped", flush=True)
-    return 0
+    return 3 if data_dir_loss.reported else 0

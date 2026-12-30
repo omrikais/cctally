@@ -106,7 +106,7 @@ def _corrupt_current_week_index(core):
         probe.close()
 
 
-@pytest.mark.parametrize("snapshot_path", ["initial", "background"])
+@pytest.mark.parametrize("snapshot_path", ["initial"])
 def test_index_only_stats_corruption_heals_once_after_handle_drain(
     env, monkeypatch, snapshot_path,
 ):

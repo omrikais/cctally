@@ -1,47 +1,47 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { SOURCE_STORAGE_KEY, loadActiveSource, saveActiveSource } from './sourcePrefs';
+import { SOURCE_STORAGE_KEY, savedActiveSource, saveActiveSource } from './sourcePrefs';
 
 beforeEach(() => {
   localStorage.clear();
   vi.unstubAllGlobals();
 });
 
-describe('sourcePrefs — loadActiveSource bootstrap precedence (§5.1)', () => {
+describe('sourcePrefs — savedActiveSource bootstrap precedence (§5.1)', () => {
   it('a valid stored literal wins', () => {
-    for (const v of ['claude', 'codex', 'all'] as const) {
+    for (const v of ['claude', 'codex', 'antigravity', 'all'] as const) {
       localStorage.setItem(SOURCE_STORAGE_KEY, v);
-      expect(loadActiveSource()).toBe(v);
+      expect(savedActiveSource()).toBe(v);
     }
   });
 
-  it('missing key → claude', () => {
-    expect(loadActiveSource()).toBe('claude');
+  it('missing key → nothing saved', () => {
+    expect(savedActiveSource()).toBeNull();
   });
 
-  it('unknown / wrong-case / garbage stored value → claude', () => {
+  it('unknown / wrong-case / garbage stored value → nothing saved', () => {
     for (const bad of ['ALL', 'openai', 'Claude', '', '{"x":1}', '["all"]', 'null']) {
       localStorage.setItem(SOURCE_STORAGE_KEY, bad);
-      expect(loadActiveSource()).toBe('claude');
+      expect(savedActiveSource()).toBeNull();
     }
   });
 
-  it('a throwing localStorage.getItem → claude (no crash)', () => {
+  it('a throwing localStorage.getItem → nothing saved (no crash)', () => {
     vi.stubGlobal('localStorage', {
       getItem: () => {
         throw new Error('private mode');
       },
       setItem: () => {},
     });
-    expect(loadActiveSource()).toBe('claude');
+    expect(savedActiveSource()).toBeNull();
   });
 });
 
 describe('sourcePrefs — saveActiveSource', () => {
   it('round-trips through load', () => {
     saveActiveSource('codex');
-    expect(loadActiveSource()).toBe('codex');
+    expect(savedActiveSource()).toBe('codex');
     saveActiveSource('all');
-    expect(loadActiveSource()).toBe('all');
+    expect(savedActiveSource()).toBe('all');
   });
 
   it('persists a BARE literal (not JSON-encoded)', () => {

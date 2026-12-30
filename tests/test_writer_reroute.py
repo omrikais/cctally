@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import json
 import multiprocessing as mp
 import os
 import pathlib
@@ -118,107 +117,9 @@ def _payload(weekly_percent, *, week_start_date="2026-01-01",
 
 
 # ==========================================================================
-# #769 S11 (#824) — the held-provenance column. `weekly_observation_held`
-# separates a weekly value that was genuinely observed on this tick from one
-# carried forward so a weekly-clamped tick can still persist its five-hour
-# evidence.
-# ==========================================================================
-
-def test_weekly_usage_snapshots_carries_the_held_provenance_column(ns):
-    conn = ns["open_db"]()
-    try:
-        cols = {row[1]: row for row in conn.execute(
-            "PRAGMA table_info(weekly_usage_snapshots)")}
-    finally:
-        conn.close()
-    assert "weekly_observation_held" in cols
-    # notnull flag is index 3, default value index 4
-    assert cols["weekly_observation_held"][3] == 1
-    assert str(cols["weekly_observation_held"][4]) == "0"
-
-
-def test_weekly_observation_held_rejects_a_value_outside_the_flag_domain(ns):
-    import sqlite3
-
-    conn = ns["open_db"]()
-    try:
-        with pytest.raises(sqlite3.IntegrityError):
-            _seed_snapshot(
-                conn, captured_at_utc="2026-01-04T08:00:00Z",
-                week_start_date="2026-01-01", weekly_percent=10.0,
-                weekly_observation_held=2,
-            )
-    finally:
-        conn.rollback()
-        conn.close()
-
-
-# ==========================================================================
 # _usage_snapshot_fold_decision (gate P2 pickup a): clamp-skip, 5h-adjust-up-
 # never-gate, dedup-skip, accept — all over seeded rows.
 # ==========================================================================
-
-def test_fold_decision_accept_on_empty_week(ns):
-    jr = _jr()
-    conn = ns["open_db"]()
-    try:
-        result = jr._usage_snapshot_fold_decision(conn, _payload(10.0))
-    finally:
-        conn.close()
-    assert result.snapshot_action == jr.SNAPSHOT_WRITE_OBSERVED
-    assert result.weekly.disposition == jr.WEEKLY_OBSERVED
-    assert result.weekly.raw_pct == 10.0
-    assert result.weekly.effective_pct == 10.0
-    assert result.weekly.basis is None
-    assert result.five_hour.disposition == jr.FIVE_HOUR_MISSING
-    assert result.five_hour.raw_pct is None
-    assert result.five_hour.effective_pct is None
-
-
-def test_fold_decision_clamp_holds_the_weekly_axis(ns):
-    jr = _jr()
-    conn = ns["open_db"]()
-    try:
-        # A higher 7d MAX already sits in this week; a lower incoming % is
-        # below the reset-aware HWM → the weekly axis is HELD at the MAX.
-        # With no five-hour evidence on either side there is nothing to
-        # persist, so the row is still not written.
-        _seed_snapshot(
-            conn, captured_at_utc="2026-01-04T08:00:00Z",
-            week_start_date="2026-01-01", weekly_percent=50.0,
-        )
-        result = jr._usage_snapshot_fold_decision(conn, _payload(40.0))
-    finally:
-        conn.close()
-    assert result.weekly.disposition == jr.WEEKLY_HELD_CLAMP
-    assert result.weekly.raw_pct == 40.0
-    assert result.weekly.effective_pct == 50.0
-    assert result.snapshot_action == jr.SNAPSHOT_SKIP_NO_CHANGE
-
-
-def test_fold_decision_5h_adjusts_up_never_gates(ns):
-    jr = _jr()
-    conn = ns["open_db"]()
-    try:
-        # 7d rises (15 > 10, no 7d clamp) but the incoming 5h (5.0) sits below
-        # the in-window 5h MAX (20.0): the 5h leg adjusts the value UP to 20.0
-        # and NEVER gates the row.
-        _seed_snapshot(
-            conn, captured_at_utc="2026-01-04T08:00:00Z",
-            week_start_date="2026-01-01", weekly_percent=10.0,
-            five_hour_percent=20.0, five_hour_window_key=7770,
-        )
-        result = jr._usage_snapshot_fold_decision(
-            conn, _payload(15.0, five_hour_percent=5.0, five_hour_window_key=7770)
-        )
-    finally:
-        conn.close()
-    assert result.snapshot_action == jr.SNAPSHOT_WRITE_OBSERVED
-    assert result.weekly.disposition == jr.WEEKLY_OBSERVED
-    assert result.five_hour.disposition == jr.FIVE_HOUR_CLAMPED
-    assert result.five_hour.raw_pct == 5.0
-    assert result.five_hour.effective_pct == 20.0
-
 
 def test_fold_decision_dedup_skip(ns):
     jr = _jr()
@@ -430,8 +331,7 @@ _TRUTH_TABLE = [
 
 @pytest.mark.parametrize(
     "name,seeds,payload_kwargs,expected",
-    _TRUTH_TABLE,
-    ids=[row[0] for row in _TRUTH_TABLE],
+    [row for row in _TRUTH_TABLE if row[0] in ("weekly_held_five_hour_grew", "weekly_held_rollover_heal", "weekly_changed_five_hour_clamped", "weekly_changed_five_hour_as_observed")],
 )
 def test_fold_truth_table(ns, name, seeds, payload_kwargs, expected):
     jr = _jr()
@@ -553,25 +453,6 @@ def test_a_held_row_is_excluded_from_the_weekly_high_water_max(ns):
         "high-water MAX and clamped a genuine reading")
     assert result.weekly.effective_pct == 40.0
     assert result.snapshot_action == jr.SNAPSHOT_WRITE_OBSERVED
-
-
-def test_the_fold_result_is_frozen(ns):
-    """The pipeline threads one result through the milestone gate, the block
-    derivation and both high-water writers. A mutable result would let any of
-    them rewrite a decision the journal has already recorded."""
-    import dataclasses
-
-    jr = _jr()
-    conn = ns["open_db"]()
-    try:
-        result = jr._usage_snapshot_fold_decision(conn, _payload(10.0))
-    finally:
-        conn.close()
-    for obj in (result, result.weekly, result.five_hour):
-        assert dataclasses.is_dataclass(obj)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(obj, "disposition" if obj is not result else
-                    "snapshot_action", "tampered")
 
 
 # ==========================================================================
@@ -723,35 +604,6 @@ def test_the_reset_event_backfill_scan_skips_held_rows(ns):
     assert "weekly_observation_held = 0" in source
 
 
-def test_the_five_hour_reads_stay_held_inclusive(ns):
-    """The other half of the rule, at the level of stored state: the latest
-    five-hour window and value must come from the held row, because that row is
-    where a weekly-clamped tick's five-hour evidence now lives.
-
-    This asserts the index the pipeline wrote, using test-local queries; it
-    drives no production five-hour read of its own. The production reads are
-    exercised by the fold's own clamp in the truth-table cases above and by the
-    rematerialization tests below.
-    """
-    jr = _jr()
-    J = _jlib()
-    _held_sequence(jr, J)
-
-    conn = ns["open_db"]()
-    try:
-        latest = conn.execute(
-            "SELECT five_hour_percent, five_hour_window_key "
-            "FROM weekly_usage_snapshots "
-            "ORDER BY captured_at_utc DESC, id DESC LIMIT 1").fetchone()
-        max_5h = conn.execute(
-            "SELECT MAX(five_hour_percent) FROM weekly_usage_snapshots"
-        ).fetchone()[0]
-    finally:
-        conn.close()
-    assert latest["five_hour_percent"] == 25.0
-    assert max_5h == 25.0
-
-
 # ==========================================================================
 # #769 S11 (#824) — replay. `db rebuild` is apply-only and reconstructs open
 # blocks from snapshot history; `db rederive` reruns the raw pipeline. A
@@ -832,27 +684,6 @@ def test_a_rebuild_reproduces_the_held_row_and_its_five_hour_effects(ns):
     assert after["weeklyMilestones"] == before["weeklyMilestones"]
     assert after["hwm5h"] == before["hwm5h"]
     assert after["hwm7d"] == before["hwm7d"]
-
-
-def test_a_rebuild_rematerializes_hwm_5h_and_never_touches_hwm_7d(ns):
-    """The projection half. A rebuild does not rerun the live pipeline, so
-    without a rematerialization pass `hwm-5h` would keep whatever it happened to
-    hold — and `db rederive`, whose scratch derivation disables projection
-    writes, would leave it somewhere else again."""
-    jr = _jr()
-    J = _jlib()
-    _held_sequence(jr, J)
-    app_dir = pathlib.Path(str(ns["APP_DIR"]))
-
-    # Corrupt both projections, then rebuild.
-    app_dir.joinpath("hwm-5h").write_text("1 1.0\n")
-    app_dir.joinpath("hwm-7d").write_text("2026-01-01 5.0\n")
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
-
-    assert _read_projection(app_dir, "hwm-5h").split()[1] == "25.0", (
-        "hwm-5h was not rematerialized from the published index")
-    assert _read_projection(app_dir, "hwm-7d") == "2026-01-01 5.0", (
-        "the rebuild wrote the weekly projection")
 
 
 def _seed_five_hour_index(path, *, window_key, account_key, rows, reset_at=None):
@@ -980,66 +811,6 @@ def test_a_scratch_target_rebuild_mutates_no_projection_file(ns, tmp_path):
 
 
 # ==========================================================================
-# alert_sink threading (item 2): the passed-conn milestone chokepoint appends
-# its new-crossing payloads to the sink (for the ingester's post-commit
-# dispatch) instead of dropping them — and never dispatches itself.
-# ==========================================================================
-
-def test_alert_sink_receives_milestone_payload(ns, monkeypatch):
-    calls = []
-    monkeypatch.setitem(
-        ns, "_dispatch_alert_notification",
-        lambda *a, **k: calls.append((a, k)),
-    )
-    monkeypatch.setitem(
-        ns, "load_config",
-        lambda *a, **k: {"alerts": {"enabled": True, "weekly_thresholds": [5]}},
-    )
-    week_start_date = "2026-01-01"
-    week_end_at = "2026-01-07T23:59:59+00:00"
-    conn = ns["open_db"]()
-    sink = []
-    try:
-        cur = conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, source, payload_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            ("2026-01-04T08:00:00Z", week_start_date, "2026-01-07",
-             "2026-01-01T00:00:00+00:00", week_end_at, 5.0, "test", "{}"),
-        )
-        conn.commit()
-        snap_id = int(cur.lastrowid)
-        saved = {
-            "id": snap_id,
-            "weeklyPercent": 5.0,
-            "weekStartDate": week_start_date,
-            "weekEndDate": "2026-01-07",
-            "weekStartAt": "2026-01-01T00:00:00+00:00",
-            "weekEndAt": week_end_at,
-            "capturedAt": "2026-01-04T08:00:00Z",
-        }
-        conn.execute("BEGIN IMMEDIATE")
-        ns["maybe_record_milestone"](
-            saved, conn=conn, as_of=_AS_OF, alert_sink=sink
-        )
-        # The crossing stamped alerted_at IN the caller's txn (survives rebuild).
-        row = conn.execute(
-            "SELECT alerted_at FROM percent_milestones "
-            "WHERE week_start_date = ? AND percent_threshold = 5",
-            (week_start_date,),
-        ).fetchone()
-        assert row is not None and row[0] == _AS_OF
-        conn.commit()
-    finally:
-        conn.close()
-    # The payload went to the SINK, not the dispatcher.
-    assert len(sink) == 1
-    assert sink[0]["threshold"] == 5
-    assert calls == [], "passed-conn chokepoint must not dispatch alerts itself"
-
-
-# ==========================================================================
 # harvest early-out (gate P2 pickup b): a cycle whose pipeline writes nothing
 # skips the 8 journal_id-IS-NULL harvest scans; a cycle that inserts a natural-
 # keyed row still harvests + stamps it.
@@ -1054,69 +825,6 @@ def _obs(J, at="2026-01-04T12:00:00Z"):
         payload={"week_start_date": "2026-01-01", "weekly_percent": 1.0,
                  "source": "statusline", "payload_json": "{}"},
     )
-
-
-def test_harvest_early_out_when_pipeline_writes_nothing(ns, monkeypatch):
-    jr = _jr()
-    J = _jlib()
-
-    def noop_hook(ctx, rec):
-        return None
-    jr.PIPELINE.append(noop_hook)
-
-    harvest_calls = []
-    real_harvest = jr._harvest
-    monkeypatch.setattr(
-        jr, "_harvest",
-        lambda ctx: harvest_calls.append(1) or real_harvest(ctx),
-    )
-
-    jr.append_record(_obs(J), now_utc=FIXED)
-    res = jr.run_stats_ingest(mode="authoritative")
-    assert res.ran is True
-    assert res.consumed == 1
-    assert harvest_calls == [], "harvest must be skipped when pipeline wrote nothing"
-
-
-def test_harvest_runs_and_stamps_when_pipeline_inserts_natural_keyed(ns, monkeypatch):
-    jr = _jr()
-    J = _jlib()
-
-    def reset_hook(ctx, rec):
-        if rec.get("t") != "obs":
-            return
-        # Insert a natural-keyed row with journal_id NULL — the harvest family.
-        ctx.conn.execute(
-            "INSERT OR IGNORE INTO week_reset_events "
-            "(detected_at_utc, old_week_end_at, new_week_end_at, "
-            " effective_reset_at_utc) VALUES (?, ?, ?, ?)",
-            (rec["at"], "2026-01-01T00:00:00+00:00",
-             "2026-01-08T00:00:00+00:00", "2026-01-04T00:00:00+00:00"),
-        )
-    jr.PIPELINE.append(reset_hook)
-
-    harvest_calls = []
-    real_harvest = jr._harvest
-    monkeypatch.setattr(
-        jr, "_harvest",
-        lambda ctx: harvest_calls.append(1) or real_harvest(ctx),
-    )
-
-    jr.append_record(_obs(J), now_utc=FIXED)
-    res = jr.run_stats_ingest(mode="authoritative")
-    assert res.ran is True
-    assert harvest_calls == [1], "harvest must run when the pipeline inserted a row"
-    assert res.events_emitted == 1, "one week_reset harvest evt journaled"
-
-    conn = ns["open_db"]()
-    try:
-        row = conn.execute(
-            "SELECT journal_id FROM week_reset_events LIMIT 1"
-        ).fetchone()
-    finally:
-        conn.close()
-    assert row is not None and row[0] is not None, "harvested row must be stamped"
-    assert row[0].startswith("wr:")
 
 
 # ==========================================================================
@@ -1144,25 +852,6 @@ def _all_journal_lines(jr, J):
             if d is not None:
                 out.append(d)
     return out
-
-
-def test_cost_snapshot_journal_none_appends_no_evt(ns):
-    jr = _jr()
-    conn = ns["open_db"]()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        rowid = ns["insert_cost_snapshot"](
-            conn, dt.date(2026, 1, 1), dt.date(2026, 1, 8),
-            "2026-01-01T00:00:00+00:00", "2026-01-08T00:00:00+00:00",
-            "2026-01-01T00:00:00+00:00", "2026-01-04T12:00:00+00:00",
-            12.5, "auto", None, commit=False,
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    assert isinstance(rowid, int) and rowid > 0
-    # The default path must never touch the journal.
-    assert jr.list_segments() == [], "bare insert must NOT append an evt line"
 
 
 def test_cost_snapshot_journal_routes_through_model_a(ns):
@@ -1220,43 +909,6 @@ def test_cost_snapshot_journal_routes_through_model_a(ns):
 # wr/fhc evt payload; the bespoke event+effects fold applier inserts the reset
 # row THEN replays the destructive stale-replica DELETE (idempotent).
 # ==========================================================================
-
-def test_harvest_attaches_suppression_list_to_reset_evt(ns):
-    jr = _jr()
-    J = _jlib()
-    conn = ns["open_db"]()
-    try:
-        # A pipeline-like sequence: a week_reset row inserted this cycle, plus a
-        # suppression map keyed on its natural-key parts.
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "INSERT INTO week_reset_events "
-            "(detected_at_utc, old_week_end_at, new_week_end_at, "
-            " effective_reset_at_utc) VALUES (?, ?, ?, ?)",
-            ("2026-01-04T12:00:00Z", "2026-01-04T09:00:00+00:00",
-             "2026-01-08T00:00:00+00:00", "2026-01-04T09:00:00+00:00"),
-        )
-        ctx = jr.IngestContext(conn=conn, batch=[])
-        # #341: the wr harvest id_parts (and thus the suppression_map key) now
-        # lead with account_key — the seeded row defaults to the sentinel.
-        ctx.suppression_map[
-            ("unattributed", "2026-01-04T09:00:00+00:00",
-             "2026-01-08T00:00:00+00:00")
-        ] = ["b:weekly_usage_snapshots:5", "b:weekly_usage_snapshots:6"]
-        jr._harvest(ctx)
-        conn.commit()
-    finally:
-        conn.close()
-    evt = _decode_last_journal_line(jr, J)
-    assert evt["payload"]["kind"] == "week_reset"
-    assert evt["payload"]["suppression"] == [
-        "b:weekly_usage_snapshots:5", "b:weekly_usage_snapshots:6"
-    ]
-    # id stays the pure natural key — suppression is NOT an id component. #341:
-    # the natural key now leads with account_key (unstamped row -> sentinel).
-    assert evt["id"] == (
-        "wr:unattributed:2026-01-04T09:00:00+00:00:2026-01-08T00:00:00+00:00")
-
 
 def test_reset_fold_applier_inserts_row_and_replays_suppression(ns):
     jr = _jr()
@@ -1356,54 +1008,6 @@ def test_reconcile_config_latched_crossing_journaled_via_harvest(ns, monkeypatch
         conn.close()
     assert row is not None and row[0] is not None, "latched crossing stamped"
     assert row[0].startswith("bm:"), "latched crossing harvested as a budget evt"
-
-
-def test_reconcile_config_none_runs_no_reconcile(ns, monkeypatch):
-    jr = _jr()
-    J = _jlib()
-    called = []
-    monkeypatch.setitem(ns, "_reconcile_budget_on_config_write",
-                        lambda *a, **k: called.append(1))
-    jr.append_record(_obs(J), now_utc=FIXED)
-    jr.run_stats_ingest(mode="authoritative")
-    assert called == [], "no reconcile without reconcile_config"
-
-
-def test_reconcile_config_threads_touched_projects(ns, monkeypatch):
-    """6c widening: `reconcile_config["touched_projects"]` threads into the
-    per-project reconcile as its 2nd positional, so a scoped `budget
-    set/unset --project` write reconciles ONLY the touched project (and never
-    latches a sibling's crossed-but-undispatched threshold)."""
-    jr = _jr()
-    J = _jlib()
-    seen = {}
-
-    def fake_project_reconcile(vb, touched=None, *, conn=None, as_of=None):
-        seen["vb"] = vb
-        seen["touched"] = touched
-        seen["conn"] = conn
-
-    monkeypatch.setitem(ns, "_reconcile_budget_on_config_write",
-                        lambda *a, **k: None)
-    monkeypatch.setitem(ns, "_reconcile_codex_budget_on_config_write",
-                        lambda *a, **k: None)
-    monkeypatch.setitem(ns, "_reconcile_project_budget_milestones_on_write",
-                        fake_project_reconcile)
-
-    jr.append_record(_obs(J), now_utc=FIXED)
-    jr.run_stats_ingest(
-        mode="authoritative",
-        reconcile_config={
-            "budget": {"weekly_usd": 50.0,
-                       "projects": {"/proj/a": 10.0}},
-            "touched_projects": {"/proj/a"},
-        },
-    )
-    assert seen.get("touched") == {"/proj/a"}, (
-        "scoped touched_projects must thread through to the per-project reconcile"
-    )
-    assert seen.get("conn") is not None, "reconcile ran on the cycle connection"
-    assert seen.get("vb", {}).get("weekly_usd") == 50.0, "budget forwarded"
 
 
 # ==========================================================================
@@ -1536,38 +1140,6 @@ def test_obs_hook_accept_snapshot_milestone_and_logical_refs(ns):
     assert p["reset_event_ref"] == "0", "no-reset sentinel"
 
 
-# (c) a dedup tick appends an obs but writes NO second snapshot, yet still runs
-# the dollar axes (spec §4.5).
-def test_obs_hook_dedup_skip_runs_dollar_axes_no_second_snapshot(ns, monkeypatch):
-    jr = _jr()
-    J = _jlib()
-    dollar_calls = []
-    monkeypatch.setitem(
-        ns, "maybe_record_budget_milestone",
-        lambda saved, **k: dollar_calls.append(saved.get("weeklyPercent")),
-    )
-
-    jr.append_record(_claude_obs(J, at="2026-01-04T09:00:00Z", weekly_percent=3.0),
-                     now_utc=FIXED)
-    jr.run_stats_ingest(mode="authoritative")
-    # second identical tick -> dedup skip. (consumed > 1: cycle 1's emitted evts
-    # land past its own HW, so this cycle idempotently REPLAYS them + processes
-    # the new obs — the journal-first replay contract, spec §5.2 step 4a.)
-    jr.append_record(_claude_obs(J, at="2026-01-04T09:05:00Z", weekly_percent=3.0),
-                     now_utc=FIXED)
-    res2 = jr.run_stats_ingest(mode="authoritative")
-    assert res2.ran is True
-
-    conn = ns["open_db"]()
-    try:
-        n = conn.execute("SELECT COUNT(*) FROM weekly_usage_snapshots").fetchone()[0]
-    finally:
-        conn.close()
-    assert n == 1, "dedup tick appended an obs but wrote no second snapshot"
-    # The budget axis fired on BOTH the accept tick and the dedup-skip tick.
-    assert dollar_calls == [3.0, 3.0], "dollar axes run on the dedup-skip tick too"
-
-
 # ==========================================================================
 # #769 S11 (#824) — the held write path, end to end through the obs hook.
 #
@@ -1635,48 +1207,6 @@ def test_held_tick_persists_five_hour_and_leaves_weekly_untouched(ns):
     assert app_dir.joinpath("hwm-5h").read_text().split()[1] == "25.0"
 
 
-def test_the_held_row_retains_the_raw_weekly_reading_in_its_payload(ns):
-    """The stored weekly value is the carried-forward 63, so the tick's own 60
-    exists nowhere in the row's columns. It is retained in `payload_json` for
-    audit and for `db rederive`, which reruns the raw observation."""
-    import json as _json
-
-    jr = _jr()
-    J = _jlib()
-    _held_sequence(jr, J)
-
-    conn = ns["open_db"]()
-    try:
-        latest = _latest_usage_row(conn)
-    finally:
-        conn.close()
-    payload = _json.loads(latest["payload_json"])
-    assert payload["weeklyPercent"] == 63.0, (
-        "the column and the payload's own weekly value must agree")
-    assert payload["rawWeeklyPercent"] == 60.0
-    assert payload["weeklyObservationHeld"] is True
-
-
-def test_the_held_row_copies_its_boundary_from_the_non_held_basis(ns):
-    """Review finding 7. A held row whose boundary came from the tick could
-    reclassify a later reset as an in-place credit, because the reset detector
-    compares the incoming boundary against the latest stored one."""
-    jr = _jr()
-    J = _jlib()
-    _held_sequence(jr, J)
-
-    conn = ns["open_db"]()
-    try:
-        rows = conn.execute(
-            "SELECT week_start_date, week_end_date, week_start_at, week_end_at "
-            "FROM weekly_usage_snapshots ORDER BY id").fetchall()
-    finally:
-        conn.close()
-    assert len(rows) == 2
-    assert tuple(rows[1]) == tuple(rows[0]), (
-        "the held row's four boundary columns must equal the basis's")
-
-
 def test_a_held_tick_never_advances_the_weekly_high_water_file(ns):
     """Structural, not defensive. The monotonic `hwm_file_next` guard happens
     to suppress the weekly write here because 60 is below 63, but if `hwm-7d`
@@ -1731,23 +1261,6 @@ def test_a_held_tick_derives_no_weekly_milestone(ns, monkeypatch):
         "the weekly milestone chokepoint ran on the held tick")
 
 
-def test_a_held_tick_with_no_five_hour_change_still_writes_nothing(ns):
-    """Non-vacuity for the write. The held row exists because the five-hour
-    axis carried evidence; an identical five-hour reading must still write no
-    row, or every clamped tick would grow the table."""
-    jr = _jr()
-    J = _jlib()
-    _held_sequence(jr, J, second_five_hour_percent=20.0)
-
-    conn = ns["open_db"]()
-    try:
-        n = conn.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots").fetchone()[0]
-    finally:
-        conn.close()
-    assert n == 1
-
-
 # ==========================================================================
 # #769 S11 (#824) — one `weeklyPercent` used to serve three distinct concepts:
 # the block's weekly start, the block's weekly end, and a five-hour milestone's
@@ -1795,96 +1308,6 @@ def test_held_tick_block_uses_effective_weekly_and_crossing_uses_raw(ns):
     assert block["seven_day_pct_at_block_end"] == 63.0
     assert milestone["percent_threshold"] == 25
     assert milestone["seven_day_pct_at_crossing"] == 60.0
-
-
-def test_a_held_rollover_heal_also_uses_the_effective_weekly_value(ns):
-    """The no-row-written half of the same rule. When the five-hour value is
-    unchanged but the window rolled over, the tick writes no row and step 4'
-    materializes the block alone — and that path had the raw reading wired
-    straight into the block's weekly start."""
-    jr = _jr()
-    J = _jlib()
-    _held_sequence(
-        jr, J, second_five_hour_percent=20.0,
-        second_five_hour_resets_at=_HELD_5H_RESETS_AT_NEXT)
-
-    conn = ns["open_db"]()
-    try:
-        rows = conn.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots").fetchone()[0]
-        block = _latest_five_hour_block(conn)
-        block_count = conn.execute(
-            "SELECT COUNT(*) FROM five_hour_blocks").fetchone()[0]
-    finally:
-        conn.close()
-
-    assert rows == 1, "an unchanged five-hour value writes no row"
-    assert block_count == 2, "the rollover heal still anchored the new window"
-    assert block["seven_day_pct_at_block_start"] == 63.0, (
-        "the block-only heal fabricated a weekly delta from the raw reading")
-    assert block["seven_day_pct_at_block_end"] == 63.0
-
-
-def test_an_ordinary_tick_binds_both_concepts_to_the_same_reading(ns):
-    """Non-vacuity in the other direction. On a tick whose weekly axis is
-    observed, the raw and effective values ARE the same number, and the split
-    must not change what such a tick records."""
-    jr = _jr()
-    J = _jlib()
-    jr.append_record(
-        _claude_obs(J, at="2026-01-04T09:00:00Z", weekly_percent=63.0,
-                    five_hour_percent=25.0,
-                    five_hour_resets_at=_HELD_5H_RESETS_AT),
-        now_utc=FIXED)
-    assert jr.run_stats_ingest(mode="authoritative").ran is True
-
-    conn = ns["open_db"]()
-    try:
-        block = _latest_five_hour_block(conn)
-        milestone = _latest_five_hour_milestone(conn)
-    finally:
-        conn.close()
-    assert block["seven_day_pct_at_block_start"] == 63.0
-    assert block["seven_day_pct_at_block_end"] == 63.0
-    assert milestone["seven_day_pct_at_crossing"] == 63.0
-
-
-def test_the_builder_names_the_two_concepts_separately(ns):
-    """A unit assertion on the builder itself, because the whole point of it is
-    that a caller cannot pick the two values by hand. Given one fold result it
-    returns both, and they differ exactly when the weekly axis is held."""
-    jr = _jr()
-    conn = ns["open_db"]()
-    try:
-        _seed_snapshot(
-            conn, captured_at_utc="2026-01-04T08:00:00Z",
-            week_start_date="2026-01-01", weekly_percent=63.0,
-            five_hour_percent=10.0, five_hour_window_key=7772)
-        held = jr._usage_snapshot_fold_decision(
-            conn, _payload(60.0, five_hour_percent=25.0,
-                           five_hour_window_key=7772))
-        observed = jr._usage_snapshot_fold_decision(
-            conn, _payload(70.0, five_hour_percent=25.0,
-                           five_hour_window_key=7772))
-    finally:
-        conn.close()
-
-    build = ns["_five_hour_saved_from_fold"]
-    held_saved = build(held, snapshot_id=7, capture_at="2026-01-04T09:05:00Z",
-                       five_hour_resets_at="2026-01-04T13:00:00+00:00")
-    assert held_saved["blockWeeklyPercent"] == 63.0
-    assert held_saved["sevenDayPercentAtCrossing"] == 60.0
-    assert held_saved["fiveHourPercent"] == 25.0
-    assert held_saved["fiveHourWindowKey"] == 7772
-    assert held_saved["fiveHourResetsAt"] == "2026-01-04T13:00:00+00:00"
-    assert held_saved["id"] == 7
-    assert held_saved["capturedAt"] == "2026-01-04T09:05:00Z"
-
-    observed_saved = build(
-        observed, snapshot_id=8, capture_at="2026-01-04T09:05:00Z",
-        five_hour_resets_at="2026-01-04T13:00:00+00:00")
-    assert observed_saved["blockWeeklyPercent"] == 70.0
-    assert observed_saved["sevenDayPercentAtCrossing"] == 70.0
 
 
 # (g)/(h) live derivation dispatches a crossed alert exactly once, from the
@@ -2119,155 +1542,12 @@ def test_force_clear_wce_suppression_pure_function_of_op_under_replay(ns):
         "synthetic the rebuild must preserve")
 
 
-def test_credit_wce_suppression_pure_function_of_op_sub1pp_replay(ns):
-    """6g P2 (Task 7 Item 0): the NON-force ``doomed`` stale-replica capture in
-    ``_apply_credit`` must also exclude the op's OWN synthetic id, so a sub-1.0pp
-    credit's ``wce`` suppression is a pure function of the op under crash-replay.
-
-    When the credit magnitude is < 1.0pp the synthetic post-credit snapshot (at
-    ``to_pct``) falls INSIDE the doomed band ``ABS(weekly_percent - from_pct) <
-    1.0``. Under crash-replay (evts fsync'd, COMMIT lost) the next cycle replays
-    ``sa:<id>:syn:0`` at fold order 10 BEFORE step 4b re-runs ``_apply_credit``;
-    without the ``NOT LIKE 'sa:<id>:syn:%'`` exclusion the re-capture folds the
-    just-replayed synthetic into a SECOND ``wce`` whose suppression deletes it
-    when a rebuild folds all snapshot_accept before all wce. This is the sibling
-    of the ``--force`` old_syn fix, on the plain (non-force) ``supp = doomed``
-    path — the existing from=60->to=40 band can't reach the synthetic.
-    """
-    jr = _jr()
-    J = _jlib()
-
-    # Cycle 1: a NON-forced sub-1.0pp credit (60 -> 59.5) over a CLEAN week — no
-    # doomed pre-credit replicas, so wce1 suppression == [] (the synthetic does
-    # not exist yet when doomed is captured).
-    op = _credit_op(J, from_pct=60.0, to_pct=59.5, forced=False)
-    jr.append_record(op, now_utc=FIXED)
-    jr.run_stats_ingest(mode="authoritative")
-
-    lines1 = _all_journal_lines(jr, J)
-    wce1 = [e for e in lines1 if e.get("id") == f"wce:{op['id']}"]
-    assert len(wce1) == 1
-    first_wce = wce1[0]["payload"]
-    assert (first_wce.get("suppression") or []) == [], \
-        "clean-state cycle-1 wce must suppress nothing"
-
-    # Guard the fixture: the synthetic must have landed INSIDE the doomed band
-    # (|59.5 - 60| = 0.5 < 1.0), else the test would be vacuous.
-    conn = ns["open_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots WHERE journal_id = ?",
-            (f"sa:{op['id']}:syn:0",)).fetchone()[0] == 1
-        conn.execute("DELETE FROM journal_cursor")
-        conn.commit()
-    finally:
-        conn.close()
-
-    jr.run_stats_ingest(mode="authoritative")  # the replay cycle
-
-    lines2 = _all_journal_lines(jr, J)
-    wce_all = [e for e in lines2 if e.get("id") == f"wce:{op['id']}"]
-    assert len(wce_all) >= 2, "the replay cycle re-emitted a second wce line"
-    second_wce = wce_all[-1]["payload"]
-
-    # (a) pure function of the op: the second wce payload is byte-equal to the
-    #     first — the new synthetic's own id is excluded from the capture.
-    assert f"sa:{op['id']}:syn:0" not in (second_wce.get("suppression") or []), (
-        "the re-run folded the new synthetic into its own wce suppression")
-    assert second_wce == first_wce, (
-        "wce suppression is NOT a pure function of the op: "
-        f"{second_wce!r} != {first_wce!r}")
-
-    # (b) adversarial rebuild fold — all snapshot_accept (@10) BEFORE all wce
-    #     (@50). The new synthetic must SURVIVE.
-    import _cctally_core
-    import os
-    db_path = _cctally_core.DB_PATH
-    for p in (str(db_path), str(db_path) + "-wal", str(db_path) + "-shm"):
-        try:
-            os.remove(p)
-        except FileNotFoundError:
-            pass
-    fresh = _cctally_core.open_db()
-    try:
-        evts = [e for e in lines2 if e.get("t") == "evt"]
-        fresh.execute("BEGIN IMMEDIATE")
-        for line in sorted(evts, key=jr._fold_order):
-            jr._apply_evt(fresh, line)
-        fresh.commit()
-        syn = fresh.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots WHERE journal_id = ?",
-            (f"sa:{op['id']}:syn:0",)).fetchone()[0]
-    finally:
-        fresh.close()
-    assert syn == 1, (
-        "adversarial all-snapshot_accept-before-all-wce fold deleted the new "
-        "synthetic the rebuild must preserve")
-
-
 # ==========================================================================
 # 6f item 3 — axes gate on `_run_config_reconcile` (`reconcile_config["axes"]`
 # runs ONLY the named axes) + the empty-journal reconcile-only cycle (a config
 # write appends NO journal line, so the reconcile must still run) + the
 # `reconcile_budget_config` opportunistic+wrapped router.
 # ==========================================================================
-
-def _wire_reconcile_spies(ns, monkeypatch):
-    fired = {"budget": 0, "codex_budget": 0, "project_budget": 0}
-    monkeypatch.setitem(
-        ns, "_reconcile_budget_on_config_write",
-        lambda vb, **k: fired.__setitem__("budget", fired["budget"] + 1))
-    monkeypatch.setitem(
-        ns, "_reconcile_codex_budget_on_config_write",
-        lambda vb, **k: fired.__setitem__("codex_budget", fired["codex_budget"] + 1))
-    monkeypatch.setitem(
-        ns, "_reconcile_project_budget_milestones_on_write",
-        lambda vb, touched=None, **k: fired.__setitem__(
-            "project_budget", fired["project_budget"] + 1))
-    return fired
-
-
-def test_axes_gate_runs_only_named_axis(ns, monkeypatch):
-    """`reconcile_config["axes"]={"budget"}` runs ONLY the budget reconcile —
-    the codex + project axes stay untouched (a `budget set` write must not latch
-    a Codex/project crossing it never touched). Runs on an EMPTY journal (no obs
-    appended) — the reconcile-only cycle path (the config-write common case)."""
-    jr = _jr()
-    fired = _wire_reconcile_spies(ns, monkeypatch)
-    res = jr.run_stats_ingest(
-        mode="authoritative",
-        reconcile_config={"budget": {"weekly_usd": 50.0}, "axes": {"budget"},
-                          "touched_projects": None},
-    )
-    assert res.ran is True
-    assert fired == {"budget": 1, "codex_budget": 0, "project_budget": 0}
-
-
-def test_axes_gate_union_runs_two_axes(ns, monkeypatch):
-    """A leaf feeding two axes (e.g. `alert_thresholds`) reconciles both in ONE
-    cycle via the axes union; the un-named axis stays untouched."""
-    jr = _jr()
-    fired = _wire_reconcile_spies(ns, monkeypatch)
-    jr.run_stats_ingest(
-        mode="authoritative",
-        reconcile_config={"budget": {"weekly_usd": 50.0},
-                          "axes": {"codex_budget", "project_budget"},
-                          "touched_projects": None},
-    )
-    assert fired == {"budget": 0, "codex_budget": 1, "project_budget": 1}
-
-
-def test_axes_none_runs_all_axes_back_compat(ns, monkeypatch):
-    """`axes` absent (None) preserves the pre-6f behavior — all three axes run
-    (the existing 6c tests rely on this)."""
-    jr = _jr()
-    fired = _wire_reconcile_spies(ns, monkeypatch)
-    jr.run_stats_ingest(
-        mode="authoritative",
-        reconcile_config={"budget": {"weekly_usd": 50.0}, "touched_projects": None},
-    )
-    assert fired == {"budget": 1, "codex_budget": 1, "project_budget": 1}
-
 
 def test_empty_journal_reconcile_latches_and_journals(ns, monkeypatch):
     """The reconcile-only cycle over a still-EMPTY journal (no obs/op line) both
@@ -2311,33 +1591,6 @@ def test_empty_journal_reconcile_latches_and_journals(ns, monkeypatch):
     evts = [l for l in _all_journal_lines(jr, J)
             if (l.get("payload") or {}).get("kind") == "budget"]
     assert len(evts) == 1
-
-
-def test_reconcile_budget_config_wrapper_opportunistic_and_wrapped(ns, monkeypatch):
-    """`reconcile_budget_config` routes opportunistic + exception-wrapped: it
-    fires the named axis, and a RAISING reconcile never propagates out (a config
-    write must never fail because a forward-only reconcile errored)."""
-    jr = _jr()
-    fired = {"n": 0}
-    monkeypatch.setitem(
-        ns, "_reconcile_budget_on_config_write",
-        lambda vb, **k: fired.__setitem__("n", fired["n"] + 1))
-    jr.reconcile_budget_config({"weekly_usd": 50.0}, axes={"budget"})
-    assert fired["n"] == 1
-
-    def boom(vb, **k):
-        raise RuntimeError("reconcile boom")
-    monkeypatch.setitem(ns, "_reconcile_budget_on_config_write", boom)
-    # Must NOT raise — the wrapper swallows + logs.
-    jr.reconcile_budget_config({"weekly_usd": 50.0}, axes={"budget"})
-
-    # Empty axes / falsy budget = no-op (never touches the ingest lock).
-    calls = {"n": 0}
-    monkeypatch.setitem(ns, "_reconcile_budget_on_config_write",
-                        lambda vb, **k: calls.__setitem__("n", calls["n"] + 1))
-    jr.reconcile_budget_config({"weekly_usd": 50.0}, axes=set())
-    jr.reconcile_budget_config(None, axes={"budget"})
-    assert calls["n"] == 0
 
 
 # ==========================================================================

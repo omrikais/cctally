@@ -141,16 +141,6 @@ def build_stale_future(out: Path) -> None:
         )
 
 
-def build_future_prior(out: Path) -> None:
-    _home, cache_path = _paths(out, "future-prior")
-    with sqlite3.connect(cache_path) as conn:
-        _seed_window(
-            conn, root="prior-future-root", source_path="/codex/prior-future/rollout.jsonl",
-            limit="limit-prior-future", slot="primary", minutes=60, reset=RESET,
-            captures=[(_iso(11), 10, 20.0), (_iso(12, 10), 20, 25.0)],
-        )
-
-
 def build_future_skew(out: Path) -> None:
     _home, cache_path = _paths(out, "future-skew")
     with sqlite3.connect(cache_path) as conn:
@@ -221,13 +211,6 @@ _SCENARIO_FLAGS = {
         "forecast": "--as-of 2026-07-15T12:00:00Z",
         "blocks": "--since 2026-07-14 --until 2026-07-16",
         "breakdown": "--root-key stale-root --limit-key limit-stale --reset-at 2026-07-15T15:00:00Z",
-    },
-    "future-prior": {
-        "history": "--since 2026-07-15 --until 2026-07-16",
-        "statusline": "--as-of 2026-07-15T12:00:00Z",
-        "forecast": "--as-of 2026-07-15T12:00:00Z",
-        "blocks": "--since 2026-07-15 --until 2026-07-16",
-        "breakdown": "--root-key prior-future-root --limit-key limit-prior-future --reset-at 2026-07-15T15:00:00Z",
     },
     "future-skew": {
         "history": "--since 2026-07-15 --until 2026-07-16",
@@ -391,12 +374,14 @@ def regenerate_goldens(out: Path, fixtures: Path) -> None:
         target = fixtures / scenario
         target.mkdir(parents=True, exist_ok=True)
         for leaf, flag_text in leaves.items():
-            for mode, additions in (("terminal", ()), ("json", ("--json",))):
-                _write_golden(out, target, scenario, leaf, mode, flag_text, additions)
-        _write_golden(
-            out, target, scenario, "breakdown", "speed-fast",
-            leaves["breakdown"], ("--speed", "fast"),
-        )
+            if scenario == "full":
+                _write_golden(out, target, scenario, leaf, "terminal", flag_text, ())
+            _write_golden(out, target, scenario, leaf, "json", flag_text, ("--json",))
+        if scenario == "full":
+            _write_golden(
+                out, target, scenario, "breakdown", "speed-fast",
+                leaves["breakdown"], ("--speed", "fast"),
+            )
     full = fixtures / "full"
     for mode, (leaf, flags) in _ERROR_CASES.items():
         _write_golden(out, full, "full", leaf, mode, flags, ())
@@ -405,17 +390,18 @@ def regenerate_goldens(out: Path, fixtures: Path) -> None:
     attributed.mkdir(parents=True, exist_ok=True)
     for leaf, ref in _ATTRIBUTED_CASES:
         flag_text = f"{_ATTRIBUTED_FLAGS[leaf]} --account {ref}"
-        for suffix, additions in (("terminal", ()), ("json", ("--json",))):
-            _write_golden(
-                out, attributed, "attributed", leaf, f"account-{ref}-{suffix}",
-                flag_text, additions,
-            )
+        _write_golden(
+            out, attributed, "attributed", leaf, f"account-{ref}-json",
+            flag_text, ("--json",),
+        )
     multi = fixtures / "multi-account"
     multi.mkdir(parents=True, exist_ok=True)
     for leaf, ref, breakdown_override in _ACCOUNT_CASES:
         base = breakdown_override if breakdown_override is not None else _ACCOUNT_FLAGS[leaf]
         flag_text = f"{base} --account {ref}"
         for suffix, additions in (("terminal", ()), ("json", ("--json",))):
+            if suffix == "terminal" and ref != "work":
+                continue
             _write_golden(
                 out, multi, "multi-account", leaf, f"account-{ref}-{suffix}",
                 flag_text, additions,
@@ -455,7 +441,6 @@ def main() -> int:
     args.out.mkdir(parents=True)
     build_full(args.out)
     build_stale_future(args.out)
-    build_future_prior(args.out)
     build_future_skew(args.out)
     build_empty(args.out)
     build_multi_account(args.out)

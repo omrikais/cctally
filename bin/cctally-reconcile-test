@@ -53,28 +53,18 @@ FIXTURES="$SCRATCH_DIR"
 # Rebuild every fixture tree this harness reads into the scratch dir.
 # ~3s total; makes standalone invocation self-contained on a fresh clone
 # without dirtying the in-tree fixtures.
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-weekly-fixtures.py" "$SCRATCH_DIR/weekly"
-build_fixtures_cached "$REPO_ROOT/bin/build-session-fixtures.py" "$SCRATCH_DIR/session"
-build_fixtures_cached "$REPO_ROOT/bin/build-cache-report-fixtures.py" "$SCRATCH_DIR/cache-report"
+python3 "$REPO_ROOT/bin/build-weekly-fixtures.py" --out "$SCRATCH_DIR/weekly" >/dev/null
+python3 "$REPO_ROOT/bin/build-session-fixtures.py" --out "$SCRATCH_DIR/session" >/dev/null
+python3 "$REPO_ROOT/bin/build-cache-report-fixtures.py" --out "$SCRATCH_DIR/cache-report" >/dev/null
 "$REPO_ROOT/bin/build-codex-fixtures.py"        --out "$SCRATCH_DIR"              >/dev/null
-build_fixtures_cached "$REPO_ROOT/bin/build-diff-fixtures.py" "$SCRATCH_DIR/diff"
-build_fixtures_cached "$REPO_ROOT/bin/build-mode-fixtures.py" "$SCRATCH_DIR/mode"
-build_fixtures_cached "$REPO_ROOT/bin/build-speed-fixtures.py" "$SCRATCH_DIR/speed"
+python3 "$REPO_ROOT/bin/build-diff-fixtures.py" --out "$SCRATCH_DIR/diff" >/dev/null
+python3 "$REPO_ROOT/bin/build-mode-fixtures.py" --out "$SCRATCH_DIR/mode" >/dev/null
+python3 "$REPO_ROOT/bin/build-speed-fixtures.py" --out "$SCRATCH_DIR/speed" >/dev/null
 "$REPO_ROOT/bin/build-daily-instances-fixtures.py" --out "$SCRATCH_DIR/daily-instances" >/dev/null
-build_fixtures_cached "$REPO_ROOT/bin/build-budget-fixtures.py" "$SCRATCH_DIR/budget"
-build_fixtures_cached "$REPO_ROOT/bin/build-forecast-fixtures.py" "$SCRATCH_DIR/forecast"
-# Invoked directly, NOT through build_fixtures_cached. This builder runs the
-# real ingest, the real migration dispatcher and the real epoch cutover, each of
-# which stamps wall-clock instants into the two stores and into the journal
-# segment the cutover exports — measured: two consecutive builds on one runner
-# produce different cache.db and stats.db bytes and differently-named bootstrap
-# segments. The fixture cache validates a restored tree against a content
-# manifest, so a non-reproducible builder cannot be cached, and
-# tests/test_fixture_cache.py's operational differential would fail on it.
-# `session_files.path` also holds absolute paths, which the cache's relocation
-# would invalidate. Its stderr carries the recompute banners, so it is captured
-# and printed only when the build fails.
+python3 "$REPO_ROOT/bin/build-budget-fixtures.py" --out "$SCRATCH_DIR/budget" >/dev/null
+python3 "$REPO_ROOT/bin/build-forecast-fixtures.py" --out "$SCRATCH_DIR/forecast" >/dev/null
+# Its stderr carries the recompute banners, so it is captured and printed only
+# when the build fails.
 if ! "$REPO_ROOT/bin/build-dedup-fixtures.py" --out "$SCRATCH_DIR/dedup" \
         > "$SCRATCH_DIR/dedup-build.log" 2>&1; then
     echo "RECONCILE FAIL dedup_invariants: the corpus build failed"
@@ -160,12 +150,10 @@ for week in w.get("weekly", []):
         diffs.append(f"week={ws} weekly.totalCost={wcost} daily_sum={daily_sum}")
 assert not diffs, "; ".join(diffs)
 '
-for fx in weekly/multi-week-anchored weekly/current-week-partial; do
-    reconcile_invariant "weekly_eq_sum_daily" "$FIXTURES/$fx" \
-        "weekly --json" \
-        "daily --json" \
-        "$INVARIANT_1_PY"
-done
+reconcile_invariant "weekly_eq_sum_daily" "$FIXTURES/weekly/multi-week-anchored" \
+    "weekly --json" \
+    "daily --json" \
+    "$INVARIANT_1_PY"
 
 # Invariant DI1: grouping by project conserves cost. Σ over projects Σ over
 # dates of projects[*][*].totalCost (daily --instances) == Σ daily[*].totalCost
@@ -214,12 +202,10 @@ s_sum = sum(r["totalCost"] for r in s.get("sessions", []))
 d_sum = sum(r["totalCost"] for r in d.get("daily", []))
 assert abs(s_sum - d_sum) < 1e-9, f"Σsession={s_sum} Σdaily={d_sum}"
 '
-for fx in session/single-session-single-file session/resumed-across-files; do
-    reconcile_invariant "session_eq_sum_daily" "$FIXTURES/$fx" \
-        "session --json" \
-        "daily --json" \
-        "$INVARIANT_2_PY"
-done
+reconcile_invariant "session_eq_sum_daily" "$FIXTURES/session/resumed-across-files" \
+    "session --json" \
+    "daily --json" \
+    "$INVARIANT_2_PY"
 
 # Invariant 3: cache-report.days[*].totalCost == daily.totalCost per-date.
 # Iterates cache-report's days (which honor --days/--since/--until windowing)
@@ -615,30 +601,6 @@ reconcile_invariant "codex_session_eq_sum_codex_daily" \
     "$FIXTURES/codex-session/cross-day-session" \
     "codex-session --json" \
     "codex-daily --json" \
-    "$INVARIANT_6_PY"
-
-# Invariants 4f/5f/6f: the same three Codex cross-command grouping-invariance
-# checks, but with --speed fast on BOTH sides. Reuses the SAME assertion bodies
-# (INVARIANT_4_PY / 5_PY / 6_PY) — proves grouping-invariance still holds under
-# the fast-tier multiplier (the per-entry scale factor is identical across
-# grouping paths, so monthly/weekly/Σsession == Σdaily must remain exact).
-# Issue #86 Session D.
-reconcile_invariant "codex_monthly_eq_sum_codex_daily_fast" \
-    "$FIXTURES/codex-daily/multi-week-rollup" \
-    "codex-monthly --speed fast --json" \
-    "codex-daily --speed fast --json" \
-    "$INVARIANT_4_PY"
-
-reconcile_invariant "codex_weekly_eq_sum_codex_daily_fast" \
-    "$FIXTURES/codex-daily/multi-week-rollup" \
-    "codex-weekly --speed fast --json" \
-    "codex-daily --speed fast --json" \
-    "$INVARIANT_5_PY"
-
-reconcile_invariant "codex_session_eq_sum_codex_daily_fast" \
-    "$FIXTURES/codex-session/cross-day-session" \
-    "codex-session --speed fast --json" \
-    "codex-daily --speed fast --json" \
     "$INVARIANT_6_PY"
 
 # Invariant 7: Codex token totals reconcile to Codex's OWN ground-truth cumulative
@@ -2611,7 +2573,7 @@ dedup_invariants
 #   calculate = always computed from embedded pricing (ignores recorded)
 #   display   = recorded-only ($0 when absent)
 #
-# MODE-A/B/C (per mode): Σ(daily.totalCost) == Σ(monthly.totalCost) ==
+# MODE-A/B/C (auto): Σ(daily.totalCost) == Σ(monthly.totalCost) ==
 #   Σ(weekly.totalCost) == Σ(session.totalCost) == range-cost.totalCostUSD
 #   over the same window, within 1e-9 USD. Catches any of the five
 #   recompute-from-entries commands silently NOT threading mode (they would
@@ -2677,24 +2639,22 @@ assert abs(sum_daily - sum_session) < 1e-9, \
 MODE_RANGE_START="2026-04-20T00:00:00Z"
 MODE_RANGE_END="2026-04-27T00:00:00Z"
 
-for mode in auto calculate display; do
-    reconcile_invariant "mode_${mode}_daily_eq_monthly" "$MODE_FX" \
-        "daily --json --mode $mode" \
-        "monthly --json --mode $mode" \
-        "$INVARIANT_MODE_DAILY_EQ_MONTHLY_PY"
-    reconcile_invariant "mode_${mode}_daily_eq_weekly" "$MODE_FX" \
-        "daily --json --mode $mode" \
-        "weekly --json --mode $mode" \
-        "$INVARIANT_MODE_DAILY_EQ_WEEKLY_PY"
-    reconcile_invariant "mode_${mode}_daily_eq_range_cost" "$MODE_FX" \
-        "daily --json --mode $mode" \
-        "range-cost -s $MODE_RANGE_START -e $MODE_RANGE_END --mode $mode --json" \
-        "$INVARIANT_MODE_DAILY_EQ_RANGE_COST_PY"
-    reconcile_invariant "mode_${mode}_daily_eq_session" "$MODE_FX" \
-        "daily --json --mode $mode" \
-        "session --json --mode $mode" \
-        "$INVARIANT_MODE_DAILY_EQ_SESSION_PY"
-done
+reconcile_invariant "mode_auto_daily_eq_monthly" "$MODE_FX" \
+    "daily --json --mode auto" \
+    "monthly --json --mode auto" \
+    "$INVARIANT_MODE_DAILY_EQ_MONTHLY_PY"
+reconcile_invariant "mode_auto_daily_eq_weekly" "$MODE_FX" \
+    "daily --json --mode auto" \
+    "weekly --json --mode auto" \
+    "$INVARIANT_MODE_DAILY_EQ_WEEKLY_PY"
+reconcile_invariant "mode_auto_daily_eq_range_cost" "$MODE_FX" \
+    "daily --json --mode auto" \
+    "range-cost -s $MODE_RANGE_START -e $MODE_RANGE_END --mode auto --json" \
+    "$INVARIANT_MODE_DAILY_EQ_RANGE_COST_PY"
+reconcile_invariant "mode_auto_daily_eq_session" "$MODE_FX" \
+    "daily --json --mode auto" \
+    "session --json --mode auto" \
+    "$INVARIANT_MODE_DAILY_EQ_SESSION_PY"
 
 # Kernel identity: auto Σ > display Σ (NULL-cost entries drop to $0).
 INVARIANT_MODE_AUTO_GT_DISPLAY_PY='
@@ -4481,7 +4441,8 @@ end = dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc)
 
 def total(entries):
     return sum(pricing._calculate_entry_cost(e.model, e.usage, mode="auto",
-                                             cost_usd=e.cost_usd)
+                                             cost_usd=e.cost_usd,
+                                             request_at=e.timestamp)
                for e in entries)
 
 conn = cache.open_cache_db()

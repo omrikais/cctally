@@ -27,9 +27,12 @@ import {
   sessionComparator,
 } from './selectors';
 import { DEFAULT_PANEL_ORDER, CARD_LAYOUT, type GridPanelId } from '../lib/panelIds';
+import { isSourceName } from '../lib/providers';
 import {
   isFatalSyncWarning,
   syncWarningCodes,
+  ANTIGRAVITY_SYNC_RESULT_MS,
+  type AntigravitySyncOutcome,
   BUSY_SYNC_WARNINGS,
   SYNC_BUSY_NOTICE_MS,
   SYNC_ERROR_FLOOR_MS,
@@ -57,7 +60,7 @@ import {
   type BasketSlice,
 } from './basketSlice';
 import { nextDoctorAggregate } from './doctor';
-import { loadActiveSource, saveActiveSource } from './sourcePrefs';
+import { saveActiveSource, savedActiveSource } from './sourcePrefs';
 import {
   resolveViewAccountFocus,
   saveAccountFocus,
@@ -65,6 +68,7 @@ import {
   storedFocusFor,
   type AccountFocusSlot,
   type AccountFocusState,
+  type AccountProvider,
 } from './accountFocus';
 import { canShareForecast, selectClaudeWeek } from './claudeWeek';
 import { scopeEnvelope } from './accountScope';
@@ -370,6 +374,9 @@ export interface AlertsConfig {
   codex_budget_configured?: boolean;
   codex_budget_alerts_enabled?: boolean;
   codex_projected_enabled?: boolean;
+  // #1146: the Antigravity budget and its one dashboard-writable toggle.
+  antigravity_budget_configured?: boolean;
+  antigravity_budget_alerts_enabled?: boolean;
   // Notifier dispatch backend (Phase B): mirrored from the envelope so
   // SettingsOverlay can seed the dropdown. Optional; defaults to 'auto'.
   // The raw `command_template` is NEVER mirrored — only `command_configured`
@@ -404,12 +411,16 @@ export interface UIState {
   // the age at projection time; this clock lets consumers add real elapsed
   // wall time even when the browser throttles their one-second wake-up timer.
   snapshotObservedAtMs: number | null;
-  // #294 S5 — the global Claude / Codex / All source selection. Seeded from
-  // localStorage (`cctally:dashboard:source`) in loadInitial and persisted on
-  // every SET_ACTIVE_SOURCE that changes it. Purely a client re-selection over
-  // the already-delivered `sources` bundle: the store NEVER waits for or
-  // reconciles this against an envelope (§5.1).
+  // #294 S5 — the global source selection. Seeded from localStorage
+  // (`cctally:dashboard:source`) in loadInitial and persisted on every choice
+  // the user makes. Purely a client re-selection over the already-delivered
+  // `sources` bundle.
   activeSource: DashboardSelection;
+  // #1146 — where `activeSource` came from. `none` is a first visit: the page
+  // opens on Claude and adopts the server's `default_source` once, as soon as
+  // the server has decided it. `saved` is the user's own choice, which nothing
+  // may replace.
+  sourceChoice: 'none' | 'adopted' | 'saved';
   // #341 Task 4 / #556 S5 §5.1 — per-provider account focus, in TWO SLOTS:
   // `provider` is that provider's own tab and `all` is the combined view. Each
   // slot is keyed by physical provider ('claude'/'codex'), holds an
@@ -537,6 +548,10 @@ export interface UIState {
   openModalSource: DashboardSelection | null;
   openSessionId: string | null;
   openBlockStartAt: string | null;
+  // #1168 — the opened Claude row's key in the published (All view) listing,
+  // which can be older than the Claude panel. Null when the opener has no such
+  // row: the Claude view, an alert.
+  openBlockKey: string | null;
   openDailyDate: string | null;
   // Spec §4.1 — when OPEN_MODAL { kind: 'projects' } carries a
   // projectKey, the modal opens with that project's detail pre-expanded.
@@ -586,6 +601,11 @@ export interface UIState {
   // `reconcileOutstandingSync`, which is the ONLY place either is resolved.
   outstandingSyncId: number | null;
   syncEpoch: string | null;
+  // #1146 — the Antigravity check this tab waits for, and what the last one
+  // came to until `untilMs`. Its numbers are counted apart from
+  // `outstandingSyncId`, so under All the two settle independently.
+  antigravitySync: { id: number; epoch: string } | null;
+  antigravitySyncResult: { status: AntigravitySyncOutcome; untilMs: number } | null;
   // Transient toast surfaced by the <Toast /> component. null when no
   // toast active. Tagged-union: `status` (legacy short message; 2.5s
   // auto-dismiss) vs `alert` (rich percent-crossing alert; 8s
@@ -774,6 +794,8 @@ function defaultAlertsConfig(): AlertsConfig {
     codex_budget_configured: false,
     codex_budget_alerts_enabled: false,
     codex_projected_enabled: false,
+    antigravity_budget_configured: false,
+    antigravity_budget_alerts_enabled: false,
   };
 }
 
@@ -858,11 +880,13 @@ function loadInitial(): UIState {
   // loadRailPrefs is itself try/catch-guarded and falls back to EMPTY_FILTERS +
   // 'recent' on a corrupt/absent blob, so this never throws during init.
   const railPrefs = loadRailPrefs();
+  const savedSource = savedActiveSource();
   return {
     snapshot: null,
     snapshotObservedAtMs: null,
     // #294 S5 — seed the persisted source selection (invalid/missing → claude).
-    activeSource: loadActiveSource(),
+    activeSource: savedSource ?? 'claude',
+    sourceChoice: savedSource == null ? 'none' : 'saved',
     // #341 Task 4 — seed the per-source account focus (invalid/missing → All).
     accountFocus: seedAccountFocus(),
     view: 'dashboard',
@@ -898,6 +922,7 @@ function loadInitial(): UIState {
     openModalSource: null,
     openSessionId: null,
     openBlockStartAt: null,
+    openBlockKey: null,
     openDailyDate: null,
     openProjectKey: null,
     openExplainAccountKey: null,
@@ -920,6 +945,8 @@ function loadInitial(): UIState {
     // cannot know whether that process is still the one running.
     outstandingSyncId: null,
     syncEpoch: null,
+    antigravitySync: null,
+    antigravitySyncResult: null,
     toast: null,
     alerts: [],
     seenAlertIds: new Set<string>(),
@@ -1179,6 +1206,38 @@ function reconcileOutstandingSync(s: UIState): Partial<UIState> {
   return { ...cleared, syncSuccessFlashUntil: Date.now() + SYNC_SUCCESS_FLASH_MS };
 }
 
+// #1146 — the same for the Antigravity check, against its own published result.
+// `finished_id` counts checks inside one server process, so it follows the same
+// epoch rules as above, and a later number proves an earlier check done.
+function reconcileAntigravitySync(s: UIState): Partial<UIState> {
+  const waiting = s.antigravitySync;
+  const epoch = s.snapshot?.sync_activity?.server_epoch;
+  if (waiting == null || !epoch) return {};
+  if (epoch !== waiting.epoch) return { antigravitySync: null };
+  const sync = s.snapshot?.sources?.antigravity?.sync;
+  if (sync == null || sync.status == null || sync.finished_id < waiting.id) return {};
+  return {
+    antigravitySync: null,
+    antigravitySyncResult: {
+      status: sync.status, untilMs: Date.now() + ANTIGRAVITY_SYNC_RESULT_MS,
+    },
+  };
+}
+
+// #1146 — a first visit opens on the provider this Mac has data for. Until the
+// server has decided (`default_source_pending`, or nothing read at all) the
+// value is a placeholder; adopting it would settle the page on the wrong tab.
+// Never saved: only a choice the user makes is.
+function adoptDefaultSource(s: UIState): Partial<UIState> {
+  const env = s.snapshot;
+  if (
+    s.sourceChoice !== 'none' || env?.sources == null
+    || env.hydrating || env.default_source_pending
+    || !isSourceName(env.default_source)
+  ) return {};
+  return { activeSource: env.default_source, sourceChoice: 'adopted' };
+}
+
 // #583 S3 §8. Whether this frame comes from a DIFFERENT server process than the
 // one that produced the frame currently held.
 //
@@ -1222,7 +1281,12 @@ export function updateSnapshot(snap: Envelope | null): boolean {
   // Reconcile BEFORE the search recompute so both run against one coherent
   // state object, and so a settlement lands in the same emit as the frame that
   // proved it rather than one render later.
-  const reconciled = { ...next, ...reconcileOutstandingSync(next) };
+  const reconciled = {
+    ...next,
+    ...reconcileOutstandingSync(next),
+    ...reconcileAntigravitySync(next),
+    ...adoptDefaultSource(next),
+  };
   state = { ...reconciled, ..._recomputeSearch(reconciled) };
   emit();
   return true;
@@ -1247,12 +1311,12 @@ export type Action =
   // carry the scope the diagnosis measures and the instant D3 requires it to
   // state beside its own. They are optional on the action because most
   // openers have no alert behind them, and they reduce to explicit nulls.
-  | { type: 'OPEN_MODAL'; kind: ModalKind; sessionId?: string; blockStartAt?: string; dailyDate?: string; projectKey?: string;
+  | { type: 'OPEN_MODAL'; kind: ModalKind; sessionId?: string; blockStartAt?: string; blockKey?: string; dailyDate?: string; projectKey?: string;
       accountKey?: string | null; windowStartAt?: string | null; windowEndAt?: string | null; alertFiredAt?: string | null }
   | { type: 'CLOSE_MODAL' }
-  // #294 S5 — the global source selection. Persists to localStorage only when
-  // it actually changes (identity-gated, like the basket / outline-width
-  // persistence); a same-value dispatch is a no-op (no emit, no write).
+  // #294 S5 — the global source selection, as the user's choice: it is saved.
+  // Choosing the value that is already chosen AND saved is a no-op (no emit, no
+  // write); on a first visit choosing the open tab still counts as a choice.
   | { type: 'SET_ACTIVE_SOURCE'; source: DashboardSelection }
   // #341 Task 4 — set the focused account for one physical source (Q6 Option A).
   // Persists to `cctally:dashboard:account:<source>` only on a real change.
@@ -1260,7 +1324,7 @@ export type Action =
   // provider, `source: 'codex'` alone is ambiguous, and inferring the slot from
   // the mutable `activeSource` at reduce time would write the wrong one
   // whenever a dispatch and a source switch interleave.
-  | { type: 'SET_ACCOUNT_FOCUS'; source: SourceName; slot: AccountFocusSlot; account: string }
+  | { type: 'SET_ACCOUNT_FOCUS'; source: AccountProvider; slot: AccountFocusSlot; account: string }
   // #294 S5 §5.6 — open / close the qualified source-detail modal (Codex/All
   // source rows). The modal fetches `/api/source/<source>/<resource>/<key>`.
   // #769 S9 QA P2 — `accountKey` is optional so an opener that genuinely has
@@ -1368,6 +1432,9 @@ export type Action =
   // returned. The reducer stores AND reconciles in one step; see
   // `reconcileOutstandingSync` for why splitting them strands the request.
   | { type: 'REGISTER_SYNC_REQUEST'; id: number; epoch: string }
+  // #1146 — the same, for the check of this Mac's Antigravity store.
+  | { type: 'REGISTER_ANTIGRAVITY_SYNC'; id: number; epoch: string }
+  | { type: 'SET_ANTIGRAVITY_SYNC_RESULT'; status: AntigravitySyncOutcome; untilMs: number }
   // Toast variant pattern (T8). SHOW_STATUS_TOAST replaces the legacy
   // SHOW_TOAST (string-message); SHOW_ALERT_TOAST surfaces a rich
   // AlertEntry. HIDE_TOAST clears either kind. INGEST_SNAPSHOT_ALERTS
@@ -1488,6 +1555,7 @@ const DISMISSED_ON_VIEW_SWITCH = {
   openModalSource: null,
   openSessionId: null,
   openBlockStartAt: null,
+  openBlockKey: null,
   openDailyDate: null,
   openProjectKey: null,
   openExplainAccountKey: null,
@@ -1518,6 +1586,7 @@ export function dispatch(action: Action): void {
         openModalSource: state.activeSource,
         openSessionId: action.sessionId ?? null,
         openBlockStartAt: action.blockStartAt ?? null,
+        openBlockKey: action.blockKey ?? null,
         openDailyDate: action.dailyDate ?? null,
         openProjectKey: action.projectKey ?? null,
         openExplainAccountKey: action.accountKey ?? null,
@@ -1533,6 +1602,7 @@ export function dispatch(action: Action): void {
         openModalSource: null,
         openSessionId: null,
         openBlockStartAt: null,
+        openBlockKey: null,
         openDailyDate: null,
         openProjectKey: null,
         openExplainAccountKey: null,
@@ -1544,14 +1614,15 @@ export function dispatch(action: Action): void {
     case 'SET_ACTIVE_SOURCE':
       // No-op same-value dispatch FIRST (skip both the persist AND the state
       // reassignment) so a re-click of the active segment never churns the
-      // store or hits synchronous localStorage. Persist only on a real change.
-      if (state.activeSource === action.source) break;
+      // store or hits synchronous localStorage. A tab nobody chose yet is not
+      // the same value: picking it ends the first-visit adoption.
+      if (state.activeSource === action.source && state.sourceChoice === 'saved') break;
       saveActiveSource(action.source);
       {
         // Qualified details carry their physical source and remain bound while
         // the board switches behind them. Recompute only the board search
         // indices; the open modal continues to read its captured key/source.
-        const next = { ...state, activeSource: action.source };
+        const next = { ...state, activeSource: action.source, sourceChoice: 'saved' as const };
         state = { ...next, ..._recomputeSearch(next) };
       }
       break;
@@ -2181,6 +2252,23 @@ export function dispatch(action: Action): void {
       state = { ...registered, ...reconcileOutstandingSync(registered) };
       break;
     }
+    case 'REGISTER_ANTIGRAVITY_SYNC': {
+      // A newer click replaces an older one, and clears the result it left.
+      const registered = {
+        ...state,
+        antigravitySync: { id: action.id, epoch: action.epoch },
+        antigravitySyncResult: null,
+      };
+      state = { ...registered, ...reconcileAntigravitySync(registered) };
+      break;
+    }
+    case 'SET_ANTIGRAVITY_SYNC_RESULT':
+      state = {
+        ...state,
+        antigravitySync: null,
+        antigravitySyncResult: { status: action.status, untilMs: action.untilMs },
+      };
+      break;
     case 'SHOW_STATUS_TOAST':
       state = { ...state, toast: { kind: 'status', text: action.text } };
       break;

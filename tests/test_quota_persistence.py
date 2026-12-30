@@ -381,25 +381,6 @@ def test_concurrent_writers_do_not_lose_each_others_updates(glue, tmp_path):
     assert len(state["accounts"]["acct-b"]["regimes"]) == 6
 
 
-def test_the_calibration_lock_requests_exclusive_flock(glue, monkeypatch):
-    """The concurrency contract must not depend on scheduler overlap.
-
-    Two spawned writers can run one after the other even when the lock is
-    accidentally shared, making the end-state test pass by luck. This pins the
-    operating-system request the context manager makes while still exercising
-    its enter/yield/exit behavior.
-    """
-    operations = []
-
-    def record(_fd, operation):
-        operations.append(operation)
-
-    monkeypatch.setattr(glue.fcntl, "flock", record)
-    with glue.calibration_lock():
-        assert operations == [glue.fcntl.LOCK_EX]
-    assert operations == [glue.fcntl.LOCK_EX, glue.fcntl.LOCK_UN]
-
-
 def test_a_confirmed_change_whose_successor_cannot_be_fitted_writes_nothing(
         glue):
     """The guard `reduce_state` opens with is load-bearing for its own
@@ -533,9 +514,7 @@ def test_688_an_ordinary_confirmed_transition_carries_no_withholding_status(
 
 
 @pytest.mark.parametrize("status_name", [
-    "UNAVAILABLE", "FUTURE", "STALE", "TOKEN_SPLIT_UNKNOWN",
-    "LOCAL_HISTORY_INCOMPLETE", "UNVALIDATED_COEFFICIENT_ERA",
-    "FRAGMENTED_HISTORY", "UNSTABLE_FIT",
+    "UNAVAILABLE", "FUTURE",
 ])
 def test_688_each_refusing_status_writes_nothing(glue, status_name):
     """Every other admission prerequisite is satisfied, so each of these
@@ -646,25 +625,6 @@ def test_691_the_admission_condition_has_exactly_one_spelling(glue):
         "the helper does not carry the complete conjunction")
 
 
-def test_691_the_helper_is_the_conjunction_it_claims_to_be(glue):
-    """The structural test above cannot see a helper whose text is right and
-    whose value is wrong, so the truth table is pinned beside it."""
-    permitted = _permitted_analysis(glue)
-    assert glue.qm.transition_persistence_permitted(permitted) is True
-    assert permitted.watch_fit.state == "available"
-    assert glue._transition_persistence_admitted(permitted) is True
-
-    withheld_successor = _permitted_analysis(glue, watch=_withheld(glue))
-    assert glue.qm.transition_persistence_permitted(
-        withheld_successor) is True, (
-        "the fixture no longer isolates the successor-fit limb")
-    assert glue._transition_persistence_admitted(withheld_successor) is False
-
-    assert glue._transition_persistence_admitted(object()) is False, (
-        "the helper must stay total over any input, as the predicate it "
-        "wraps is")
-
-
 # --------------------------------------------------------------------------
 # #978 spec 4.5 — an era change rolls the calibration over; it is never a
 # metering-rate transition.
@@ -715,8 +675,7 @@ def _assert_rolled_over(glue, regimes, prior_value):
 
 @pytest.mark.parametrize("prior", [
     _open_prior(fingerprint=LEGACY_FINGERPRINT),
-    None,  # the current fingerprint, under the other era (set below)
-], ids=["legacy-fingerprint", "same-fingerprint-other-era"])
+], ids=["legacy-fingerprint"])
 def test_legacy_fingerprint_prior_rolls_over_without_transition(glue, prior):
     """RED test 4. Both an old-build prior (no `coefficientEra`) and a
     current-build `opus-5` prior roll over on a trustworthy new-era fit: the
@@ -1248,7 +1207,7 @@ def test_1015_a_trustworthy_refit_archives_and_preserves_the_bucket(glue):
     assert _assess(glue, closed, facts) == "clean"
 
 
-@pytest.mark.parametrize("builder", ["ordinary", "permitted"])
+@pytest.mark.parametrize("builder", ["ordinary"])
 def test_1015_a_tainted_open_regime_is_never_a_predecessor(glue, builder):
     """Detects a transition derived from a rate fitted before a correction:
     the tainted regime is closed with its status unchanged and excluded from

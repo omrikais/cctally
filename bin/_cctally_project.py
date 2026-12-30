@@ -487,6 +487,7 @@ def _sum_cost_by_project(
             ),
             mode=mode,
             cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         )
         key = c._resolve_project_key(entry.project_path, "git-root", resolver_cache)
         out[key.bucket_path] = out.get(key.bucket_path, 0.0) + cost
@@ -562,6 +563,7 @@ def _accumulate_entry_into_bucket(
             ),
             mode="auto",
             cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         )
     b["cost_usd"] += cost
     model = entry.model or "(unknown-model)"
@@ -1048,6 +1050,7 @@ def _cmd_project_body(args: argparse.Namespace, stack) -> int:
             ),
             mode="auto",
             cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         )
 
         # Denominator: always contribute (whole-week attribution) so

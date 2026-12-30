@@ -186,10 +186,13 @@ def window_has_derivable_inputs(lo, hi, boundary) -> bool:
 # --------------------------------------------------------------------------
 
 def complete_and_rebuild(*, context, high_water=None, update_quota_cache=True,
-                         before_swap=None):
+                         before_swap=None, newer_prices=None):
     """Complete derivation through the rebuild's prefix, then rebuild the
     live index over it (see the module docstring). Returns the final
-    rebuild's `RebuildResult`."""
+    rebuild's `RebuildResult`. ``newer_prices`` (#1185, a
+    `_cctally_five_hour.NewerPrices`) are the open blocks the live rebuild
+    keeps; the scratch indexes keep them too, so no decision completed here
+    prices one again."""
     import _cctally_retention
 
     dest = pathlib.Path(_cctally_core.DB_PATH)
@@ -212,20 +215,21 @@ def complete_and_rebuild(*, context, high_water=None, update_quota_cache=True,
             return _journal._rebuild_stats_index_locked(
                 context=context, high_water=high_water,
                 update_quota_cache=update_quota_cache,
-                before_swap=before_swap)
+                before_swap=before_swap, newer_prices=newer_prices)
     # The old index may still name valid lines, including a stranded,
     # earlier frontier. Only the journal origin is safe after a retreat.
     trusted = None if recovery else _journal.read_trusted_derivation_state(dest)
     baseline = (boundary.segment, boundary.end_offset)
     if trusted is not None and _order(trusted.frontier) < _order(baseline):
         trusted = None
-    frontier, target = _complete(context, trusted, target, boundary)
+    frontier, target = _complete(
+        context, trusted, target, boundary, newer_prices)
     with _cctally_retention.retention_shared(label="stats rebuild"):
         result = _journal._rebuild_stats_index_locked(
             context=context, high_water=target,
             update_quota_cache=update_quota_cache, before_swap=before_swap,
             derivation_frontier=frontier,
-            whole_prefix=high_water is None)
+            whole_prefix=high_water is None, newer_prices=newer_prices)
     # Step 6 (fix round J4): read the journal end AFTER the publication, so
     # an input appended while the final rebuild ran is owed too. Still under
     # the caller's locks, so no ingest can consume it in between.
@@ -793,7 +797,7 @@ def journal_origin():
     return (segments[0], 0) if segments else None
 
 
-def _complete(context, trusted, target, boundary):
+def _complete(context, trusted, target, boundary, newer_prices=None):
     """Returns ``(proof, target)``: the derivation proof to publish (a
     `DerivationFrontier` or None), and the prefix the live index must cover
     (at least the original target, plus any outputs this step appended).
@@ -823,15 +827,17 @@ def _complete(context, trusted, target, boundary):
         _journal.rebuild_stats_index(
             context=_journal.RebuildContext(trigger=context.trigger),
             target_path=str(base), high_water=start,
-            update_quota_cache=False)
+            update_quota_cache=False, newer_prices=newer_prices)
         owed = frozenset()
         if trusted is not None and trusted.output_end is not None:
             owed = _apply_owed_outputs(
-                base, start, trusted.output_end, boundary)
+                base, start, trusted.output_end, boundary, newer_prices)
         for round_index in range(MAX_ROUNDS):
             appended = _complete_window(
                 base, pathlib.Path(tmp), start, target, boundary, round_index,
-                owed=owed, from_origin=trusted is None)
+                owed=owed, from_origin=trusted is None,
+                pricing_answer=("not-newer" if newer_prices is None
+                                else newer_prices.answer))
             if not appended:
                 return _certify(target, entry, boundary, trusted), target
             after = _journal.journal_safe_high_water()
@@ -853,7 +859,8 @@ def _complete(context, trusted, target, boundary):
         return _certify(target, entry, boundary, trusted), target
 
 
-def _apply_owed_outputs(base, start, output_end, boundary) -> frozenset:
+def _apply_owed_outputs(base, start, output_end, boundary,
+                        newer_prices=None) -> frozenset:
     """Complete the predecessor at the consumed-input frontier ``start``
     (fix round C, P1-1): apply the admitted decisions journaled after it, up
     to its output end, which were derived from inputs at or before it.
@@ -910,6 +917,11 @@ def _apply_owed_outputs(base, start, output_end, boundary) -> frozenset:
                              retired_openings=(
                                  _journal.retired_block_openings(
                                      prefix.slots, selection.by_id)))
+                if newer_prices is not None:
+                    # #1185: the projection priced every open block again.
+                    import _cctally_five_hour
+                    _cctally_five_hour.restore_protected_blocks(
+                        conn, newer_prices.blocks)
             conn.execute("BEGIN IMMEDIATE")
             try:
                 for _position, record in stream:
@@ -1212,7 +1224,7 @@ def _retained_window_ids(window) -> "frozenset | None":
 
 
 def _replay(base, tmp, name, prefix, held_ids, cache_conn, *, retention,
-            effective, skip=frozenset()):
+            effective, skip=frozenset(), pricing_answer="not-newer"):
     """One scratch replay of the window from the predecessor state, the
     projection kept on the retained decisions by ``retention``. Returns
     ``(events, by_input)``: every derived candidate, and per raw input index
@@ -1225,6 +1237,7 @@ def _replay(base, tmp, name, prefix, held_ids, cache_conn, *, retention,
     shutil.copyfile(base, copy_path)
     cutover_claude = prefix.cutover_claude
     retained = _retained_window_ids(prefix.window)
+    retention.pricing_answer = pricing_answer
     by_input: dict = {}
     conn = _cctally_core.open_db(_target_path=str(copy_path))
     try:
@@ -1244,7 +1257,7 @@ def _replay(base, tmp, name, prefix, held_ids, cache_conn, *, retention,
                 index, list(derived)),
             read_adapters=(None if cache_conn is not None
                            else _no_cache_read_adapters()),
-            retention=retention,
+            retention=retention, pricing_answer=pricing_answer,
             retained_closes=_cctally_five_hour_close.RetainedCloses(
                 effective.values()))
     finally:
@@ -1704,7 +1717,8 @@ def _gap_inputs(by_input, selection, legacy) -> frozenset:
 
 
 def _complete_window(base, tmp, start, target, boundary, round_index, *,
-                     owed=frozenset(), from_origin=False) -> bool:
+                     owed=frozenset(), from_origin=False,
+                     pricing_answer="not-newer") -> bool:
     """Plan and journal one round. Returns whether anything was appended.
 
     Three replays from the predecessor, each keeping the projection on the
@@ -1755,7 +1769,7 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
         _lib_rebuild_progress.phase("completion:replay-all", round=round_index)
         _events, by_input = _replay(
             base, tmp, f"all-{round_index}.db", prefix, held_ids, cache_conn,
-            effective=effective,
+            effective=effective, pricing_answer=pricing_answer,
             retention=_retention(effective, prefix, owed, legacy=legacy,
                                  origin=origin))
         decided = _legacy_decided_inputs(
@@ -1773,6 +1787,7 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
             _events, by_input = _replay(
                 base, tmp, f"all-{round_index}-{len(legacy)}.db", prefix,
                 held_ids, cache_conn, effective=effective,
+                pricing_answer=pricing_answer,
                 retention=_retention(effective, prefix, owed, legacy=legacy,
                                      origin=origin))
             decided = legacy | _legacy_decided_inputs(
@@ -1789,6 +1804,7 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
         events_a = _replay(
             base, tmp, f"without-{round_index}.db", prefix, held_ids,
             cache_conn, skip=gap, effective=effective,
+            pricing_answer=pricing_answer,
             retention=_retention(effective, prefix, owed, legacy=legacy,
                                  origin=origin))[0]
         reference: dict = {}
@@ -1799,7 +1815,7 @@ def _complete_window(base, tmp, start, target, boundary, round_index, *,
             "completion:replay-with", round=round_index)
         events_b, by_input = _replay(
             base, tmp, f"with-{round_index}.db", prefix, held_ids, cache_conn,
-            effective=effective,
+            effective=effective, pricing_answer=pricing_answer,
             retention=_retention(effective, prefix, owed, legacy=legacy,
                                  reference=reference, origin=origin))
         # #1238 D5: what a completion journaled and an input an older release

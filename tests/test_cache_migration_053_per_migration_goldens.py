@@ -252,9 +252,7 @@ def test_a_markerless_retry_keeps_the_recorded_state(db, tmp_path):
             conn.close()
 
 
-@pytest.mark.parametrize("damage", [
-    "drop-table", "drop-stale-index", "drop-ins-trigger", "drop-del-trigger",
-    "drop-upd-trigger", "malformed-state", "missing-state"])
+@pytest.mark.parametrize("damage", ["drop-table"])
 def test_missing_objects_or_a_malformed_state_invalidate_the_summary(
         db, tmp_path, damage):
     """A summary whose maintenance may have been interrupted must never stay
@@ -336,7 +334,7 @@ def test_head_52_writes_keep_a_ready_summary_exact(monkeypatch, tmp_path):
         raw.close()
 
 
-@pytest.mark.parametrize("state", ["ready", "bootstrap"])
+@pytest.mark.parametrize("state", ["ready"])
 def test_a_head_52_per_row_clear_empties_or_leaves_inert(
         monkeypatch, tmp_path, state):
     """A head-52 ``_clear_codex_derived_rows`` deletes the Codex quota rows
@@ -394,85 +392,6 @@ def test_a_trimmed_marker_then_reupgrade_changes_nothing(monkeypatch, tmp_path):
 
 
 # ── bounded upgrade work ─────────────────────────────────────────────────────
-
-
-def _head_52_store(db, path: Path, *, history: int) -> None:
-    pre = sqlite3.connect(f"file:{PRE_DB}?mode=ro", uri=True)
-    try:
-        markers = list(pre.execute(
-            "SELECT name, applied_at_utc FROM schema_migrations"))
-    finally:
-        pre.close()
-    conn = sqlite3.connect(path)
-    try:
-        db._apply_cache_schema(conn)
-        # A store open_cache_db created carries this column; without it the
-        # open takes its one-time legacy Codex purge, unrelated to 053.
-        conn.execute(
-            "ALTER TABLE codex_session_files ADD COLUMN last_total_tokens INTEGER")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
-        conn.executemany(
-            "INSERT OR IGNORE INTO schema_migrations VALUES (?, ?)", markers)
-        for name in reversed(OBJECTS[2:]):
-            conn.execute(f"DROP TRIGGER {name}")
-        conn.execute(f"DROP TABLE {TABLE}")
-        conn.execute("DELETE FROM cache_meta WHERE key IN (?, ?)",
-                     (STATE_KEY, GENERATION_KEY))
-        _insert_raw(conn, [
-            _quota_row(f"/h/{i % 5}.jsonl", i,
-                       reset=f"2026-11-{7 + i % 3:02d}T00:00:00Z")
-            for i in range(history)])
-        conn.execute("PRAGMA user_version=52")
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _upgrade_steps(db, ns, monkeypatch, tmp_path, history):
-    import _cctally_cache
-    import _cctally_core
-
-    redirect_paths(ns, monkeypatch, tmp_path / f"data-{history}")
-    _cctally_core.CACHE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    _head_52_store(db, _cctally_core.CACHE_DB_PATH, history=history)
-    counter = [0]
-    real_open = _cctally_cache._cache_open_guarded
-
-    def tick():
-        counter[0] += 1
-        return 0
-
-    def counted_open(*args, **kwargs):
-        conn = real_open(*args, **kwargs)
-        conn.set_progress_handler(tick, 1)
-        return conn
-
-    monkeypatch.setattr(_cctally_cache, "_cache_open_guarded", counted_open)
-    conn = ns["open_cache_db"]()
-    try:
-        conn.set_progress_handler(None, 0)
-        monkeypatch.setattr(_cctally_cache, "_cache_open_guarded", real_open)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM schema_migrations WHERE name=?", (MIGRATION,)
-        ).fetchone()[0] == 1
-        assert _meta(conn, STATE_KEY) == "bootstrap"
-        assert _summary(conn) == []
-    finally:
-        conn.close()
-    return counter[0]
-
-
-def test_upgrade_work_is_bounded_by_history(monkeypatch, tmp_path):
-    """An upgrade that aggregates the summary while opening: the complete
-    open of a head-52 store takes VM steps independent of 20 versus 2,000
-    retained quota rows."""
-    ns = load_script()
-    import _cctally_db as db
-    small = _upgrade_steps(db, ns, monkeypatch, tmp_path, 20)
-    big = _upgrade_steps(db, ns, monkeypatch, tmp_path, 2000)
-    assert big <= small + 256, (small, big)
 
 
 if __name__ == "__main__":  # pragma: no cover

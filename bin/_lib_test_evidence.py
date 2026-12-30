@@ -1,166 +1,28 @@
-"""Evidence kernel for the authoritative test gate (#529 S2).
+"""Text that may leave the machine after a test run (#529 S2, cut by #1249).
 
-Pure functions only. No I/O beyond what a caller hands in, no environment
-reads except the explicit `env` mappings passed as arguments, and no
-knowledge of SSH, runner aliases, lock layout, the event ledger, or the
-public-mirror grammar. Everything private is injected by the caller.
+`bin/cctally-test-all` uses it to publish a failure from a hosted runner: it
+chooses the failure lines of each log inside fixed limits, scrubs them
+(`scrub_line`), and checks the result with an independent validator
+(`validate_export`), which the workflows run again before an upload.
+`build_private_failure_detail` renders the unscrubbed detail that stays on a
+private runner.
 
-Published in the public tree by design, because the aggregator imports it.
-That import is not written yet — this module lands ahead of the aggregator
-work that consumes it — so treat the dependency as the reason for the
-placement rather than as a description of the current tree.
+The transformer and the validator are pure. The disclosure facts
+(`build_public_path_predicate`, `build_disclosure_predicate`,
+`build_known_tokens`) read the repository they are given: `git ls-files`, the
+mirror's matcher and allowlist when present, the contract library and the
+tracked fixture names. The transformer receives their answers as injected
+facts, so nothing private is written here.
 
-Exceptions to "pure functions only", recorded rather than quietly taken:
-
-- `merge_duration_legs` (#630 S1, F3) reads the two per-leg duration files and
-  publishes the merged artifact. It lives here because it is evidence-artifact
-  handling, which this module already owns, and because the aggregator's own
-  embedded Python is not importable — logic placed there could only ever be
-  tested end to end. Its decision logic is factored into
-  `_merge_duration_plan`, which is pure and takes the decoded legs.
-- The disclosure facts (`build_public_path_predicate`,
-  `build_disclosure_predicate`, `build_known_tokens`), moved here from the
-  retired private observability kernel (test regime reset, session 4), read
-  the repository they are given: `git ls-files`, the mirror's matcher and
-  allowlist when present, the contract library and the tracked fixture
-  names. They know the public-mirror grammar only through that matcher, and
-  the transformer still receives their answers as injected facts.
-- `evidence_logs_discarded` (#1122 spec 5.8) resolves the paths it is given
-  through `os.path.abspath` and `os.path.realpath`, so it reads the working
-  directory and the filesystem's links. It lives here so the path logic is
-  tested in-process; the aggregator's embedded Python only calls it.
+Published in the public tree, because the aggregator imports it.
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
 import importlib.util
-import json
 import os
 import re
 import subprocess
-import zlib
-
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
-
-def validate_run_id(value) -> bool:
-    """True when `value` is a safe single path component."""
-    if not isinstance(value, str) or value in (".", ".."):
-        return False
-    return bool(RUN_ID_RE.match(value))
-
-
-def _sanitize_component(value: str) -> str:
-    """Reduce arbitrary text to the run-id alphabet.
-
-    Runs of rejected characters collapse to one dash, which keeps two
-    distinct inputs distinct for every identity this module generates.
-    """
-    out = re.sub(r"[^A-Za-z0-9._-]+", "-", value or "").strip("-")
-    return out[:128]
-
-
-def generate_run_id(now_utc: str, pid: int, rand: int) -> str:
-    """`<UTC stamp>-<pid>-<random>`.
-
-    The caller supplies all three components, so this stays pure and a test
-    can pin every part of the identity.
-    """
-    return f"{_sanitize_component(now_utc)}-{int(pid)}-{int(rand)}"
-
-
-def resolve_run_id(env, now_utc: str, pid: int, rand: int) -> str:
-    """Explicit value, else a GitHub Actions identity, else a generated one.
-
-    Raises ValueError on an explicit value that is not a safe path
-    component, because silently regenerating would put the evidence
-    somewhere the caller is not looking.
-    """
-    explicit = (env.get("CCTALLY_TEST_RUN_ID") or "").strip()
-    if explicit:
-        if not validate_run_id(explicit):
-            raise ValueError(
-                f"CCTALLY_TEST_RUN_ID is not a safe path component: {explicit!r}"
-            )
-        return explicit
-    if (env.get("GITHUB_ACTIONS") or "").lower() == "true":
-        parts = [
-            env.get("GITHUB_RUN_ID") or "0",
-            env.get("GITHUB_RUN_ATTEMPT") or "0",
-            env.get("GITHUB_JOB") or "job",
-        ]
-        # GITHUB_RUN_ID, the attempt and the job name are identical across a
-        # matrix's legs, so without the matrix identity the three Linux
-        # versions would share one evidence directory and one artifact name.
-        matrix = env.get("CCTALLY_TEST_MATRIX_ID")
-        if matrix:
-            parts.append(matrix)
-        candidate = _sanitize_component("-".join(parts))
-        if validate_run_id(candidate):
-            return candidate
-    return generate_run_id(now_utc, pid, rand)
-
-
-def resolve_evidence_layout(root, remote_dir: str, run_id: str):
-    """Absolute paths under `root`, or None when no root was supplied.
-
-    None is the ordinary local case: the aggregator then keeps its
-    temporary log directory and deletes it on exit.
-    """
-    if not root:
-        return None
-    if not _SAFE_COMPONENT_RE.match(remote_dir or "") or remote_dir in (".", ".."):
-        raise ValueError(f"unsafe remote dir component: {remote_dir!r}")
-    if not validate_run_id(run_id):
-        raise ValueError(f"unsafe run id: {run_id!r}")
-    run_dir = f"{str(root).rstrip('/')}/{remote_dir}/{run_id}"
-    export = f"{run_dir}/export"
-    return {
-        "root": str(root).rstrip("/"),
-        "remote_dir": remote_dir,
-        "run_id": run_id,
-        "run_dir": run_dir,
-        "logs": f"{run_dir}/logs",
-        "timings": f"{run_dir}/timings",
-        "export": export,
-        "outcome": f"{export}/outcome.json",
-        "failure_context": f"{export}/failure-context.txt",
-        "manifest": f"{run_dir}/manifest.json",
-    }
-
-
-def _path_within(path: str, root: str) -> bool:
-    root = root.rstrip("/") or "/"
-    return path == root or path.startswith(root if root == "/" else root + "/")
-
-
-def evidence_logs_discarded(evidence_dir, runner_temp, run_dir) -> bool:
-    """Whether a run's evidence directory is temporary storage (#1122 5.8).
-
-    True when the directory's absolute spelling or its real path lies inside
-    the absolute spelling or the real path of a non-empty `runner_temp`
-    (GitHub empties `RUNNER_TEMP` at each job's end) or `run_dir` (the runner
-    supervisor removes `CCTALLY_RUNNER_RUN_DIR` when its run ends). Both forms
-    are checked, so a printed path that reaches durable storage only through
-    a temporary link is never promised, and a durable-looking spelling that
-    resolves into a temporary root is caught. "Temporary" is the guarantee at
-    the original evidence path only: a copy an export made is not covered.
-    The retention messages read it to promise nothing the destination does
-    not guarantee.
-    """
-    if not evidence_dir:
-        return False
-    forms = {os.path.abspath(evidence_dir), os.path.realpath(evidence_dir)}
-    for root in (runner_temp, run_dir):
-        if not root:
-            continue
-        for root_form in {os.path.abspath(root), os.path.realpath(root)}:
-            if any(_path_within(form, root_form) for form in forms):
-                return True
-    return False
-
 
 # ---------------------------------------------------------------- markers
 
@@ -298,7 +160,7 @@ def _water_fill(alloc, targets, remaining: int) -> int:
 def subject_failure_windows(name, lines):
     """`(windows, hard, supplemental, extra)`: one subject's extract demand.
 
-    `windows`, `hard` and `supplemental` are exactly what the bridge computed
+    `windows`, `hard` and `supplemental` are exactly what the aggregator computed
     before #1122, for every subject: the failing windows and the sums of the
     hard and the other windows' lengths. `extra` is the demand the failing
     pytest sections add (spec 5.2): for a subject in PYTEST_DETAIL_SUBJECTS
@@ -437,26 +299,6 @@ def bound_extract_lines(
         out.append(text)
         total += size
     return out, stats
-
-
-def guard_extract(new_lines, legacy_lines):
-    """The rendering a bridge publishes (#1122 spec 5.6, the byte guard).
-
-    A pytest block grown by its failing sections can reach the byte ceiling
-    where the ordinary cluster selection did not, and because subjects render
-    in sorted order the cut then removes a later subject's block. So the
-    caller renders both and this returns `legacy_lines`, the ordinary cluster
-    selection (`build_scrubbed_extract(..., sections=False)`), exactly when
-    `bound_extract_lines(new_lines)` reports a cut, else `new_lines`
-    (`legacy_lines` None means there is nothing to fall back to). It decides
-    on the byte ceiling alone, BEFORE validation, and the caller bounds,
-    validates and redacts only what it returns: a validator refusal of the
-    published rendering is never swapped for the other one.
-    """
-    if legacy_lines is None:
-        return new_lines
-    _bounded, stats = bound_extract_lines(new_lines)
-    return legacy_lines if stats["truncated"] else new_lines
 
 
 # ----------------------------------------------------------- the transformer
@@ -1248,18 +1090,6 @@ def _cluster_records(clusters, total: int):
     return records
 
 
-def normalize_clusters(clusters, total: int):
-    """`(start, end, marker_index)` triples in log order, validated against
-    `total`: `_cluster_records` projected to the triple contract.
-
-    Overlapping or duplicate spans are coalesced and the triples are sorted
-    by their bounds alone; see `_cluster_records` for the accepted shapes and
-    the ValueError on a boundary outside `[0, total - 1]`.
-    """
-    return [(start, end, marker)
-            for start, end, marker, _hard in _cluster_records(clusters, total)]
-
-
 def _cluster_shares(lengths, hard, budget: int):
     """One line share per record, `sum == min(budget, sum(lengths))` (#1128).
 
@@ -1364,29 +1194,15 @@ def _cluster_selection(total: int, records, budget: int, lines):
     return selected
 
 
-# The R1 retention notice (#1122 spec 8), one definition per state. KEPT is
-# the pre-#1122 bytes, which every consumer pins; TEMPORARY is printed when
-# the run's evidence directory is not guaranteed to outlive the run (5.8).
-# Both are extract lines, so each must pass `validate_export` (the digit of
-# the count keeps them off its free-form-text leg).
-OMISSION_NOTICE_KEPT = (
-    "[OMITTED: {omitted} lines outside the retained blocks; "
-    "full log retained at {log}]"
-)
-OMISSION_NOTICE_TEMPORARY = (
-    "[OMITTED: {omitted} lines outside the retained blocks; "
-    "the full log, {log}, may not outlive this run]"
-)
+# Each extract line must pass `validate_export`; the digits of the count keep
+# this one off its free-form-text leg.
+def _omission_notice(omitted, log_name) -> str:
+    """The one producer of the extract's `[OMITTED: …]` notice."""
+    return (f"[OMITTED: {omitted} lines outside the retained blocks; "
+            f"the full log, {log_name}, may not outlive this run]")
 
 
-def _omission_notice(omitted, log_name, logs_discarded) -> str:
-    """The one producer of the extract's `[OMITTED: …]` notice (R1)."""
-    template = OMISSION_NOTICE_TEMPORARY if logs_discarded else OMISSION_NOTICE_KEPT
-    return template.format(omitted=omitted, log=log_name)
-
-
-def _session_extract_block(name, lines, ctx, budget, records, ranges, retained,
-                           logs_discarded=False):
+def _session_extract_block(name, lines, ctx, budget, records, ranges, retained):
     """One pytest subject's block when its log carries a session-violation
     block (#1109): that block is promoted to the head part.
 
@@ -1476,7 +1292,7 @@ def _session_extract_block(name, lines, ctx, budget, records, ranges, retained,
         chosen.update(order[len(chosen):len(chosen) + spare])
     omitted = len(lines) - len(chosen) - len(rest)
     block.extend(emit(idx) for idx in sorted(chosen))
-    block.append(_omission_notice(omitted, retained, logs_discarded))
+    block.append(_omission_notice(omitted, retained))
     block.extend(emit(idx) for idx in sorted(rest))
     return block
 
@@ -1600,7 +1416,7 @@ def pytest_extract_selection(lines, budget, windows, parsed, session_ranges):
 
 
 def _pytest_section_block(name, lines, ctx, budget, windows, parsed, ranges,
-                          retained, logs_discarded):
+                          retained):
     """One pytest subject's block when its log has parsed failing sections
     (#1122 spec 5.4): the selection in log order with one aggregate notice,
     placed after the last retained session line when the #1109 reservation
@@ -1621,7 +1437,7 @@ def _pytest_section_block(name, lines, ctx, budget, windows, parsed, ranges,
         split = 0
         while split in selected:
             split += 1
-    notice = _omission_notice(len(lines) - len(selected), retained, logs_discarded)
+    notice = _omission_notice(len(lines) - len(selected), retained)
     block = [f"---- {name} ----"]
     block.extend(emit(idx) for idx in order if idx < split)
     block.append(notice)
@@ -1629,8 +1445,7 @@ def _pytest_section_block(name, lines, ctx, budget, windows, parsed, ranges,
     return block
 
 
-def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=None,
-                           *, sections=True, logs_discarded=False):
+def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=None):
     """Assemble the extract: one labelled block per subject, every line
     scrubbed, each block reduced to its allocated line count.
 
@@ -1642,13 +1457,13 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
     Over budget, every cluster shares the block's body (#1128,
     `_cluster_selection`): the retained ranges in log order, then one
     aggregate notice placed before the last range, stating how many lines
-    were dropped and naming the log that holds all of them with the retention
-    its evidence destination gives (`_omission_notice`). `clusters` carries
+    were dropped and naming the log that holds all of them
+    (`_omission_notice`). `clusters` carries
     the boundaries `select_failure_windows` computed; without them this
     function sees a flat line list and keeps its two ends, which retains no
     part of the failure whenever the clusters sit inside the log.
     `log_names` lets the caller supply the retained log's name per subject;
-    the default names it relative to the evidence root, because an absolute
+    the default is a relative name, because an absolute
     path in the extract is exactly what the validator refuses.
 
     INDEX CONTRACT, enforced rather than assumed: `clusters[name]` indexes into
@@ -1659,13 +1474,10 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
     competing reading; it silently builds an extract out of the wrong lines, so
     `_cluster_records` raises on any boundary outside the list instead.
 
-    `sections` (#1122): a pytest subject whose log does not fit and parses
-    into at least one failing section is selected by
-    `pytest_extract_selection` (its sections, their locators, the summary
-    rows and the counts line before the windows). `sections=False` is the
-    ordinary cluster selection, without the section path, which the bridge's
-    byte guard renders beside it. `logs_discarded` picks the notice's
-    wording (`_omission_notice`).
+    A pytest subject whose log does not fit and parses into at least one
+    failing section (#1122) is selected by `pytest_extract_selection`: its
+    sections, their locators, the summary rows and the counts line before the
+    windows.
     """
     log_names = dict(log_names or {})
     clusters = dict(clusters or {})
@@ -1677,23 +1489,22 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
         # on every run rather than only on the runs that overflow.
         records = _cluster_records(clusters.get(name), len(lines))
         # One line buys a header with nothing underneath it, which reports
-        # nothing the run manifest does not already carry.
+        # nothing the outcome record does not already carry.
         if budget <= 1:
             continue
         ranges = (pytest_session_violation_ranges(lines)
                   if name in PYTEST_DETAIL_SUBJECTS else [])
         retained = log_names.get(name) or f"logs/{name}.log"
-        if sections and name in PYTEST_DETAIL_SUBJECTS and len(lines) > budget - 1:
+        if name in PYTEST_DETAIL_SUBJECTS and len(lines) > budget - 1:
             parsed = extract_pytest_failure_sections(lines)
             if parsed["sections"]:
                 out.extend(_pytest_section_block(
                     name, lines, ctx, budget, clusters.get(name), parsed, ranges,
-                    retained, logs_discarded))
+                    retained))
                 continue
         if ranges:
             out.extend(_session_extract_block(
-                name, lines, ctx, budget, records, ranges, retained,
-                logs_discarded))
+                name, lines, ctx, budget, records, ranges, retained))
             continue
         out.append(f"---- {name} ----")
         if len(lines) <= budget - 1:
@@ -1703,7 +1514,7 @@ def build_scrubbed_extract(subject_lines, ctx, alloc, log_names=None, clusters=N
         kept = sum(stop - start for start, stop in selection)
         for start, stop in selection[:-1]:
             out.extend(scrub_line(line, ctx) for line in lines[start:stop])
-        out.append(_omission_notice(len(lines) - kept, retained, logs_discarded))
+        out.append(_omission_notice(len(lines) - kept, retained))
         if selection:
             start, stop = selection[-1]
             out.extend(scrub_line(line, ctx) for line in lines[start:stop])
@@ -2242,9 +2053,9 @@ _EXCEPTION_PLACEHOLDER_TEXT = EXCEPTION_MESSAGE_PLACEHOLDER
 #
 # Neither observation is "the line contains a counter-shaped token anywhere".
 # That wider trigger would judge the extract's own header (`… over 3
-# subjects`), the retention notice (`EVIDENCE EVICTED: 5 runs, …`) and the
+# subjects`) and the
 # per-harness progress line (`[ 12/56] FAIL share product 3 failed 112s`)
-# against pytest's vocabulary and reject all three.
+# against pytest's vocabulary and reject both.
 #
 # RESIDUAL BLINDNESS, ACCEPTED: a mutation that loses the leading anchor AND
 # emits no `in <duration>` tail is still unjudged. Closing that would need a
@@ -2494,7 +2305,7 @@ VALIDATION_REDACTION_NOTICE = (
 # fires, nothing has regressed, and its firing is therefore not evidence that
 # the UNFLAGGED lines cannot be trusted — which is the only protection a
 # wholesale refusal adds, because the flagged line's own bytes never reach the
-# file, the sidecar, the manifest or stderr either way.
+# file or stderr either way.
 #
 # Volume could not have decided it, and the figure that supports that is
 # measured on PUBLISHED OUTPUT, which the earlier wording did not say. The
@@ -2747,409 +2558,9 @@ def apply_validation_redactions(lines, violations, roots=None):
     return lines, record
 
 
-# ------------------------------------------------------------------ retention
-
-RUN_STATES = ("active", "completed", "aborted", "abandoned")
-# Both derived from measurement, not chosen (#630 S1, F5).
-#
-# The horizon is 12 rather than 11 because the cutoff below is whole days times
-# 86,400 and the ledger's own window measured 11.06 days, so 11 does not cover
-# it. At 7 days the store lost evidence the ledger still reported on, which is
-# what every recorded coverage gap was: 51 of 447 measured retention passes
-# evicted something and every one of them evicted for age. The byte cap has
-# never bound.
-DEFAULT_MAX_AGE_DAYS = 12
-# 2 GiB. F5 alone would have needed no increase: today's footprint scaled by
-# 12/7 projects about 111 MiB and 115 MiB, and adding one measured durations
-# artifact per canonical run the horizon holds (531,404 compressed bytes across
-# 152 and 116 runs) reaches only about 187 MiB. The cap rises for the case a
-# compression ratio cannot be trusted to: the same records uncompressed are
-# 7,902,147 bytes, which projects to about 1,256 MiB and therefore does not fit
-# under the previous 1 GiB. Raising it to 2 GiB covers that worst case with
-# headroom while staying inside twice it, because a cap that can never bind is
-# not a cap.
-DEFAULT_MAX_BYTES = 2147483648
-
-
-def reconcile_run_states(runs, live_pids):
-    """An `active` run whose owning process is gone becomes `abandoned`.
-
-    Without this an interrupted run stays protected from eviction forever
-    and the store's cap becomes unenforceable. The process-start identity is
-    compared as well as the pid, because a recycled pid is a different
-    process, and a run that recorded no start identity is treated as gone
-    rather than as live: with `pid_start` unset both sides of the equality
-    are None, so an equality test alone read exactly the runs that recorded
-    the least about themselves as the ones worth protecting.
-    """
-    out = []
-    for run in runs:
-        item = dict(run)
-        state = item.get("state")
-        if state not in RUN_STATES:
-            raise ValueError(f"unknown run state: {state!r}")
-        if state == "active":
-            pid = item.get("pid")
-            start = item.get("pid_start")
-            if pid is None or start is None or live_pids.get(pid) != start:
-                item["state"] = "abandoned"
-        out.append(item)
-    return out
-
-
-def _coverage_gaps(runs, evicted_ids):
-    """Intervals in which no evidence remains.
-
-    A maximal contiguous span of evicted runs is one hole, reported from the
-    first record lost to the next record retained. Reporting only the last
-    lost record would understate the hole, and a rate computed against that
-    boundary would overstate coverage.
-    """
-    gaps = []
-    pending = None
-    for run in sorted(runs, key=lambda r: r.get("started_epoch") or 0):
-        if run["run_id"] in evicted_ids:
-            if pending is None:
-                pending = run.get("started_epoch")
-        elif pending is not None:
-            gaps.append({"from_epoch": pending, "to_epoch": run.get("started_epoch")})
-            pending = None
-    if pending is not None:
-        gaps.append({"from_epoch": pending, "to_epoch": None})
-    return gaps
-
-
-def plan_evidence_evictions(
-    runs,
-    now_epoch,
-    *,
-    live_pids,
-    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
-    max_bytes: int = DEFAULT_MAX_BYTES,
-    protect_ids=(),
-):
-    """Age, then reconcile `active` to `abandoned`, then cap. Passing runs go
-    before failing ones.
-
-    `live_pids` is required rather than optional, and reconciliation runs
-    here rather than being left to the caller, because the spec fixes this
-    order and a caller that reconciled afterwards left a dead-but-`active`
-    run protected from eviction for good — which makes the byte cap
-    unenforceable, the exact failure the reconciliation exists to prevent.
-    Requiring the argument is what makes the ordering unfalsifiable at the
-    call site.
-
-    A live `active` run and the just-completed run are never evicted. When
-    what remains still exceeds the cap, the store is reported over cap
-    rather than the current run being truncated: truncating the evidence a
-    caller is about to read is worse than briefly exceeding a disk budget,
-    and the next run's eviction pass reclaims it.
-
-    `gaps` and `coverage` describe THIS pass only. Coverage is cumulative
-    across the store's whole life, so the caller must persist the intervals
-    and report their union; a surface that rendered one pass's intervals as
-    the store's coverage would report a store full of holes as complete
-    after any pass that evicted nothing.
-    """
-    runs = reconcile_run_states(runs, live_pids)
-    protect = set(protect_ids)
-    horizon = now_epoch - (max_age_days * 86400)
-    evict, keep = [], []
-    for run in runs:
-        if run["run_id"] in protect or run.get("state") == "active":
-            keep.append(run)
-        elif (run.get("finished_epoch") or run.get("started_epoch") or 0) < horizon:
-            item = dict(run)
-            item["reason"] = "age"
-            evict.append(item)
-        else:
-            keep.append(run)
-
-    def _cap_order(run):
-        # 0 for a completed pass, 1 for anything else, then oldest first.
-        rank = 0 if run.get("outcome") == "pass" else 1
-        return (rank, run.get("started_epoch") or 0)
-
-    total = sum(r.get("bytes", 0) for r in keep)
-    for run in sorted(keep, key=_cap_order):
-        if total <= max_bytes:
-            break
-        if run["run_id"] in protect or run.get("state") == "active":
-            continue
-        keep = [r for r in keep if r["run_id"] != run["run_id"]]
-        item = dict(run)
-        item["reason"] = "cap"
-        evict.append(item)
-        total -= run.get("bytes", 0)
-
-    evicted_ids = {r["run_id"] for r in evict}
-    gaps = _coverage_gaps(runs, evicted_ids)
-    return {
-        "evict": evict,
-        "keep": sorted(keep, key=lambda r: r.get("started_epoch") or 0),
-        "over_cap": total > max_bytes,
-        "gaps": gaps,
-        "coverage": "degraded" if gaps else "complete",
-        "bytes_after": total,
-    }
-
-
-# ------------------------------------------------------ per-test durations (#630 S1)
-
-DURATIONS_ARTIFACT_NAME = "pytest-tests.jsonl.gz"
-_DURATIONS_COMPRESS_LEVEL = 6
-
-
-# A killed process leaves a gzip member with no end-of-stream marker, and the
-# decompressor raises rather than ending the stream: `EOFError` for a member
-# cut mid-stream and `zlib.error` for one whose bytes no longer decode.
-# NEITHER is an `OSError`, so catching `OSError` alone let the one failure
-# mode this completeness contract exists for escape the merge entirely — the
-# bridge died with a traceback and published no artifact at all, rather than
-# publishing one marked `complete: false`. `gzip.BadGzipFile` IS an `OSError`
-# and is listed for the reader, not because it needs to be.
-_TRUNCATED_LEG_ERRORS = (EOFError, zlib.error, gzip.BadGzipFile)
-
-
-def _read_duration_leg(path):
-    """`(records, footer, present)` for one leg's intermediate file.
-
-    A file that does not exist, or that cannot be opened, yields no footer,
-    and the merge reports that leg incomplete. The caller only hands in legs
-    that RAN, so an unreadable file means the process died before it could
-    finish one — never that the leg was skipped.
-
-    A file that opens but ends mid-stream is PRESENT and incomplete: whatever
-    decoded before the truncation is kept, because a partial record of a run
-    that died is exactly what this session exists to preserve, and the absent
-    footer is what marks it incomplete.
-    """
-    records, footer = [], None
-    try:
-        handle = gzip.open(path, "rt", encoding="utf-8")
-    except OSError:
-        return [], None, False
-    try:
-        with handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except ValueError:
-                    # A truncated final line is exactly what a killed process
-                    # leaves. It is dropped, and the absent footer is what
-                    # makes the leg report incomplete.
-                    continue
-                if isinstance(item, dict) and item.get("footer"):
-                    footer = item
-                elif isinstance(item, dict):
-                    records.append(item)
-    except _TRUNCATED_LEG_ERRORS:
-        return records, None, True
-    except OSError:
-        return records, footer, True
-    return records, footer, True
-
-
-# pytest's own exit statuses over a session whose recorded population is
-# WHOLE: 0 (all passed), 1 (tests failed — an ordinary, complete run) and 5
-# (nothing collected). Every other status — 2 interrupted, 3 internal error,
-# 4 usage error — means the session did not finish normally: it may have
-# stopped with items unrun, or ended in an internal error after every test had
-# reported (for example the worker-death outcome gate of tests/_xdist_recovery.py,
-# #1086), so complete coverage cannot be established from the leg's records.
-#
-# `pytest_sessionfinish` is reached on those paths too: `_pytest.main.
-# wrap_session` calls it from its `finally` block whenever `initstate >= 2`,
-# including after the `except BaseException` arm that sets INTERNAL_ERROR and
-# after a KeyboardInterrupt. The footer alone therefore cannot say whether the
-# population is whole, which is why the status is recorded beside it.
-DURATIONS_COMPLETE_EXIT_STATUSES = frozenset({0, 1, 5})
-
-
-def _leg_population_is_whole(footer) -> bool:
-    """Whether one leg's footer describes a session that ran to the end.
-
-    A footer with no `exitStatus` at all predates the field and is taken at
-    its word, because before it existed the footer's presence WAS the signal
-    and refusing those artifacts would rewrite history as incomplete.
-    """
-    if not footer or not footer.get("sessionFinished"):
-        return False
-    status = footer.get("exitStatus")
-    if status is None:
-        return True
-    try:
-        return int(status) in DURATIONS_COMPLETE_EXIT_STATUSES
-    except (TypeError, ValueError):
-        return False
-
-
-def _merge_duration_plan(legs):
-    """The pure half: ordering and completeness over already-decoded legs.
-
-    `legs` is a list of `(name, records, footer, present)`. Records are ordered
-    by leg, then node id, then phase, so the artifact is byte-stable for a
-    given set of records.
-    """
-    ordered, summary, complete = [], [], True
-    for name, records, footer, present in legs:
-        # Two SEPARATE facts, reported separately because they fail
-        # separately: the hook ran, and the session it closed had run what it
-        # collected. An INTERNALERROR satisfies the first and not the second.
-        finished = bool(footer and footer.get("sessionFinished"))
-        whole = _leg_population_is_whole(footer)
-        if not (present and whole):
-            complete = False
-        summary.append({
-            "leg": (footer or {}).get("leg") or name,
-            "present": bool(present),
-            "sessionFinished": finished,
-            "exitStatus": (footer or {}).get("exitStatus"),
-            "populationWhole": whole,
-            "records": len(records),
-            "declaredRecords": (footer or {}).get("records"),
-            # Reporting only: timestamps never decide population completeness.
-            # Historical artifacts without this metadata remain readable.
-            "lifecycle": (footer or {}).get("lifecycle"),
-        })
-        ordered.extend(records)
-    ordered.sort(key=lambda r: (
-        str(r.get("leg") or ""), str(r.get("nodeId") or ""), str(r.get("phase") or "")
-    ))
-    return ordered, summary, complete
-
-
-def merge_duration_legs(leg_paths, out_path):
-    """Publish `out_path` from every leg file in `leg_paths`.
-
-    The two pytest invocations are separate processes, so they cannot share
-    one output path — each writes its own file and this merges them. The
-    artifact is published ATOMICALLY: written to a temporary sibling and then
-    renamed, so no partially written file is ever visible at the final path
-    for a concurrent reader or for a run that dies mid-merge.
-
-    The merged artifact states its own completeness in a footer, because S6
-    and S7 read the FILE. A leg whose footer is missing or whose session did
-    not finish marks the artifact incomplete, and a consumer must refuse to
-    draw estate-wide conclusions from it.
-    """
-    leg_paths = list(leg_paths or ())
-    legs = []
-    for path in leg_paths:
-        records, footer, present = _read_duration_leg(path)
-        legs.append((os.path.basename(path), records, footer, present))
-    ordered, summary, complete = _merge_duration_plan(legs)
-
-    tmp_path = out_path + ".tmp.%d" % os.getpid()
-    try:
-        with gzip.open(
-            tmp_path, "wt", encoding="utf-8",
-            compresslevel=_DURATIONS_COMPRESS_LEVEL,
-        ) as handle:
-            for record in ordered:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
-            handle.write(json.dumps({
-                "footer": True,
-                "complete": complete,
-                "records": len(ordered),
-                "legs": summary,
-            }, sort_keys=True) + "\n")
-        os.replace(tmp_path, out_path)
-    except (OSError, zlib.error):
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return {"complete": complete, "records": len(ordered), "legs": summary}
-
-
-def render_retention_notice(plan) -> str:
-    """One operator-facing line. Eviction is never silent, because a store
-    that quietly drops evidence while a surface still reports coverage is
-    the exact failure class this session exists to remove."""
-    evict = plan.get("evict") or []
-    if not evict:
-        return ""
-    passes = sum(1 for r in evict if r.get("outcome") == "pass")
-    fails = len(evict) - passes
-    total = sum(r.get("bytes", 0) for r in evict)
-    reasons = sorted({r.get("reason") for r in evict if r.get("reason")})
-    reason_clause = f"; reasons: {', '.join(reasons)}" if reasons else ""
-    tail = " (store still over cap)" if plan.get("over_cap") else ""
-    return (
-        f"EVIDENCE EVICTED: {len(evict)} runs, {total} bytes "
-        f"({passes} pass, {fails} fail){reason_clause}; "
-        f"{len(plan.get('gaps') or [])} coverage gaps{tail}"
-    )
-
-
-# ------------------------------------------------ evidence store identity and loss
-#
-# The retention record's store identity and seeded loss (#940, contract C8),
-# which the aggregator's retention pass carries forward. Pure. Python 3.9
-# compatible.
-
-LEGACY_STORE = "legacy"
-
-
-def retention_store(record):
-    """The store identity a retention record belongs to; `legacy` when absent."""
-    if isinstance(record, dict) and record.get("store"):
-        return record["store"]
-    return LEGACY_STORE
-
-
-_ISO_INSTANT = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?"
-                          r"(Z|[+-]\d{2}:?\d{2})?$")
-
-
-def _iso_epoch(value):
-    """Epoch seconds of an ISO-8601 instant: whole or fractional seconds,
-    with a `Z`, a `+HH:MM`/`-HH:MM` offset, or none (read as UTC)."""
-    import datetime
-    m = _ISO_INSTANT.match(str(value).strip())
-    if not m:
-        raise ValueError("not an ISO-8601 instant: %r" % (value,))
-    base = datetime.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(
-        tzinfo=datetime.timezone.utc).timestamp()
-    if m.group(2):
-        base += float(m.group(2))
-    zone = m.group(3)
-    if zone and zone != "Z":
-        digits = zone[1:].replace(":", "")
-        offset = int(digits[:2]) * 3600 + int(digits[2:]) * 60
-        base -= offset if zone[0] == "+" else -offset
-    return base
-
-
-def carried_seeded_loss(previous, now_epoch, max_age_days=DEFAULT_MAX_AGE_DAYS):
-    """The seeded loss a later retention pass preserves: every interval that
-    has not aged out of the retention horizon (an open interval never does)."""
-    if not isinstance(previous, dict):
-        return []
-    horizon = now_epoch - (max_age_days * 86400)
-    kept = []
-    for entry in previous.get("seededLoss") or []:
-        end = entry.get("end")
-        if end is None or _iso_epoch(end) >= horizon:
-            kept.append(entry)
-    return kept
-
-
-def retention_coverage(*, gaps, orphans, seeded_loss):
-    """`degraded` while any gap, orphan or seeded loss is present."""
-    return "degraded" if (gaps or orphans or seeded_loss) else "complete"
-
-
 # ------------------------------------------------- the disclosure facts
 #
-# Moved here from the retired private observability kernel (test regime
-# reset, session 4) so the aggregator's evidence bridge builds them from the
-# repository it runs in. They are the one place this module reads the
+# The aggregator builds them from the repository it runs in. They are the one place this module reads the
 # repository and runs a subprocess (`git ls-files`); the transformer above
 # still receives them only as injected `ScrubContext` facts. The public-path
 # predicate consults the mirror's own matcher (`.githooks/_match.py` against
@@ -3358,8 +2769,9 @@ DIAGNOSTIC_TOKENS = frozenset({
     # harness compares through — to `FAIL [REDACTED: unclassified detail]`, and
     # every other fixed word in that scaffolding had the same effect on its own
     # line. A repository test pins the scaffolding's emitted lines end to end.
-    "a", "as", "at", "created", "env", "has", "input", "io", "mktemp", "no",
-    "not", "of", "rc", "regen", "skip", "under", "updated",
+    "a", "as", "at", "create", "created", "env", "has", "input", "io",
+    "mktemp", "no", "not", "of", "rc", "re", "regen", "skip", "to", "under",
+    "updated", "with",
     # The kernel's own PLACEHOLDER NAMESPACE, registered by name because
     # provenance rather than shape is what admits a token. A raw line arriving
     # with a literal `<home>` in it is judged word by word like any other, so
@@ -3374,7 +2786,7 @@ DIAGNOSTIC_TOKENS = frozenset({
     # (#754). The lines are
     #   FAIL source-aware: privacy canary match canary=1/6
     #   FAIL source-aware: privacy scanner failure status=139 phase=artifact-scan canary=1/6
-    # and `source`/`aware` already arrive from the estate manifest's harness
+    # and `source`/`aware` already arrive from the harness
     # name. Only fixed words are registered: the canary VALUES are deliberately
     # absent, because a vocabulary entry for one would publish the very token
     # the leg exists to keep out of a generated artifact — which is why the
@@ -3418,6 +2830,22 @@ DIAGNOSTIC_TOKENS = frozenset({
     "builder", "least",
 })
 
+# The words of the test aggregator's former reason codes and capability names,
+# which harness and test output also use. A fixed list since #1249: the shell
+# registry they were read from is gone.
+RESULT_TOKENS = frozenset({
+    "admission", "agentmem", "aggregator", "before", "binary", "budget",
+    "capability", "classifier", "cleanup", "collected", "deliberate",
+    "discovery", "drift", "duplicate", "enabled", "estate", "exceeded",
+    "executable", "failing", "floor", "frontend", "fts", "fts5", "generation",
+    "ids", "init", "internal", "invalid", "job", "kernel", "key", "list",
+    "local", "machinery", "malformed", "merge", "name", "node", "nontrivial",
+    "nothing", "outcome", "partition", "quarantine", "record", "regeneration",
+    "rich", "row", "runtime", "scratch", "shrink", "subset", "suppression",
+    "timeout", "unauthorized", "unavailable", "unexpected", "unknown",
+    "unmet", "usage", "vanished", "visibility", "wrapper", "xdist",
+})
+
 # Words that must never enter the vocabulary, whatever source offered them.
 # `build_known_tokens` reads `tests/fixtures/` DIRECTORY NAMES at run time, so
 # a fixture directory named after a real client or after this machine would
@@ -3442,16 +2870,7 @@ _FORBIDDEN_VOCABULARY_SHA256 = frozenset({
 def _is_forbidden_word(word) -> bool:
     return hashlib.sha256(word.encode("utf-8")).hexdigest() in _FORBIDDEN_VOCABULARY_SHA256
 
-_CONTRACT_REL = os.path.join("bin", "_lib-test-contract.sh")
-# The active registry and the tombstone list of retired codes: retained
-# outcome records still carry a retired code, and harness lines lean on its
-# words, so retiring one must not shrink the vocabulary.
-_REASON_BLOCK_RE = re.compile(
-    r"_CONTRACT_(?:RETIRED_)?REASON_CODES='(?P<body>[^']*)'", re.MULTILINE
-)
-_CAPABILITY_TABLE_RE = re.compile(
-    r"^CONTRACT_CAPABILITY_TABLE=\$'(?P<body>[^']*)'", re.MULTILINE
-)
+
 _HARNESS_PATH_RE = re.compile(r"^bin/cctally-(?P<name>.+)-test$")
 _TOKEN_RUN_RE = re.compile(r"[A-Za-z]+")
 
@@ -3483,39 +2902,20 @@ def _register(tokens, name) -> None:
 def build_known_tokens(repo_root: str) -> frozenset:
     """Words this repository can vouch for, from closed committed sources.
 
-    Repository sources plus this module's own `DIAGNOSTIC_TOKENS`: the names
+    Repository sources plus this module's own fixed word lists: the names
     of the harnesses `bin/cctally-test-all` discovers (a regular executable
-    `bin/cctally-*-test`) among the TRACKED paths, the capability names, the
-    reason-code registry and its retired codes in `bin/_lib-test-contract.sh`, and the command
-    and scenario components of the TRACKED paths under `tests/fixtures/`.
-    Harness names came from the estate manifest until the test regime reset
-    retired it (Task 3.4).
+    `bin/cctally-*-test`) among the TRACKED paths, and the command and
+    scenario components of the TRACKED paths under `tests/fixtures/`.
 
-    Each source degrades on its own. A source that cannot be read
-    contributes nothing, which redacts more rather than less, so an
-    unreadable contract library costs legibility and never safety. An
-    unavailable tracked listing costs the harness and fixture legs for the
-    same reason.
+    An unavailable tracked listing contributes nothing, which redacts more
+    rather than less: it costs legibility and never safety.
 
     Every repository-derived name is checked against the forbidden vocabulary
     before it is admitted, and the result is filtered a second time, because
     nobody reviews a fixture directory name for disclosure before creating it
     and the denylist is the backstop for the ones that are committed anyway.
     """
-    tokens = set(DIAGNOSTIC_TOKENS)
-
-    try:
-        with open(os.path.join(repo_root, _CONTRACT_REL), encoding="utf-8") as handle:
-            contract = handle.read()
-        for block in _REASON_BLOCK_RE.finditer(contract):
-            for code in block.group("body").split():
-                _register(tokens, code)
-        table = _CAPABILITY_TABLE_RE.search(contract)
-        if table:
-            for row in table.group("body").split("\\n"):
-                _register(tokens, row.split("\\t")[0])
-    except OSError:
-        pass
+    tokens = set(DIAGNOSTIC_TOKENS | RESULT_TOKENS)
 
     # The fixtures leg is read from `git ls-files`, NOT from the directory.
     # A listing answers "what is on this disk", and the vocabulary needs

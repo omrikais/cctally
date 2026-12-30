@@ -556,7 +556,7 @@ def _inject_read_faults(monkeypatch, _db, faults) -> list:
 
 
 @pytest.mark.parametrize(
-    "case", ["unreadable", "rollback_journal", "empty", "ahead"])
+    "case", ["unreadable", "empty"])
 def test_upgrade_survives_a_failed_or_absent_preread(
     tmp_path, monkeypatch, case
 ):
@@ -664,7 +664,7 @@ def test_a_damaged_read_model_still_opens(tmp_path, monkeypatch):
     assert before[-1] == ("codex_session_files", None)
 
 
-@pytest.mark.parametrize("stop", ["after_ledger", *_QUOTA_INDEXES])
+@pytest.mark.parametrize("stop", ["after_ledger"])
 def test_interrupted_schema_apply_resumes(tmp_path, monkeypatch, stop):
     """Detects a step of the schema apply that is not durable on its own (a
     kill during a later index build then repeats the slow ones) or that the

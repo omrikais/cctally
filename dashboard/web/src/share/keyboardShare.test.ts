@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Task M1.16 — keyboard `S` binding for the share modal (spec §12.1).
 //
 // The binding is registered in main.tsx alongside the other always-on

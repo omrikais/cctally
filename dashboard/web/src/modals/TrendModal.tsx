@@ -20,6 +20,9 @@ import { failedSources, panelReadState, presentationTrend } from '../lib/dashboa
 import { PanelReadFailure } from '../components/PanelReadFailure';
 import { PanelSkeleton } from '../components/PanelSkeleton';
 import { providerAccentClass } from '../lib/providerAccent';
+import { AntigravitySection } from '../components/AntigravityPanel';
+import { allProviders } from '../lib/allComposition';
+import { TREND_UNAVAILABLE } from '../lib/antigravity';
 import type { Envelope, SourceName } from '../types/envelope';
 
 function formatPeriodPill(n: number, vocabulary: TrendVocabulary): string {
@@ -653,6 +656,13 @@ export function TrendModal() {
   );
   const env = useScopedSnapshot(source);
   const { accountKey } = useAccountScope(source, scopeProviderFor(source));
+  if (source === 'antigravity') {
+    return (
+      <Modal title="$/1% Trend" accentClass="accent-amber" dataSource={source}>
+        <p className="ag-note">{TREND_UNAVAILABLE}</p>
+      </Modal>
+    );
+  }
   if (source !== 'all') return <CanonicalTrendModal source={source} env={env} />;
   const presentation = presentationTrend(env, 'all');
   const headerExtras = (
@@ -709,6 +719,11 @@ export function TrendModal() {
             <CanonicalTrendModal source={section.source} env={env} embedded />
           </section>
         ))}
+        {allProviders(env).includes('antigravity') && (
+          <AntigravitySection id="trend-modal" title="$ per 1% trend" modal>
+            <p className="ag-note">{TREND_UNAVAILABLE}</p>
+          </AntigravitySection>
+        )}
       </div>
     </Modal>
   );

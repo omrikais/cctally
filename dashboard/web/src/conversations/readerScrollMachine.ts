@@ -211,9 +211,8 @@ export interface PagingGates {
  *  it must NOT force atBottom (else a live append yanks the viewport down); a
  *  tail / legacy (null) open keeps the stick-to-bottom default. */
 export interface SessionResetCommands { atBottom: boolean; }
-/** The one-shot open landing: 'top' → scrollToIndex 0 (align start); 'bottom' →
- *  scrollToIndex last (align end). #285: the 'top' command is inert in the real
- *  browser and Phase A must NOT fix it. */
+/** The one-shot open landing: 'bottom' → scrollToIndex last (align end); 'top' →
+ *  no scroll, because a freshly mounted list already starts at its first row. */
 export interface LandingCommand { target: 'top' | 'bottom'; setAtBottom: boolean; }
 /** The restore jump target (a same-session OPEN_CONVERSATION jump). */
 export interface RestoreCommand { uuid: string; }
@@ -228,6 +227,12 @@ export interface OpenLifecycle {
   /** The one-shot restore jump — only for a 'restore' intent whose
    *  detailSessionId matches the sessionId; once per generation, re-arms per gen. */
   restoreReady(generation: number, intentKind: string | null, restoreUuid: string | null, detailSessionId: string | null, sessionId: string): RestoreCommand | null;
+  /** No list is mounted (a degraded notice or a reload replaced it). The next one
+   *  starts from scratch, so let `firstWindowReady` land it again. */
+  listUnmounted(): void;
+  /** Has `firstWindowReady` landed this generation? The reader reads it while
+   *  rendering, to hold follow in the commit BEFORE the landing effect runs. */
+  hasLanded(generation: number): boolean;
 }
 
 /** Create the open-lifecycle latch set. Pure — the generation is supplied by the
@@ -261,6 +266,8 @@ export function createOpenLifecycle(): OpenLifecycle {
       restoredGen = generation;                          // mark consumed BEFORE the dispatch (spec §2)
       return { uuid: restoreUuid };
     },
+    listUnmounted: () => { landedGen = -1; },
+    hasLanded: (generation) => generation === landedGen,
   };
 }
 
@@ -317,67 +324,106 @@ export function createPagingGates(deps: GateTimerDeps): PagingGates {
 }
 
 // ---------------------------------------------------------------------------
-// B1 — Follow-suspension controller (#285 open-position, spec §4-B1).
+// B1 — Follow-suspension controller (#285 open-position, spec §4-B1; #1194).
 //
-// CAUSAL MODEL (verified in react-virtuoso 4.18.7 dist): a truthy RAW
-// `followOutput` prop — including a FUNCTION that returns false — installs a
-// resize watcher that autoscrolls to the LAST item on `SIZE_INCREASED` whenever
-// the list has left the bottom, WITHOUT consulting the callback's return value.
-// So `() => false` does NOT disable it; only the literal `false` prop does. That
-// watcher is exactly what pulled single-page opens to the bottom and made the
-// 'top' landing inert. FIX: the reader passes literal `followOutput={false}`
-// while this controller reports `'suspended'`, restoring the live callback once
-// `'live'`.
+// react-virtuoso 4.18.7 can pull an opening list to its LAST row in two ways:
 //
-// The suspension is the OPEN hold and nothing else — a single-page 'top' landing,
-// or an anchor/restore open (jump-driven) — released by `settle()` (first
-// atBottomStateChange after the landing, a jump landing, or the fallback). A
-// multi-page 'bottom' tail open never takes the hold, so live-tail stick stays
-// intact from the first frame. OPEN-PATH-ONLY: a settled child-local reveal
-// changes no total count and re-applies no Virtuoso props, so it arms no watcher
-// (spec §4-B2 established the r2 reveal-suspension would be inert); reveals are
-// pinned entirely by SidechainGroup's convergent reassert, not by this controller.
+//   1. The size watcher. Any truthy RAW `followOutput` prop — including a
+//      function that returns false — arms a 100 ms watcher that autoscrolls to
+//      LAST when the list leaves the bottom because it grew. A list that is still
+//      being measured is short, so it counts as "at bottom" and then grows.
+//   2. The follow callback. An append calls it with `isAtBottom ||
+//      scrollingInProgress`, so an append that lands during the reader's OWN
+//      opening scroll is told it is at the bottom.
+//
+// Only the literal `false` prop closes both, so the reader passes it while this
+// controller reports `'suspended'`.
+//
+// The suspension is the OPEN hold and nothing else: a single-page 'top' landing,
+// or an anchor / restore open (jump-driven). A multi-page 'bottom' open never
+// takes it, so live-tail stick is intact from the first frame. The hold ends when
+// a jump lands (`settle`), when the reader scrolls (`userScrolled`), or once the
+// opening layout has been quiet for OPEN_QUIET_MS (`layoutMoved` restarts that
+// wait). It does NOT end on the first `atBottomStateChange`: that report is a
+// 50 ms debounce of the library's initial state and can arrive before the rows are
+// measured and before the post-load tail poll (#1194). Reveals are pinned by
+// SidechainGroup's convergent reassert, not by this controller (spec §4-B2).
 // ---------------------------------------------------------------------------
 
 export type FollowMode = 'live' | 'suspended';
 
+/** How long the opening layout must stay still before follow resumes. Longer than
+ *  react-virtuoso's own 100 ms size watcher and 150 ms scroll-retry window. */
+export const OPEN_QUIET_MS = 300;
+
+export interface FollowControllerDeps extends GateTimerDeps {
+  /** Is nothing still placing the opening — no jump running, and the rows (not
+   *  only the library's probe row) measured? */
+  openingSettled(): boolean;
+  /** The quiet wait released the hold; mirror the mode into React state. */
+  onQuietRelease(): void;
+}
+
 export interface FollowController {
   /** `'suspended'` while the open hold is held, else `'live'`. */
   followMode(): FollowMode;
-  /** A session open — the per-open reset. anchor/restore → hold (jump-driven
-   *  until settle); tail / legacy (null) → live (a later 'top' landing re-holds). */
+  /** A session open — the per-open reset. anchor/restore → hold; tail / legacy
+   *  (null) → live (a later 'top' landing re-holds). */
   openChanged(intentKind: 'anchor' | 'restore' | 'tail' | null): void;
-  /** The one-shot landing resolved: 'top' (single page) → hold until settle;
-   *  'bottom' (multi-page tail) → release (stick live). */
+  /** The one-shot landing resolved: 'top' (single page) → hold until the layout is
+   *  quiet; 'bottom' (multi-page tail) → release (stick live). */
   landed(target: 'top' | 'bottom'): void;
-  /** Release the OPEN hold — the first atBottomStateChange after the landing, a
-   *  jump landing, or the fallback. Idempotent. */
+  /** The list measured or mounted rows, or a jump ended: restart the quiet wait.
+   *  A no-op without a hold, so it is safe on every scroll frame. */
+  layoutMoved(): void;
+  /** Explicit scroll input: the reader took over, so the hold is done — unless the
+   *  rows are still unmeasured or a jump is running (`openingSettled`). */
+  userScrolled(): void;
+  /** Release the hold now (a jump landing). Idempotent. */
   settle(): void;
+  /** Cancel a pending wait (unmount). Leaves the hold as it is. */
+  dispose(): void;
 }
 
 /** Create the follow-suspension controller. Pure — the reader/adapter drives the
- *  transitions and mirrors `followMode()` into React state. */
-export function createFollowController(): FollowController {
-  // The OPEN hold: true for a single-page 'top' landing or an anchor/restore open,
-  // cleared by settle(). Open-path-only — reveals are pinned by SidechainGroup's
-  // convergent reassert, not by follow-suspension (spec §4-B2).
+ *  transitions and mirrors `followMode()` into React state. Starts no timer until
+ *  a hold sees its first layout movement. */
+export function createFollowController(deps: FollowControllerDeps): FollowController {
   let openHold = false;
+  let quietTimer: number | null = null;
+
+  const cancelQuiet = (): void => {
+    if (quietTimer != null) { deps.clearTimeout(quietTimer); quietTimer = null; }
+  };
+  const release = (): void => { cancelQuiet(); openHold = false; };
+  const layoutMoved = (): void => {
+    if (!openHold) return;
+    cancelQuiet();
+    quietTimer = deps.setTimeout(() => {
+      quietTimer = null;
+      // Not settled → wait for the next movement instead of polling: finishing the
+      // measurement or ending the jump is itself a movement.
+      if (!deps.openingSettled()) return;
+      openHold = false;
+      deps.onQuietRelease();
+    }, OPEN_QUIET_MS);
+  };
 
   return {
     followMode: (): FollowMode => (openHold ? 'suspended' : 'live'),
     openChanged: (intentKind): void => {
-      // A new open resets the hold: anchor/restore suspend until the jump lands; a
-      // tail / legacy open starts live (a subsequent 'top' landing re-holds).
+      cancelQuiet();
       openHold = intentKind === 'anchor' || intentKind === 'restore';
     },
     landed: (target): void => {
-      // 'top' (single page) → hold so the resize watcher can't pull it to the
-      // bottom; 'bottom' (multi-page tail) → release so live-tail sticks.
-      openHold = target === 'top';
+      if (target === 'bottom') { release(); return; }
+      openHold = true;
+      layoutMoved();
     },
-    settle: (): void => {
-      openHold = false;
-    },
+    layoutMoved,
+    userScrolled: (): void => { if (openHold && deps.openingSettled()) release(); },
+    settle: release,
+    dispose: cancelQuiet,
   };
 }
 

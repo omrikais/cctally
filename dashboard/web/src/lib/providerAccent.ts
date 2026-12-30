@@ -2,8 +2,16 @@
 // Identity means "this is Codex" / "this is Claude". It is NOT for state
 // colours: the Codex budget bar is orange, Codex errors are red and Codex
 // pending is amber, and none of those names a provider.
-export type ProviderSource = 'claude' | 'codex';
+import type { SourceName } from './providers';
+
+export type ProviderSource = SourceName;
+
+const ACCENT_CLASS: Record<SourceName, string> = {
+  claude: 'accent-provider-claude',
+  codex: 'accent-provider-codex',
+  antigravity: 'accent-provider-antigravity',
+};
 
 export function providerAccentClass(source: ProviderSource): string {
-  return source === 'codex' ? 'accent-provider-codex' : 'accent-provider-claude';
+  return ACCENT_CLASS[source];
 }

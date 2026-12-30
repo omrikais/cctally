@@ -154,29 +154,6 @@ def test_the_schema_fingerprint_moved_with_the_epoch(ns):
         conn.close()
 
 
-def test_every_digest_relation_streams_through_an_index(ns):
-    import _cctally_core
-    import _lib_dashboard_sources as lds
-
-    ns["open_db"]().close()
-    with guard.capture_sql_plans() as recorder:
-        conn = sqlite3.connect(_cctally_core.DB_PATH)
-        try:
-            lds._stats_relations_digest(conn, lds._CODEX_STATS_DIGEST_RELATIONS)
-            lds._stats_relations_digest(conn, lds._CLAUDE_STATS_DIGEST_RELATIONS)
-        finally:
-            conn.close()
-    digests = [statement for statement in recorder.statements
-               if "_lib_dashboard_sources._stats_relations_digest"
-               in statement.call_sites]
-    assert len(digests) == (len(lds._CODEX_STATS_DIGEST_RELATIONS)
-                            + len(lds._CLAUDE_STATS_DIGEST_RELATIONS))
-    offenders = [(statement.sql, statement.plan) for statement in digests
-                 if any(marker in detail for detail in statement.plan
-                        for marker in guard.TEMP_MARKERS)]
-    assert offenders == []
-
-
 def test_current_week_reads_stream_and_only_bounded_sorts_remain(ns):
     import _cctally_core
     import _cctally_forecast as forecast

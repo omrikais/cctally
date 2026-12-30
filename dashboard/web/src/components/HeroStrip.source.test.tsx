@@ -602,7 +602,7 @@ describe('HeroStrip — All combined tiles (§6.1)', () => {
     updateSnapshot(envWith((b) => {
       const combined = b.sources.all.data!.combined!;
       combined.legs.claude = { state: 'empty', cost_usd: 0, total_tokens: 0 };
-      combined.cost_usd = combined.legs.codex.cost_usd;
+      combined.cost_usd = combined.legs.codex.cost_usd!;
       combined.total_tokens = combined.legs.codex.total_tokens;
       combined.qualifications = [{
         code: 'provider_empty',
@@ -636,7 +636,7 @@ describe('HeroStrip — All combined tiles (§6.1)', () => {
     const env = envWith((b) => {
       const combined = b.sources.all.data!.combined!;
       combined.legs.claude = { state: 'empty', cost_usd: 0, total_tokens: 0 };
-      combined.cost_usd = combined.legs.codex.cost_usd;
+      combined.cost_usd = combined.legs.codex.cost_usd!;
       combined.total_tokens = combined.legs.codex.total_tokens;
     });
     // The legacy top-level block is Claude's, and it is where the provider's

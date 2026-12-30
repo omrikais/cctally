@@ -130,6 +130,15 @@ function fmtCalendarDateShort(s: string | null | undefined): string | null {
   return `${months[monthIdx]} ${m[3]}`;
 }
 
+// "30 December 2026" for a calendar day, like `fmtCalendarDateShort`.
+function fmtCalendarDateLong(s: string | null | undefined): string | null {
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(s ?? '') ? new Date(`${s}T00:00:00Z`) : null;
+  if (at == null || Number.isNaN(at.getTime())) return null;
+  return new Intl.DateTimeFormat('en-GB', {
+    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
+  }).format(at);
+}
+
 // Derive a YYYY-MM-DD calendar key from an instant in the server-resolved
 // display timezone. This is the key-producing counterpart to the visible
 // calendar-date formatters below: callers that synthesize a daily row from a
@@ -480,6 +489,7 @@ export const fmt = {
   // instant. Same helper as weekStart, semantically-honest name.
   calDate:        (s: string | null | undefined): string | null =>
     fmtCalendarDateShort(s),
+  calDateLong:    fmtCalendarDateLong,
   calendarDateKey: fmtCalendarDateKey,
   timeOnly:       fmtTimeHHmm,
   // Threshold-actions T10/T11: relative-time formatter for the Recent

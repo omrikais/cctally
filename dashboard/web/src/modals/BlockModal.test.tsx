@@ -4,7 +4,7 @@
 // the total-tokens count). Mirrors SessionModal.test.tsx's fetch-stub +
 // OPEN_MODAL pattern.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { BlockModal } from './BlockModal';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
 import type { BlockDetail, Envelope } from '../types/envelope';
@@ -261,5 +261,70 @@ describe('BlockModal frozen-block evidence disclosure (#769 S2)', () => {
     render(<BlockModal />);
     await screen.findByText('Total cost');
     expect(screen.queryByText(/Counts usage/)).toBeNull();
+  });
+});
+
+// #1168 — a row of the All view belongs to a listing the server can have moved
+// on from. The modal names that listing, and when the block no longer matches
+// it, says so instead of showing another block or a live-looking old one.
+describe('BlockModal for a listed block (#1168)', () => {
+  const STALE = "This block's details no longer match the listing. Check the updated Blocks panel.";
+  const REFUSED = {
+    ok: false, status: 409, json: async () => ({ code: 'block_stale' }),
+  } as Response;
+  const served = (detail: BlockDetail) => (
+    { ok: true, status: 200, json: async () => detail } as Response);
+  let answer: Response;
+
+  const tick = (generated_at: string) => act(async () => {
+    updateSnapshot({ generated_at } as Envelope);
+  });
+  const open = (blockKey: string) => dispatch({
+    type: 'OPEN_MODAL', kind: 'block', blockStartAt: BLOCK_DETAIL.start_at, blockKey,
+  });
+
+  beforeEach(() => {
+    updateSnapshot({ generated_at: '2026-06-01T01:30:00Z' } as Envelope);
+    open('v1:block/a');
+    answer = served(BLOCK_DETAIL);
+    global.fetch = vi.fn(async () => answer) as never;
+  });
+
+  it('asks for the listed row and drops its data when another row is opened', async () => {
+    render(<BlockModal />);
+    await screen.findByText('$12.34');
+    const start = encodeURIComponent(BLOCK_DETAIL.start_at);
+    expect(vi.mocked(global.fetch).mock.calls.map(([url]) => url))
+      .toEqual([`/api/block/${start}?key=v1%3Ablock%2Fa`]);
+
+    answer = REFUSED;
+    await act(async () => { open('v1:block/b'); });
+    expect(vi.mocked(global.fetch).mock.lastCall?.[0])
+      .toBe(`/api/block/${start}?key=v1%3Ablock%2Fb`);
+    expect(await screen.findByText(STALE)).toHaveClass('modal-error');
+    expect(screen.queryByText('$12.34')).toBeNull();
+  });
+
+  it('keeps a loaded block without its live parts until an answer replaces it', async () => {
+    render(<BlockModal />);
+    await screen.findByText('● Active');
+    expect(screen.getByText('1h 30m')).toBeInTheDocument();
+
+    answer = REFUSED;
+    await tick('2026-06-01T02:00:00Z');
+    await tick('2026-06-01T02:30:00Z');
+    expect(await screen.findByRole('status')).toHaveTextContent(STALE);
+    expect(screen.getByText('$12.34')).toBeInTheDocument();
+    expect(screen.getByText('1h 30m')).toBeInTheDocument();
+    expect(screen.queryByText('● Active')).toBeNull();
+    expect(screen.queryByText(/project/i)).toBeNull();
+    expect(screen.queryByText(/^proj /)).toBeNull();
+
+    answer = served({ ...BLOCK_DETAIL, cost_usd: 15 });
+    await tick('2026-06-01T03:00:00Z');
+    await waitFor(() => expect(screen.getByText('$15.00')).toBeInTheDocument());
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.getByText('● Active')).toBeInTheDocument();
+    expect(screen.getByText('3h 00m')).toBeInTheDocument();
   });
 });

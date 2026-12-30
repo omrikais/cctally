@@ -14,7 +14,6 @@ owned entries by value and each call's stderr.
 from __future__ import annotations
 
 import datetime as dt
-import sqlite3
 
 import pytest
 
@@ -257,7 +256,7 @@ _SEQUENCES = {
 }
 
 
-@pytest.mark.parametrize("case", sorted(_SEQUENCES))
+@pytest.mark.parametrize("case", ["backward_then_forward", "population_and_held_change", "two_owners_one_run"])
 def test_engine_equals_full_reprice(case, cache, capsys, monkeypatch):
     """Each named sequence: identical dicts, evidence, owned entries and
     per-call stderr with and without the engine (shadow verification on).

@@ -653,3 +653,22 @@ def test_the_retained_size_worker_shims_are_inert():
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_measurement_leaves_nothing_for_the_collector(collector_off):
+    """#1104. Failure it detects: the dashboard keeps one visited-object index
+    per measured cache, several megabytes each on a large history, because the
+    walk's own closure held it until a full collection. A collection that
+    freezes its survivors would then keep it for the life of the process."""
+    import gc
+
+    import _lib_retained_size as retained
+    assert retained.retained_size_bytes([[i] for i in range(50)]) > 0
+    assert retained.retained_size_bytes([[i] for i in range(50)],
+                                        stop_after=10) == 11
+    with pytest.raises(retained.RetainedSizeCancelled):
+        retained.retained_size_bytes([[i] for i in range(5000)],
+                                     cancelled=lambda: True)
+    left = [o for o in gc.get_objects()
+            if type(o) is retained._CompactObjectIdSet]
+    assert left == []

@@ -113,6 +113,9 @@ const looksLikeCommandPlumbing = (t: string): boolean => CMD_FAMILY_RE.test(t);
 const REASSERT_STABLE_FRAMES = 4;  // consecutive same-target within-tol frames = settled
 const REASSERT_BUDGET_MS = 800;    // wall-clock fallback ceiling (refresh-rate-independent)
 
+// How far (px) from its end the list still counts as "at the bottom".
+const AT_BOTTOM_THRESHOLD_PX = 80;
+
 // #463 S2 §2.7 — bounds on the reasoning-heading spine's two unattended loops.
 // `EDGE_WALK_MAX` caps how many heading-less pages one `h`/`H` press will load
 // while walking past segments that carry no reasoning; `MOUNT_ATTEMPTS` caps how
@@ -409,7 +412,21 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   // token lets each run own itself (a new jump bumps it via `beginProgrammaticRun`;
   // an older superseded run detects the mismatch via `isCurrentRun` after every
   // await and bails WITHOUT clearing a newer run's suppression).
-  const { gates, lifecycle, generation, followMode, follow } = useReaderMachine(identityKey);
+  const openingSettledRef = useRef<() => boolean>(() => false);
+  const { gates, lifecycle, generation, followMode, follow } = useReaderMachine(identityKey, openingSettledRef);
+  // #1194 — a restore open whose saved turn no longer exists falls back to the
+  // landing a plain tail open would have used. `restoreRef` records that landing
+  // while the restore jump runs; `restoreFallback` replays it once the jump gives up.
+  // A list that returns after a degraded notice uses the same fallback, decided
+  // 'by-page' from what comes back: Retry reloads only the newest page.
+  const restoreRef = useRef<{ generation: number; uuid: string; target: 'top' | 'bottom' } | null>(null);
+  const [restoreFallback, setRestoreFallback] = useState<{ generation: number; target: 'top' | 'bottom' | 'by-page' } | null>(null);
+  const fallbackTarget = restoreFallback?.generation === generation ? restoreFallback.target : null;
+  const landingIntent = openScrollIntent
+    ?? (fallbackTarget === 'by-page' ? (detail?.page.has_prev ? 'bottom' : 'top') : fallbackTarget);
+  // The landing effect runs after the first commit, and that commit alone can arm
+  // react-virtuoso's size watcher. Hold follow while rendering until it has run.
+  const topLandingPending = landingIntent === 'top' && !lifecycle.hasLanded(generation);
   // #228 S1 (F3) — after CLOSE_COMPARE, return focus to the compare trigger
   // once the single reader has rendered. The reader loads async, so a single
   // rAF fired at close time can land during the loading branch and miss the
@@ -859,7 +876,8 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
         op: lastOp,
         items: detail?.items ?? [],
         hasMore,
-        atBottom: atBottomRef.current,
+        // #1194 — at the bottom but held means NOT followed, so it must count.
+        atBottom: atBottomRef.current && followMode === 'live',
         openKeys: openKeysRef.current,
       },
       pillTrackersRef.current,
@@ -868,6 +886,11 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
     pillTrackersRef.current = result.nextTrackers;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastOp?.rev, hasMore]);
+
+  // #1194 — the hold ended with everything still on screen: nothing is unseen.
+  useEffect(() => {
+    if (followMode === 'live' && atBottomRef.current) setNewCount(0);
+  }, [followMode]);
 
   const jumpToNew = useCallback(() => {
     // #232 — the pill scrolls to the LAST node via Virtuoso, aligned to the bottom
@@ -1058,6 +1081,16 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   // scroll, the j/k cursor clamp) without re-registering.
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
+  // #1194 — may the open hold end? Not while a jump is placing the reader, and not
+  // while react-virtuoso is still measuring: it mounts one probe row first, so the
+  // list looks short enough to be "at bottom" until its real rows exist. Real rows
+  // either overflow the scroller or include the last one.
+  openingSettledRef.current = () => {
+    const body = bodyRef.current;
+    if (!body || activeJumpForSession) return false;
+    return body.scrollHeight - body.clientHeight > AT_BOTTOM_THRESHOLD_PX
+      || renderedRangeRef.current.last - firstItemIndexRef.current >= nodesRef.current.length - 1;
+  };
   // #232 — set the keyboard cursor to a nodes-array index: stores BOTH the index
   // (remap / stepping / keymap closures) and the turn UUID (the stable render key
   // the ring matches, so a prepend can't flip the class — #231). A marker index
@@ -1134,9 +1167,10 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   // #217 S3 E2 — open-scroll-intent: once the FIRST page resolves, land per the
   // hook's precedence verdict. 'bottom' (a multi-page tail open) scrolls to the
   // newest turn and parks atBottom so live-tail sticks; 'top' (a single-page
-  // session) scrolls to the start so it reads from the beginning. An anchor /
+  // session) stays at the start so it reads from the beginning. An anchor /
   // restore open leaves openScrollIntent null — the jump pipeline drives that
-  // scroll instead. Reduced-motion-safe (instant).
+  // scroll instead, and a restore whose saved turn is gone lands here afterwards
+  // through `landingIntent`. Reduced-motion-safe (instant).
   //
   // P0 requirement — fire EXACTLY ONCE per open. The effect is keyed on
   // items.length so it lands the moment the first non-empty page renders, but
@@ -1147,38 +1181,43 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   // only when at bottom" contract.
   // #232 — land through Virtuoso's `scrollToIndex` (not a raw `scrollTop` write,
   // which fights the library's scroll management). A 'bottom' open jumps to the
-  // last node aligned to the bottom edge; a 'top' open jumps to the first.
+  // last node aligned to the bottom edge. A 'top' open issues NO command (#1194):
+  // a freshly mounted list already starts at its first row, and a scroll in
+  // progress makes react-virtuoso tell `followOutput` it is at the bottom, so an
+  // append during it was followed to the end.
   // #281 S5 A3 — the one-shot latch now lives in the machine's `firstWindowReady`,
   // keyed on the OPEN GENERATION (so the NEXT open re-applies its own intent); the
   // effect just consumes the landing command. `firstWindowReady` returns null
   // until the intent resolves AND items AND rendered nodes are non-empty, then
   // exactly once per generation.
   useEffect(() => {
+    if (degraded || !detail) {
+      // #1194 — no list is mounted, so the next one lands again. Retry drops the
+      // notice one commit before it drops the old rows, hence `!detail` as well.
+      lifecycle.listUnmounted();
+      // A saved position is restored once per open, so a list the notice replaced
+      // returns where a plain open would land.
+      if (detail) setRestoreFallback({ generation, target: 'by-page' });
+      return;
+    }
     const nodeCount = nodes.length;
     const cmd = lifecycle.firstWindowReady(
-      generation, openScrollIntent, detail?.items.length ?? 0, nodeCount,
+      generation, landingIntent, detail?.items.length ?? 0, nodeCount,
     );
     if (!cmd) return;
     // #232 fix — scrollToIndex takes the 0-based DATA (array) index, NOT the
     // firstItemIndex-offset virtual index (which the library clamps + ignores —
     // see the jump-landing fix note). A 'bottom' open lands on the last node
-    // (array index nodeCount − 1); a 'top' open lands on the first (array index 0).
-    // #281 S5 B1 (#285 FIX) — a 'top' landing suspends follow (the reader passes
-    // literal `followOutput={false}`) so react-virtuoso's raw-truthy
-    // resize-autoscroll-to-LAST watcher is DISABLED and the scrollToIndex(0)
-    // actually sticks (a single-page conversation opens at the TOP again); a
-    // 'bottom' landing keeps follow live so a multi-page tail open stays stuck to
-    // the bottom with live-tail engaged. The suspension holds until settle (first
-    // atBottomStateChange after the landing / a jump landing / the fallback).
+    // (array index nodeCount − 1) and keeps follow live, so a multi-page tail open
+    // stays stuck to the bottom with live-tail engaged. A 'top' landing holds
+    // follow until the opening layout is quiet (see createFollowController).
     if (cmd.target === 'bottom') {
       virtuosoRef.current?.scrollToIndex({ index: nodeCount - 1, align: 'end' });
-    } else {
-      virtuosoRef.current?.scrollToIndex({ index: 0, align: 'start' });
     }
     atBottomRef.current = cmd.setAtBottom;
     follow.landed(cmd.target);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openScrollIntent, detail?.items.length, nodes.length]);
+  }, [landingIntent, degraded, detail?.items.length, nodes.length]);
 
   // #217 S3 E1 — restore the saved reading position (open-precedence slot 2). A
   // deep-link anchor (slot 1) already lives in the store as a jump (the jump
@@ -1186,7 +1225,8 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   // first page resolves under a 'restore' intent the reader dispatches a
   // same-session OPEN_CONVERSATION jump to the saved uuid, reusing the full jump
   // pipeline (loadToTarget + scroll + flash + pin). An unresolvable saved uuid
-  // falls through the jump effect's exhaustion clear → the tail open stands.
+  // ends in the jump effect's exhaustion clear, which lands the reader where a
+  // plain tail open would have (`restoreFallback`).
   //
   // P2 fix — A→B→A re-open must re-restore. The reader is mounted PERSISTENTLY
   // (ConversationsView reuses one instance, no key={sessionId}), so a per-open
@@ -1206,6 +1246,9 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
       sessionId,
     );
     if (!cmd) return;
+    restoreRef.current = {
+      generation, uuid: cmd.uuid, target: detail?.page.has_prev ? 'bottom' : 'top',
+    };
     dispatch({
       type: 'OPEN_CONVERSATION',
       conversationRef,
@@ -1603,6 +1646,7 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
           // suspension (an anchor/restore open was suspended jump-driven) so
           // live-tail stick resumes once the target is centered.
           follow.settle();
+          restoreRef.current = null;
           setJumpedUuid(targetUuid);
           // #463 S4 remediation C-3 — the pin carries the inner anchor the jump
           // REQUESTED, so the outline rail can mark the row the jump named
@@ -1651,7 +1695,17 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
         // check is the correct supersession guard: a superseded or torn-down run
         // returns 'aborted', never 'exhausted-cleared'.
         const outcome = await runJumpPipeline(runnerDeps);
-        if (outcome === 'exhausted-cleared') setJumpFailure('unresolved');
+        if (outcome === 'exhausted-cleared') {
+          // #1194 — the saved reading position named a turn that no longer exists.
+          // Nobody followed a link, so open as if nothing had been saved.
+          const restore = restoreRef.current;
+          restoreRef.current = null;
+          if (restore?.generation === generation && restore.uuid === targetUuid) {
+            setRestoreFallback({ generation, target: restore.target });
+          } else {
+            setJumpFailure('unresolved');
+          }
+        }
         if (outcome === 'landing-failed') setJumpFailure('landing_failed');
         if (outcome === 'load-failed') {
           failedJumpRef.current = jump;
@@ -1703,11 +1757,13 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   // Re-runs once `detail` resolves — the `.conv-reader-body` element only mounts
   // after the first page loads (the loading/empty branches render a different
   // node), so a `[]`-dep effect would capture a null bodyRef and never attach.
-  const bodyMounted = detail != null;
+  const bodyMounted = detail != null && !degraded;  // the degraded notice unmounts it too
   useEffect(() => {
     const b = bodyRef.current;
     if (!b) return;
-    const clear = () => dispatch({ type: 'CLEAR_CONV_PIN' });
+    // #1194 — the same input ends the open hold: once the reader scrolls, an
+    // append may follow again if they are at the bottom.
+    const clear = () => { dispatch({ type: 'CLEAR_CONV_PIN' }); follow.userScrolled(); };
     const SCROLL_KEYS = new Set([
       'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ',
     ]);
@@ -1720,7 +1776,13 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
       b.removeEventListener('touchmove', clear);
       b.removeEventListener('keydown', onKey);
     };
-  }, [bodyMounted]);
+  }, [bodyMounted, follow]);
+
+  // #1194 — a jump that ends without landing (missing turn, failed load, cleared
+  // elsewhere) leaves its open hold behind; let the quiet wait retire it.
+  useEffect(() => {
+    if (!activeJumpForSession) follow.layoutMoved();
+  }, [activeJumpForSession, follow]);
 
   // The reader is reused across session switches (ConversationsView mounts it at
   // a fixed position), so drop stale ref callbacks when the session changes.
@@ -1766,6 +1828,7 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
     // → suspend (jump-driven, until the landing settle); tail/legacy → live (a
     // subsequent single-page 'top' landing re-suspends via follow.landed).
     follow.openChanged(openIntent?.kind ?? null);
+    renderedRangeRef.current = { first: -1, last: -1 };  // #1194 — the old session's rows
     setJumpTopVisible(false);
     jumpTopTargetRef.current = null;
     // #188 S4/C2 — the reused reader must not carry a prior conversation's
@@ -3124,7 +3187,8 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
       renderedRangeRef.current = { first, last };
       setRenderedRangeRev((r) => r + 1);
     }
-  }, []);
+    follow.layoutMoved();
+  }, [follow]);
 
   // #304 S2 (Codex F6) — every reader-state shell is programmatically focusable
   // so the compare focus-return last resort works on loading/error/empty paths too.
@@ -3630,20 +3694,18 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
           if (activeJumpForSession || !gates.shouldPage('end')) return;
           void loadMore();
         }}
-        // #281 S5 B1 (#285 FIX) — a truthy RAW `followOutput` prop (even this
-        // callback) installs react-virtuoso's resize-autoscroll-to-LAST watcher
-        // regardless of the callback's return, so `() => false` does NOT disable
-        // it (that watcher is what pulled single-page opens to the bottom). While
-        // the machine reports `followMode === 'suspended'` (a 'top' landing or an
-        // anchor/restore open) we pass the LITERAL `false` prop to uninstall the
-        // watcher; otherwise the live stick callback runs. …and while a same-session
-        // jump is active (`activeJumpForSession`, #291) — the jump-dispatch render
-        // must already be `false` so a jump-driven force-open's `SIZE_INCREASED`
-        // finds no armed watcher. #486 applies the same literal suspension while
-        // a heading measurement walk owns the viewport.
-        followOutput={(followMode === 'suspended' || activeJumpForSession || headingWalkTarget != null) ? false : (atBottom) => (atBottom ? (reduced ? 'auto' : 'smooth') : false)}
-        atBottomThreshold={80}
-        atBottomStateChange={(atBottom) => { atBottomRef.current = atBottom; gates.arm(); follow.settle(); if (atBottom) setNewCount((n) => (n ? 0 : n)); }}
+        // #281 S5 B1 (#285, #1194) — a truthy RAW `followOutput` prop (even this
+        // callback) arms react-virtuoso's resize-autoscroll-to-LAST watcher whatever
+        // the callback returns, so only the LITERAL `false` keeps an opening where it
+        // landed (see createFollowController). It is passed while a single-page
+        // landing is pending or held, while an anchor/restore open is held, and while
+        // a same-session jump is active (`activeJumpForSession`, #291) — the
+        // jump-dispatch render must already be `false` so a jump-driven force-open's
+        // `SIZE_INCREASED` finds no armed watcher. #486 applies the same literal
+        // suspension while a heading measurement walk owns the viewport.
+        followOutput={(topLandingPending || followMode === 'suspended' || activeJumpForSession || headingWalkTarget != null) ? false : (atBottom) => (atBottom ? (reduced ? 'auto' : 'smooth') : false)}
+        atBottomThreshold={AT_BOTTOM_THRESHOLD_PX}
+        atBottomStateChange={(atBottom) => { atBottomRef.current = atBottom; gates.arm(); follow.layoutMoved(); if (atBottom) setNewCount((n) => (n ? 0 : n)); }}
         itemsRendered={onItemsRendered}
         increaseViewportBy={600}
         onScroll={onBodyScroll}

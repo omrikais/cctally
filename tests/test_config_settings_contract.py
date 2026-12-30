@@ -26,7 +26,7 @@ def _load():
     return mod
 
 
-def test_writable_leaves_are_exactly_the_nineteen_the_endpoint_writes():
+def test_writable_leaves_are_exactly_those_the_endpoint_writes():
     m = _load()
     writable = {
         p for p, d in m.SETTINGS_LEAF_DISPOSITIONS.items() if d == m.WRITABLE
@@ -45,6 +45,7 @@ def test_writable_leaves_are_exactly_the_nineteen_the_endpoint_writes():
         "budget.alert_thresholds", "budget.projected_enabled",
         "budget.project_alerts_enabled",
         "budget.codex.alerts_enabled", "budget.codex.projected_enabled",
+        "budget.antigravity.alerts_enabled",
     }
 
 

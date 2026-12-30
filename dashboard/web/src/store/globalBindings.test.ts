@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { buildGlobalKeyBindings } from './globalBindings';
 import { registeredBindings, registerKeymap, _resetForTests } from './keymap';

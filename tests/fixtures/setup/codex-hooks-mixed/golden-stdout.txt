@@ -70,6 +70,8 @@
   },
   "data": {
     "path": "/FAKE/.local/share/cctally",
-    "size_bytes": 0
+    "size_bytes": 0,
+    "source": "default",
+    "state": "default"
   }
 }

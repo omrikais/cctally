@@ -547,7 +547,7 @@ def _iso_ms(ts):
 
 
 def _entry_cost(
-    model, inp, out, cc, cr, cost_usd_raw, *, cc_1h, speed
+    model, inp, out, cc, cr, cost_usd_raw, *, cc_1h, speed, request_at
 ) -> float:
     """Cost for one session_entries row via the shared pricing helper. Tokens →
     the helper's usage dict. cost_usd_raw is passed as the optional override the
@@ -558,11 +558,14 @@ def _entry_cost(
     would re-open the exact hazard the builder's required keyword closes — a
     caller that forgets the split does not raise, it silently prices every
     1-hour cache write at the 5-minute rate. Pass an explicit None for a
-    genuinely unknown split; that reads as a declaration at the call site."""
+    genuinely unknown split; that reads as a declaration at the call site.
+    `request_at` (#1231), the row's `timestamp_utc`, is required for the same
+    reason."""
     usage = claude_usage_dict(
         input_tokens=inp, output_tokens=out, cache_creation_tokens=cc,
         cache_read_tokens=cr, cache_1h_tokens=cc_1h, speed=speed)
-    return _calculate_entry_cost(model or "", usage, cost_usd=cost_usd_raw)
+    return _calculate_entry_cost(
+        model or "", usage, cost_usd=cost_usd_raw, request_at=request_at)
 
 
 # --- Cache-failure detection (spec §1) -------------------------------------
@@ -582,7 +585,7 @@ _CACHE_FAILURE_CACHE_FLOOR = 20_000      # prior cache must be meaningful to "lo
 _CACHE_FAILURE_CREATE_FLOOR = 20_000     # the re-creation must be substantial / real cost
 
 
-def _cache_failure_wasted_usd(model, lost, *, speed, prompt_tokens):
+def _cache_failure_wasted_usd(model, lost, *, speed, prompt_tokens, request_at):
     """Marginal extra paid by re-creating `lost` previously-cached tokens at the
     cache-WRITE rate instead of reading them at the cache-READ rate. Reuses the
     pricing chokepoint `_calculate_entry_cost` (zero on unknown models — the
@@ -595,14 +598,18 @@ def _cache_failure_wasted_usd(model, lost, *, speed, prompt_tokens):
     `prompt_tokens` (REQUIRED, #929) is the SOURCE request's real prompt total
     (input + cache creation + cache read). Both synthetic calls pass it as
     `prompt_tokens_for_tier`, so a prompt-length-priced card (Claude Haiku 5.5,
-    Claude Sonnet 4 and 4.5) bills the subset at the card the real request
-    selected, never at the card the smaller subset would select on its own."""
+    Claude Sonnet 4 and 4.5, Claude 4.6 until March 2026) bills the subset at
+    the card the real request selected, never at the card the smaller subset
+    would select on its own. `request_at` (REQUIRED, #1231) is the time of that
+    request's accounting row, not of the message fragment the turn is anchored
+    to, which can be earlier."""
     write = _calculate_entry_cost(
         model or "",
         claude_usage_dict(
             cache_1h_tokens=None, speed=speed, cache_creation_tokens=lost
         ),
         prompt_tokens_for_tier=prompt_tokens,
+        request_at=request_at,
     )
     read = _calculate_entry_cost(
         model or "",
@@ -610,11 +617,14 @@ def _cache_failure_wasted_usd(model, lost, *, speed, prompt_tokens):
             cache_1h_tokens=None, speed=speed, cache_read_tokens=lost
         ),
         prompt_tokens_for_tier=prompt_tokens,
+        request_at=request_at,
     )
     return write - read
 
 
-def _cache_read_saved_usd(model, cache_read, *, speed, prompt_tokens):
+def _cache_read_saved_usd(
+    model, cache_read, *, speed, prompt_tokens, request_at
+):
     """Marginal USD the cache SAVED this turn: the `cache_read` prefix priced at
     the full input rate minus its actual cache-READ rate. Display-only (same
     caveat as `_cache_failure_wasted_usd`): NEVER summed into a cost-snapshot /
@@ -623,7 +633,8 @@ def _cache_read_saved_usd(model, cache_read, *, speed, prompt_tokens):
     subtraction), so passing each alone yields the two rates cleanly.
 
     `prompt_tokens` (REQUIRED, #929) is the source request's real prompt total,
-    passed to both calls as `prompt_tokens_for_tier` exactly as in
+    passed to both calls as `prompt_tokens_for_tier`, and `request_at`
+    (REQUIRED, #1231) is its time, both exactly as in
     `_cache_failure_wasted_usd`."""
     full = _calculate_entry_cost(
         model or "",
@@ -631,6 +642,7 @@ def _cache_read_saved_usd(model, cache_read, *, speed, prompt_tokens):
             cache_1h_tokens=None, speed=speed, input_tokens=cache_read
         ),
         prompt_tokens_for_tier=prompt_tokens,
+        request_at=request_at,
     )
     read = _calculate_entry_cost(
         model or "",
@@ -638,6 +650,7 @@ def _cache_read_saved_usd(model, cache_read, *, speed, prompt_tokens):
             cache_1h_tokens=None, speed=speed, cache_read_tokens=cache_read
         ),
         prompt_tokens_for_tier=prompt_tokens,
+        request_at=request_at,
     )
     return full - read
 
@@ -767,8 +780,8 @@ def _stamp_cache_failures(items):
     """
     events, sources = _cache_failure_events_from_items(items)
     for idx, prev_cached, lost, model, speed in _iter_cache_failures(events):
-        # #929: the flagged request's REAL prompt selects the pricing card, not
-        # the lost-prefix subset being priced.
+        # #929, #1231: the flagged request's REAL prompt and time select the
+        # pricing card, not the lost-prefix subset being priced.
         tok = sources[idx].get("tokens") or {}
         prompt_tokens = ((tok.get("input", 0) or 0)
                          + (tok.get("cache_creation", 0) or 0)
@@ -777,7 +790,8 @@ def _stamp_cache_failures(items):
             "tokens_recreated": lost,
             "prev_cached": prev_cached,
             "est_wasted_usd": _cache_failure_wasted_usd(
-                model, lost, speed=speed, prompt_tokens=prompt_tokens
+                model, lost, speed=speed, prompt_tokens=prompt_tokens,
+                request_at=sources[idx].get("_request_at"),
             ),
         }
 
@@ -1042,7 +1056,7 @@ def _turn_cost_rows_for_keys(conn, keys):
         return rows
     base = ("SELECT msg_id, req_id, model, input_tokens, output_tokens, "
             "cache_create_tokens, cache_read_tokens, cost_usd_raw, "
-            "cache_create_1h_tokens, speed")
+            "cache_create_1h_tokens, speed, timestamp_utc")
     with_seq = True
     for i in range(0, len(norm), 400):
         chunk = norm[i:i + 400]
@@ -1060,10 +1074,10 @@ def _turn_cost_rows_for_keys(conn, keys):
         if not with_seq:
             cur = conn.execute(
                 base + ", NULL FROM session_entries WHERE " + cond, params)
-        for m, r, model, inp, out, cc, cr, raw, cc1h, speed, seq in cur:
+        for m, r, model, inp, out, cc, cr, raw, cc1h, speed, at, seq in cur:
             rows[(m, r)] = (
                 _entry_cost(model, inp, out, cc, cr, raw, cc_1h=cc1h,
-                            speed=speed),
+                            speed=speed, request_at=at),
                 seq,
             )
     return rows
@@ -1929,7 +1943,7 @@ def _turn_cost_map(conn, turn_keys):
 
 
 def _turn_usage_map(conn, turn_keys):
-    """{(msg_id, req_id): {tokens..., "speed"}} for
+    """{(msg_id, req_id): {tokens..., "speed", "request_at"}} for
     the given non-null turn keys, read from the SAME deduped session_entries row
     cost is computed from (#177). This is a SEPARATE sibling of _turn_cost_map —
     that one returns a float and is also consumed by the search path
@@ -1947,12 +1961,12 @@ def _turn_usage_map(conn, turn_keys):
         cond = " OR ".join("(msg_id=? AND req_id=?)" for _ in chunk)
         params = [v for pair in chunk for v in pair]
         sql = ("SELECT msg_id, req_id, input_tokens, output_tokens, "
-               "cache_create_tokens, cache_read_tokens, speed "
+               "cache_create_tokens, cache_read_tokens, speed, timestamp_utc "
                "FROM session_entries WHERE " + cond)
-        for m, r, inp, out, cc, cr, speed in conn.execute(sql, params):
+        for m, r, inp, out, cc, cr, speed, at in conn.execute(sql, params):
             usage[(m, r)] = {"input": inp or 0, "output": out or 0,
                              "cache_creation": cc or 0, "cache_read": cr or 0,
-                             "speed": speed}
+                             "speed": speed, "request_at": at}
     return usage
 
 
@@ -2484,11 +2498,15 @@ def fold_claude_canonical(rows, token_map, cost_map, *,
             # key has no session_entries row (omitted, not zero-filled).
             tok = usage.get((it["_msg_id"], it["_req_id"]))
             if tok is not None:
-                # `speed` is an internal pricing input, not part of the public
-                # token-count object. Keep it alongside the assembled item for
-                # cache financials and strip it from reader page copies.
-                it["tokens"] = {k: v for k, v in tok.items() if k != "speed"}
+                # `speed` and `request_at` are internal pricing inputs, not part
+                # of the public token-count object. Keep them alongside the
+                # assembled item for cache financials and strip them from reader
+                # page copies. The time is the ACCOUNTING row's (#1231); `ts` is
+                # the turn's first fragment's, which can be earlier.
+                it["tokens"] = {k: v for k, v in tok.items()
+                                if k not in ("speed", "request_at")}
                 it["_speed"] = tok.get("speed")
+                it["_request_at"] = tok.get("request_at")
             del it["_msg_id"]
             del it["_req_id"]
             it.pop("_has_prose", None)
@@ -2831,9 +2849,16 @@ def _assemble_session_memoized(conn, session_id):
         # assemble concurrently, and the producer must reacquire the lock to
         # publish its terminal state.
         flight.event.wait()
-        if flight.error is not None:
-            raise flight.error
-        return flight.result
+        try:
+            if flight.error is not None:
+                raise flight.error
+            return flight.result
+        finally:
+            # The raised error's traceback holds this frame. A frame that
+            # still held the flight would close a cycle, which the dashboard
+            # may never free (#1104), and everything the build had read
+            # would stay with it.
+            del flight
 
     try:
         asm = _assemble_session(conn, session_id)
@@ -2842,6 +2867,7 @@ def _assemble_session_memoized(conn, session_id):
             flight.error = exc
             _ASM_INFLIGHT.pop(key, None)
             flight.event.set()
+        del flight      # as the waiter above
         raise
 
     entry_bytes = (
@@ -3010,6 +3036,7 @@ def get_conversation(conn, session_id, *, after=None, before=None, tail=False,
     for it in page:
         nit = dict(it)
         nit.pop("_speed", None)
+        nit.pop("_request_at", None)
         nit["anchor"] = {**it["anchor"], "session_id": session_id}
         if nit.get("text"):
             nit["text"] = _strip_ansi(nit["text"])
@@ -3156,12 +3183,14 @@ def get_conversation_outline(conn, session_id):
                     tokens[k] += tok.get(k, 0)
                 cr_tokens = tok.get("cache_read", 0) or 0
                 if cr_tokens > 0:
-                    # #929: the turn's real prompt selects the card.
+                    # #929, #1231: the turn's real prompt and time select the
+                    # card.
                     cache_saved += _cache_read_saved_usd(
                         it.get("model"), cr_tokens, speed=it.get("_speed"),
                         prompt_tokens=((tok.get("input", 0) or 0)
                                        + (tok.get("cache_creation", 0) or 0)
                                        + cr_tokens),
+                        request_at=it.get("_request_at"),
                     )
             # Copy the cache-failure marker onto the OutlineTurn exactly where
             # tokens is copied (assistant-only, rides the same source row) and

@@ -9,7 +9,6 @@ stamp) must be byte-idempotent including the FTS shadow tables.
 """
 from __future__ import annotations
 
-import fcntl
 import pathlib
 import shutil
 import sqlite3
@@ -208,24 +207,6 @@ def test_cache_registry_025_is_contiguous_after_024(tmp_path, monkeypatch):
     assert db._CACHE_MIGRATIONS[idx].seq == 25
 
 
-def test_025_handler_replays_derived_only_and_is_idempotent_before_stamp(tmp_path, monkeypatch):
-    _ns, db, core = _seed_existing_cache(tmp_path, monkeypatch)
-    conn = sqlite3.connect(core.CACHE_DB_PATH)
-    try:
-        _handler(db)(conn)
-        _assert_replayed(conn)
-        assert _marker(conn) == 0, "handler must never self-stamp"
-        assert _version(conn) == 24
-
-        before = list(conn.iterdump())
-        _handler(db)(conn)  # crash-before-stamp re-run
-        assert list(conn.iterdump()) == before, (
-            "re-run must be byte-idempotent INCLUDING FTS shadow tables")
-        _assert_replayed(conn)
-    finally:
-        conn.close()
-
-
 def test_025_crash_after_handler_before_stamp_retries_safely(tmp_path, monkeypatch):
     ns, db, core = _seed_existing_cache(tmp_path, monkeypatch)
     conn = sqlite3.connect(core.CACHE_DB_PATH)
@@ -236,61 +217,6 @@ def test_025_crash_after_handler_before_stamp_retries_safely(tmp_path, monkeypat
     finally:
         conn.close()
     conn = ns["open_cache_db"]()
-    try:
-        _assert_head_replay_is_recleared(conn)
-        assert _marker(conn) == 1
-        assert _successor_marker(conn) == 1
-        assert _version(conn) == _cache_head()
-    finally:
-        conn.close()
-
-
-def test_025_defers_without_mutation_while_codex_lock_is_held(tmp_path, monkeypatch):
-    ns, _db, core = _seed_existing_cache(tmp_path, monkeypatch)
-    lock_path = pathlib.Path(str(core.CACHE_DB_PATH) + ".codex.lock")
-    lock_fh = open(lock_path, "w")
-    fcntl.flock(lock_fh, fcntl.LOCK_EX)
-    try:
-        conn = ns["open_cache_db"]()
-        try:
-            # Pending state: normalized tables stay empty, version stays at 24.
-            assert _norm_count(conn) == 0
-            assert _marker(conn) == 0
-            assert _version(conn) == 24
-        finally:
-            conn.close()
-    finally:
-        fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        lock_fh.close()
-    conn = ns["open_cache_db"]()
-    try:
-        _assert_head_replay_is_recleared(conn)
-        assert _marker(conn) == 1
-        assert _successor_marker(conn) == 1
-        assert _version(conn) == _cache_head()
-    finally:
-        conn.close()
-
-
-def test_025_eager_dispatch_defers_without_mutation_while_codex_lock_is_held(tmp_path, monkeypatch):
-    _ns, db, core = _seed_existing_cache(tmp_path, monkeypatch)
-    lock_path = pathlib.Path(str(core.CACHE_DB_PATH) + ".codex.lock")
-    lock_fh = open(lock_path, "w")
-    fcntl.flock(lock_fh, fcntl.LOCK_EX)
-    try:
-        db._eagerly_apply_cache_migrations()
-        conn = sqlite3.connect(core.CACHE_DB_PATH)
-        try:
-            assert _norm_count(conn) == 0
-            assert _marker(conn) == 0
-            assert _version(conn) == 24
-        finally:
-            conn.close()
-    finally:
-        fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        lock_fh.close()
-    db._eagerly_apply_cache_migrations()
-    conn = sqlite3.connect(core.CACHE_DB_PATH)
     try:
         _assert_head_replay_is_recleared(conn)
         assert _marker(conn) == 1

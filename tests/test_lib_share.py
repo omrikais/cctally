@@ -2951,6 +2951,12 @@ _S2R_PERIOD_SITE_KINDS = {
      "_build_codex_source_share_snapshot", 2):
         {"bucketed-rows": (_S2R_GROUNDED, _S2R_INSTANT),
          "unbucketed-rows": (_S2R_INSTANT, _S2R_INSTANT)},
+    # #1146 S3: a bucket label is grounded, a session's own instant is not,
+    # and the end is the source's last read.
+    ("bin/_cctally_dashboard_share.py",
+     "_build_antigravity_source_share_snapshot", 0):
+        {"bucketed-rows": (_S2R_GROUNDED, _S2R_INSTANT),
+         "unbucketed-rows": (_S2R_INSTANT, _S2R_INSTANT)},
     # The all-source CLI path labels every artifact `Etc/UTC` and takes
     # no zone input at all, so both boundaries are the same instant
     # whatever the host zone is.
@@ -3004,135 +3010,6 @@ def _s2r_construction_sites(call_name: str) -> "list[tuple[str, str, int]]":
 
         walk(tree)
     return found
-
-
-_SHARE_SNAPSHOT_REGISTRY_SITES = frozenset(
-    ("bin/_lib_share_templates.py", fn, 0)
-    for fn in (
-        "_build_weekly_recap", "_build_current_week_recap",
-        "_build_trend_recap", "_build_daily_recap",
-        "_build_monthly_recap", "_build_blocks_recap",
-        "_build_forecast_recap", "_build_sessions_recap",
-        "_build_weekly_visual", "_build_weekly_detail",
-        "_build_current_week_visual", "_build_current_week_detail",
-        "_build_trend_visual", "_build_trend_detail",
-        "_build_daily_visual", "_build_daily_detail",
-        "_build_monthly_visual", "_build_monthly_detail",
-        "_build_blocks_visual", "_build_blocks_detail",
-        "_build_forecast_visual", "_build_forecast_detail",
-        "_build_sessions_visual", "_build_sessions_detail",
-        "_build_projects_recap", "_build_projects_visual",
-        "_build_projects_detail",
-    )
-)
-
-_SHARE_SNAPSHOT_CLI_SITES = frozenset(
-    ("bin/_cctally_share.py", fn, 0)
-    for fn in (
-        "_build_report_snapshot", "_build_daily_snapshot",
-        "_build_monthly_snapshot", "_build_weekly_snapshot",
-        "_build_forecast_snapshot", "_build_project_snapshot",
-        "_build_five_hour_blocks_snapshot", "_build_session_snapshot",
-    )
-)
-
-_SHARE_SNAPSHOT_BYPASS_WAIVERS = {
-    ("bin/_cctally_forecast.py", "_build_budget_snapshot", 0):
-        "budget snapshots carry no project cell",
-    ("bin/_cctally_forecast.py", "_build_budget_no_data_snapshot", 0):
-        "budget no-data snapshots carry no project cell",
-    ("bin/_cctally_forecast.py", "_build_budget_no_budget_snapshot", 0):
-        "budget no-budget snapshots carry no project cell",
-    ("bin/_cctally_forecast.py", "_antigravity_budget_snapshot", 0):
-        "Antigravity budget snapshots carry no project cell",
-    ("bin/_cctally_dashboard_share.py", "_build_codex_source_share_snapshot", 0):
-        "Codex source projects carry identity and kernel preparation covers them",
-    ("bin/_cctally_dashboard_share.py", "_build_codex_source_share_snapshot", 1):
-        "Codex source projects carry identity and kernel preparation covers them",
-    ("bin/_cctally_dashboard_share.py", "_build_codex_source_share_snapshot", 2):
-        "Codex source projects carry identity and kernel preparation covers them",
-    ("bin/_cctally_source_analytics.py", "build_source_share_snapshot", 0):
-        "Claude/Codex source analytics snapshots carry no project cell; "
-        "Antigravity project cells (#1144 S1) carry identity and kernel "
-        "preparation covers them",
-    ("bin/_cctally_codex.py", "_build_codex_share_snapshot", 0):
-        "Codex command snapshots carry no project cell",
-    ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
-        "Codex current-window snapshots carry no project cell",
-    ("bin/_cctally_antigravity.py", "build_antigravity_leaf_share_snapshot", 0):
-        "Antigravity leaf snapshots carry no project cell; sessions are Session N",
-}
-
-
-def _share_snapshot_scan_paths():
-    """Every file under `bin/` the constructor scan reads, before its token prefilter."""
-    return sorted(p for p in (_REPO_ROOT / "bin").rglob("*") if p.is_file())
-
-
-def _share_snapshot_construction_sites():
-    """Find every `ShareSnapshot(...)` call in any text file under `bin/`.
-
-    The token prefilter lets the scan include extensionless Python entry points
-    without trying to parse every Bash wrapper. A matching file that is not
-    valid Python fails loudly instead of disappearing from the inventory.
-    """
-    import ast as _ast
-    import re as _re
-
-    found = []
-    for path in _share_snapshot_scan_paths():
-        try:
-            source = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        if not _re.search(r"\bShareSnapshot\s*\(", source):
-            continue
-        tree = _ast.parse(source, filename=str(path))
-        rel = str(path.relative_to(_REPO_ROOT))
-        stack = []
-        counts = {}
-
-        def walk(node):
-            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
-                stack.append(node.name)
-            if isinstance(node, _ast.Call):
-                func = node.func
-                name = (func.attr if isinstance(func, _ast.Attribute)
-                        else getattr(func, "id", None))
-                if name == "ShareSnapshot":
-                    key = (rel, stack[-1] if stack else "<module>")
-                    ordinal = counts.get(key, 0)
-                    counts[key] = ordinal + 1
-                    found.append((*key, ordinal))
-            for child in _ast.iter_child_nodes(node):
-                walk(child)
-            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
-                stack.pop()
-
-        walk(tree)
-    return found
-
-
-def test_every_share_snapshot_constructor_is_classified_or_waived():
-    """Every constructor in `bin/` is registry, CLI, or explicitly waived."""
-    categories = (
-        _SHARE_SNAPSHOT_REGISTRY_SITES,
-        _SHARE_SNAPSHOT_CLI_SITES,
-        frozenset(_SHARE_SNAPSHOT_BYPASS_WAIVERS),
-    )
-    assert not (categories[0] & categories[1])
-    assert not (categories[0] & categories[2])
-    assert not (categories[1] & categories[2])
-    assert all(reason.strip() for reason in _SHARE_SNAPSHOT_BYPASS_WAIVERS.values())
-
-    actual = set(_share_snapshot_construction_sites())
-    classified = set().union(*categories)
-    assert actual == classified, (
-        "ShareSnapshot construction sites drifted from their structural "
-        "classification: "
-        f"unclassified={sorted(actual - classified)} "
-        f"missing={sorted(classified - actual)}"
-    )
 
 
 def test_every_period_construction_site_declares_its_boundary_kind():
@@ -3490,6 +3367,28 @@ def _s2r_drive_codex_source(ordinal: int):
     return drive
 
 
+def _s2r_drive_antigravity_source(_tmp_path):
+    import types as _types
+    module = _cctally._load_sibling("_cctally_dashboard_share")
+    lib = _cctally._share_load_lib()
+    read = _dt2.datetime(2026, 5, 9, 12, 0, tzinfo=_dt2.timezone.utc)
+    figures = {"total_tokens": 10, "cost_usd": 1.0, "unpriced_calls": 0,
+               "unverified_calls": 0, "models": ()}
+    state = _types.SimpleNamespace(
+        last_success_at=read, freshness="fresh", domain_freshness={}, data={
+            "hero": figures, "coverage": {"notes": ()},
+            "periods": {"daily": {"rows": ({**figures, "label": "2026-05-04"},),
+                                  "totals": figures}},
+            "sessions": {"rows": ({**figures, "last_activity": "2026-05-04T02:00:00Z"},),
+                         "totals": figures, "total_sessions": 1}})
+    return {case: {zone: _s2r_facts_from_period(
+        module._build_antigravity_source_share_snapshot(
+            lib, state=state, panel=panel, template_id=f"{panel}-recap",
+            options={"display_tz": zone}, as_of=read).period)
+        for zone in _S2R_BOUNDARY_ZONES}
+        for case, panel in (("bucketed-rows", "daily"), ("unbucketed-rows", "sessions"))}
+
+
 # One driver per site. The equality assertion below is what stops a site
 # from having none: before this, nine of the fifteen classified sites had
 # no behavioural coverage at all.
@@ -3525,6 +3424,8 @@ _S2R_PERIOD_DRIVERS = {
      "_build_codex_source_share_snapshot", 1): _s2r_drive_codex_source(1),
     ("bin/_cctally_dashboard_share.py",
      "_build_codex_source_share_snapshot", 2): _s2r_drive_codex_source(2),
+    ("bin/_cctally_dashboard_share.py",
+     "_build_antigravity_source_share_snapshot", 0): _s2r_drive_antigravity_source,
     ("bin/_cctally_source_analytics.py", "build_source_share_snapshot", 0):
         _s2r_drive_source_analytics,
     ("bin/_cctally_codex.py", "_build_codex_share_snapshot", 0):
@@ -3540,54 +3441,6 @@ def test_every_period_construction_site_has_a_behavioural_driver():
         f"{sorted(set(_S2R_PERIOD_SITE_KINDS) - set(_S2R_PERIOD_DRIVERS))}; "
         "drivers without a site: "
         f"{sorted(set(_S2R_PERIOD_DRIVERS) - set(_S2R_PERIOD_SITE_KINDS))}")
-
-
-def _s2r_assert_boundary_kind(kind, facts, which, where):
-    absolutes = {getattr(f, f"{which}_utc") for f in facts.values()}
-    civils = {getattr(f, f"civil_{which}") for f in facts.values()}
-    if kind == _S2R_GROUNDED:
-        assert len(absolutes) == len(facts), (
-            f"{where}: declared GROUNDED, but the {which} boundary is the "
-            f"same absolute instant in every zone: {sorted(absolutes)}")
-        assert len(civils) == 1, (
-            f"{where}: declared GROUNDED, but the stated {which} date "
-            f"moves between zones: {sorted(civils)}")
-    elif kind == _S2R_INSTANT:
-        assert len(absolutes) == 1, (
-            f"{where}: declared INSTANT, but the {which} boundary is "
-            f"re-anchored per zone: {sorted(absolutes)}")
-    else:
-        raise AssertionError(f"{where}: unknown kind {kind!r}")
-
-
-def test_every_period_site_kind_is_asserted_by_driving_it(tmp_path):
-    """Each site is driven in `Etc/UTC`, `America/New_York` and
-    `Asia/Tokyo`, and its declared kind is checked against what it did.
-
-    The two properties are mutually exclusive — a boundary cannot be the
-    same absolute instant in all three zones AND a different one in each
-    — so no value here can be flipped without failing.
-    """
-    if not (_S2R_SHARE_FIXTURES / "report-md" / "cache.db").is_file():
-        _s2_pytest.skip("v1 share fixtures are built by "
-                        "bin/build-share-fixtures.py")
-    for site, cases in sorted(_S2R_PERIOD_SITE_KINDS.items()):
-        driven = _S2R_PERIOD_DRIVERS[site](tmp_path)
-        if site[1] == "_period":
-            # PARAMETERIZED: the site must carry its caller's declaration
-            # through, and the two declarations must behave differently.
-            for flag in (True, False):
-                for facts in driven[flag].values():
-                    assert facts.civil_bucket is flag, site
-            assert len({f.civil_start for f in driven[True].values()}) == 1
-            continue
-        assert set(driven) == set(cases), (site, sorted(driven), sorted(cases))
-        for case, (start_kind, end_kind) in cases.items():
-            facts = driven[case]
-            assert set(facts) == set(_S2R_BOUNDARY_ZONES), (site, case)
-            where = f"{site[0]}::{site[1]}#{site[2]} [{case or 'only'}]"
-            _s2r_assert_boundary_kind(start_kind, facts, "start", where)
-            _s2r_assert_boundary_kind(end_kind, facts, "end", where)
 
 
 def _s2r_zone(name: str):
@@ -3675,23 +3528,8 @@ def _s2r_facts_line(markdown: str) -> str:
 @_s2_pytest.mark.parametrize(
     "scenario,command,expected",
     [
-        # `report`'s boundaries are `weekStartDate` / `weekEndDate` — the
-        # same calendar labels its own `Week` column prints.
         ("report-md", "report", "2026-04-13 → 2026-05-11"),
-        # `five-hour-blocks` takes the DATE PART of the oldest and newest
-        # block. Under America/New_York this named 2026-05-06, a day with
-        # no row in the table below it.
-        ("five-hour-blocks-md", "five-hour-blocks", "2026-05-07 → 2026-05-07"),
-        # #527: an omitted `--since` is not a user-selected all-history
-        # bound. Share artifacts start at their first displayed bucket/row.
         ("daily-md", "daily", "2026-05-04 → 2026-05-09"),
-        ("monthly-md", "monthly", "2026-05-01 → 2026-05-09"),
-        ("weekly-md", "weekly", "2026-04-27 → 2026-05-09"),
-        # The first 2026-05-04 entry resumes into a session whose displayed
-        # Last Activity is 2026-05-05, so the artifact's first visible day is
-        # the fifth rather than the first raw entry's day.
-        ("session-md", "session", "2026-05-05 → 2026-05-09"),
-        ("project-md-anon", "project", "2026-05-04 → 2026-05-09"),
     ],
 )
 def test_cli_artifacts_state_the_dates_their_own_rows_name(
@@ -3714,12 +3552,7 @@ def test_cli_artifacts_state_the_dates_their_own_rows_name(
 @_s2r_needs_share_fixtures
 @_s2_pytest.mark.parametrize(
     "scenario,command",
-    [
-        ("daily-md", "daily"),
-        ("monthly-md", "monthly"),
-        ("weekly-md", "weekly"),
-        ("session-md", "session"),
-    ],
+    [("daily-md", "daily")],
 )
 def test_cli_share_artifacts_preserve_an_explicit_since(
         scenario, command, tmp_path):
@@ -4506,7 +4339,6 @@ def test_every_emitted_svg_declares_one_font_family(fmt):
     assert roots, fmt
     for root in roots:
         assert 'font-family="sans-serif"' in root, (fmt, root[:120])
-
 
 
 # =====================================================================

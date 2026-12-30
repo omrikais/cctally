@@ -24,6 +24,12 @@ describe('AlertsEmptyGauge (#265 A)', () => {
     expect(over.container.querySelector('.ra-gauge-hero')?.textContent).toBe('92%');
   });
 
+  it('does not say that alerts fire while they are off', () => {
+    const { container } = render(<AlertsEmptyGauge usedPct={40} thresholds={[90, 95]} claudeAlertsOn={false} />);
+    expect(container.querySelector('.ra-gauge-copy')?.textContent).not.toMatch(/fire/);
+    expect(container.querySelector('.ra-gauge-copy')?.textContent).toMatch(/off.*Settings/);
+  });
+
   it('renders one tick per threshold (amber floor / red ceiling) and a fill at used%', () => {
     const { container } = render(<AlertsEmptyGauge usedPct={40} thresholds={[90, 95]} />);
     const ticks = container.querySelectorAll('.ra-gauge-tick');

@@ -280,8 +280,8 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
       'Account references are resolved to immutable account keys at write time, which a browser cannot do.',
     defaultText: '{}',
   },
-  // #1145 S2 §6.11: the vendor-wide Antigravity budget. The dashboard does not
-  // mirror it, so POST /api/settings rejects every one of these leaves.
+  // #1145 S2 §6.11: the vendor-wide Antigravity budget. The dashboard turns its
+  // alerts on and off (#1146) and never sets an amount, a period or a threshold.
   {
     key: 'budget.antigravity',
     label: 'Antigravity budget block',
@@ -298,7 +298,7 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
     section: 'alerts',
     disposition: 'cliOnly',
     command: 'cctally budget set 50 --vendor antigravity',
-    reason: 'Amounts stay CLI-only, and the dashboard does not mirror the Antigravity budget.',
+    reason: 'Amounts are never invented from a browser.',
     defaultText: 'null',
   },
   {
@@ -307,17 +307,17 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
     section: 'alerts',
     disposition: 'cliOnly',
     command: 'cctally config set budget.antigravity.period calendar-week',
-    reason: 'The dashboard does not mirror the Antigravity budget.',
+    reason: 'The budget period is set from the CLI.',
     defaultText: 'calendar-month',
   },
   {
     key: 'budget.antigravity.alerts_enabled',
     label: 'Antigravity budget alerts',
     section: 'alerts',
-    disposition: 'cliOnly',
+    disposition: 'editable',
+    fieldId: 'budget.antigravity.alerts_enabled',
     command: 'cctally config set budget.antigravity.alerts_enabled false',
-    reason:
-      'The dashboard does not mirror the Antigravity budget. Its alerts fire only while the Antigravity status line is installed.',
+    reason: '',
     defaultText: 'true',
   },
   {
@@ -326,7 +326,7 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
     section: 'alerts',
     disposition: 'cliOnly',
     command: 'cctally config set budget.antigravity.alert_thresholds 90,100',
-    reason: 'The dashboard does not mirror the Antigravity budget.',
+    reason: 'The alert thresholds are set from the CLI.',
     defaultText: '90,100',
   },
   // --- Conversation viewer -------------------------------------------------
@@ -429,6 +429,16 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
     command: 'cctally telemetry off',
     reason:
       'Deliberately not dashboard-mirrored, so opting out is a decision you make at the CLI.',
+    defaultText: 'true',
+  },
+  {
+    key: 'pricing.auto_update',
+    label: 'Automatic price updates',
+    section: 'access',
+    disposition: 'cliOnly',
+    command: 'cctally config set pricing.auto_update false',
+    reason:
+      'It decides whether cctally downloads model prices, so turning it off is a decision you make at the CLI.',
     defaultText: 'true',
   },
   // --- Managed from the CLI (the trailing catch-all) -----------------------

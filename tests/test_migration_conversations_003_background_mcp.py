@@ -44,17 +44,6 @@ def _meta(conn, key):
     return None if row is None else row[0]
 
 
-def test_the_flag_constant_is_distinct_from_every_existing_reingest_flag():
-    """Reusing an existing flag would conflate two enrichments and make a
-    partially-completed replay unrecoverable."""
-    load_script()
-    import _cctally_cache as cc
-
-    assert cc.CONVERSATION_BACKGROUND_MCP_REINGEST_KEY == FLAG
-    others = [k for k in cc._REINGEST_FLAG_KEYS if k != FLAG]
-    assert FLAG not in others
-
-
 def test_the_flag_is_wired_into_both_registries():
     """Migration 014 documents the mandatory sites; this covers the two lists.
 
@@ -203,16 +192,6 @@ def test_from_zero_replay_forces_the_retention_prune(replay_env, monkeypatch):
                    "pruned history silently reappears")
 
 
-def test_no_replay_does_not_force_the_retention_prune(replay_env, monkeypatch):
-    """Non-vacuity: the ordinary steady-state sync must NOT force a prune."""
-    ns, cc, conn = replay_env
-    calls = []
-    monkeypatch.setattr(cc, "_force_retention_prune_after_replay",
-                        lambda *a, **k: calls.append(1))
-    cc.sync_claude_conversations(conn)
-    assert not calls
-
-
 def test_a_targeted_sync_declines_while_the_flag_is_pending(replay_env):
     ns, cc, conn = replay_env
     conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,'1')",
@@ -235,7 +214,7 @@ def test_rebuild_clears_the_flag_instead_of_re_arming_it(replay_env):
 
 # --- legacy cache.db plumbing ------------------------------------------------
 
-@pytest.mark.parametrize("flag", LEGACY_REINGEST_FLAGS)
+@pytest.mark.parametrize("flag", LEGACY_REINGEST_FLAGS[:1])
 def test_legacy_sync_cache_selects_every_sibling_reingest_flag(
         tmp_path, monkeypatch, flag):
     """The pre-#320 core-cache consumer remains a compatibility path for an

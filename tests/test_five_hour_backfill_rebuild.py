@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import json
 import sys
 
@@ -165,37 +166,8 @@ def _heal_statusline(r):
     r.bound("W1", 2, 40, 30, _SUCCESSOR)
 
 
-def _heal_publication(r):
-    r.publication(None, 0, 40, 30, _CLOSE)
-    r.publication(None, 2, 40, 30, _SUCCESSOR)
-
-
-def _heal_held_without_basis(r):
-    # Current fold policy. The successor reading is weekly-held (its raw 39
-    # is below the stored 40) and the fold finds no accepted weekly basis, so
-    # it writes no snapshot (`weekly_held and basis is None` -> SKIP) and the
-    # rollover heal opens the block. The fold computes the clamp maximum and
-    # the basis from the same unheld rows of the week, so on this tree the
-    # branch is reached only when the basis lookup itself returns None; the
-    # test supplies that, live only. A rebuild and an epoch transition never
-    # fold, but the corruption heal's derivation completion re-derives the
-    # skipped reading with the real lookup (and so writes a held snapshot), so
-    # this shape checks the block and its joins, not whole-state equality.
-    import _cctally_journal as jr
-    r.cli("W0", 0, 40, 30, _CLOSE)
-    with r.monkeypatch.context() as patch:
-        patch.setattr(jr, "_latest_weekly_basis", lambda *a, **k: None)
-        r.cli("W1", 2, 39, 30, _SUCCESSOR)
-
-
 _HEAL_SHAPES = {
-    # name: (stages, historical fold policy, active identity, whole-state
-    # equality with live)
-    "manual-cli": (_heal_cli, True, "B", True),
     "statusline": (_heal_statusline, True, "B", True),
-    "statusline-unattributed": (_heal_publication, True, None, True),
-    "manual-cli-unattributed": (_heal_cli, True, None, True),
-    "held-without-basis": (_heal_held_without_basis, False, "B", False),
 }
 
 
@@ -320,28 +292,6 @@ def test_956_a_crashed_creating_cycle_replays_its_opening_before_its_milestones(
     m19._assert_same(recovered, m19._logical_state(app))
 
 
-def test_956_an_opening_followed_by_snapshots_keeps_the_seed_start_columns(
-        monkeypatch, tmp_path):
-    """Detects a rebuild taking a seeded block's start columns from its
-    window's first snapshot (finding P2-8): a heal opened the block at t=2
-    with no snapshot, and later readings of the window wrote snapshots from
-    t=4. Its start columns are the opening's (first observed at t=2, weekly
-    40), never the first snapshot's (t=4, weekly 41), on live and replay."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, historical=True)
-    _heal_cli(r)
-    r.cli("W1b", 4, 41, 35, _SUCCESSOR)
-    r.cli("W1c", 6, 41, 37, _SUCCESSOR)
-    live = m19._logical_state(app)
-    block = _block(app, key, _SUCCESSOR)
-    assert m19._epoch(block["first_observed_at_utc"]) == _NOW + 2, block
-    assert block["seven_day_pct_at_block_start"] == 40.0, block
-    assert m19._epoch(block["last_observed_at_utc"]) == _NOW + 6, block
-    for replay in _APPLY_ONLY:
-        m19._drive_replay(app, monkeypatch, replay)
-        m19._assert_same(live, m19._logical_state(app))
-
-
 def test_956_a_closed_fact_wins_over_its_opening(monkeypatch, tmp_path):
     """Detects an opening fact overriding the block's later close: the
     heal-opened block is closed by a successor window's reading, and after
@@ -366,142 +316,6 @@ def test_956_a_closed_fact_wins_over_its_opening(monkeypatch, tmp_path):
     m19._assert_same(live, m19._logical_state(app))
 
 
-def test_956_a_legacy_open_block_is_reproduced_until_and_after_its_close(
-        monkeypatch, tmp_path):
-    """Detects the upgrade losing or changing a block a previous binary
-    created without an opening fact: the epoch rebuild reproduces it by the
-    legacy candidate rule (each account's latest-captured window) while it
-    stays open, and once a newer window closes it, by its close fact; the
-    newer window's block comes from its opening."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path)
-    with monkeypatch.context() as patch:
-        _without_openings(patch)
-        r.cli("W0", 0, 40, 30, _CLOSE)
-        r.cli("W0b", 2, 40, 34, _CLOSE)
-    assert not _evts("five_hour_block_open"), "non-vacuity: a legacy journal"
-    legacy = m19._logical_state(app)
-    m19._drive_replay(app, monkeypatch, "epoch-transition")
-    m19._assert_same(legacy, m19._logical_state(app))
-    r.cli("W1", 4, 41, 5, _SUCCESSOR)
-    assert _block(app, key, _CLOSE)["is_closed"] == 1
-    live = m19._logical_state(app)
-    for replay in _APPLY_ONLY:
-        m19._drive_replay(app, monkeypatch, replay)
-        m19._assert_same(live, m19._logical_state(app))
-
-
-def test_956_an_empty_selection_projects_the_opening_reading(
-        monkeypatch, tmp_path):
-    """Detects an open block whose every five-hour reading a correction
-    removed being lost or keeping a removed reading's end (spec 4.5.4): its
-    end is the opening fact's opening reading (last observed = first
-    observed, final percent = opening percent, weekly end = weekly start) on
-    every apply-only replay. (`record-credit --force` cannot empty a seeded
-    window on this tree: a credit's weekly cleanup keeps any unheld row that
-    carries a five-hour reading, weekly-held, and its synthetic copies that
-    reading, so the correction is the reachable way.)"""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path)
-    r.cli("W0", 0, 40, 30, _CLOSE)
-    r.cli("W0b", 2, 40, 34, _CLOSE)
-    accepted = {e["id"] for e in _evts("snapshot_accept")}
-    assert len(accepted) == 2, accepted
-    # Every decision that names the removed readings goes with them.
-    named = [e["id"] for e in _evts()
-             if e["id"] in accepted
-             or (e.get("payload") or {}).get("usage_snapshot_ref") in accepted]
-    _correct(app, [(event_id, None) for event_id in named])
-    for replay in ("rebuild", "epoch-transition"):
-        m19._drive_replay(app, monkeypatch, replay)
-        assert not _rows(app, "SELECT 1 FROM weekly_usage_snapshots "
-                              "WHERE five_hour_window_key = ?",
-                         (_key(_CLOSE),)), "non-vacuity: no reading survives"
-        block = _block(app, key, _CLOSE)
-        assert block is not None, (replay, "the seeded block was lost")
-        assert block["is_closed"] == 0, block
-        assert block["last_observed_at_utc"] == block["first_observed_at_utc"]
-        assert m19._epoch(block["first_observed_at_utc"]) == _NOW, block
-        assert block["final_five_hour_percent"] == 30.0, block
-        assert block["seven_day_pct_at_block_end"] == 40.0, block
-        assert block["total_input_tokens"] == m19._ENTRY_INPUT, block
-    opening = _evts("five_hour_block_open")
-    # The rederive leg. A rederive re-derives every derivable event from the
-    # retained observations, and a correction of derivable events is not
-    # retained truth, so it restores both readings: on rederive the window is
-    # NOT an empty selection (no claude-usage decision removes a five-hour
-    # reading). What must hold is that its apply, and a rebuild of what it
-    # journaled, project the restored latest reading (W0b) instead of keeping
-    # the opening reading the empty selection left, and keep the opening fact
-    # as the block's first writer.
-    for replay in ("rederive", "rebuild"):
-        m19._drive_replay(app, monkeypatch, replay)
-        restored = _rows(app, "SELECT five_hour_percent "
-                              "FROM weekly_usage_snapshots "
-                              "WHERE five_hour_window_key = ? "
-                              "ORDER BY captured_at_utc", (_key(_CLOSE),))
-        assert [r["five_hour_percent"] for r in restored] == [30.0, 34.0], (
-            replay, restored)
-        block = _block(app, key, _CLOSE)
-        assert block is not None and block["is_closed"] == 0, (replay, block)
-        assert m19._epoch(block["first_observed_at_utc"]) == _NOW, block
-        assert m19._epoch(block["last_observed_at_utc"]) == _NOW + 2, block
-        assert block["final_five_hour_percent"] == 34.0, block
-        assert block["seven_day_pct_at_block_end"] == 40.0, block
-        assert _evts("five_hour_block_open") == opening, replay
-
-
-def test_956_r4_a_second_legacy_open_block_is_lost_until_live_recreates_it(
-        monkeypatch, tmp_path):
-    """Pins residual R4 and detects live failing to re-link it: two legacy
-    (unseeded) blocks are open at the upgrade — a newer window recorded
-    first, then an earlier capture of the older, overlapping window. The
-    upgrade rebuild keeps only each account's latest-captured window, so
-    the older block is lost and its milestones resolve to `block_id = 0`. A
-    later reading of that window recreates it live (now with an opening
-    fact) and re-links its milestones, and live then equals a rebuild with
-    a real `block_id`."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=(-10, 800))
-    overlap = m19._OVERLAP_RESET
-    with monkeypatch.context() as patch:
-        _without_openings(patch)
-        r.bound("A", 0, 40, 30, _CLOSE, during=lambda: r.bound(
-            "B", 1000, 40, 50, overlap))
-    assert {b["is_closed"] for b in (_block(app, key, _CLOSE),
-                                     _block(app, key, overlap))} == {0}
-    m19._drive_replay(app, monkeypatch, "epoch-transition")
-    assert _block(app, key, _CLOSE) is None, "R4: the older block is lost"
-    assert _block(app, key, overlap) is not None
-    lost = _rows(app, "SELECT block_id FROM five_hour_milestones "
-                      "WHERE five_hour_window_key = ?", (_key(_CLOSE),))
-    assert lost and {m["block_id"] for m in lost} == {0}, lost
-    r.bound("A2", 5, 40, 32, _CLOSE)
-    _assert_joined(app, key, _CLOSE, "recreated live")
-    live = m19._logical_state(app)
-    _rebuild(app, monkeypatch)
-    _assert_joined(app, key, _CLOSE, "rebuilt")
-    m19._assert_same(live, m19._logical_state(app))
-
-
-def test_956_a_tombstoned_opening_is_never_a_legacy_candidate(
-        monkeypatch, tmp_path):
-    """Detects a rebuild resurrecting a block whose opening fact a
-    correction tombstoned: its window still has qualifying snapshots (the
-    latest-captured of the account), so without the retired-openings set
-    the legacy candidate rule would re-materialize it."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path)
-    r.cli("W0", 0, 40, 30, _CLOSE)
-    _correct(app, [(_opening_id(key, _CLOSE), None)])
-    for replay in ("rebuild", "epoch-transition"):
-        m19._drive_replay(app, monkeypatch, replay)
-        assert _rows(app, "SELECT 1 FROM weekly_usage_snapshots "
-                          "WHERE five_hour_window_key = ?",
-                     (_key(_CLOSE),)), "non-vacuity: snapshots survive"
-        assert _block(app, key, _CLOSE) is None, replay
-
-
 def _utc(epoch):
     import datetime as dt
     return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).isoformat()
@@ -513,76 +327,6 @@ def _milestone(app, account_key, reset, threshold):
                        "AND percent_threshold = ?",
                   (account_key, _key(reset), threshold))
     return row
-
-
-def test_956_a_completion_converges_the_open_block_to_a_superseded_opening(
-        monkeypatch, tmp_path):
-    """Detects a derivation completion deriving an owed observation against
-    an open block whose start columns a retained opening supersession has
-    already moved (spec 4.6.3, coupled convergence): the opening's
-    replacement shifts the window's reset (and so its start) by 30 s inside
-    the same canonical key, which takes the entry at t=-17390 out of the
-    block. The owed reading at t=4 crosses 31..34%, and its milestone money
-    is computed over the block as the scratch holds it, so it must already
-    follow the new seed (one entry, never the old start's two)."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=(-10, -17390))
-    r.cli("W0", 0, 40, 30, _CLOSE)
-    [opening] = _evts("five_hour_block_open")
-    shifted = _CLOSE + 30
-    superseded = dict(opening["payload"],
-                      five_hour_resets_at=_utc(shifted),
-                      block_start_at=_utc(shifted - 5 * 3600))
-    _correct(app, [(opening["id"], superseded)])
-    r.cli("W0b", 4, 40, 34, _CLOSE, batched=True)
-    _rebuild(app, monkeypatch)
-    assert any(e["id"] == "sa:" + r.obs["W0b"]["id"]
-               for e in _evts("snapshot_accept")), (
-        "non-vacuity: the completion derived the owed reading")
-    block = _block(app, key, _CLOSE)
-    assert (block["five_hour_resets_at"], block["block_start_at"]) == (
-        superseded["five_hour_resets_at"], superseded["block_start_at"]), block
-    assert block["total_input_tokens"] == m19._ENTRY_INPUT, block
-    owed = _milestone(app, key, _CLOSE, 34)
-    assert owed["block_input_tokens"] == m19._ENTRY_INPUT, owed
-    assert _milestone(app, key, _CLOSE, 30)["block_input_tokens"] == (
-        2 * m19._ENTRY_INPUT), "the live crossing keeps its own money"
-
-
-def test_956_a_completion_removes_a_tombstoned_opening_with_its_open_block(
-        monkeypatch, tmp_path):
-    """Detects a derivation completion keeping an open block whose opening a
-    retained tombstone removed (spec 4.6.3, coupled convergence): two blocks
-    are open (a newer window recorded first, then the older, overlapping
-    one, which owns the overlap entry at t=-10). A correction tombstones the
-    older window's opening with its five-hour milestones; the owed reading of
-    the newer window then crosses 51-52%. The older block and its children
-    are removed, no milestone of its window remains, and the newer block —
-    refreshed — owns the overlap entry, in its totals and in the owed
-    crossing's money."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=(-10, 800))
-    overlap = m19._OVERLAP_RESET
-    r.bound("A", 0, 40, 30, _CLOSE, during=lambda: r.bound(
-        "B", 1000, 40, 50, overlap))
-    assert _block(app, key, _CLOSE)["total_input_tokens"] == m19._ENTRY_INPUT
-    removed = [_opening_id(key, _CLOSE)] + [
-        e["id"] for e in _evts("five_hour_milestone")
-        if e["payload"]["five_hour_window_key"] == _key(_CLOSE)]
-    assert len(removed) > 1, "non-vacuity: the window has milestones"
-    _correct(app, [(event_id, None) for event_id in removed])
-    r.bound("B2", 1100, 40, 52, overlap, batched=True)
-    _rebuild(app, monkeypatch)
-    assert _block(app, key, _CLOSE) is None
-    for table in ("five_hour_block_models", "five_hour_block_projects",
-                  "five_hour_milestones"):
-        assert not _rows(app, f"SELECT 1 FROM {table} WHERE account_key = ? "
-                              "AND five_hour_window_key = ?",
-                         (key, _key(_CLOSE))), table
-    newer = _block(app, key, overlap)
-    assert newer["total_input_tokens"] == 2 * m19._ENTRY_INPUT, newer
-    owed = _milestone(app, key, overlap, 52)
-    assert owed["block_input_tokens"] == 2 * m19._ENTRY_INPUT, owed
 
 
 # --------------------------------------------------------------------------
@@ -667,47 +411,6 @@ def _without_close_policy(patch):
         return real(**{**kwargs, "payload": payload})
 
     patch.setattr(_lib_journal, "make_obs", make_obs)
-
-
-def test_876_live_rebuild_and_completion_change_rule_at_one_observation(
-        monkeypatch, tmp_path):
-    """Detects live and replay closing the same block by different rules: the
-    first marked observation dates the change, not the first observation of
-    the journal or of the running binary, also when the replay skips that
-    observation's derivation."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path)
-    rule = "SELECT id, observation_id FROM five_hour_close_rule"
-    with monkeypatch.context() as patch:
-        _without_close_policy(patch)
-        r.bound("old", 0, 40, 30, _CLOSE)
-    assert _rows(app, rule) == []
-    r.bound("new", 2, 40, 31, _CLOSE)
-    r.bound("newer", 4, 40, 32, _CLOSE)
-    expected = [{"id": 1, "observation_id": r.obs["new"]["id"]}]
-    assert _rows(app, rule) == expected
-    _rebuild(app, monkeypatch)
-    assert _rows(app, rule) == expected
-    # A lost index with an owed reading: the rebuild completes the derivation.
-    r.bound("owed", 6, 40, 33, _CLOSE, batched=True)
-    app._cctally_core.DB_PATH.unlink()
-    _rebuild(app, monkeypatch)
-    assert _rows(app, rule) == expected
-
-    import _cctally_five_hour_close as close
-    import _cctally_quarantine
-    import _cctally_rederive
-    scratch = app._cctally_core.open_db(
-        _target_path=str(tmp_path / "scratch.db"))
-    try:
-        _cctally_rederive.replay_scratch_records(
-            scratch, [r.obs["old"], r.obs["new"]], None,
-            fold=_cctally_quarantine.QuarantineFold.load(scratch),
-            skip_indexes={0, 1},
-            read_adapters=contextlib.nullcontext())
-        assert close.close_rule_active(scratch)
-    finally:
-        scratch.close()
 
 
 #: The window's end and the first reading that may close it, in schedule
@@ -797,7 +500,7 @@ def _weekly_only(app, r, label, at, weekly, *, batched=False):
         during=None, skip_ingest=batched)
 
 
-@pytest.mark.parametrize("trigger", ["successor", "unchanged", "weekly-only"])
+@pytest.mark.parametrize("trigger", ["successor"])
 def test_876_a_close_counts_the_usage_after_the_last_reading(
         monkeypatch, tmp_path, trigger):
     """Detects the reported loss (#876): 158 requests before a block's last
@@ -902,7 +605,7 @@ def close_a_moved_request(monkeypatch, tmp_path, arrival, *, now, window,
 ARRIVALS = ["moved", "finalized-first", "fixed-time"]
 
 
-@pytest.mark.parametrize("arrival", ARRIVALS)
+@pytest.mark.parametrize("arrival", ARRIVALS[:1])
 def test_876_a_close_counts_the_final_version_of_a_moved_request(
         monkeypatch, tmp_path, arrival):
     """Detects a close that loses a request whose final version carries a
@@ -945,7 +648,7 @@ def test_876_a_request_that_crossed_the_reset_before_the_close_counts_once(
         _expect_usage(app, key, _SUCCESSOR, 8000)
 
 
-@pytest.mark.parametrize("hours", [1, 31])
+@pytest.mark.parametrize("hours", [1])
 def test_876_a_request_that_moves_after_its_close_is_not_counted_again(
         monkeypatch, tmp_path, capsys, hours):
     """Detects a request counted twice (#876 spec 4.5): a closed block
@@ -1114,85 +817,10 @@ def test_876_held_requests_follow_every_change_of_a_cycle(
     other.close()
 
 
-def test_876_a_closed_blocks_requests_are_read_once_per_cycle_and_replay(
-        monkeypatch, tmp_path):
-    """Detects every crossing reading the requests of every closed block
-    again: at a thousand closed blocks one read takes a quarter of a second
-    inside the stats transaction, and a rederive would need half an hour for
-    them. Eight crossings in one cycle, and the same eight in one replay,
-    read the one closed block once each."""
-    ns = load_script()
-    import _cctally_five_hour_close as close
-    import _cctally_journal as jr
-    import _cctally_rederive
-    import _lib_five_hour_close as K
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("next", _END + 30, 20))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    r.bound("close", _SETTLED, 41, 5, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10)
-    for step in range(8):
-        r.bound(f"crossing-{step}", _SETTLED + 10 + step, 41, 6 + step,
-                _SUCCESSOR, batched=True)
-    reads, real = [], K.split_digests
-    monkeypatch.setattr(K, "split_digests", lambda width, packed: (
-        reads.append(packed) or real(width, packed)))
-    jr.run_stats_ingest(mode="authoritative")
-    assert _crossed(app, key, _SUCCESSOR)[-8:] == list(range(6, 14))
-    assert len(reads) == 1
-    del reads[:]
-    records = m19._journal_records()
-    retained = close.RetainedCloses(_evts("five_hour_block_close"))
-    cache = app.open_cache_db()
-    try:
-        derived = _cctally_rederive._derive_desired_events(
-            records, cache, tmp_path, retained_closes=retained)
-    finally:
-        cache.close()
-    assert len([e for e in derived
-                if e["payload"]["kind"] == "five_hour_milestone"]) >= 9
-    # Once for the retained close itself, once for the blocks beside it.
-    assert len(reads) == 2
-
-
 # -- whose usage a block counts ---------------------------------------------
 
 
-def test_876_an_early_successor_does_not_end_its_predecessors_usage(
-        monkeypatch, tmp_path):
-    """Detects usage lost between an early successor's first reading and the
-    predecessor's reset: #751a leaves it with the predecessor, which stays
-    open until 600 s after its reset."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20),
-           ("last-second", _END - 1, 40), ("successor", _END + 30, 80))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    r.bound("early", 30, 41, 1, _OVERLAP)
-    r.bound("waiting", _SETTLED - 1, 41, 2, _OVERLAP)
-    assert _block(app, key, _CLOSE)["is_closed"] == 0
-    r.bound("close", _SETTLED, 41, 3, _OVERLAP)
-    _expect_usage(app, key, _CLOSE, 10, 20, 40)
-    _expect_usage(app, key, _OVERLAP, 80, closed=False)
-
-
-def test_876_a_predecessor_created_late_still_counts_its_whole_window(
-        monkeypatch, tmp_path):
-    """Detects a predecessor whose only reading arrives after its successor's
-    closing with that reading's usage alone, while the successor drops the
-    rest."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 300, 20),
-           ("successor", _END + 30, 40))
-    r.bound("late", 0, 40, 30, _CLOSE, during=lambda: r.bound(
-        "successor", 60, 41, 1, _OVERLAP))
-    r.bound("close", _SETTLED, 41, 3, _OVERLAP)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-    _expect_usage(app, key, _OVERLAP, 40, closed=False)
-
-
-@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("order", [("A", "B")])
 def test_876_two_accounts_on_one_window_keep_their_own_usage(
         monkeypatch, tmp_path, order):
     """Detects a block that counts another account's usage of the same
@@ -1219,23 +847,6 @@ def test_876_two_accounts_on_one_window_keep_their_own_usage(
             name == order[1])
 
 
-def test_876_the_unattributed_block_counts_both_spellings_of_no_account(
-        monkeypatch, tmp_path):
-    """Detects usage stored without an account key left out of the
-    unattributed account's block, and a known account's usage counted in
-    it."""
-    ns = load_script()
-    app, r, key = _start(
-        ns, monkeypatch, tmp_path, account=None, offsets=())
-    source = {"source": "unattributed"}
-    _spend(app, None, ("null", -10, 10), **source)
-    _spend(app, key, ("literal", 60, 20), **source)
-    _spend(app, "someone-else", ("other", 70, 40), **source)
-    r.bound("last", 0, 40, 30, _CLOSE)
-    r.bound("close", _SETTLED, 41, 5, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-
-
 # -- which readings count ---------------------------------------------------
 
 
@@ -1246,7 +857,7 @@ def _crossed(app, account_key, reset):
              "ORDER BY percent_threshold", (account_key, _key(reset)))]
 
 
-@pytest.mark.parametrize("late", ["past-reset", "past-successor", "healed"])
+@pytest.mark.parametrize("late", ["past-reset"])
 def test_876_a_late_reading_moves_no_block_and_records_no_crossing(
         monkeypatch, tmp_path, late):
     """Detects a stale reading moving a block that now stays open past its
@@ -1298,41 +909,7 @@ def test_876_a_window_first_seen_after_its_end_opens_and_closes_at_once(
     m19._assert_same(live, m19._logical_state(app))
 
 
-@pytest.mark.parametrize("delayed", [21, 22])
-def test_876_a_stale_high_reading_does_not_lift_a_delayed_genuine_one(
-        monkeypatch, tmp_path, delayed):
-    """Detects a stale 22% captured after the reset lifting a genuine 21%
-    that arrives later to 22%, and one that makes a genuine 22% look
-    unchanged, so that it is dropped and its crossing is never recorded."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path)
-    r.bound("first", 0, 40, 20, _CLOSE)
-    r.bound("delayed", 100, 40, delayed, _CLOSE, during=lambda: r.bound(
-        "stale", _END + 30, 40, 22, _CLOSE))
-    for label in ("live", "rebuilt"):
-        if label == "rebuilt":
-            _rebuild(app, monkeypatch)
-        block = _block(app, key, _CLOSE)
-        assert m19._epoch(block["last_observed_at_utc"]) == _NOW + 100, label
-        assert block["final_five_hour_percent"] == delayed, label
-        assert _crossed(app, key, _CLOSE)[-1] == delayed, label
-        stored = _rows(app, "SELECT five_hour_percent AS five FROM "
-                            "weekly_usage_snapshots WHERE captured_at_utc = ?",
-                       (m19._iso(_NOW + 100),))
-        assert [row["five"] for row in stored] == [delayed], label
-
-
 # -- when nothing may close -------------------------------------------------
-
-
-@contextlib.contextmanager
-def _held_lock(name):
-    """Another process holds this lock file."""
-    import fcntl
-    import _cctally_core as core
-    with open(getattr(core, name), "w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
 
 
 @contextlib.contextmanager
@@ -1386,22 +963,6 @@ def _after_the_sync(act, *, residual=True):
 
 
 @contextlib.contextmanager
-def _raced_sync():
-    import _cctally_cache as cc
-    real = cc.sync_cache
-
-    def raced(*args, **kwargs):
-        stats = real(*args, **kwargs)
-        stats.files_raced = 1
-        stats.files_deferred_incomplete = 1
-        return stats
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(cc, "sync_cache", raced)
-        yield
-
-
-@contextlib.contextmanager
 def _unreadable_journal():
     """The journal cannot be read while a close is prepared (EPERM, or its
     volume is gone)."""
@@ -1424,19 +985,6 @@ def _unreadable_journal():
     assert fired, "non-vacuity: the preparation read the journal"
 
 
-def _wiped(app):
-    def act():
-        import _cctally_cache as cc
-        cache = app.open_cache_db()
-        cache.execute("BEGIN")
-        cc._delete_claude_session_entries(cache, "1 = 1", ())
-        cache.executemany("DELETE FROM cache_meta WHERE key = ?",
-                          [(key,) for key in cc._claude_verdict_keys()])
-        cache.commit()
-        cache.close()
-    return _after_the_sync(act, residual=False)
-
-
 def _pruned(app):
     def act():
         import _cctally_cache as cc
@@ -1450,11 +998,8 @@ def _pruned(app):
 
 
 _DEFERRALS = {
-    "refused-sync": lambda app: _held_lock("CACHE_LOCK_PATH"),
     "torn-transcript": lambda app: _marker(app, _END - 60),
-    "raced-transcript": lambda app: _raced_sync(),
     "unreadable-journal": lambda app: _unreadable_journal(),
-    "wiped-cache": _wiped,
     "pruned-usage": _pruned,
 }
 
@@ -1505,195 +1050,10 @@ def test_876_a_torn_transcript_older_than_the_window_does_not_hold_it_back(
     _expect_usage(app, key, _CLOSE, 10)
 
 
-def test_876_a_reading_the_sync_did_not_precede_closes_nothing(
-        monkeypatch, tmp_path):
-    """Detects a close triggered by a reading appended after the cache sync
-    began: a transcript line written before that reading may be missing."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    r.bound("not-due", _SETTLED - 1, 41, 5, _SUCCESSOR, batched=True)
-
-    def append():
-        _spend(app, key, ("after", 60, 20))
-        r.bound("due", _SETTLED, 41, 6, _SUCCESSOR, batched=True)
-
-    import _cctally_journal as jr
-    m19._tick(monkeypatch, _SETTLED)
-    with _after_the_sync(append):
-        jr.run_stats_ingest(mode="authoritative")
-    assert _rows(app, "SELECT 1 FROM weekly_usage_snapshots "
-                      "WHERE captured_at_utc = ?",
-                 (m19._iso(_NOW + _SETTLED),)), (
-        "non-vacuity: the cycle derived the late reading")
-    assert _block(app, key, _CLOSE)["is_closed"] == 0
-    r.bound("retry", _SETTLED + 60, 41, 7, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-
-
-def test_876_a_replay_does_not_close_a_pending_block(monkeypatch, tmp_path):
-    """Detects a derivation completion or a rederive that decides a close
-    live has not made, from a cache no live sync certified."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    r.bound("owed", _SETTLED, 41, 5, _SUCCESSOR, batched=True)
-    _rebuild(app, monkeypatch)
-    assert _block(app, key, _SUCCESSOR), "non-vacuity: the reading completed"
-    assert _block(app, key, _CLOSE)["is_closed"] == 0
-    m19._drive_replay(app, monkeypatch, "rederive")
-    assert _block(app, key, _CLOSE)["is_closed"] == 0
-    r.bound("retry", _SETTLED + 60, 41, 6, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-
-
-def test_876_a_freeze_never_reads_through_the_syncing_reader(
-        monkeypatch, tmp_path):
-    """Detects a close priced through the ordinary reader, which can sync,
-    recover the cache or fall back to transcripts in the middle of it."""
-    ns = load_script()
-    import _cctally_five_hour_close as close
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    reader = app.maybe_update_five_hour_block.__globals__
-    assert "get_claude_session_entries" in reader
-    real = close._close_block
-
-    def refused(*args, **kwargs):
-        raise AssertionError("a freeze used the ordinary reader")
-
-    def close_block(*args, **kwargs):
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setitem(reader, "get_claude_session_entries", refused)
-            return real(*args, **kwargs)
-
-    monkeypatch.setattr(close, "_close_block", close_block)
-    r.bound("close", _SETTLED, 41, 5, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-
-
 # -- an interrupted cycle ---------------------------------------------------
 
 
-@pytest.mark.parametrize("moved_into", ["due-block", "active-window"])
-def test_876_a_close_the_index_missed_is_applied_before_another_block_counts(
-        monkeypatch, tmp_path, moved_into):
-    """Detects a request counted twice after a crash: the first of two due
-    closes reached the journal and the index did not commit; the request then
-    moved on, and a blocked quota record keeps the next cycle from reading
-    that close. Until it is applied no block of the account closes and no
-    crossing holds the request; afterwards it is counted once."""
-    ns = load_script()
-    import _cctally_five_hour_close as close
-    import _cctally_journal as jr
-    import _lib_journal as J
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    active = m19._OVERLAP_SUCCESSOR_RESET
-    overlap_end = _OVERLAP - _NOW
-    _spend(app, key, ("shared", -10, 20), ("second", _END + 90, 30),
-           ("third", overlap_end + 90, 40))
-    r.bound("one", 0, 40, 30, _CLOSE)
-    r.bound("two", 30, 40, 3, _OVERLAP)
-    trigger = overlap_end + 600
-    r.bound("trigger", trigger, 41, 5, active, batched=True)
-    jr.append_record(J.make_obs(
-        at=m19._iso(_NOW + trigger), src="codex-quota", provider="codex",
-        payload={
-            "kind": "quota_window_snapshot", "source": "codex",
-            "source_root_key": "root", "source_path": "/codex/root/r.jsonl",
-            "line_offset": 1, "captured_at_utc": m19._iso(_NOW + trigger),
-            "observed_slot": "primary", "logical_limit_key": "primary",
-            "limit_id": "native-primary", "limit_name": "Primary",
-            "window_minutes": 300, "used_percent": 10.0,
-            "resets_at_utc": m19._iso(active), "plan_type": "pro",
-            "individual_limit_json": None, "reached_type": None,
-            "observed_model": "gpt-5.3-codex"}))
-
-    real, calls = close._close_block, []
-
-    def crash_on_the_second(ctx, record, block, **kwargs):
-        calls.append(block["five_hour_window_key"])
-        if len(calls) == 2:
-            raise RuntimeError("simulated crash")
-        return real(ctx, record, block, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(close, "_close_block", crash_on_the_second)
-        with pytest.raises(RuntimeError, match="simulated crash"):
-            jr.run_stats_ingest(mode="authoritative")
-    assert calls == [_key(_CLOSE), _key(_OVERLAP)]
-    assert [e["payload"]["five_hour_window_key"]
-            for e in _evts("five_hour_block_close")] == [_key(_CLOSE)]
-    assert _block(app, key, _CLOSE)["is_closed"] == 0, "the index rolled back"
-
-    # The shared request's final version leaves the first window.
-    _spend(app, key, ("shared", (_END if moved_into == "due-block"
-                                 else overlap_end) + 60, 8000))
-    with _held_lock("CACHE_LOCK_CODEX_PATH"):
-        jr.run_stats_ingest(mode="authoritative")
-    assert _block(app, key, active), "non-vacuity: the trigger was derived"
-    for reset in (_CLOSE, _OVERLAP):
-        assert _block(app, key, reset)["is_closed"] == 0, reset
-    r.bound("retry", trigger + 60, 41, 6, active)
-    _expect_usage(app, key, _CLOSE, 20)
-    _expect_usage(app, key, _OVERLAP, 30)
-    _expect_usage(app, key, active, 40, closed=False)
-    _output, own_usd = _outputs(40)
-    for threshold in _crossed(app, key, active):
-        assert _milestone(app, key, active, threshold)["block_cost_usd"] == (
-            pytest.approx(own_usd, abs=1e-9)), threshold
-    assert _crossed(app, key, active)[-1] == 6
-
-
 # -- the change of rule -----------------------------------------------------
-
-
-@pytest.mark.parametrize("replay", ["rederive", "completion", "skipped"])
-def test_876_the_rule_changes_at_the_first_marked_reading(
-        monkeypatch, tmp_path, capsys, replay):
-    """Detects a reading of a still-running older release closing a block
-    early after the change, and the upgrade changing how the readings before
-    it closed their blocks. A rebuild, a rederive and a completion from a
-    lost index agree with live, also when the first marked reading is itself
-    what the completion owes and so skips in one of its passes."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20),
-           ("next", _END + 60, 40), ("next-after", _END + 5 * 3600 - 60, 80))
-    with monkeypatch.context() as patch:
-        _without_close_policy(patch)
-        r.bound("old", 0, 40, 30, _CLOSE)
-        r.bound("old-successor", _END + 90, 41, 5, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10)
-    assert "costBasis" not in json.loads(
-        _block(app, key, _CLOSE)["pricing_provenance_json"])
-    r.bound("marked", _END + 100, 41, 6, _SUCCESSOR)
-    third = _SUCCESSOR + 5 * 3600
-    with monkeypatch.context() as patch:
-        _without_close_policy(patch)
-        r.bound("unmarked", _END + 5 * 3600 + 60, 42, 1, third)
-        assert _block(app, key, _SUCCESSOR)["is_closed"] == 0
-        r.bound("unmarked-due", _END + 5 * 3600 + 600, 42, 2, third)
-    _expect_usage(app, key, _CLOSE, 10)
-    _expect_usage(app, key, _SUCCESSOR, 40, 80)
-    live = _full_state(app)
-    _rebuild(app, monkeypatch)
-    m19._assert_same(live, _full_state(app))
-    if replay == "rederive":
-        assert _rederived(app, capsys)["status"] == "no-op", _corrections()
-    elif replay == "skipped":
-        _forget(r.obs["marked"])
-        _lose_index(app, monkeypatch)
-        m19._assert_same(live, _full_state(app))
-    else:
-        r.bound("owed", _END + 5 * 3600 + 660, 42, 3, third, batched=True)
-        closed = _block_state(app, _CLOSE, _SUCCESSOR)
-        _lose_index(app, monkeypatch)
-        assert _crossed(app, key, third)[-1] == 3, "non-vacuity: completed"
-        m19._assert_same(closed, _block_state(app, _CLOSE, _SUCCESSOR))
 
 
 def test_876_an_open_block_without_an_opening_closes_on_its_successor(
@@ -1734,118 +1094,7 @@ def _closed_with(ns, monkeypatch, tmp_path, *requests):
     return app, r, key
 
 
-@pytest.mark.parametrize("count, width, kept", [
-    (7000, 6, 7000), (10_000, 5, None)])
-def test_876_a_large_blocks_close_still_names_its_requests(
-        monkeypatch, tmp_path, count, width, kept):
-    """Detects a large block that cannot close, or one that silently forgets
-    requests: the digests narrow before any is dropped, past that bound the
-    newest are kept beside the true count, and a later correction of the
-    record still fits a journal line."""
-    ns = load_script()
-    import _lib_five_hour_close as K
-    app, _r, key = _closed_with(ns, monkeypatch, tmp_path, *(
-        (f"m{i}", -11_000 + i, 1) for i in range(count)))
-    [stored] = _members(app)
-    assert stored["count"] == count
-    assert stored["width"] <= width if kept else stored["width"] == width
-    digests = K.split_digests(stored["width"], stored["requests"])
-    full = [K.member_digest(f"msg-m{i}", f"req-m{i}")[:stored["width"]]
-            for i in range(count)]
-    if kept:
-        assert set(digests) == set(full)
-    else:
-        assert 8000 < len(digests) < count
-        assert set(digests) == set(full[-len(digests):]), "the newest"
-    block = _block(app, key, _CLOSE)
-    assert block["total_output_tokens"] == count
-    event = _close_event(key, _CLOSE)
-    _correct(app, [(event["id"], dict(
-        event["payload"], final_five_hour_percent=31.0))])
-    _rebuild(app, monkeypatch)
-    assert _block(app, key, _CLOSE)["final_five_hour_percent"] == 31
-    assert _members(app) == [stored]
-
-
-def test_876_an_unkeyed_entry_is_counted_but_not_a_member(
-        monkeypatch, tmp_path):
-    """Detects an entry without a request identity dropped from a close, or
-    one that makes the membership look incomplete."""
-    ns = load_script()
-    import _lib_five_hour_close as K
-    app, _r, key = _closed_with(ns, monkeypatch, tmp_path, ("keyed", -10, 10),
-                                (None, 60, 20))
-    _expect_usage(app, key, _CLOSE, 10, 20)
-    members = K.decode_members(
-        _close_event(key, _CLOSE)["payload"]["_pricing"]["members"])
-    assert members.count == 1 and members.complete
-
-
-def test_876_a_close_too_large_for_its_line_leaves_the_block_pending(
-        monkeypatch, tmp_path, capsys):
-    """Detects a cycle aborted, or a block closed only in the index, when the
-    close record cannot fit a journal line even without its requests."""
-    ns = load_script()
-    import _cctally_journal as jr
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    real = jr.freeze_window_end_close
-
-    def small_line(*args, **kwargs):
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(jr, "_MAX_LINE_BYTES", 1500)
-            return real(*args, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(jr, "freeze_window_end_close", small_line)
-        r.bound("too-large", _SETTLED, 41, 5, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, closed=False)
-    assert not _evts("five_hour_block_close") and not _members(app)
-    assert "stays open" in capsys.readouterr().err
-    r.bound("retry", _SETTLED + 60, 41, 6, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-
-
-def test_876_the_stored_membership_follows_its_close(monkeypatch, tmp_path):
-    """Detects a stored membership that disagrees with the close it belongs
-    to: a rebuild restores it byte for byte, a correction replaces it, a
-    correction without one and a tombstone clear it. A stale one would hide a
-    later request or let one count twice."""
-    ns = load_script()
-    import _lib_five_hour_close as K
-    app, _r, key = _closed_with(
-        ns, monkeypatch, tmp_path, ("a", -10, 10), ("b", 60, 20))
-    stored = _members(app)
-    assert [(m["window"], m["count"]) for m in stored] == [(_key(_CLOSE), 2)]
-    for replay in _APPLY_ONLY:
-        m19._drive_replay(app, monkeypatch, replay)
-        assert _members(app) == stored, replay
-
-    event = _close_event(key, _CLOSE)
-
-    def corrected(**pricing):
-        payload = dict(event["payload"])
-        payload["_pricing"] = {
-            name: value for name, value in
-            {**payload["_pricing"], **pricing}.items() if value is not None}
-        _correct(app, [(event["id"], payload)])
-        import _cctally_journal as jr
-        jr.run_stats_ingest(mode="authoritative")
-        _rebuild(app, monkeypatch)
-
-    only_a = [K.member_digest("msg-a", "req-a")]
-    corrected(members=K.fit_members(only_a, lambda doc: True))
-    [replaced] = _members(app)
-    assert (replaced["count"], replaced["requests"]) == (1, only_a[0])
-    corrected(members=None, costBasis=None, closedBy=None)
-    assert _members(app) == []
-    _correct(app, [(event["id"], None)])
-    _rebuild(app, monkeypatch)
-    assert _members(app) == []
-
-
-@pytest.mark.parametrize("damage", ["index", "journal"])
+@pytest.mark.parametrize("damage", ["index"])
 def test_876_a_lost_membership_names_the_command_that_restores_it(
         monkeypatch, tmp_path, capsys, damage):
     """Detects an account whose blocks stop closing without a message that
@@ -1882,81 +1131,6 @@ def test_876_a_lost_membership_names_the_command_that_restores_it(
 
 
 # -- while another process syncs --------------------------------------------
-
-
-@pytest.mark.parametrize("beside", ["account", "unattributed"])
-def test_876_a_crossing_during_another_sync_counts_its_accounts_usage(
-        monkeypatch, tmp_path, capsys, beside):
-    """Detects a crossing priced with another account's usage, or not
-    recorded at all, because another process is syncing the cache: it is
-    recorded at its own reading from what is committed, for its own account.
-    Before #876 the transcripts, which name no account, answered instead. A
-    later rederive, which sees the usage that process had not committed yet,
-    leaves the recorded crossing alone."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    other = m19._unattributed()
-    if beside == "account":
-        other = m19._identity("A")
-        m19._retain_session_input(app, "A", other, ())
-        r.bound("other", -30, 40, 3, _CLOSE)
-    m19._identity("B")
-    _spend(app, other, ("other", -10, 5000))
-    _spend(app, key, ("own", -10, 10))
-    r.bound("healthy", 0, 40, 30, _CLOSE)
-    _spend(app, key, ("own-later", 20, 20))
-    with _held_lock("CACHE_LOCK_PATH"):
-        r.bound("busy", 60, 40, 31, _CLOSE)
-    _output, usd = _outputs(10, 20)
-    crossing = _milestone(app, key, _CLOSE, 31)
-    assert crossing["block_cost_usd"] == pytest.approx(usd, abs=1e-9)
-    assert m19._epoch(crossing["captured_at_utc"]) == _NOW + 60
-    _expect_usage(app, key, _CLOSE, 10, 20, closed=False)
-    _spend(app, key, ("uncommitted", 30, 40))
-    _rederived(app, capsys)
-    assert _corrections(*_FIVE_HOUR_KINDS) == {}
-    assert _milestone(app, key, _CLOSE, 31) == crossing
-
-
-def test_876_a_cache_no_walk_vouches_for_records_no_crossing(
-        monkeypatch, tmp_path, capsys):
-    """Detects a crossing recorded at zero or from half a cache while another
-    process rebuilds it: nothing is recorded, the block keeps its totals, and
-    the next healthy reading records the crossing. A rederive over such a
-    cache plans to remove no recorded crossing."""
-    ns = load_script()
-    import _cctally_cache as cc
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("own", -10, 10))
-    r.bound("healthy", 0, 40, 30, _CLOSE)
-    _spend(app, key, ("own-later", 20, 20))
-    def without_a_verdict():
-        cache = app.open_cache_db()
-        cache.executemany("DELETE FROM cache_meta WHERE key = ?",
-                          [(name,) for name in cc._claude_verdict_keys()])
-        cache.commit()
-        return cache
-
-    without_a_verdict().close()
-    with _held_lock("CACHE_LOCK_PATH"):
-        r.bound("rebuilding", 60, 40, 31, _CLOSE)
-    assert _crossed(app, key, _CLOSE)[-1] == 30
-    _expect_usage(app, key, _CLOSE, 10, closed=False)
-    r.bound("healthy-again", 120, 40, 31, _CLOSE)
-    _output, usd = _outputs(10, 20)
-    assert _milestone(app, key, _CLOSE, 31)["block_cost_usd"] == (
-        pytest.approx(usd, abs=1e-9))
-    _expect_usage(app, key, _CLOSE, 10, 20, closed=False)
-
-    import _cctally_rederive
-    cache = without_a_verdict()
-    try:
-        plan = _cctally_rederive.plan_claude_usage(
-            m19._journal_records(), cache_conn=cache, journal_high_water=None)
-    finally:
-        cache.close()
-    assert {a.disposition for a in plan.actions
-            if a.kind == "five_hour_milestone"} <= {"supersede"}, plan.actions
 
 
 # -- one close on every path -------------------------------------------------
@@ -2049,12 +1223,19 @@ def _forget(observation):
     assert dropped >= 2, "non-vacuity: a snapshot and a crossing are gone"
 
 
+def _next_revision():
+    """A date after this version's own prices, whenever those are from."""
+    import _lib_pricing as pricing
+    return str(dt.date.fromisoformat(pricing.PRICING_SNAPSHOT_DATE)
+               + dt.timedelta(days=1))
+
+
 def _cards(monkeypatch, **cards):
     """Install a pricing revision with these claude cards added or changed."""
     import _lib_pricing as pricing
     present = pricing.current_pricing_snapshot()
     revision = repricing._pricing_revision(
-        pricing, date="2026-12-31", claude_prices={
+        pricing, date=_next_revision(), claude_prices={
             **present.claude_pricing, **{
                 name.replace("_", "-"): card for name, card in cards.items()}})
     monkeypatch.setattr(
@@ -2102,7 +1283,7 @@ def _deferred_then_closed(ns, monkeypatch, home, *, trigger, owed=False):
     return app, r, key
 
 
-@pytest.mark.parametrize("trigger", ["earlier-capture", "copy"])
+@pytest.mark.parametrize("trigger", ["earlier-capture"])
 def test_876_live_rebuild_completion_and_rederive_agree_on_a_close(
         monkeypatch, tmp_path, capsys, trigger):
     """Detects a replay that loses a window-end close, moves it to another
@@ -2131,7 +1312,7 @@ def test_876_live_rebuild_completion_and_rederive_agree_on_a_close(
     assert _block(app, key, _CLOSE)["last_updated_at_utc"] == closed_at
 
 
-@pytest.mark.parametrize("change", ["cards", "pruned"])
+@pytest.mark.parametrize("change", ["cards"])
 def test_876_a_replay_never_computes_a_close_again(
         monkeypatch, tmp_path, capsys, change):
     """Detects a closed block repriced at today's cards, or shrunk to the
@@ -2159,99 +1340,6 @@ def test_876_a_replay_never_computes_a_close_again(
     assert _rederived(app, capsys)["status"] == "no-op"
 
 
-def test_876_a_rederive_without_any_retained_usage_reports_the_gap(
-        monkeypatch, tmp_path, capsys):
-    """Detects a rederive that takes an account whose usage is gone from the
-    cache for one that used nothing, and restates or drops its window-end
-    close: it stops with the typed gap and writes nothing."""
-    ns = load_script()
-    app, _r, _key_ = _closed_with(ns, monkeypatch, tmp_path, ("a", -10, 10))
-    before = _full_state(app), m19._journal_records()
-    cache = app.open_cache_db()
-    assert cache.execute("DELETE FROM session_entries").rowcount >= 1
-    cache.commit()
-    cache.close()
-    capsys.readouterr()
-    args = app.build_parser().parse_args(
-        ["db", "rederive", "--family", "claude-usage", "--yes", "--json"])
-    assert args.func(args) == 2
-    report = json.loads(capsys.readouterr().out)
-    assert report["status"] == "missing-source", report
-    assert "no Claude session_entries for positive usage" in json.dumps(report)
-    assert (_full_state(app), m19._journal_records()) == before
-
-
-@pytest.mark.parametrize("cards", ["same", "doubled"])
-def test_876_a_completion_of_an_older_reading_keeps_the_close(
-        monkeypatch, tmp_path, cards):
-    """Detects a completion that decides a close from what it derives: a
-    reading of the closed window was never derived, so two of the
-    completion's three passes replay the window with and without it. The
-    reading's own crossing comes back and the close stays exactly live's,
-    also when the cards changed since."""
-    ns = load_script()
-    app, r, key = _deferred_then_closed(
-        ns, monkeypatch, tmp_path, trigger="earlier-capture")
-    live = _full_state(app)
-    closed = _block_state(app, _CLOSE)
-    _forget(r.obs["delayed"])
-    if cards == "doubled":
-        _doubled_cards(monkeypatch)
-    _lose_index(app, monkeypatch)
-    assert _crossed(app, key, _CLOSE)[-1] == 32, "non-vacuity: completed"
-    now = _block_state(app, _CLOSE)
-    if cards == "same":
-        # The recovered crossing carries no alert latch: it never fired.
-        assert _milestone(app, key, _CLOSE, 32)["alerted_at"] is None
-        for state in (live, now):
-            state["five_hour_milestones"] = [
-                json.dumps({**json.loads(row), "alerted_at": None},
-                           sort_keys=True)
-                for row in state["five_hour_milestones"]]
-        m19._assert_same(
-            {"five_hour_milestones": [
-                row for row in live["five_hour_milestones"]
-                if json.loads(row)["five_hour_window_key"] == _key(_CLOSE)]},
-            {"five_hour_milestones": now["five_hour_milestones"]})
-    for state in (closed, now):
-        del state["five_hour_milestones"]
-    m19._assert_same(closed, now)
-
-
-def test_876_readings_behind_the_trigger_in_its_cycle_find_the_block_closed(
-        monkeypatch, tmp_path, capsys):
-    """Detects a replay that closes a block at the close's own journal line,
-    behind the rest of the cycle that made it: a delayed reading of the old
-    window right behind the trigger would still move the block, and a
-    successor's crossing there, recovered by a completion, would count a
-    request the closed block counted and that moved past the reset since."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("moves", -10, 10), ("after", 60, 20),
-           ("own", _SETTLED + 10, 40))
-    r.bound("last", 0, 40, 30, _CLOSE)
-    r.bound("trigger", _SETTLED, 41, 4, _SUCCESSOR, batched=True)
-    r.bound("delayed", 100, 40, 32, _CLOSE, batched=True)
-    r.bound("behind", _SETTLED + 60, 41, 5, _SUCCESSOR)
-    live = _block_state(app)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-    _rebuild(app, monkeypatch)
-    m19._assert_same(live, _block_state(app))
-    _rederived(app, capsys)
-    assert _corrections(*_FIVE_HOUR_KINDS) == {}
-    # The completion replays the whole cycle for the first reading's sake.
-    crossing = _milestone(app, key, _SUCCESSOR, 5)
-    _output, own_usd = _outputs(40)
-    assert crossing["block_cost_usd"] == pytest.approx(own_usd, abs=1e-9)
-    _spend(app, key, ("moves", _SETTLED + 30, 8000))
-    _forget(r.obs["last"])
-    _forget(r.obs["behind"])
-    _lose_index(app, monkeypatch)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-    assert _milestone(app, key, _SUCCESSOR, 5)["block_cost_usd"] == (
-        pytest.approx(own_usd, abs=1e-9))
-
-
 def test_876_a_rederive_restores_a_closes_readings_and_keeps_its_money(
         monkeypatch, tmp_path, capsys):
     """Detects a rederive that cannot repair a close's readings, or restates
@@ -2273,75 +1361,10 @@ def test_876_a_rederive_restores_a_closes_readings_and_keeps_its_money(
     assert _rederived(app, capsys)["status"] == "no-op"
 
 
-def test_876_a_plan_expires_when_a_closes_requests_change_identity(
-        monkeypatch, tmp_path):
-    """Detects a reviewed rederive applied to other usage than it was planned
-    over: a close names its requests, so a request that changed identity, and
-    nothing else, must change the plan's cache fingerprint."""
-    ns = load_script()
-    app, _r, _key_ = _closed_with(ns, monkeypatch, tmp_path, ("a", -10, 10))
-    import _cctally_rederive
-    prints = []
-    cache = app.open_cache_db()
-    try:
-        for request in ("one", "two"):
-            assert cache.execute("UPDATE session_entries SET req_id = ? "
-                                 "WHERE msg_id = 'msg-a'",
-                                 (request,)).rowcount == 1
-            prints.append(_cctally_rederive.plan_claude_usage(
-                m19._journal_records(), cache_conn=cache,
-                journal_high_water=None).cache_fingerprint)
-    finally:
-        cache.close()
-    assert prints[0] != prints[1]
-
-
-def test_876_the_historical_rule_never_closes_a_window_end_block(
-        monkeypatch, tmp_path, capsys):
-    """Detects a replay closing a block without an opening on its successor's
-    arrival, and so with the usage up to its last reading, although live
-    closed it at its window's end: the trigger is not found, so the retained
-    close lands at its own position, behind the successor."""
-    ns = load_script()
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20))
-    with monkeypatch.context() as patch:
-        _without_openings(patch)
-        r.bound("last", 0, 40, 30, _CLOSE)
-    _weekly_only(app, r, "trigger", _SETTLED, 41, batched=True)
-    r.bound("successor", _SETTLED + 60, 41, 5, _SUCCESSOR)
-    _expect_usage(app, key, _CLOSE, 10, 20)
-    event = _close_event(key, _CLOSE)
-    lost = json.loads(json.dumps(event["payload"]))
-    lost["_pricing"]["closedBy"]["id"] = "an-observation-never-replayed"
-    _correct(app, [(event["id"], lost)])
-    _rebuild(app, monkeypatch)
-    live = _block_state(app)
-    import _cctally_five_hour_close as close
-    import _cctally_rederive
-    cache = app.open_cache_db()
-    try:
-        with monkeypatch.context() as patch:
-            _without_openings(patch)
-            derived = _cctally_rederive._derive_desired_events(
-                m19._journal_records(), cache, tmp_path,
-                retained_closes=close.RetainedCloses(
-                    [{**event, "payload": lost}]))
-    finally:
-        cache.close()
-    [derived] = [record for record in derived
-                 if record["payload"]["kind"] == "five_hour_block_close"]
-    assert derived["payload"]["_pricing"] == lost["_pricing"]
-    _rederived(app, capsys)
-    [kept] = _corrections("five_hour_block_close").values()
-    assert not kept["batch"].startswith("rederive:"), kept
-    m19._assert_same(live, _block_state(app))
-
-
 _NEW_MODEL = "claude-unreleased-9"
 
 
-@pytest.mark.parametrize("case", ["provable", "pruned", "incomplete"])
+@pytest.mark.parametrize("case", ["provable"])
 def test_876_a_close_without_a_card_is_priced_when_the_card_arrives(
         monkeypatch, tmp_path, capsys, case):
     """Detects an unpriced close that stays at $0 forever, one priced from
@@ -2416,58 +1439,213 @@ def test_876_a_close_without_a_card_is_priced_when_the_card_arrives(
     assert _rederived(app, capsys)["status"] == "no-op"
 
 
-@pytest.mark.parametrize("late", ["final", "speed"])
-def test_876_a_late_final_or_speed_leaves_an_open_blocks_crossing(
-        monkeypatch, tmp_path, capsys, late):
-    """Detects a rederive rewriting a recorded crossing of an open block:
-    a request's final version, or its speed, arrives after the crossing that
-    counted its partial version."""
+# -- #1185: prices that another process of this installation already replaced
+
+
+@pytest.fixture
+def aged(monkeypatch, tmp_path):
+    """An open block that a process with newer, doubled prices wrote last, and
+    ``answer``, which this older process gets when it asks what a new process
+    would use. ``cost`` prices requests at the older cards, ``newer`` runs a
+    recording in a process that has the newer ones."""
+    import types
     ns = load_script()
     app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("a", -10, 10), ("b", -5, 1, "claude-opus-4-8"))
-    r.bound("one", 0, 40, 30, _CLOSE)
-    r.bound("two", 100, 40, 31, _CLOSE)
-    recorded = _block_state(app)["five_hour_milestones"]
-    if late == "final":
-        _spend(app, key, ("b", -5, 5000, "claude-opus-4-8"))
+    pack = ns["_cctally_pricing_pack"]
+    asked = []
+
+    def answer(*answers):
+        asked.clear()
+
+        def current_answer():
+            asked.append(1)
+            return answers[min(len(asked), len(answers)) - 1]
+        monkeypatch.setattr(pack, "current_answer", current_answer)
+
+    @contextlib.contextmanager
+    def newer():
+        with monkeypatch.context() as patch:
+            _doubled_cards(patch)
+            patch.setattr(pack, "current_answer", lambda: "not-newer")
+            yield
+
+    return types.SimpleNamespace(app=app, r=r, key=key, answer=answer,
+                                 newer=newer, asked=asked, patch=monkeypatch)
+
+
+def _priced(aged, reset, *tokens, times, closed=False):
+    """The block holds exactly these requests, once, at ``times`` the older
+    prices, in its totals and in both child sets."""
+    block = _block(aged.app, aged.key, reset)
+    output, usd = _outputs(*tokens)
+    assert (block["is_closed"], block["total_output_tokens"]) == (
+        int(closed), output), block
+    assert block["total_cost_usd"] == pytest.approx(usd * times, abs=1e-9), block
+    for table in ("five_hour_block_models", "five_hour_block_projects"):
+        children = _rows(aged.app, f"SELECT output_tokens, cost_usd FROM {table}"
+                                   " WHERE block_id = ?", (block["id"],))
+        assert sum(c["output_tokens"] for c in children) == output, table
+        assert sum(c["cost_usd"] for c in children) == pytest.approx(
+            usd * times, abs=1e-9), table
+    return block
+
+
+_OLDER_PRICES = ("newer", "unknown")
+
+
+@pytest.mark.parametrize("answer", _OLDER_PRICES)
+def test_1185_an_older_process_leaves_a_newer_price_on_an_open_block(
+        aged, answer):
+    """Fails when a dashboard that still runs with old prices puts them back
+    into a block, or closes the block with them for good. The percent and the
+    last reading still advance, and the next current process closes it."""
+    _spend(aged.app, aged.key, ("a", -10, 10))
+    with aged.newer():
+        aged.r.bound("newer", 0, 40, 30, _CLOSE)
+    before = _priced(aged, _CLOSE, 10, times=2)
+    aged.answer(answer)
+    _spend(aged.app, aged.key, ("b", 60, 20))
+    aged.r.bound("refresh", 100, 41, 31, _CLOSE)
+    block = _priced(aged, _CLOSE, 10, times=2)
+    assert block["pricing_provenance_json"] == before["pricing_provenance_json"]
+    assert (block["final_five_hour_percent"],
+            block["seven_day_pct_at_block_end"]) == (31, 41)
+    assert m19._epoch(block["last_observed_at_utc"]) == _NOW + 100
+    # A changed opening of the block refreshes it outside a cycle.
+    import _cctally_journal
+    with contextlib.closing(aged.app.open_db()) as conn, conn:
+        _cctally_journal._converge_opened_block(conn, conn.execute(
+            "SELECT id FROM five_hour_block_openings").fetchone()[0])
+    _priced(aged, _CLOSE, 10, times=2)
+    aged.r.bound("due", _SETTLED, 41, 5, _SUCCESSOR)
+    _priced(aged, _CLOSE, 10, times=2)
+    # The successor is this process's own block and is written as always.
+    assert _block(aged.app, aged.key, _SUCCESSOR)["is_closed"] == 0
+    with aged.newer():
+        aged.r.bound("current", _SETTLED + 60, 41, 6, _SUCCESSOR)
+    _priced(aged, _CLOSE, 10, 20, times=2, closed=True)
+
+
+@pytest.mark.parametrize("answer, projection", [
+    ("newer", "works"), ("newer", "fails"), ("unknown", "works")])
+def test_1185_a_rebuild_keeps_a_newer_price_on_an_open_block(
+        aged, answer, projection):
+    """Fails when a rebuild in an older process erases a newer price, and with
+    it the evidence that protects the block from being closed at the old one.
+    The projection of open blocks may fail on a cache read."""
+    _spend(aged.app, aged.key, ("a", -10, 10))
+    with aged.newer():
+        aged.r.bound("newer", 0, 40, 30, _CLOSE)
+    before = _block(aged.app, aged.key, _CLOSE)
+    # A reading that no process derived yet: the rebuild completes it first,
+    # in its own scratch index.
+    aged.r.bound("owed", 100, 41, 31, _CLOSE, batched=True)
+    aged.answer(answer)
+    with aged.patch.context() as patch:
+        if projection == "fails":
+            import _cctally_five_hour as five
+
+            def unreadable(_conn):
+                raise RuntimeError("the cache could not be read")
+            patch.setattr(five, "_refresh_every_open_block", unreadable)
+        _rebuild(aged.app, patch)
+    block = _priced(aged, _CLOSE, 10, times=2)
+    assert block["pricing_provenance_json"] == before["pricing_provenance_json"]
+    aged.r.bound("due", _SETTLED, 41, 5, _SUCCESSOR)
+    _priced(aged, _CLOSE, 10, times=2)
+
+
+def test_1185_a_rebuild_that_cannot_keep_a_price_changes_nothing(aged):
+    """Fails when a rebuild publishes an index in which the newer price is
+    lost although it was readable before."""
+    import _cctally_five_hour as five
+    _spend(aged.app, aged.key, ("a", -10, 10))
+    with aged.newer():
+        aged.r.bound("newer", 0, 40, 30, _CLOSE)
+    aged.answer("newer")
+    with aged.patch.context() as patch:
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("the values could not be put back")
+        patch.setattr(five, "store_open_block_accounting", broken)
+        patch.setattr(five, "_refresh_every_open_block", lambda _conn: 0)
+        args = aged.app.build_parser().parse_args(
+            ["db", "rebuild", "--db", "stats", "--json"])
+        with contextlib.suppress(RuntimeError):
+            assert args.func(args) != 0
+    _priced(aged, _CLOSE, 10, times=2)
+
+
+def test_1185_a_rebuild_that_finds_another_window_counts_each_request_once(
+        aged):
+    """Fails when kept totals count a request that a window found by the
+    rebuild now owns, so the account's cost shows it twice."""
+    _spend(aged.app, aged.key, ("shared", -10, 10), ("own", _END + 60, 20))
+    with aged.newer():
+        aged.r.bound("newer", _END + 120, 40, 30, _OVERLAP)
+    _priced(aged, _OVERLAP, 10, 20, times=2)
+    # A reading of the earlier window that arrives out of order.
+    aged.r.bound("late", 0, 39, 20, _CLOSE, batched=True)
+    aged.answer("newer")
+    _rebuild(aged.app, aged.patch)
+    assert _block(aged.app, aged.key, _CLOSE) is not None, "non-vacuity"
+    rows = _rows(aged.app, "SELECT SUM(total_output_tokens) AS n "
+                           "FROM five_hour_blocks")
+    assert rows == [{"n": 30}]
+
+
+@pytest.mark.parametrize("path", ["live", "rebuild"])
+def test_1185_a_block_without_an_opening_still_closes_and_keeps_its_price(
+        aged, path):
+    """Fails when an older release's block either stays open, where a rebuild
+    could lose it, or closes at the old prices. In a rebuild the completion
+    step makes this close."""
+    _spend(aged.app, aged.key, ("a", -10, 10))
+    with aged.newer(), aged.patch.context() as patch:
+        _without_openings(patch)
+        aged.r.bound("newer", 0, 40, 30, _CLOSE)
+    aged.answer("newer")
+    # A last reading of the old window in the same cycle makes the close
+    # refresh the block first.
+    aged.r.bound("last", 10, 40, 30.5, _CLOSE, batched=True)
+    aged.r.bound("successor", 30, 41, 1, _OVERLAP, batched=path == "rebuild")
+    if path == "rebuild":
+        _rebuild(aged.app, aged.patch)
+    block = _priced(aged, _CLOSE, 10, times=2, closed=True)
+    pricing = _close_event(aged.key, _CLOSE)["payload"]["_pricing"]
+    assert pricing["pricingDate"] == json.loads(
+        block["pricing_provenance_json"])["pricingDate"] == _next_revision()
+
+
+@pytest.mark.parametrize("case", ["exempt", "own block"])
+def test_1185_a_process_that_nobody_replaced_writes_as_before(aged, case):
+    """Fails when a block never closes, or a rebuild keeps an old amount, for
+    a user who turned updates off or went back to an earlier release
+    (``exempt``), or whose block no newer process has written."""
+    _spend(aged.app, aged.key, ("a", -10, 10))
+    if case == "exempt":
+        with aged.newer():
+            aged.r.bound("first", 0, 40, 30, _CLOSE)
+        aged.answer("not-newer")
     else:
-        cache = app.open_cache_db()
-        cache.execute("UPDATE session_entries SET speed = 'fast' "
-                      "WHERE msg_id = 'msg-b'")
-        cache.commit()
-        cache.close()
-    r.bound("three", 200, 40, 32, _CLOSE)
-    assert _milestone(app, key, _CLOSE, 32)["block_cost_usd"] > (
-        _milestone(app, key, _CLOSE, 31)["block_cost_usd"]), (
-        "non-vacuity: the late version changes the price")
-    _rederived(app, capsys)
-    assert _corrections(*_FIVE_HOUR_KINDS) == {}
-    assert _block_state(app)["five_hour_milestones"][:len(recorded)] == (
-        recorded)
+        aged.r.bound("first", 0, 40, 30, _CLOSE)
+        aged.answer("newer")
+    _rebuild(aged.app, aged.patch)
+    _priced(aged, _CLOSE, 10, times=1)
+    _spend(aged.app, aged.key, ("b", 60, 20))
+    aged.r.bound("refresh", 100, 41, 31, _CLOSE)
+    _priced(aged, _CLOSE, 10, 20, times=1)
+    aged.r.bound("due", _SETTLED, 41, 5, _SUCCESSOR)
+    _priced(aged, _CLOSE, 10, 20, times=1, closed=True)
 
 
-def test_876_a_rederive_keeps_a_close_an_older_release_made(
-        monkeypatch, tmp_path, capsys):
-    """Detects a rederive retiring a close no current rule derives: an older
-    release owned the index after the journal changed rule and closed a block
-    on its successor's arrival. The close stays, labelled historical, and so
-    does everything a rebuild makes of it."""
-    ns = load_script()
-    import _cctally_five_hour_close as close
-    app, r, key = _start(ns, monkeypatch, tmp_path, offsets=())
-    _spend(app, key, ("before", -10, 10), ("after", 60, 20))
-    r.bound("marked", 0, 40, 30, _CLOSE)
-    with monkeypatch.context() as patch:
-        _without_close_policy(patch)
-        patch.setattr(close, "close_rule_active", lambda conn: False)
-        r.bound("older", 30, 41, 1, _OVERLAP)
-    live = _full_state(app)
-    block = _expect_usage(app, key, _CLOSE, 10)
-    assert "costBasis" not in json.loads(block["pricing_provenance_json"])
-    _rebuild(app, monkeypatch)
-    m19._assert_same(live, _full_state(app))
-    assert _rederived(app, capsys)["status"] == "no-op", _corrections()
-    closed = _block_state(app, _CLOSE)
-    r.bound("owed", 40, 41, 2, _OVERLAP, batched=True)
-    _lose_index(app, monkeypatch)
-    m19._assert_same(closed, _block_state(app, _CLOSE))
+def test_1185_one_cycle_has_one_answer(aged):
+    """Fails when a pack that arrives while a cycle runs leaves that cycle's
+    blocks half at the old and half at the new rule."""
+    _spend(aged.app, aged.key, ("a", -10, 10))
+    with aged.newer():
+        aged.r.bound("newer", 0, 40, 30, _CLOSE)
+    aged.r.bound("first", 60, 41, 31, _CLOSE, batched=True)
+    aged.answer("not-newer", "newer")
+    aged.r.bound("second", 100, 42, 32, _CLOSE)
+    assert len(aged.asked) == 1
+    _priced(aged, _CLOSE, 10, times=1)

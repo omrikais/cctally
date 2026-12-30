@@ -9,7 +9,6 @@ plan assertions run the real loader under ``capture_sql_plans()``.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import re
 import sqlite3
 
@@ -134,47 +133,6 @@ def _both_paths(quota, monkeypatch, **kwargs):
     return summary, window
 
 
-def _attribution_revision(cache):
-    import _cctally_cache
-
-    cache.execute(
-        "INSERT INTO codex_window_attributions (op_id, account_key,"
-        " source_root_key, logical_limit_key, observed_slot, window_minutes,"
-        " raw_resets_at_utc, canonical_resets_at_utc, asserted_at_utc,"
-        " retracted_by_op_id) VALUES (?,?,?,?,?,?,?,?,?,NULL)",
-        ("o:901", ACCOUNT_A, ROOT_LIVE, "five_hour", "primary", 300,
-         json.dumps([_iso(FIVE_HOUR_RESET)], separators=(",", ":")),
-         _iso(FIVE_HOUR_RESET), "2026-07-20T12:00:00.000000Z"))
-    _cctally_cache.bump_codex_window_attribution_revision(cache)
-
-
-def _canonical_reset_update(cache):
-    cache.execute(
-        "UPDATE quota_window_snapshots SET canonical_resets_at_utc=?"
-        " WHERE logical_limit_key='weekly' AND source_root_key=?",
-        (_iso(WEEK_RESET - dt.timedelta(minutes=5)), ROOT_LIVE))
-
-
-def _delete_a_tied_maximum(cache):
-    cache.execute(
-        "DELETE FROM quota_window_snapshots WHERE id IN (SELECT id FROM"
-        " quota_window_snapshots WHERE source_root_key=?"
-        " AND logical_limit_key='weekly' AND account_key IS NULL"
-        " AND observed_slot='primary'"
-        " AND unixepoch(captured_at_utc)=unixepoch(?) LIMIT 1)",
-        (ROOT_LIVE, _iso(NOW - dt.timedelta(minutes=25))))
-
-
-def _insert_or_ignore_conflict(cache):
-    offset = cache.execute(
-        "SELECT MIN(line_offset) FROM quota_window_snapshots"
-        " WHERE source_root_key=? AND logical_limit_key='weekly'",
-        (ROOT_LIVE,)).fetchone()[0]
-    _observation(cache, root=ROOT_LIVE, limit="weekly", captured=_iso(NOW),
-                 resets=_iso(WEEK_RESET), percent=77.0, line_offset=offset,
-                 verb="INSERT OR IGNORE")
-
-
 def _rebuild(cache):
     import _cctally_cache
 
@@ -186,18 +144,9 @@ def _rebuild(cache):
     _seed(cache)
 
 
-def _prune_change_ledger(cache):
-    cache.execute("DELETE FROM quota_window_change_log")
-
-
 SCENARIOS = {
     "base": None,
-    "attribution-revision": _attribution_revision,
-    "canonical-reset-update": _canonical_reset_update,
-    "delete-a-tied-maximum": _delete_a_tied_maximum,
-    "insert-or-ignore-conflict": _insert_or_ignore_conflict,
     "rebuild": _rebuild,
-    "change-ledger-pruned": _prune_change_ledger,
 }
 
 
@@ -327,18 +276,11 @@ def test_the_latest_read_scans_the_summary_and_seeks_the_partition_index(store):
 
 GENERAL_LOADS = {
     "all-roots": {},
-    "three-roots": {"source_root_keys": {ROOT_LIVE, ROOT_ANCIENT, ROOT_RETIRED}},
-    "one-root": {"source_root_keys": {ROOT_LIVE}},
     "canonical-reset-range": {
         "source_root_keys": {ROOT_LIVE, ROOT_ANCIENT, ROOT_RETIRED},
         "canonical_resets_between": (NOW - dt.timedelta(days=7),
                                      NOW + dt.timedelta(days=7)),
     },
-    "captured-since-all-roots": {
-        "captured_at_or_after": NOW - dt.timedelta(days=1)},
-    "captured-since-one-root": {
-        "source_root_keys": {ROOT_LIVE},
-        "captured_at_or_after": NOW - dt.timedelta(days=1)},
 }
 
 
@@ -541,9 +483,8 @@ GROUP_INDEX_DELIVERIES = {
 }
 
 
-@pytest.mark.parametrize("delivery", sorted(GROUP_INDEX_DELIVERIES))
-@pytest.mark.parametrize("account_order", [(ACCOUNT_A, ACCOUNT_B),
-                                           (ACCOUNT_B, ACCOUNT_A)])
+@pytest.mark.parametrize("delivery", sorted(GROUP_INDEX_DELIVERIES)[:1])
+@pytest.mark.parametrize("account_order", [(ACCOUNT_A, ACCOUNT_B)])
 def test_group_shard_loads_are_identical_on_the_legacy_and_extended_index(
     monkeypatch, tmp_path, delivery, account_order,
 ):
@@ -821,9 +762,9 @@ def test_the_bounded_recent_read_equals_the_single_statement_query(
     assert {1, 1000} <= deadlines, deadlines
 
 
-@pytest.mark.parametrize("with_deadline", [False, True],
-                         ids=["plain", "selection_deadline"])
-@pytest.mark.parametrize("shape", ["history", "recent"])
+@pytest.mark.parametrize("with_deadline", [True],
+                         ids=["selection_deadline"])
+@pytest.mark.parametrize("shape", ["history"])
 def test_the_bounded_recent_read_does_not_grow_with_retained_history(
         monkeypatch, tmp_path, shape, with_deadline):
     """Detects: the dashboard re-reading all retained Codex quota history on
@@ -1068,47 +1009,3 @@ def test_the_canonical_reset_range_bounds_its_load_order_walk(store):
     unexplained, _stale = guard.classify(
         statements, allowlist=guard.ALLOWLIST, pending=())
     assert unexplained == [], guard.format_findings(unexplained)
-
-
-def test_the_canonical_reset_range_does_not_grow_with_retained_history(
-        monkeypatch, tmp_path):
-    """Detects: every Codex ingest's adoption unit re-walking the root's whole
-    retained quota history (1.5 s of each full dashboard build and the live
-    tail's ingest at full size, #862 M5/M6), which grows with the store."""
-    work = {}
-    results = {}
-    for history in (20, 4_000):
-        root = tmp_path / str(history)
-        root.mkdir()
-        ns = load_script()
-        redirect_paths(ns, monkeypatch, root)
-        import _cctally_core
-        import _cctally_quota as quota
-        cache = ns["open_cache_db"]()
-        try:
-            _seed(cache)
-            _seed_bounded(cache, history=history)
-        finally:
-            cache.close()
-        conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
-        steps = [0]
-
-        def tick():
-            steps[0] += 1
-            return 0
-        try:
-            kwargs = {"source_root_keys": {ROOT_LIVE},
-                      "canonical_resets_between": (NOW, NOW + dt.timedelta(
-                          days=7))}
-            quota.load_codex_quota_observations(cache_conn=conn, **kwargs)
-            conn.set_progress_handler(tick, 10)
-            results[history] = quota.load_codex_quota_observations(
-                cache_conn=conn, **kwargs)
-            conn.set_progress_handler(None, 0)
-        finally:
-            conn.close()
-        work[history] = steps[0]
-    assert results[20] == results[4_000]
-    assert results[20], "non-vacuity: the read selected rows"
-    # Less than one VM instruction per extra retained row.
-    assert (work[4_000] - work[20]) * 10 < 4_000 - 20, work

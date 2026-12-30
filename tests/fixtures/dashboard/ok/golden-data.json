@@ -18,6 +18,8 @@
     }
   ],
   "alerts_settings": {
+    "antigravity_budget_alerts_enabled": false,
+    "antigravity_budget_configured": false,
     "budget_enabled": true,
     "budget_thresholds": [
       90,
@@ -1610,7 +1612,7 @@
         "cache_creation_tokens": 2563859,
         "cache_read_tokens": 1545912,
         "cost_usd": 93.24424485,
-        "delta_cost_pct": 0.10217787419070475,
+        "delta_cost_pct": -0.20548526229474756,
         "input_tokens": 12927000,
         "is_current": true,
         "label": "2026-04",
@@ -1636,8 +1638,8 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 84.599997,
-        "delta_cost_pct": 1.0317002161383286,
+        "cost_usd": 117.359994,
+        "delta_cost_pct": 0.6105392342527788,
         "input_tokens": 14099999,
         "is_current": false,
         "label": "2026-03",
@@ -1645,7 +1647,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 84.599997,
+            "cost_usd": 117.359994,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -1656,7 +1658,7 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 41.64,
+        "cost_usd": 72.87,
         "delta_cost_pct": null,
         "input_tokens": 6940000,
         "is_current": false,
@@ -1665,7 +1667,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 41.64,
+            "cost_usd": 72.87,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -1674,7 +1676,7 @@
         "total_tokens": 8328000
       }
     ],
-    "total_cost_usd": 219.48424185,
+    "total_cost_usd": 283.47423885,
     "total_tokens": 44639770
   },
   "projects": {
@@ -1738,6 +1740,71 @@
     "trend": {
       "projects": [
         {
+          "bucket_path": "/fake/repos/project-3",
+          "first_seen_per_week": [
+            "2026-02-18T06:00:00Z",
+            null,
+            null,
+            "2026-03-11T06:00:00Z",
+            null,
+            null,
+            "2026-04-01T06:00:00Z",
+            null,
+            "2026-04-13T21:00:00Z"
+          ],
+          "key": "project-3",
+          "last_seen_per_week": [
+            "2026-02-18T06:00:00Z",
+            null,
+            null,
+            "2026-03-11T06:00:00Z",
+            null,
+            null,
+            "2026-04-01T06:00:00Z",
+            null,
+            "2026-04-15T23:30:00Z"
+          ],
+          "session_counts_by_window": {
+            "1": 6,
+            "12": 9,
+            "4": 7,
+            "8": 8
+          },
+          "sessions_per_week": [
+            1,
+            0,
+            0,
+            1,
+            0,
+            0,
+            1,
+            0,
+            6
+          ],
+          "weekly_cost": [
+            34.650000000000006,
+            0.0,
+            0.0,
+            40.739994,
+            0.0,
+            0.0,
+            21.12,
+            0.0,
+            6.4799999999999995
+          ],
+          "weekly_pct": [
+            38.0,
+            null,
+            null,
+            46.0,
+            null,
+            null,
+            42.0,
+            null,
+            5.26783818733883
+          ]
+        },
+        {
           "bucket_path": "/fake/repos/project-2",
           "first_seen_per_week": [
             null,
@@ -1781,7 +1848,7 @@
           ],
           "weekly_cost": [
             0.0,
-            21.84,
+            38.22,
             0.0,
             0.0,
             19.32,
@@ -1800,71 +1867,6 @@
             null,
             45.0,
             8.779730312231385
-          ]
-        },
-        {
-          "bucket_path": "/fake/repos/project-3",
-          "first_seen_per_week": [
-            "2026-02-18T06:00:00Z",
-            null,
-            null,
-            "2026-03-11T06:00:00Z",
-            null,
-            null,
-            "2026-04-01T06:00:00Z",
-            null,
-            "2026-04-13T21:00:00Z"
-          ],
-          "key": "project-3",
-          "last_seen_per_week": [
-            "2026-02-18T06:00:00Z",
-            null,
-            null,
-            "2026-03-11T06:00:00Z",
-            null,
-            null,
-            "2026-04-01T06:00:00Z",
-            null,
-            "2026-04-15T23:30:00Z"
-          ],
-          "session_counts_by_window": {
-            "1": 6,
-            "12": 9,
-            "4": 7,
-            "8": 8
-          },
-          "sessions_per_week": [
-            1,
-            0,
-            0,
-            1,
-            0,
-            0,
-            1,
-            0,
-            6
-          ],
-          "weekly_cost": [
-            19.8,
-            0.0,
-            0.0,
-            23.279997,
-            0.0,
-            0.0,
-            21.12,
-            0.0,
-            6.4799999999999995
-          ],
-          "weekly_pct": [
-            38.0,
-            null,
-            null,
-            46.0,
-            null,
-            null,
-            42.0,
-            null,
-            5.26783818733883
           ]
         },
         {
@@ -1912,7 +1914,7 @@
           "weekly_cost": [
             0.0,
             0.0,
-            20.400000000000002,
+            35.7,
             0.0,
             0.0,
             21.6,
@@ -2195,28 +2197,28 @@
       ],
       "weeks": [
         {
-          "total_cost_usd": 19.8,
+          "total_cost_usd": 34.650000000000006,
           "total_pct": 38.0,
           "week_label": "Feb 16",
           "week_start_at": "2026-02-16T14:00:00Z",
           "week_start_date": "2026-02-16"
         },
         {
-          "total_cost_usd": 21.84,
+          "total_cost_usd": 38.22,
           "total_pct": 44.0,
           "week_label": "Feb 23",
           "week_start_at": "2026-02-23T14:00:00Z",
           "week_start_date": "2026-02-23"
         },
         {
-          "total_cost_usd": 20.400000000000002,
+          "total_cost_usd": 35.7,
           "total_pct": 41.0,
           "week_label": "Mar 02",
           "week_start_at": "2026-03-02T14:00:00Z",
           "week_start_date": "2026-03-02"
         },
         {
-          "total_cost_usd": 23.279997,
+          "total_cost_usd": 40.739994,
           "total_pct": 46.0,
           "week_label": "Mar 09",
           "week_start_at": "2026-03-09T14:00:00Z",
@@ -2585,7 +2587,7 @@
       },
       {
         "cache_hit_pct": 0.0,
-        "cost_usd": 23.28,
+        "cost_usd": 40.74,
         "duration_min": 0,
         "model": "claude-sonnet-4-6",
         "project": "project-3",
@@ -2595,7 +2597,7 @@
       },
       {
         "cache_hit_pct": 0.0,
-        "cost_usd": 20.4,
+        "cost_usd": 35.7,
         "duration_min": 0,
         "model": "claude-sonnet-4-6",
         "project": "project-1",
@@ -2605,7 +2607,7 @@
       },
       {
         "cache_hit_pct": 0.0,
-        "cost_usd": 21.84,
+        "cost_usd": 38.22,
         "duration_min": 0,
         "model": "claude-sonnet-4-6",
         "project": "project-2",
@@ -2615,7 +2617,7 @@
       },
       {
         "cache_hit_pct": 0.0,
-        "cost_usd": 19.8,
+        "cost_usd": 34.65,
         "duration_min": 0,
         "model": "claude-sonnet-4-6",
         "project": "project-3",
@@ -2630,9 +2632,10 @@
   "source_order": [
     "claude",
     "codex",
+    "antigravity",
     "all"
   ],
-  "source_schema_version": 14,
+  "source_schema_version": 15,
   "sources": {
     "all": {
       "availability": "ok",
@@ -2737,6 +2740,339 @@
       "last_success_at": "2026-04-16T14:00:00Z",
       "metadata_health": null,
       "warnings": []
+    },
+    "antigravity": {
+      "availability": "empty",
+      "capabilities": {
+        "alerts": {
+          "semantics": "budget-only",
+          "status": "supported"
+        },
+        "blocks": {
+          "semantics": "integration_not_installed",
+          "status": "unavailable"
+        },
+        "budget": {
+          "semantics": "calendar-period",
+          "status": "supported"
+        },
+        "conversations": {
+          "semantics": "not-supported-yet",
+          "status": "deferred"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "diagnosis": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        },
+        "forecast": {
+          "semantics": "integration_not_installed",
+          "status": "unavailable"
+        },
+        "forensics": {
+          "semantics": "cache-read-share",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "git-root",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "integration_not_installed",
+          "status": "unavailable"
+        },
+        "sessions": {
+          "semantics": "conversations",
+          "status": "supported"
+        },
+        "trend": {
+          "semantics": "spend-not-attributed-to-quota",
+          "status": "unavailable"
+        },
+        "weekly": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        }
+      },
+      "data": {
+        "alerts": {
+          "actual_thresholds": [],
+          "projected_thresholds": [],
+          "rows": []
+        },
+        "budget": {
+          "not_configured": true,
+          "status": null,
+          "status_unavailable": false
+        },
+        "cache_report": {
+          "not_applicable": [
+            "cacheHitPercent",
+            "cacheWritePremiumUsd",
+            "netCacheUsd",
+            "cacheEfficiency",
+            "cachePredicates",
+            "cachedInputPercent",
+            "cachedInputTokens"
+          ],
+          "rows": [],
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": null,
+            "calls": 0,
+            "cost_usd": null,
+            "input_tokens": null,
+            "measures": {
+              "cache_creation_tokens": null,
+              "cache_read_percent": null,
+              "cache_read_savings_priced_calls": 0,
+              "cache_read_savings_unpriced_calls": 0,
+              "cache_read_savings_usd": null,
+              "cache_read_tokens": 0,
+              "input_tokens": 0,
+              "verified_calls": 0
+            },
+            "output_tokens": null,
+            "priced_calls": 0,
+            "thinking_tokens": null,
+            "total_tokens": 0,
+            "unpriced_calls": 0,
+            "unverified_calls": 0,
+            "visible_output_tokens": null
+          }
+        },
+        "coverage": {
+          "complete": true,
+          "cost_complete": true,
+          "last_sync_utc": null,
+          "ledger_loss": {
+            "before_date": null,
+            "lost_calls": 0,
+            "state": "none"
+          },
+          "lineage_warnings": [],
+          "lower_bound": true,
+          "notes": [],
+          "observations": {},
+          "price_basis": "api-equivalent-list-price",
+          "pricing_snapshot_date": "__PRICING_DATE__",
+          "reasons": [],
+          "retained_without_source": 0,
+          "state": "absent",
+          "stores": {
+            "changed_during_sync": 0,
+            "discovered": 0,
+            "not_reached": 0,
+            "read": 0,
+            "skipped_unchanged": 0,
+            "unreadable": {},
+            "unstable": 0,
+            "unsupported": {}
+          },
+          "total_tokens_complete": true,
+          "undated_observations": {},
+          "unfinished_other_roots": 0,
+          "unresolved_calls": 0,
+          "warnings": [
+            "antigravity_store_absent"
+          ]
+        },
+        "hero": {
+          "cache_creation_tokens": null,
+          "cache_read_tokens": null,
+          "calls": 0,
+          "cost_usd": null,
+          "coverage": {
+            "complete": true,
+            "cost_complete": true,
+            "last_sync_utc": null,
+            "ledger_loss": {
+              "before_date": null,
+              "lost_calls": 0,
+              "state": "none"
+            },
+            "lineage_warnings": [],
+            "lower_bound": true,
+            "notes": [],
+            "observations": {},
+            "price_basis": "api-equivalent-list-price",
+            "pricing_snapshot_date": "__PRICING_DATE__",
+            "reasons": [],
+            "retained_without_source": 0,
+            "state": "absent",
+            "stores": {
+              "changed_during_sync": 0,
+              "discovered": 0,
+              "not_reached": 0,
+              "read": 0,
+              "skipped_unchanged": 0,
+              "unreadable": {},
+              "unstable": 0,
+              "unsupported": {}
+            },
+            "total_tokens_complete": true,
+            "undated_observations": {},
+            "unfinished_other_roots": 0,
+            "unresolved_calls": 0,
+            "warnings": [
+              "antigravity_store_absent"
+            ]
+          },
+          "input_tokens": null,
+          "models": [],
+          "output_tokens": null,
+          "period": {
+            "end_at": "2026-04-20T00:00:00Z",
+            "kind": "calendar_week",
+            "label": "Antigravity calendar week",
+            "start_at": "2026-04-13T00:00:00Z"
+          },
+          "priced_calls": 0,
+          "thinking_tokens": null,
+          "total_tokens": 0,
+          "unpriced_calls": 0,
+          "unverified_calls": 0,
+          "visible_output_tokens": null
+        },
+        "periods": {
+          "daily": {
+            "rows": [],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": null,
+              "calls": 0,
+              "cost_usd": null,
+              "input_tokens": null,
+              "models": [],
+              "output_tokens": null,
+              "priced_calls": 0,
+              "thinking_tokens": null,
+              "total_tokens": 0,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": null
+            }
+          },
+          "monthly": {
+            "rows": [],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": null,
+              "calls": 0,
+              "cost_usd": null,
+              "input_tokens": null,
+              "models": [],
+              "output_tokens": null,
+              "priced_calls": 0,
+              "thinking_tokens": null,
+              "total_tokens": 0,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": null
+            }
+          },
+          "weekly": {
+            "rows": [],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": null,
+              "calls": 0,
+              "cost_usd": null,
+              "input_tokens": null,
+              "models": [],
+              "output_tokens": null,
+              "priced_calls": 0,
+              "thinking_tokens": null,
+              "total_tokens": 0,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": null
+            }
+          }
+        },
+        "projects": {
+          "rows": [],
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": null,
+            "calls": 0,
+            "cost_usd": null,
+            "input_tokens": null,
+            "models": [],
+            "output_tokens": null,
+            "priced_calls": 0,
+            "thinking_tokens": null,
+            "total_tokens": 0,
+            "unpriced_calls": 0,
+            "unverified_calls": 0,
+            "visible_output_tokens": null
+          }
+        },
+        "quota": {
+          "blocks": {
+            "rows": [],
+            "total": 0,
+            "withheld": []
+          },
+          "forecasts": [],
+          "installation_state": "integration_not_installed",
+          "last_reading_at": null,
+          "message": "Quota isn't recorded yet. Run `cctally setup --antigravity` for the agy status line, or `cctally setup --antigravity-hooks` for the App and IDE.",
+          "milestones": [],
+          "sets": []
+        },
+        "sessions": {
+          "rows": [],
+          "total_sessions": 0,
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": null,
+            "calls": 0,
+            "cost_usd": null,
+            "input_tokens": null,
+            "models": [],
+            "output_tokens": null,
+            "priced_calls": 0,
+            "thinking_tokens": null,
+            "total_tokens": 0,
+            "unpriced_calls": 0,
+            "unverified_calls": 0,
+            "visible_output_tokens": null
+          }
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "fresh",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-04-16T14:00:00Z",
+      "metadata_health": null,
+      "sync": {
+        "finished_id": 0,
+        "status": null,
+        "warnings": []
+      },
+      "warnings": [
+        {
+          "code": "antigravity_store_absent",
+          "domain": "accounting",
+          "message": "No Antigravity data was found on this Mac."
+        }
+      ]
     },
     "claude": {
       "availability": "ok",
@@ -4691,7 +5027,7 @@
                 "cache_creation_tokens": 2563859,
                 "cache_read_tokens": 1545912,
                 "cost_usd": 93.24424485,
-                "delta_cost_pct": 0.10217787419070475,
+                "delta_cost_pct": -0.20548526229474756,
                 "input_tokens": 12927000,
                 "is_current": true,
                 "label": "2026-04",
@@ -4717,8 +5053,8 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 84.599997,
-                "delta_cost_pct": 1.0317002161383286,
+                "cost_usd": 117.359994,
+                "delta_cost_pct": 0.6105392342527788,
                 "input_tokens": 14099999,
                 "is_current": false,
                 "label": "2026-03",
@@ -4726,7 +5062,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 84.599997,
+                    "cost_usd": 117.359994,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -4737,7 +5073,7 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 41.64,
+                "cost_usd": 72.87,
                 "delta_cost_pct": null,
                 "input_tokens": 6940000,
                 "is_current": false,
@@ -4746,7 +5082,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 41.64,
+                    "cost_usd": 72.87,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -4755,7 +5091,7 @@
                 "total_tokens": 8328000
               }
             ],
-            "total_cost_usd": 219.48424185,
+            "total_cost_usd": 283.47423885,
             "total_tokens": 44639770
           },
           "weekly": {
@@ -4867,7 +5203,7 @@
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
                 "cost_usd": 19.32,
-                "delta_cost_pct": -0.17010298583801367,
+                "delta_cost_pct": -0.5257731260343338,
                 "dollar_per_pct": 0.49538461538461537,
                 "input_tokens": 3220000,
                 "is_current": false,
@@ -4890,9 +5226,9 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 23.279997,
-                "delta_cost_pct": 0.14117632352941173,
-                "dollar_per_pct": 0.5060868913043478,
+                "cost_usd": 40.739994,
+                "delta_cost_pct": 0.1411763025210084,
+                "dollar_per_pct": 0.885652043478261,
                 "input_tokens": 3879999,
                 "is_current": false,
                 "label": "03-09",
@@ -4900,7 +5236,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 23.279997,
+                    "cost_usd": 40.739994,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -4914,9 +5250,9 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 20.400000000000002,
-                "delta_cost_pct": -0.06593406593406582,
-                "dollar_per_pct": 0.49756097560975615,
+                "cost_usd": 35.7,
+                "delta_cost_pct": -0.06593406593406584,
+                "dollar_per_pct": 0.8707317073170733,
                 "input_tokens": 3400000,
                 "is_current": false,
                 "label": "03-02",
@@ -4924,7 +5260,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 20.400000000000002,
+                    "cost_usd": 35.7,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -4938,9 +5274,9 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 21.84,
-                "delta_cost_pct": 0.10303030303030299,
-                "dollar_per_pct": 0.49636363636363634,
+                "cost_usd": 38.22,
+                "delta_cost_pct": 0.10303030303030282,
+                "dollar_per_pct": 0.8686363636363637,
                 "input_tokens": 3640000,
                 "is_current": false,
                 "label": "02-23",
@@ -4948,7 +5284,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 21.84,
+                    "cost_usd": 38.22,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -4962,9 +5298,9 @@
               {
                 "cache_creation_tokens": 0,
                 "cache_read_tokens": 0,
-                "cost_usd": 19.8,
+                "cost_usd": 34.650000000000006,
                 "delta_cost_pct": null,
-                "dollar_per_pct": 0.5210526315789474,
+                "dollar_per_pct": 0.911842105263158,
                 "input_tokens": 3300000,
                 "is_current": false,
                 "label": "02-16",
@@ -4972,7 +5308,7 @@
                   {
                     "chip": "sonnet",
                     "cost_pct": 100.0,
-                    "cost_usd": 19.8,
+                    "cost_usd": 34.650000000000006,
                     "display": "sonnet-4-6",
                     "model": "claude-sonnet-4-6"
                   }
@@ -4984,7 +5320,7 @@
                 "week_start_at": "2026-02-16T14:00:00Z"
               }
             ],
-            "total_cost_usd": 219.48424185000002,
+            "total_cost_usd": 283.47423885,
             "total_tokens": 44639770
           }
         },
@@ -5161,6 +5497,71 @@
             "projects": [
               {
                 "first_seen_per_week": [
+                  "2026-02-18T06:00:00Z",
+                  null,
+                  null,
+                  "2026-03-11T06:00:00Z",
+                  null,
+                  null,
+                  "2026-04-01T06:00:00Z",
+                  null,
+                  "2026-04-13T21:00:00Z"
+                ],
+                "key": "project:i5LVk5Wlql-YS_de78WR3gZ6FcBbT6swfQaw6DKHypg",
+                "last_seen_per_week": [
+                  "2026-02-18T06:00:00Z",
+                  null,
+                  null,
+                  "2026-03-11T06:00:00Z",
+                  null,
+                  null,
+                  "2026-04-01T06:00:00Z",
+                  null,
+                  "2026-04-15T23:30:00Z"
+                ],
+                "session_counts_by_window": {
+                  "1": 6,
+                  "12": 9,
+                  "4": 7,
+                  "8": 8
+                },
+                "sessions_per_week": [
+                  1,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0,
+                  1,
+                  0,
+                  6
+                ],
+                "source": "claude",
+                "weekly_cost": [
+                  34.650000000000006,
+                  0.0,
+                  0.0,
+                  40.739994,
+                  0.0,
+                  0.0,
+                  21.12,
+                  0.0,
+                  6.4799999999999995
+                ],
+                "weekly_pct": [
+                  38.0,
+                  null,
+                  null,
+                  46.0,
+                  null,
+                  null,
+                  42.0,
+                  null,
+                  5.26783818733883
+                ]
+              },
+              {
+                "first_seen_per_week": [
                   null,
                   "2026-02-25T06:00:00Z",
                   null,
@@ -5203,7 +5604,7 @@
                 "source": "claude",
                 "weekly_cost": [
                   0.0,
-                  21.84,
+                  38.22,
                   0.0,
                   0.0,
                   19.32,
@@ -5222,71 +5623,6 @@
                   null,
                   45.0,
                   8.779730312231385
-                ]
-              },
-              {
-                "first_seen_per_week": [
-                  "2026-02-18T06:00:00Z",
-                  null,
-                  null,
-                  "2026-03-11T06:00:00Z",
-                  null,
-                  null,
-                  "2026-04-01T06:00:00Z",
-                  null,
-                  "2026-04-13T21:00:00Z"
-                ],
-                "key": "project:i5LVk5Wlql-YS_de78WR3gZ6FcBbT6swfQaw6DKHypg",
-                "last_seen_per_week": [
-                  "2026-02-18T06:00:00Z",
-                  null,
-                  null,
-                  "2026-03-11T06:00:00Z",
-                  null,
-                  null,
-                  "2026-04-01T06:00:00Z",
-                  null,
-                  "2026-04-15T23:30:00Z"
-                ],
-                "session_counts_by_window": {
-                  "1": 6,
-                  "12": 9,
-                  "4": 7,
-                  "8": 8
-                },
-                "sessions_per_week": [
-                  1,
-                  0,
-                  0,
-                  1,
-                  0,
-                  0,
-                  1,
-                  0,
-                  6
-                ],
-                "source": "claude",
-                "weekly_cost": [
-                  19.8,
-                  0.0,
-                  0.0,
-                  23.279997,
-                  0.0,
-                  0.0,
-                  21.12,
-                  0.0,
-                  6.4799999999999995
-                ],
-                "weekly_pct": [
-                  38.0,
-                  null,
-                  null,
-                  46.0,
-                  null,
-                  null,
-                  42.0,
-                  null,
-                  5.26783818733883
                 ]
               },
               {
@@ -5334,7 +5670,7 @@
                 "weekly_cost": [
                   0.0,
                   0.0,
-                  20.400000000000002,
+                  35.7,
                   0.0,
                   0.0,
                   21.6,
@@ -5617,28 +5953,28 @@
             ],
             "weeks": [
               {
-                "total_cost_usd": 19.8,
+                "total_cost_usd": 34.650000000000006,
                 "total_pct": 38.0,
                 "week_label": "Feb 16",
                 "week_start_at": "2026-02-16T14:00:00Z",
                 "week_start_date": "2026-02-16"
               },
               {
-                "total_cost_usd": 21.84,
+                "total_cost_usd": 38.22,
                 "total_pct": 44.0,
                 "week_label": "Feb 23",
                 "week_start_at": "2026-02-23T14:00:00Z",
                 "week_start_date": "2026-02-23"
               },
               {
-                "total_cost_usd": 20.400000000000002,
+                "total_cost_usd": 35.7,
                 "total_pct": 41.0,
                 "week_label": "Mar 02",
                 "week_start_at": "2026-03-02T14:00:00Z",
                 "week_start_date": "2026-03-02"
               },
               {
-                "total_cost_usd": 23.279997,
+                "total_cost_usd": 40.739994,
                 "total_pct": 46.0,
                 "week_label": "Mar 09",
                 "week_start_at": "2026-03-09T14:00:00Z",
@@ -6859,7 +7195,7 @@
             },
             {
               "cache_hit_pct": 0.0,
-              "cost_usd": 23.28,
+              "cost_usd": 40.74,
               "duration_min": 0,
               "key": "session:qNGz3wAp21a5rexikSqNttR7Irb8HQTnhkG55c_wLMI",
               "model": "claude-sonnet-4-6",
@@ -6869,7 +7205,7 @@
             },
             {
               "cache_hit_pct": 0.0,
-              "cost_usd": 20.4,
+              "cost_usd": 35.7,
               "duration_min": 0,
               "key": "session:pK3FIebHDY33mZZKDylBPjb_6GuXv84ruKOXho0hSHQ",
               "model": "claude-sonnet-4-6",
@@ -6879,7 +7215,7 @@
             },
             {
               "cache_hit_pct": 0.0,
-              "cost_usd": 21.84,
+              "cost_usd": 38.22,
               "duration_min": 0,
               "key": "session:OPW7k4AevX61XtOMCZuCNxmWCjfCWbwJY0vrRKtYIW8",
               "model": "claude-sonnet-4-6",
@@ -6889,7 +7225,7 @@
             },
             {
               "cache_hit_pct": 0.0,
-              "cost_usd": 19.8,
+              "cost_usd": 34.65,
               "duration_min": 0,
               "key": "session:7WYMoaw_OACRiTlsEntaZx-nVslSvHWdIaCwwL22ShY",
               "model": "claude-sonnet-4-6",
@@ -7381,7 +7717,7 @@
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
         "cost_usd": 19.32,
-        "delta_cost_pct": -0.17010298583801367,
+        "delta_cost_pct": -0.5257731260343338,
         "dollar_per_pct": 0.49538461538461537,
         "input_tokens": 3220000,
         "is_current": false,
@@ -7404,9 +7740,9 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 23.279997,
-        "delta_cost_pct": 0.14117632352941173,
-        "dollar_per_pct": 0.5060868913043478,
+        "cost_usd": 40.739994,
+        "delta_cost_pct": 0.1411763025210084,
+        "dollar_per_pct": 0.885652043478261,
         "input_tokens": 3879999,
         "is_current": false,
         "label": "03-09",
@@ -7414,7 +7750,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 23.279997,
+            "cost_usd": 40.739994,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -7428,9 +7764,9 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 20.400000000000002,
-        "delta_cost_pct": -0.06593406593406582,
-        "dollar_per_pct": 0.49756097560975615,
+        "cost_usd": 35.7,
+        "delta_cost_pct": -0.06593406593406584,
+        "dollar_per_pct": 0.8707317073170733,
         "input_tokens": 3400000,
         "is_current": false,
         "label": "03-02",
@@ -7438,7 +7774,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 20.400000000000002,
+            "cost_usd": 35.7,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -7452,9 +7788,9 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 21.84,
-        "delta_cost_pct": 0.10303030303030299,
-        "dollar_per_pct": 0.49636363636363634,
+        "cost_usd": 38.22,
+        "delta_cost_pct": 0.10303030303030282,
+        "dollar_per_pct": 0.8686363636363637,
         "input_tokens": 3640000,
         "is_current": false,
         "label": "02-23",
@@ -7462,7 +7798,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 21.84,
+            "cost_usd": 38.22,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -7476,9 +7812,9 @@
       {
         "cache_creation_tokens": 0,
         "cache_read_tokens": 0,
-        "cost_usd": 19.8,
+        "cost_usd": 34.650000000000006,
         "delta_cost_pct": null,
-        "dollar_per_pct": 0.5210526315789474,
+        "dollar_per_pct": 0.911842105263158,
         "input_tokens": 3300000,
         "is_current": false,
         "label": "02-16",
@@ -7486,7 +7822,7 @@
           {
             "chip": "sonnet",
             "cost_pct": 100.0,
-            "cost_usd": 19.8,
+            "cost_usd": 34.650000000000006,
             "display": "sonnet-4-6",
             "model": "claude-sonnet-4-6"
           }
@@ -7498,7 +7834,7 @@
         "week_start_at": "2026-02-16T14:00:00Z"
       }
     ],
-    "total_cost_usd": 219.48424185000002,
+    "total_cost_usd": 283.47423885,
     "total_tokens": 44639770
   }
 }

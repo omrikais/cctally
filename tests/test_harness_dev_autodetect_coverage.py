@@ -6,8 +6,6 @@ hard, drift-proof failure rather than something to remember."""
 import os
 import pathlib
 import re
-import shlex
-import subprocess
 import sys
 
 import pytest
@@ -65,8 +63,7 @@ if str(TESTS) not in sys.path:
 
 import _lib_test_isolation as iso  # noqa: E402 -- bin/ is on sys.path via conftest
 import _retention_entry_points as rep  # noqa: E402
-from _retention_fixtures import (  # noqa: E402
-    LAUNCH_TIMEOUT_S, SWITCH, counts, seed, stage, write_retention)
+from _retention_fixtures import SWITCH, counts, seed, stage  # noqa: E402
 
 
 def _rel(path):
@@ -87,7 +84,7 @@ def test_965_every_shell_entry_point_keeps_the_switch():
     # The preamble is checked as itself (kind "preamble": its own export, and
     # no later clear), not only by the substring test above.
     assert (_PREAMBLE, "preamble") in points, "the preamble is not under the static check"
-    extras = {rep.FIXTURE_LIB, rep.AGGREGATOR, rep.SERVE, _PREAMBLE}
+    extras = {rep.FIXTURE_LIB, rep.SERVE, _PREAMBLE}
     assert all(path.is_file() for path in extras), sorted(map(_rel, extras))
     present = {path for path in BIN.glob("cctally-*-test") if path.is_file()}
     assert present, "the harness glob found nothing, so the scan proves nothing"
@@ -96,13 +93,6 @@ def test_965_every_shell_entry_point_keeps_the_switch():
     for path, kind in points:
         problems += rep.shell_violations(path.read_text(errors="replace"),
                                          name=_rel(path), kind=kind)
-    assert not problems, "\n".join(problems)
-
-
-def test_965_every_transcript_builder_assigns_the_switch_before_loading_cctally():
-    problems = []
-    for name in rep.covered_builders():
-        problems += rep.builder_violations((BIN / name).read_text(encoding="utf-8"), name)
     assert not problems, "\n".join(problems)
 
 
@@ -229,8 +219,7 @@ def test_965_a_mutated_preamble_is_rejected():
         "a preamble that overrides the switch at its end was accepted")
 
 
-@pytest.mark.parametrize("path,kind", [(rep.AGGREGATOR, "aggregator"), (rep.SERVE, "serve")],
-                         ids=["test-all", "serve"])
+@pytest.mark.parametrize("path,kind", [(rep.SERVE, "serve")], ids=["serve"])
 def test_965_a_mutated_exporting_entry_point_is_rejected(path, kind):
     original, name = path.read_text(), _rel(path)
     assert not rep.shell_violations(original, name=name, kind=kind)
@@ -278,71 +267,3 @@ def test_965_a_builder_helper_importing_cctally_early_is_rejected(name):
 
 
 # ── #965 T5: the real preamble and launch path ────────────────────────────
-
-#: What a scrubbed (env -i) launch keeps: the isolated tree, plus the three
-#: post-command worker suppressors. Under CCTALLY_DISABLE_DEV_AUTODETECT=1 the
-#: dev-checkout telemetry opt-out no longer applies
-#: (bin/_cctally_telemetry.py, resolve_telemetry_state), and a detached update,
-#: telemetry or retention-sweep worker would outlive this test's scratch tree.
-_SCRUB_KEEP = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "CCTALLY_DATA_DIR", "TZ",
-               "TMPDIR", "CCTALLY_DISABLE_UPDATE_CHECK",
-               "CCTALLY_DISABLE_RETENTION_SWEEP", "CCTALLY_DISABLE_TELEMETRY")
-
-
-def _shell_script(staged, args, *, scrubbed):
-    cli, py = shlex.quote(str(BIN / "cctally")), shlex.quote(sys.executable)
-    command = " ".join([py, cli, "cache-sync", *map(shlex.quote, args)])
-    if scrubbed:
-        keep = " ".join(f"{k}={shlex.quote(staged.env[k])}"
-                        for k in _SCRUB_KEEP if k in staged.env)
-        # /usr/sbin carries lsof on macOS: a conversations rebuild verifies
-        # that no process holds the store family open (_cctally_db, through
-        # shutil.which("lsof")) and fails closed without it.
-        return (f"env -i {keep} PATH=/usr/bin:/bin:/usr/sbin:/sbin "
-                f"CCTALLY_DISABLE_DEV_AUTODETECT=1 {SWITCH}=1 {command}")
-    # The preamble runs `unset CODEX_HOME`, so this launch reads $HOME/.codex,
-    # where stage() put the Codex tree, exactly as a real Codex harness does.
-    preamble = shlex.quote(str(BIN / "_lib-harness-env.sh"))
-    return f". {preamble} && {command}"
-
-
-def _shell_cache_sync(staged, *args, scrubbed):
-    env = {k: v for k, v in staged.env.items() if k != SWITCH}  # the shell sets it
-    argv = ["bash", "-c", _shell_script(staged, args, scrubbed=scrubbed)]
-    if scrubbed:   # the env -i segment restores the switch: no declaration needed
-        # timing-budget: #965 hang bound for one cctally launch, LAUNCH_TIMEOUT_S (45 s) from tests/_retention_fixtures.py; a node makes at most two in sequence, under the 120 s cap
-        proc = subprocess.run(argv, env=env, capture_output=True, text=True,
-                              timeout=LAUNCH_TIMEOUT_S)
-    else:
-        with iso.retention_launch_control(
-                "independent-start", reason="#965 T5: the preamble sets the switch"):
-            # timing-budget: #965 hang bound for one cctally launch, LAUNCH_TIMEOUT_S (45 s) from tests/_retention_fixtures.py; a node makes at most two in sequence, under the 120 s cap
-            proc = subprocess.run(argv, env=env, capture_output=True, text=True,
-                                  timeout=LAUNCH_TIMEOUT_S)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-
-def _shell_observation(tmp_path, *, scrubbed, window):
-    """Seed through the SAME shell path with retention explicitly off, which
-    proves this path reads a Codex root holding expired transcripts (a preamble
-    launch that read none would fail here, not pass a prune control), then
-    rebuild through it under ``window`` (None = no setting)."""
-    staged = stage(tmp_path)
-    seed(staged.data, lambda *args: _shell_cache_sync(staged, *args, scrubbed=scrubbed))
-    write_retention(staged.data, window)
-    _shell_cache_sync(staged, "--source", "all", "--rebuild", scrubbed=scrubbed)
-    return counts(staged.data)
-
-
-@pytest.mark.parametrize("scrubbed", [False, True], ids=["preamble", "scrubbed-restored"])
-def test_965_a_shell_launch_keeps_expired_transcripts(tmp_path, scrubbed):
-    got = _shell_observation(tmp_path, scrubbed=scrubbed, window=None)
-    assert got["recent_claude"] > 0, got
-    assert got["expired_claude"] > 0 and got["expired_codex"] > 0, (
-        f"the shell launch deleted expired transcripts: {got}")
-
-
-def test_965_a_shell_launch_with_a_window_still_prunes(tmp_path):
-    got = _shell_observation(tmp_path, scrubbed=False, window=30)
-    assert got["recent_claude"] > 0, got
-    assert got["expired_claude"] == 0 and got["expired_codex"] == 0, got

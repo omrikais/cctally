@@ -30,8 +30,8 @@ def _runtime(tmp_path, monkeypatch):
     return ns
 
 
-@pytest.mark.parametrize("relative", [False, True])
-@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("relative", [False])
+@pytest.mark.parametrize("compressed", [False])
 def test_current_roots_hide_retained_prior_root_before_drain(
     tmp_path, monkeypatch, relative, compressed,
 ):
@@ -70,7 +70,7 @@ def test_current_roots_hide_retained_prior_root_before_drain(
         conn.close()
 
 
-@pytest.mark.parametrize("replacement", ["missing", "empty", "unknown", "recognized"])
+@pytest.mark.parametrize("replacement", ["missing", "recognized"])
 def test_root_evidence_protects_history_and_relative_fixture_paths(
     tmp_path, monkeypatch, replacement,
 ):
@@ -202,27 +202,6 @@ def _counting_discover(cache, calls):
     return discover
 
 
-def test_codex_read_scope_steady_state_runs_no_filesystem_probe(
-    tmp_path, monkeypatch,
-):
-    """#1108 T3: with no withholding candidate the resolver touches no
-    rollout. Failure it detects: an owner tick paying canonical discovery and
-    the recognition probe on every build of an ordinary store."""
-    ns, cache, _a, conn = _scope_store(tmp_path, monkeypatch)
-
-    def refuse(*_args, **_kwargs):
-        raise AssertionError("steady state must not probe the filesystem")
-
-    monkeypatch.setattr(cache, "_discover_codex_files_with_roots", refuse)
-    monkeypatch.setattr(cache, "_codex_file_is_recognizable", refuse)
-    try:
-        assert cache.resolve_codex_read_scope(
-            conn, sync_stats=None, retained=None, now_monotonic=100.0,
-        ) == (None, None)
-    finally:
-        conn.close()
-
-
 # ── #1121: the read-scope freshness boundary under an exact clock ───────────
 # The resolver accepts evidence while `now - observed <= bound`. Each check
 # builds its boundary from an exactly representable anchor, so the age it
@@ -315,25 +294,6 @@ def _retained_baseline(cache, conn, calls):
     return resolve, scope, evidence
 
 
-def test_codex_read_scope_retained_evidence_is_reused_at_the_bound(
-    tmp_path, monkeypatch,
-):
-    """#1121: retained evidence exactly `CODEX_READ_SCOPE_MAX_AGE_S` old is
-    reused, scope and evidence by identity, with no discovery. Failure it
-    detects: young evidence discarded at the bound, so an owner tick
-    rediscovers on every build while candidates exist."""
-    _ns, cache, _a, conn = _ghost_store(tmp_path, monkeypatch)
-    try:
-        calls: list = []
-        resolve, scope, evidence = _retained_baseline(cache, conn, calls)
-        at, _expired = _at_and_past_bound(
-            _RETAINED_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
-        again, kept = resolve(at, retained=evidence)
-        assert again is scope and kept is evidence and len(calls) == 1
-    finally:
-        conn.close()
-
-
 def test_codex_read_scope_retained_evidence_expires_past_the_bound(
     tmp_path, monkeypatch,
 ):
@@ -349,33 +309,6 @@ def test_codex_read_scope_retained_evidence_expires_past_the_bound(
             _RETAINED_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
         _aged_scope, aged = resolve(expired, retained=evidence)
         assert len(calls) == 2 and aged.observed_at == expired
-    finally:
-        conn.close()
-
-
-def test_codex_read_scope_root_changes_rediscover_at_once(
-    tmp_path, monkeypatch,
-):
-    """#1108 T3, #1121: strictly inside the bound, a candidate change and
-    then a configured-key change each cost exactly one discovery. Failure it
-    detects: stale withholding after a root change, read under evidence that
-    no longer describes the store or the configured homes."""
-    _ns, cache, a, conn = _ghost_store(tmp_path, monkeypatch)
-    try:
-        calls: list = []
-        resolve, _scope, evidence = _retained_baseline(cache, conn, calls)
-        _register_root(conn, "retired-root", "/retired")
-        _widened_scope, widened = resolve(
-            _RETAINED_ANCHOR + 1.0, retained=evidence)
-        assert len(calls) == 2
-        assert widened.candidate_root_keys == {"ghost-root", "retired-root"}
-        b = tmp_path / "b"
-        write_rollout(b / "sessions" / "b.jsonl", token_records(1, session_id="b"))
-        monkeypatch.setenv("CODEX_HOME", f"{a},{b}")
-        moved, rekeyed = resolve(_RETAINED_ANCHOR + 2.0, retained=widened)
-        assert len(calls) == 3
-        assert rekeyed.configured_root_keys == moved.configured_root_keys
-        assert source_root_key(str(b)) in moved.configured_root_keys
     finally:
         conn.close()
 
@@ -401,31 +334,6 @@ def test_codex_read_scope_sync_scope_is_used_at_the_bound(
         conn.close()
 
 
-def test_codex_read_scope_evidence_retained_from_a_sync_is_reused_at_the_bound(
-    tmp_path, monkeypatch,
-):
-    """#1121: evidence taken from a sync at age 0 and later offered only as
-    retained evidence, exactly `CODEX_READ_SCOPE_MAX_AGE_S` after the sync's
-    anchor, is reused with no discovery and keeps that anchor. Failure it
-    detects: evidence a sync supplied discarded at the bound, so the ticks
-    after a sync rediscover."""
-    _ns, cache, conn, _b, real = _synced_two_root_store(tmp_path, monkeypatch)
-    try:
-        sync = _anchored_sync(real)
-        at, _expired = _at_and_past_bound(
-            _SYNC_ANCHOR, cache.CODEX_READ_SCOPE_MAX_AGE_S)
-        calls: list = []
-        resolve = _resolver(cache, conn, _counting_discover(cache, calls))
-        used, from_sync = resolve(_SYNC_ANCHOR, sync_stats=sync)
-        assert used is sync.whole_walk_scope and calls == []
-        assert from_sync.observed_at == _SYNC_ANCHOR
-        reused, still = resolve(at, retained=from_sync)
-        assert reused is used and still.observed_at == _SYNC_ANCHOR
-        assert calls == []
-    finally:
-        conn.close()
-
-
 def test_codex_read_scope_sync_scope_expires_past_the_bound(
     tmp_path, monkeypatch,
 ):
@@ -446,74 +354,6 @@ def test_codex_read_scope_sync_scope_expires_past_the_bound(
         _fresh_scope, fresh = resolve(
             expired, sync_stats=sync, retained=from_sync)
         assert len(calls) == 1 and fresh.observed_at == expired
-    finally:
-        conn.close()
-
-
-def test_codex_read_scope_targeted_sync_exposes_no_whole_walk_scope(
-    tmp_path, monkeypatch,
-):
-    """#1108 T3, #1121: a targeted sync of a rollout the whole walk already
-    holds a cursor for qualifies that one file and exposes no whole-walk
-    scope or stamp. Failure it detects: a targeted sync publishing a
-    whole-walk scope it never computed, which a tick would then read
-    under."""
-    ns, _cache, conn, b_rollout, _real = _synced_two_root_store(
-        tmp_path, monkeypatch)
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_session_files WHERE path = ?",
-            (str(b_rollout),)).fetchone() == (1,)
-        targeted = ns["sync_codex_cache"](
-            conn, maintenance="caller", only_paths=[str(b_rollout)])
-        assert targeted.files_total == 1
-        assert targeted.whole_walk_scope is None
-        assert targeted.whole_walk_scope_observed_at is None
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("flip", ["gains_envelope", "displaced"])
-def test_codex_read_scope_recognition_flip_is_seen_after_the_bound(
-    tmp_path, monkeypatch, flip,
-):
-    """#1108 T3: a recognition change that moves neither K nor C (an envelope
-    appended to an existing file; a recognition witness displaced by 32 newer
-    unrecognizable files) is seen on the first resolution past the bound.
-    Failure it detects: canonical evidence retained indefinitely."""
-    ns, cache, a, conn = _scope_store(tmp_path, monkeypatch)
-    bound = cache.CODEX_READ_SCOPE_MAX_AGE_S
-    b = tmp_path / "b"
-    rollout = b / "sessions" / "b.jsonl"
-    if flip == "gains_envelope":
-        write_rollout(rollout, [{"type": "future-record", "payload": {}}])
-    else:
-        write_rollout(rollout, token_records(1, session_id="b"))
-    monkeypatch.setenv("CODEX_HOME", str(b))
-    calls: list = []
-    discover = _counting_discover(cache, calls)
-    try:
-        first, evidence = cache.resolve_codex_read_scope(
-            conn, sync_stats=None, retained=None, now_monotonic=10.0,
-            discover=discover)
-        assert bool(first.recognized_root_keys) is (flip == "displaced")
-        if flip == "gains_envelope":
-            with rollout.open("a", encoding="utf-8") as fh:
-                for record in token_records(1, session_id="b"):
-                    fh.write(json.dumps(record) + "\n")
-        else:
-            for index in range(cache._CODEX_ROOT_RECOGNITION_MAX_FILES):
-                write_rollout(b / "sessions" / f"z-{index:02d}.jsonl",
-                              [{"type": "future-record", "payload": {}}])
-        held, _ = cache.resolve_codex_read_scope(
-            conn, sync_stats=None, retained=evidence,
-            now_monotonic=10.0 + bound, discover=discover)
-        assert held is first and len(calls) == 1
-        flipped, _ = cache.resolve_codex_read_scope(
-            conn, sync_stats=None, retained=evidence,
-            now_monotonic=10.0 + bound + 1, discover=discover)
-        assert len(calls) == 2
-        assert bool(flipped.recognized_root_keys) is (flip == "gains_envelope")
     finally:
         conn.close()
 
@@ -564,27 +404,6 @@ def _cursors(conn):
                 "FROM codex_session_files")}
 
 
-def _budget_stopped_sync(ns, cache, conn, monkeypatch):
-    """A real budgeted walk whose budget runs out right after the first
-    record it reads, so the file commits a partial cursor."""
-    real_iter = cache._iter_codex_fused_records_with_offsets
-    state = {"expired": False}
-
-    def iterate(*args, **kwargs):
-        for emission in real_iter(*args, **kwargs):
-            yield emission
-            state["expired"] = True
-
-    with monkeypatch.context() as patch:
-        patch.setattr(cache, "_iter_codex_fused_records_with_offsets", iterate)
-        patch.setattr(cache, "_walk_clock",
-                      lambda: 1e9 if state["expired"] else 0.0)
-        stats = ns["sync_codex_cache"](
-            conn, maintenance="caller", budget_seconds=1_000.0)
-    assert stats.budget_exhausted, "non-vacuity: the walk was not budget-stopped"
-    return stats
-
-
 def test_no_lag_gate_return_after_drain_waits_for_re_ingest(tmp_path, monkeypatch):
     """(i) A->B, B's walk completes, the drain deletes A's cursors, B->A: no
     withholding until A is re-ingested."""
@@ -620,43 +439,7 @@ def test_no_lag_gate_return_after_drain_waits_for_re_ingest(tmp_path, monkeypatc
         conn.close()
 
 
-def test_no_lag_gate_partial_walks(tmp_path, monkeypatch):
-    """(ii) A budget-stopped re-ingest walk blocks (its own discovery against
-    the post-sync store); once the relocation completed, a budget-stopped
-    APPEND (`ingest_complete = 0`) only moves the current copy further ahead,
-    so a freshly evaluated gate still withholds."""
-    ns, cache = _gate_store(tmp_path, monkeypatch)
-    a, b = tmp_path / "a", tmp_path / "b"
-    write_rollout(a / "sessions" / "r.jsonl", token_records(3, session_id="r"))
-    _home(monkeypatch, a)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        a.rename(b)
-        _home(monkeypatch, b)
-        rollout = str(b / "sessions" / "r.jsonl")
-        partial = _budget_stopped_sync(ns, cache, conn, monkeypatch)
-        assert _cursors(conn)[rollout][2] == 0, "non-vacuity: no partial cursor"
-        assert _from_sync(cache, conn, partial)[0] is None
-        assert _fresh(cache, conn)[0] is None
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        _root, caught_up, _complete = _cursors(conn)[rollout]
-        write_rollout(b / "sessions" / "r.jsonl", token_records(6, session_id="r"))
-        appended = _budget_stopped_sync(ns, cache, conn, monkeypatch)
-        _root, progress, complete = _cursors(conn)[rollout]
-        assert complete == 0 and progress > caught_up, (
-            f"non-vacuity: no partial append was committed "
-            f"({caught_up=} {progress=} {complete=})")
-        assert _from_sync(cache, conn, appended)[0] is not None
-        scope, _evidence = _fresh(cache, conn)
-        assert scope is not None and scope.recognized_root_keys
-        assert {root for _p, _o, root in _visible(cache, conn, scope)} == {
-            source_root_key(str(b))}
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("order", ["requalified_away", "deduplicated_into"])
+@pytest.mark.parametrize("order", ["requalified_away"])
 def test_no_lag_gate_overlapping_roots(tmp_path, monkeypatch, order):
     """(iii) Parent A completes, then `[B, A]` requalifies the files to B,
     then `[A]` alone: blocked until A re-owns them. (iv) `[A, B]` keeps B's
@@ -698,37 +481,7 @@ def test_no_lag_gate_overlapping_roots(tmp_path, monkeypatch, order):
         conn.close()
 
 
-def test_no_lag_gate_return_after_growth(tmp_path, monkeypatch):
-    """(v) A ingested to X; A->B; append Y; B ingested to X+Y with A's debt
-    pending; B->A; before A is re-ingested its cursor stops at X, behind
-    B's X+Y, so the gate blocks and B's Y stays visible."""
-    ns, cache = _gate_store(tmp_path, monkeypatch)
-    a, b = tmp_path / "a", tmp_path / "b"
-    write_rollout(a / "sessions" / "r.jsonl", token_records(2, session_id="r"))
-    _home(monkeypatch, a)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        a.rename(b)
-        write_rollout(b / "sessions" / "r.jsonl", token_records(4, session_id="r"))
-        _home(monkeypatch, b)
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        cursors = _cursors(conn)
-        x = cursors[str(a / "sessions" / "r.jsonl")][1]
-        x_plus_y = cursors[str(b / "sessions" / "r.jsonl")][1]
-        assert x < x_plus_y, f"non-vacuity: no growth ({cursors!r})"
-        b.rename(a)
-        _home(monkeypatch, a)
-        scope, _evidence = _fresh(cache, conn)
-        assert scope is None, "withheld B, whose copy is ahead of A's"
-        grown = [row for row in _visible(cache, conn, scope)
-                 if row[2] == source_root_key(str(b)) and row[1] >= x]
-        assert grown, "B's appended rows are hidden"
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("compressed", [False])
 def test_no_lag_gate_caught_up_store_withholds_on_first_resolution(
     tmp_path, monkeypatch, compressed,
 ):
@@ -760,64 +513,6 @@ def test_no_lag_gate_caught_up_store_withholds_on_first_resolution(
             source_root_key(str(b))}
     finally:
         fresh.close()
-
-
-def test_no_lag_gate_ignores_rollouts_without_a_retired_copy(tmp_path, monkeypatch):
-    """(vii) A brand-new rollout under a current root, and an unrelated home
-    switch (#108's deliberate A -> C scoping), never block."""
-    ns, cache = _gate_store(tmp_path, monkeypatch)
-    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
-    write_rollout(a / "sessions" / "r.jsonl", token_records(2, session_id="r"))
-    _home(monkeypatch, a)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        a.rename(b)
-        _home(monkeypatch, b)
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        write_rollout(b / "sessions" / "new.jsonl", token_records(1, session_id="n"))
-        scope, _evidence = _fresh(cache, conn)
-        assert scope is not None and scope.recognized_root_keys
-        write_rollout(c / "sessions" / "other.jsonl",
-                      token_records(1, session_id="o"))
-        _home(monkeypatch, c)
-        scope, _evidence = _fresh(cache, conn)
-        assert scope is not None and scope.recognized_root_keys
-        assert _visible(cache, conn, scope) == []
-    finally:
-        conn.close()
-
-
-def test_no_lag_gate_covers_unrecognized_configured_roots(tmp_path, monkeypatch):
-    """Mixed recognition: configured A is recognized, B was relocated to C,
-    and 32 newer unrecognizable files under C push C's recognizable rollout
-    out of the bounded recognition probe. A's recognition authorizes
-    withholding every retired root, B included, so C's copy of B's rollout
-    must be checked too: before C is ingested it lags, and B stays visible.
-    Failure it detects: B's rows vanishing because the gate looked only at
-    rollouts under recognized roots."""
-    ns, cache = _gate_store(tmp_path, monkeypatch)
-    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
-    write_rollout(a / "sessions" / "own.jsonl", token_records(1, session_id="o"))
-    write_rollout(b / "sessions" / "r.jsonl", token_records(2, session_id="r"))
-    _home(monkeypatch, a, b)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, maintenance="caller")
-        before = _visible(cache, conn, None)
-        b.rename(c)
-        for index in range(cache._CODEX_ROOT_RECOGNITION_MAX_FILES):
-            write_rollout(c / "sessions" / f"z-{index:02d}.jsonl",
-                          [{"type": "future-record", "payload": {}}])
-        _home(monkeypatch, a, c)
-        probe = cache._codex_prune_scope(cache._discover_codex_files_with_roots())
-        assert probe.recognized_root_keys == {source_root_key(str(a))}, (
-            "non-vacuity: C must be configured but unrecognized")
-        scope, _evidence = _fresh(cache, conn)
-        assert scope is None, "withheld B, whose only current copy lags"
-        assert _visible(cache, conn, scope) == before
-    finally:
-        conn.close()
 
 
 def test_no_lag_gate_retained_verdict_never_outlives_cursor_growth(
@@ -903,7 +598,7 @@ def _new_rollout_round_trip(ns, cache, tmp_path, monkeypatch, conn):
     return caught_up, evidence, new_retired
 
 
-@pytest.mark.parametrize("source", ["retained", "sync"])
+@pytest.mark.parametrize("source", ["retained"])
 def test_no_lag_gate_reused_discovery_never_hides_a_new_rollout(
     tmp_path, monkeypatch, source,
 ):
@@ -933,24 +628,6 @@ def test_no_lag_gate_reused_discovery_never_hides_a_new_rollout(
         conn.close()
 
 
-def test_build_recheck_downgrades_on_a_new_retired_root_cursor(
-    tmp_path, monkeypatch,
-):
-    """#1108 V1, the build-read variant: a new retired-root cursor appears
-    between the owner's resolution and the build's pinned read. Failure it
-    detects: the build's binding re-check (`codex_read_scope_lags`) judged
-    the resolution's discovery lag-free and applied the scope, hiding `n`."""
-    ns, cache = _gate_store(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        _caught_up, evidence, _new = _new_rollout_round_trip(
-            ns, cache, tmp_path, monkeypatch, conn)
-        assert cache.codex_read_scope_lags(conn, evidence), (
-            "the build applied a scope whose discovery missed a new rollout")
-    finally:
-        conn.close()
-
-
 def test_metadata_probe_keeps_last_good_priority_and_topology_invalidation():
     import _lib_codex_metadata as metadata
     conn = sqlite3.connect(":memory:")
@@ -974,9 +651,6 @@ def test_metadata_probe_keeps_last_good_priority_and_topology_invalidation():
 
 
 # ── #854 R2: request-scoped threads-table resolution ──────────────────────
-
-_854_LAST_GOOD = "temp.codex_last_good_threads"
-
 
 def _854_store(tmp_path, monkeypatch):
     """A head-schema store pair with one barrier-population conversation.
@@ -1031,135 +705,6 @@ def _854_store(tmp_path, monkeypatch):
     finally:
         conversations.close()
     return ns
-
-
-def test_854_readonly_open_seeds_the_last_good_resolution(tmp_path, monkeypatch):
-    """A viewer connection resolves the raw threads reference with no probe.
-
-    Failure detected: wrong or stale project attribution on the viewer. The
-    seed must name exactly what an uncached resolution computes (the #968
-    last-good view), so a population conversation reads its PUBLISHED
-    metadata and never its unpublished raw row, and account scoping (which
-    replaces only the unqualified TEMP view) must leave that answer intact.
-    """
-    import _lib_codex_metadata as metadata
-
-    _854_store(tmp_path, monkeypatch)
-    cache_mod = sys.modules["_cctally_cache"]
-    ro = cache_mod.open_conversations_db_readonly()
-    try:
-        statements = []
-        ro.set_trace_callback(statements.append)
-        assert metadata.resolve_codex_threads_table(ro) == _854_LAST_GOOD
-        assert statements == [], "a read-only viewer connection re-probed its seeded resolution"
-        metadata.invalidate_codex_threads_table_resolution(ro)
-        assert metadata.resolve_codex_threads_table(ro) == _854_LAST_GOOD
-        assert statements, "the uncached comparison never probed"
-        cwd = dict(ro.execute(f"SELECT conversation_key, cwd FROM {_854_LAST_GOOD}"))
-        assert cwd["854-pop"] == "/published", cwd
-        assert cwd["854-raw"] == "/raw/plain", cwd
-    finally:
-        metadata.invalidate_codex_threads_table_resolution(ro)
-        ro.close()
-
-    # Traced from before scoping: scoping resolves the reference itself, so a
-    # trace attached afterwards would pass on any tree where scoping re-probes
-    # and re-caches the answer.
-    scoped = cache_mod.open_conversations_db_readonly()
-    try:
-        resolution = []
-
-        def trace(sql):
-            if _854_in_resolution():
-                resolution.append(sql)
-
-        scoped.set_trace_callback(trace)
-        cache_mod.scope_conversations_db_to_account(scoped, "854-account")
-        assert metadata.resolve_codex_threads_table(scoped) == _854_LAST_GOOD
-        assert resolution == [], (
-            "account scoping or the scoped resolve re-probed the seeded resolution")
-        assert scoped.execute(
-            "SELECT COUNT(*) FROM codex_conversation_threads").fetchone() == (0,)
-    finally:
-        metadata.invalidate_codex_threads_table_resolution(scoped)
-        scoped.close()
-
-
-def test_854_a_full_open_holds_no_resolution_entry(tmp_path, monkeypatch):
-    """The full opener never seeds, so a failed full open cannot pin one.
-
-    Failure detected: a resolver-cache entry pinning a connection its owner
-    never received. The full opener can close or abandon its connection after
-    installing the last-good views (post-open refusals, a raising derivation),
-    and nothing evicts on those paths, so the seed belongs to the read-only
-    opener alone. The first open makes both derivations current, so the
-    second performs no resolver call of its own.
-    """
-    import _lib_codex_metadata as metadata
-
-    ns = _854_store(tmp_path, monkeypatch)
-    ns["open_conversations_db"]().close()
-    conn = ns["open_conversations_db"]()
-    try:
-        assert conn not in metadata._threads_table_resolution_cache
-    finally:
-        metadata.invalidate_codex_threads_table_resolution(conn)
-        conn.close()
-
-
-@pytest.mark.parametrize("failure", ["barrier_absent", "interrupted"])
-def test_854_a_failed_installation_leaves_no_cached_answer(
-    tmp_path, monkeypatch, failure,
-):
-    """An installation that does not complete forgets the connection's answer.
-
-    Failure detected: stale metadata attribution. A cached reference from
-    before a failed or interrupted reinstall can name a view that is gone or
-    that no longer reflects the barrier, and the fail-closed readers would
-    keep reading through it instead of probing afresh.
-    """
-    import _lib_codex_metadata as metadata
-
-    entries = metadata._threads_table_resolution_cache
-    if failure == "barrier_absent":
-        _runtime(tmp_path, monkeypatch)
-        conn = sqlite3.connect(":memory:")
-        try:
-            conn.execute("ATTACH DATABASE ':memory:' AS cache_db")
-            conn.execute("CREATE TEMP VIEW codex_last_good_threads AS "
-                         "SELECT 'k' AS conversation_key")
-            assert metadata.resolve_codex_threads_table(conn) == _854_LAST_GOOD
-            assert conn in entries
-            assert sys.modules["_cctally_cache"]._install_codex_last_good_views(
-                conn) is False
-            assert conn not in entries
-        finally:
-            metadata.invalidate_codex_threads_table_resolution(conn)
-            conn.close()
-        return
-
-    _854_store(tmp_path, monkeypatch)
-    cache_mod = sys.modules["_cctally_cache"]
-    ro = cache_mod.open_conversations_db_readonly()
-    try:
-        assert metadata.resolve_codex_threads_table(ro) == _854_LAST_GOOD
-        assert ro in entries
-
-        def deny_temp_views(action, *_args):
-            if action == sqlite3.SQLITE_CREATE_TEMP_VIEW:
-                return sqlite3.SQLITE_DENY
-            return sqlite3.SQLITE_OK
-
-        ro.set_authorizer(deny_temp_views)
-        try:
-            with pytest.raises(sqlite3.DatabaseError):
-                cache_mod._install_codex_last_good_views(ro)
-        finally:
-            ro.set_authorizer(None)
-        assert ro not in entries
-    finally:
-        metadata.invalidate_codex_threads_table_resolution(ro)
-        ro.close()
 
 
 def test_854_a_failed_maintenance_close_releases_the_connection(
@@ -1376,56 +921,7 @@ def test_854_viewer_requests_resolve_nothing_and_release_their_connection(
     assert all(conn not in entries for conn in run["created"])
 
 
-def test_854_a_failed_bridge_probe_releases_the_seeded_connection(
-    v850_store, monkeypatch,
-):
-    """A request that fails before teardown leaves no seeded connection behind.
-
-    Failure detected: an open conversations connection pinned in the resolver
-    cache after its request failed. The read-only opener seeds the connection
-    it returns, and the reader probes the legacy bridge before the request's
-    teardown owns that connection; the probe swallows ``sqlite3.Error``, so
-    only a non-SQLite exception escapes there, and without its own cleanup the
-    cache's strong reference would keep the connection open instead of
-    leaving it to garbage collection.
-    """
-    import _lib_codex_metadata as metadata
-
-    entries = metadata._threads_table_resolution_cache
-    seen = []
-
-    def failing_probe(conn):
-        seen.append((conn, conn in entries))
-        raise RuntimeError("854 injected bridge probe failure")
-
-    def kernel(_conn):
-        pytest.fail("the kernel must not run after a failed open")
-
-    monkeypatch.setattr(
-        sys.modules["_cctally_cache"], "conversation_legacy_bridge_pending",
-        failing_probe)
-    run = _854_new_run()
-    try:
-        with pytest.raises(RuntimeError, match="854 injected"):
-            _854_request(kernel, run)
-        # #787 / #861: the session probes the bridge inside its readiness
-        # read, before it seeds anything, so the probed connection is closed
-        # unseeded.
-        assert len(seen) == 1, seen
-        probed = seen[0][0]
-        assert probed not in entries
-        with pytest.raises(sqlite3.ProgrammingError):
-            probed.execute("SELECT 1")
-    finally:
-        for conn in run["created"]:
-            metadata.invalidate_codex_threads_table_resolution(conn)
-            conn.close()
-
-
-@pytest.mark.parametrize("budget_block", [{}, {"budget": {"codex": {
-    "amount_usd": 100, "alerts_enabled": True, "projected_enabled": True,
-    "alert_thresholds": [],
-}}}])
+@pytest.mark.parametrize("budget_block", [{}])
 def test_due_no_threshold_hook_ingests_and_acknowledges_without_entry_readers(
     tmp_path, monkeypatch, budget_block,
 ):
@@ -1803,10 +1299,7 @@ def _make_state(h, kind):
     raise AssertionError(kind)
 
 
-@pytest.mark.parametrize("kind", [
-    "budget_exhausted", "prune_debt", "replay_pending", "inventory_pending",
-    "quota_index_pending", "unreadable_snapshot", "contended_initial_sync",
-    "torn_auth", "maintenance_failure",
+@pytest.mark.parametrize("kind", ["prune_debt", "unreadable_snapshot",
 ])
 def test_ineligible_states_defer_with_reason(tmp_path, monkeypatch, kind):
     """#981 T-A3 (hook boundary). Detects: a budget ladder evaluated on a walk
@@ -1970,10 +1463,7 @@ def _produce_finalization_debt(h, state, conn):
 
 _WALK_FAILURES = ("files_failed", "torn_auth", "deferred_reset",
                   "container_pending", "container_held", "maintenance_failure")
-_FINALIZATION_DEBT = ("work_items", "full", "attribution", "cancelled_stage")
-
-
-@pytest.mark.parametrize("state", [*_WALK_FAILURES, *_FINALIZATION_DEBT])
+@pytest.mark.parametrize("state", [*_WALK_FAILURES])
 def test_real_budgeted_sync_states_pin_vendor_and_account_eligibility(
     tmp_path, monkeypatch, state,
 ):

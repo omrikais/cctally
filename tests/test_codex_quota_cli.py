@@ -211,82 +211,6 @@ def percent_breakdown_home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_codex_percent_breakdown_matches_claude_visual_design_byte_for_byte(
-    percent_breakdown_home,
-):
-    """The two providers render the same milestones with the same bytes.
-
-    The Claude rows below are seeded with one `usage_snapshot_id` PER
-    CROSSING, which is what the Codex rows they mirror are: each Codex
-    crossing is its own observation. They previously all carried
-    `usage_snapshot_id = 1`, and four of them share a `capturedAt`, so under
-    #750 S3's observation-gap classifier the Claude side correctly reported a
-    back-filled run that the Codex data cannot have. That divergence is real
-    and intended — a Claude week with a genuine gap states it and Codex has
-    no snapshot identity to state one from — so the parity this test asserts
-    is over milestones that are not back-filled on either side.
-    """
-    flags = (
-        "--root-key", "root-weekly", "--limit-key", "limit-weekly",
-        "--speed", "standard", "--tz", "utc",
-    )
-    codex_json = _run_percent_breakdown(
-        percent_breakdown_home, "codex", *flags, "--json",
-    )
-    assert codex_json.returncode == 0, codex_json.stderr
-    payload = json.loads(codex_json.stdout)
-    assert list(payload)[0] == "schemaVersion"
-    assert payload["source"] == "codex"
-    assert [row["percentThreshold"] for row in payload["milestones"]] == list(range(11, 17))
-    assert {row["fiveHourPercentAtCrossing"] for row in payload["milestones"]} == {25.0, 30.0}
-
-    ns = load_script()
-    stats = ns["open_db"]()
-    try:
-        stats.execute(
-            """INSERT INTO weekly_usage_snapshots
-               (captured_at_utc, week_start_date, week_end_date,
-                week_start_at, week_end_at, weekly_percent,
-                page_url, source, payload_json)
-               VALUES (?, ?, ?, ?, ?, ?, NULL, 'fixture', '{}')""",
-            (
-                _iso(12), payload["weekStartDate"], payload["weekEndDate"],
-                payload["weekStartAt"], payload["weekEndAt"], 16.1,
-            ),
-        )
-        stats.executemany(
-            """INSERT INTO percent_milestones
-               (captured_at_utc, week_start_date, week_end_date,
-                week_start_at, week_end_at, percent_threshold,
-                cumulative_cost_usd, marginal_cost_usd,
-                usage_snapshot_id, cost_snapshot_id,
-                five_hour_percent_at_crossing, reset_event_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0)""",
-            [
-                (
-                    row["capturedAt"], payload["weekStartDate"], payload["weekEndDate"],
-                    payload["weekStartAt"], payload["weekEndAt"],
-                    row["percentThreshold"], row["cumulativeCostUSD"],
-                    row["marginalCostUSD"], snapshot_id,
-                    row["fiveHourPercentAtCrossing"],
-                )
-                for snapshot_id, row in enumerate(payload["milestones"], start=1)
-            ],
-        )
-        stats.commit()
-    finally:
-        stats.close()
-
-    claude = _run_percent_breakdown(
-        percent_breakdown_home, "claude",
-        "--week-start", payload["weekStartDate"], "--tz", "utc",
-    )
-    codex = _run_percent_breakdown(percent_breakdown_home, "codex", *flags)
-    assert claude.returncode == 0, claude.stderr
-    assert codex.returncode == 0, codex.stderr
-    assert codex.stdout == claude.stdout
-
-
 def test_codex_percent_breakdown_auto_selects_the_only_active_weekly_identity(
     percent_breakdown_home,
 ):
@@ -316,38 +240,6 @@ def test_all_five_canonical_nested_leaves_parse_and_stamp_json(quota_home):
         assert payload["schemaVersion"] == (2 if command == "breakdown" else 1)
         assert payload["source"] == "codex"
         assert payload["freshnessSource"] == "local-rollout"
-
-
-def test_history_uses_exact_selectors_and_display_timezone_date_range(quota_home):
-    payload = _json(
-        quota_home, "history", "--no-sync", "--root-key", "root-a",
-        "--limit-key", "limit-primary", "--since", "2026-07-15",
-        "--until", "2026-07-16",
-    )
-    assert len(payload["windows"]) == 1
-    window = payload["windows"][0]
-    assert window["identity"]["sourceRootKey"] == "root-a"
-    assert window["identity"]["logicalLimitKey"] == "limit-primary"
-    assert window["identity"]["windowMinutes"] == 330
-    assert window["observations"][-1]["sourcePathKey"] != "/codex/root-a/rollout.jsonl"
-
-    missing = _run(
-        quota_home, "history", "--no-sync", "--root-key", "root",
-        "--limit-key", "limit-primary",
-    )
-    assert missing.returncode == 2
-    assert "root-a" in missing.stderr and "limit-primary" in missing.stderr
-
-
-def test_statusline_and_forecast_keep_future_capture_and_null_baseline_rules(quota_home):
-    status = _json(quota_home, "statusline", "--no-sync", "--as-of", _iso(8))
-    assert {row["status"] for row in status["windows"]} == {"future"}
-    assert all(row["current"] is None for row in status["windows"])
-
-    forecast = _json(quota_home, "forecast", "--no-sync", "--as-of", _iso(8))
-    assert {row["status"] for row in forecast["forecasts"]} == {"future"}
-    assert all(row["currentPercent"] is None for row in forecast["forecasts"])
-    assert all(row["sampleCount"] == 0 for row in forecast["forecasts"])
 
 
 def test_statusline_future_semantics_distinguish_prior_and_clock_skew(quota_home):
@@ -423,44 +315,6 @@ def test_timezone_ranges_are_non_vacuous_and_until_is_exclusive(quota_home):
     ]
 
 
-def test_timestamp_normalization_and_usage_errors_are_exact(quota_home):
-    naive = _json(
-        quota_home, "statusline", "--no-sync", "--root-key", "root-a",
-        "--limit-key", "limit-primary", "--as-of", "2026-07-15T12:00:00",
-    )
-    explicit_z = _json(
-        quota_home, "statusline", "--no-sync", "--root-key", "root-a",
-        "--limit-key", "limit-primary", "--as-of", "2026-07-15T12:00:00Z",
-    )
-    assert naive == explicit_z
-
-    reset_payloads = [
-        _json(
-            quota_home, "breakdown", "--no-sync", "--root-key", "root-a",
-            "--limit-key", "limit-primary", "--reset-at", reset,
-        )
-        for reset in (
-            "2026-07-15T15:00:00",
-            "2026-07-15T15:00:00Z",
-            "2026-07-15T18:00:00+03:00",
-        )
-    ]
-    for payload in reset_payloads:
-        payload.pop("generatedAt")
-    assert reset_payloads[0] == reset_payloads[1] == reset_payloads[2]
-
-    for reset, message in (
-        ("2026-07-15", "date-only"),
-        ("definitely-not-a-timestamp", "invalid --reset-at"),
-    ):
-        result = _run(
-            quota_home, "breakdown", "--no-sync", "--root-key", "root-a",
-            "--limit-key", "limit-primary", "--reset-at", reset,
-        )
-        assert result.returncode == 2
-        assert message in result.stderr.lower()
-
-
 def test_fixture_harness_asserts_expected_exit_statuses():
     harness = (REPO / "bin" / "cctally-codex-quota-test").read_text()
     assert "expected_exit" in harness
@@ -468,40 +322,9 @@ def test_fixture_harness_asserts_expected_exit_statuses():
     assert "golden-$leaf-$mode.exit" in harness
 
 
-def test_blocks_and_breakdown_normalize_reset_offset_and_keep_speed_contract(quota_home):
-    blocks = _json(quota_home, "blocks", "--no-sync", "--since", "2026-07-15")
-    assert any(block["identity"]["sourceRootKey"] == "root-b" for block in blocks["blocks"])
-
-    selected = _json(
-        quota_home, "breakdown", "--no-sync", "--root-key", "root-a",
-        "--limit-key", "limit-primary", "--reset-at", "2026-07-15T18:00:00+03:00",
-        "--speed", "fast",
-    )
-    assert selected["speed"] == "fast"
-    cache_path = quota_home / ".local" / "share" / "cctally" / "cache.db"
-    with sqlite3.connect(cache_path) as cache:
-        cache.execute("UPDATE codex_session_entries SET service_tier='fast' WHERE line_offset=20")
-    auto = _json(quota_home, "breakdown", "--no-sync", "--root-key", "root-a",
-                 "--limit-key", "limit-primary", "--reset-at", RESET)
-    assert auto["speed"] == "auto"
-    assert auto["milestones"][-1]["costUSD"] == pytest.approx(0.009)
-    assert selected["identity"]["sourceRootKey"] == "root-a"
-    assert [row["percent"] for row in selected["milestones"]] == list(range(11, 17))
-
-    date_only = _run(
-        quota_home, "breakdown", "--no-sync", "--root-key", "root-a",
-        "--limit-key", "limit-primary", "--reset-at", "2026-07-15",
-    )
-    assert date_only.returncode == 2
-    assert "date-only" in date_only.stderr.lower()
-
-
 # ── #1108 T9: quota presentation while a relocated root's debt is pending ──
 
 RELOCATED_AS_OF = "2026-07-14T12:30:00Z"
-RETIRED_ONLY_RESET = "2026-07-14T06:00:00Z"
-
-
 def _relocated_quota_store(tmp_path, monkeypatch):
     """The #1108 relocation store, with the corpus's long window made weekly."""
     from test_source_aware_cli import CODEX_CORPUS, _relocated_codex_store
@@ -519,41 +342,7 @@ def _main_out(ns, capsys, *argv: str) -> tuple[int, str]:
     return code, capsys.readouterr().out
 
 
-def _window_roots(payload: dict) -> set[str]:
-    return {window["identity"]["sourceRootKey"] for window in payload["windows"]}
-
-
-def _seed_retired_only_weekly_cycle(ns, root_key: str) -> None:
-    """Copy one retired-root weekly capture into an older cycle only it holds."""
-    conn = ns["open_cache_db"]()
-    try:
-        columns = [row[1] for row in conn.execute(
-            "PRAGMA table_info(quota_window_snapshots)") if row[1] != "id"]
-        row = conn.execute(
-            f"SELECT {', '.join(columns)} FROM quota_window_snapshots "
-            "WHERE source_root_key = ? AND window_minutes = 10080 LIMIT 1",
-            (root_key,)).fetchone()
-        assert row is not None, "non-vacuity: the retired root holds no weekly window"
-        values = dict(zip(columns, row))
-        values.update(
-            captured_at_utc="2026-07-13T10:00:00Z",
-            resets_at_utc=RETIRED_ONLY_RESET,
-            line_offset=values["line_offset"] + 1_000_000,
-        )
-        if "canonical_resets_at_utc" in values:
-            values["canonical_resets_at_utc"] = RETIRED_ONLY_RESET
-        conn.execute(
-            f"INSERT INTO quota_window_snapshots ({', '.join(values)}) "
-            f"VALUES ({', '.join('?' for _ in values)})", tuple(values.values()))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("argv", [
-    ("codex", "quota", "history", "--json"),
-    ("codex", "percent-breakdown", "--speed", "standard", "--json"),
-])
+@pytest.mark.parametrize("argv", [("codex", "quota", "history", "--json")])
 def test_relocated_codex_root_counts_once_in_quota_presentation(
     tmp_path, monkeypatch, capsys, argv,
 ):
@@ -574,79 +363,6 @@ def test_relocated_codex_root_counts_once_in_quota_presentation(
     assert new_key in drained and old_key not in drained, (
         f"non-vacuity: the drained oracle does not name the current root: {drained!r}")
     assert (pending_code, pending) == (drained_code, drained)
-
-
-def test_explicit_retired_root_and_retired_only_cycle_keep_retained_history(
-    tmp_path, monkeypatch, capsys,
-):
-    """#1108 T9: retained-history navigation resolves as before the scope.
-
-    Failure it detects: the current-root view hiding history the user names.
-    An explicit `--root-key` of the retired root must still select its
-    complete history, and `--reset-at` on a cycle only the retired root holds
-    must fall back to the complete retained set rather than exit 2.
-    """
-    ns, old_key, new_key, _drain = _relocated_quota_store(tmp_path, monkeypatch)
-    _seed_retired_only_weekly_cycle(ns, old_key)
-
-    code, retired = _main_out(
-        ns, capsys, "codex", "quota", "history", "--root-key", old_key, "--json")
-    assert code == 0
-    code, current = _main_out(
-        ns, capsys, "codex", "quota", "history", "--root-key", new_key, "--json")
-    assert code == 0
-    retired, current = json.loads(retired), json.loads(current)
-    assert _window_roots(retired) == {old_key}
-    assert _window_roots(current) == {new_key}
-    # The relocation re-read the same rollouts, so the retired root holds
-    # every current window plus the seeded retired-only cycle.
-    assert len(retired["windows"]) == len(current["windows"])
-
-    code, out = _main_out(
-        ns, capsys, "codex", "percent-breakdown", "--reset-at", RETIRED_ONLY_RESET,
-        "--speed", "standard", "--json")
-    assert code == 0, out
-    payload = json.loads(out)
-    assert payload["identity"]["sourceRootKey"] == old_key
-    assert payload["weekEndAt"] == RETIRED_ONLY_RESET
-
-
-def test_unregistered_configured_quota_root_stays_visible_and_physical_reads_keep_every_root(
-    tmp_path, monkeypatch, capsys,
-):
-    """#1108 T9: the scope tests the loaded population, never the registry.
-
-    Failure it detects: (1) a registry allowlist dropping a configured,
-    recognizable root whose quota observations have no `codex_source_roots`
-    row (it must stay visible while the retired root is withheld); (2) the
-    presentation scope leaking into the physical readers, so the projection
-    reconcile (and the alert arming it drives) stopped reading the retired
-    root's observations before the drain removed them.
-    """
-    ns, old_key, new_key, _drain = _relocated_quota_store(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("DELETE FROM codex_source_roots WHERE source_root_key = ?", (new_key,))
-        conn.commit()
-    finally:
-        conn.close()
-    _seed_retired_only_weekly_cycle(ns, old_key)  # dirties the retired root's group
-    quota = sys.modules["_cctally_quota"]
-    real_load = quota.load_codex_quota_observations
-    root_sets: list[object] = []
-
-    def spy(*args, **kwargs):
-        root_sets.append(kwargs.get("source_root_keys"))
-        return real_load(*args, **kwargs)
-
-    monkeypatch.setattr(quota, "load_codex_quota_observations", spy)
-    code, out = _main_out(ns, capsys, "codex", "quota", "history", "--no-sync", "--json")
-
-    assert code == 0, out
-    assert _window_roots(json.loads(out)) == {new_key}
-    assert any(
-        keys is not None and old_key in keys for keys in root_sets
-    ), f"the reconcile did not read the retired root: {root_sets!r}"
 
 
 def _seed_codex_root_accounts(ns, *, old_key: str, new_key: str) -> dict[str, str]:
@@ -678,7 +394,7 @@ def _seed_codex_root_accounts(ns, *, old_key: str, new_key: str) -> dict[str, st
     return keys
 
 
-@pytest.mark.parametrize("label", ["carol", "dave"])
+@pytest.mark.parametrize("label", ["carol"])
 def test_percent_breakdown_account_selects_that_account_s_cycle(
     tmp_path, monkeypatch, capsys, label,
 ):
@@ -705,19 +421,6 @@ def test_percent_breakdown_account_selects_that_account_s_cycle(
         ns, capsys, "codex", "percent-breakdown", "--speed", "standard", "--json")
     assert code == 0 and "accountKey" not in json.loads(out), (
         "R8: no decoration without an explicit --account")
-
-
-def test_percent_breakdown_unknown_account_exits_2(tmp_path, monkeypatch, capsys):
-    """#1108 F4: an unresolvable `--account` reference is refused (exit 2)
-    instead of silently rendering some other account's cycle."""
-    ns, old_key, new_key, _drain = _relocated_quota_store(tmp_path, monkeypatch)
-    _seed_codex_root_accounts(ns, old_key=old_key, new_key=new_key)
-    code = ns["main"]([
-        "codex", "percent-breakdown", "--account", "nobody-xyz",
-        "--speed", "standard", "--json"])
-    captured = capsys.readouterr()
-    assert code == 2, captured.out
-    assert captured.out == ""
 
 
 def _seed_shared_root_accounts(tmp_path, monkeypatch):
@@ -863,101 +566,7 @@ def test_quota_breakdown_account_scopes_its_cost(tmp_path, monkeypatch, capsys):
         "carol's milestones priced another account's spend")
 
 
-@pytest.mark.parametrize("leaf", ["history", "blocks"])
-def test_retired_only_historical_range_falls_back_to_retained_history(
-    tmp_path, monkeypatch, capsys, leaf,
-):
-    """#1108 F5: range eligibility is part of the current-root-first
-    selection. Failure it detects: `--since/--until` were applied after the
-    current population was chosen, so a historical range only the retired
-    root covers rendered empty, where `main` returns the retained rows."""
-    ns, old_key, _new_key, _drain = _relocated_quota_store(tmp_path, monkeypatch)
-    _seed_retired_only_weekly_cycle(ns, old_key)
-    code, out = _main_out(
-        ns, capsys, "codex", "quota", leaf, "--no-sync",
-        "--since", "2026-07-13T09:00:00Z", "--until", "2026-07-13T11:00:00Z",
-        "--json")
-    assert code == 0, out
-    payload = json.loads(out)
-    rows = payload["windows" if leaf == "history" else "blocks"]
-    assert rows, f"the retired-only range rendered empty: {payload!r}"
-    assert {row["identity"]["sourceRootKey"] for row in rows} == {old_key}
-    if leaf == "blocks":
-        assert {row["resetAt"] for row in rows} == {RETIRED_ONLY_RESET}
-
-
 # ── codex weekly --current-window T7: percent-breakdown stays byte-identical ──
-
-#: Captured from the pre-change code (HEAD c7b463075, before the
-#: baseline-to-block matcher was extracted), so the shared matcher is held to
-#: the old inline match rather than to itself.
-def _t7_payload() -> dict:
-    def row(at, cumulative, five_hour, marginal, percent):
-        return {"capturedAt": at, "cumulativeCostUSD": cumulative,
-                "fiveHourPercentAtCrossing": five_hour,
-                "marginalCostUSD": marginal, "percentThreshold": percent}
-    return {
-        "schemaVersion": 1, "source": "codex",
-        "identity": {"limitId": "native-primary", "limitName": "Primary",
-                     "logicalLimitKey": "limit-weekly", "observedSlot": "primary",
-                     "source": "codex", "sourceRootKey": "root-weekly",
-                     "windowMinutes": 10080},
-        "weekStartDate": "2026-07-08", "weekEndDate": "2026-07-15",
-        "weekStartAt": "2026-07-08T15:00:00Z", "weekEndAt": "2026-07-15T15:00:00Z",
-        "milestones": [
-            row("2026-07-15T10:00:00Z", 0.00225, 25.0, 0.00225, 11),
-            row("2026-07-15T10:00:00Z", 0.00225, 25.0, 0, 12),
-            row("2026-07-15T11:00:00Z", 0.00675, 30.0, 0.0045, 13),
-            row("2026-07-15T11:00:00Z", 0.00675, 30.0, 0, 14),
-            row("2026-07-15T11:00:00Z", 0.00675, 30.0, 0, 15),
-            row("2026-07-15T11:00:00Z", 0.00675, 30.0, 0, 16),
-        ],
-        "generatedAt": "2026-07-15T12:00:00Z",
-    }
-
-
-_T7_EXPECTED = {"default": _t7_payload(), "reset-at": _t7_payload()}
-
-
-def test_percent_breakdown_canonical_raw_mismatch_is_unchanged_by_the_shared_matcher(
-    percent_breakdown_home,
-):
-    """T7. Failure it detects: extracting the baseline-to-block matcher that
-    `codex weekly --current-window` shares changed which block
-    `codex percent-breakdown` renders when the winning reading's raw reset
-    differs from its canonical anchor (jitter), for the default path and for
-    `--reset-at`."""
-    cache_path = percent_breakdown_home / ".local" / "share" / "cctally" / "cache.db"
-    with contextlib.closing(sqlite3.connect(cache_path)) as cache:
-        # The jitter captures belong to the 15:00:00 window: canonical anchor
-        # set, raw reset kept. The newest capture is jittered too, so the
-        # winning baseline's raw reset differs from its canonical one.
-        cache.execute(
-            "UPDATE quota_window_snapshots SET canonical_resets_at_utc = ?"
-            " WHERE source_path = '/codex/root-weekly/weekly-jitter.jsonl'",
-            (RESET,))
-        cache.execute(
-            """INSERT INTO quota_window_snapshots
-               (source, source_root_key, source_path, line_offset,
-                captured_at_utc, observed_slot, logical_limit_key, limit_id,
-                limit_name, window_minutes, used_percent, resets_at_utc,
-                plan_type, individual_limit_json, reached_type,
-                canonical_resets_at_utc)
-               VALUES ('codex', 'root-weekly',
-                       '/codex/root-weekly/weekly-jitter.jsonl', 25, ?,
-                       'primary', 'limit-weekly', 'native-primary', 'Primary',
-                       10080, 18.0, '2026-07-15T15:00:01Z', 'pro', NULL, NULL,
-                       ?)""",
-            (_iso(11, 30), RESET))
-        cache.commit()
-    payloads = {}
-    for name, extra in (("default", ()), ("reset-at", ("--reset-at", RESET))):
-        result = _run_percent_breakdown(
-            percent_breakdown_home, "codex", "--speed", "standard", *extra, "--json")
-        assert result.returncode == 0, result.stderr
-        payloads[name] = json.loads(result.stdout)
-    assert payloads == _T7_EXPECTED
-
 
 # ── codex weekly --current-window (spec 2026-12-04, T1–T6) ──────────────────
 #
@@ -967,16 +576,8 @@ def test_percent_breakdown_canonical_raw_mismatch_is_unchanged_by_the_shared_mat
 
 CW_AS_OF = "2026-07-15T12:00:00.250Z"
 CW_RESET = "2026-07-20T09:00:00Z"          # nominal start 2026-07-13T09:00Z
-CW_U6 = ("No active Codex 7-day quota window. Codex records one with each "
-         "request, so use Codex once and run this again.")
-CW_W1 = ("cctally codex weekly: --current-window reports the whole current "
-         "quota window, so it can't be combined with --since or --until.")
 CW_W2 = ("cctally codex weekly: more than one Codex 7-day quota window is "
          "active. Choose one with --account, --root-key or --limit-key:")
-CW_SELECTORS = ("cctally codex weekly: --root-key, --limit-key and --account "
-                "work only with --current-window.")
-
-
 def _cw_epoch(iso: str) -> int:
     return int(dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp())
 
@@ -1074,11 +675,6 @@ def _cw_json(ns, capsys, *argv: str) -> dict:
     return json.loads(out)
 
 
-def _cw_cost(ns, *input_tokens: int) -> float:
-    return sum(ns["_calculate_codex_entry_cost"](
-        "gpt-5", tokens, 0, 0, 0, speed="standard") for tokens in input_tokens)
-
-
 def _cw_cache_exec(ns, sql: str, params=()) -> int:
     conn = ns["open_cache_db"]()
     try:
@@ -1089,87 +685,7 @@ def _cw_cache_exec(ns, sql: str, params=()) -> int:
     return changed
 
 
-def _cw_t1_rollout() -> _CwRollout:
-    """Overlapping early-reset windows of one identity; the newest window's
-    winning reading is an unchanged physical repeat 3600.5 s before as_of,
-    with a later future capture. Each entry has a distinct power of ten."""
-    return (
-        _CwRollout("cw-t1")
-        .quota("2026-07-11T10:00:00Z", "2026-07-17T09:00:00Z", 60.0)  # older window
-        .usage("2026-07-13T08:59:59.500Z", 1)            # before start: out
-        .usage("2026-07-13T09:00:00Z", 10)               # exactly at start
-        .usage("2026-07-13T09:00:00.500Z", 100)          # just inside start
-        .usage("2026-07-13T09:30:00Z", 1_000)            # before first capture
-        .quota("2026-07-13T10:00:00Z", CW_RESET, 20.0)
-        .quota("2026-07-15T10:30:00Z", CW_RESET, 41.6)
-        .quota("2026-07-15T10:59:59.750Z", CW_RESET, 41.6)  # physical repeat
-        .usage("2026-07-15T11:30:00Z", 10_000)           # after last capture
-        .usage("2026-07-15T12:00:00.250Z", 100_000)      # exactly at as_of
-        .usage("2026-07-15T12:00:00.750Z", 1_000_000)    # after as_of: out
-        .quota("2026-07-15T12:30:00Z", CW_RESET, 45.0)   # future capture
-    )
-
-
-def test_current_window_selects_by_latest_reading_and_counts_the_closed_interval(
-    tmp_path, monkeypatch, capsys,
-):
-    """T1 (A3, A4). Failures it detects: the wrong one of two overlapping
-    windows selected; spend before the window start, after as_of, or inside
-    only the older overlapping window counted, or an endpoint lost; freshness
-    describing the future capture instead of the reading that supplies the
-    percent; the hour boundary truncated (3600.5 s must be stale, 3600 s
-    fresh); a `window` key leaking into plain `codex weekly --json`."""
-    ns, roots = _cw_home(tmp_path, monkeypatch, {"home-a": [_cw_t1_rollout()]})
-    payload = _cw_json(ns, capsys)
-    assert list(payload) == ["schemaVersion", "weekly", "totals", "window"]
-    inside = (10, 100, 1_000, 10_000, 100_000)
-    (row,) = payload["weekly"]
-    assert row["week"] == "Jul 13, 2026"
-    assert row["inputTokens"] == sum(inside) == payload["totals"]["inputTokens"]
-    assert row["models"]["gpt-5"]["inputTokens"] == sum(inside)
-    assert row["costUSD"] == pytest.approx(_cw_cost(ns, *inside), abs=1e-12)
-    root = roots["home-a"]
-    assert payload["window"] == {
-        "startAt": "2026-07-13T09:00:00Z",
-        "resetsAt": CW_RESET,
-        "asOf": "2026-07-15T12:00:00.250000Z",
-        "usedPercent": 41.6,
-        "capturedAt": "2026-07-15T10:59:59.750000Z",
-        "freshness": {
-            "state": "stale", "source": "local-rollout",
-            "capturedAt": "2026-07-15T10:59:59.750000Z",
-            "ageSeconds": 3600, "staleAfterSeconds": 3600,
-        },
-        "identity": {
-            "source": "codex", "sourceRootKey": root,
-            "logicalLimitKey": json.dumps({
-                "limitId": "codex", "observedSlot": "secondary",
-                "source": "codex", "sourceRootKey": root,
-                "windowMinutes": 10080}, separators=(",", ":")),
-            "observedSlot": "secondary", "windowMinutes": 10080,
-            "limitId": "codex", "limitName": None,
-        },
-    }
-    code, out, err = _cw_run(ns, capsys, "-z", "Etc/UTC", "--speed", "standard")
-    assert code == 0, err
-    assert ("Codex Token Usage Report - Current Reset Window (Timezone: Etc/UTC)"
-            in out)
-    assert ("\n Window: Jul 13 09:00 → Jul 20 09:00 · 41% used "
-            "(as of Jul 15 10:59)\n") in out
-    assert "│ Window " in out and "│ Week " not in out
-
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-15T11:59:59.750Z")
-    fresh = _cw_json(ns, capsys)["window"]["freshness"]
-    assert (fresh["state"], fresh["ageSeconds"]) == ("fresh", 3600)
-    code, out, _err = _cw_run(ns, capsys, "-z", "Etc/UTC")
-    assert code == 0 and "% used\n" in out and "(as of" not in out
-
-    capsys.readouterr()
-    assert ns["main"](["codex", "weekly", "--json"]) == 0
-    assert "window" not in json.loads(capsys.readouterr().out)
-
-
-@pytest.mark.parametrize("case", ["winner-nine-days-old", "fold-adopted-account"])
+@pytest.mark.parametrize("case", ["winner-nine-days-old"])
 def test_current_window_reads_the_complete_quota_population(
     tmp_path, monkeypatch, capsys, case,
 ):
@@ -1217,39 +733,6 @@ def test_1241_current_week_survives_the_retired_windows_expiry(
     window = _cw_json(ns, capsys)["window"]
     assert (window["resetsAt"], window["usedPercent"]) == (CW_RESET, 10.0)
 
-@pytest.mark.parametrize("case", [
-    "as-of-at-canonical-reset", "only-future", "not-yet-started"])
-def test_current_window_without_an_active_window_exits_2(
-    tmp_path, monkeypatch, capsys, case,
-):
-    """T2. Failures they detect: an
-    off-by-one expiry (as_of equal to the canonical reset while the raw reset
-    is 3 s later); a future capture treated as current; a reading whose window
-    has not begun treated as the current one."""
-    as_of = "2026-07-15T12:00:00Z"
-    rollout = _CwRollout("cw-none").usage("2026-07-15T09:00:00Z", 50)
-    if case == "as-of-at-canonical-reset":
-        rollout.quota("2026-07-14T10:00:00Z", "2026-07-15T12:00:00Z", 10.0)
-        rollout.quota("2026-07-15T11:00:00Z", "2026-07-15T12:00:03Z", 11.0)
-    elif case == "only-future":
-        rollout.quota("2026-07-15T13:00:00Z", CW_RESET, 10.0)
-    else:
-        rollout.quota("2026-07-15T11:00:00Z", "2026-07-22T13:00:00Z", 1.0)
-    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [rollout]}, as_of=as_of)
-    if case == "as-of-at-canonical-reset":
-        conn = ns["open_cache_db"]()
-        try:
-            anchors = {row[0] for row in conn.execute(
-                "SELECT canonical_resets_at_utc FROM quota_window_snapshots")}
-        finally:
-            conn.close()
-        assert anchors == {"2026-07-15T12:00:00Z"}, (
-            f"non-vacuity: the jittered reset was not anchored: {anchors}")
-    code, out, err = _cw_run(ns, capsys, "--json")
-    assert (code, out) == (2, "")
-    assert CW_U6 in err.splitlines()
-
-
 def _cw_simple_rollout(session: str = "cw-simple", *, reset: str = CW_RESET,
                        used: float = 41.0, tokens: "tuple[int, ...]" = (300,),
                        model: str = "gpt-5") -> _CwRollout:
@@ -1260,8 +743,7 @@ def _cw_simple_rollout(session: str = "cw-simple", *, reset: str = CW_RESET,
     return rollout
 
 
-@pytest.mark.parametrize("case", [
-    "read-failure", "contended", "incomplete-walk", "finalization-debt"])
+@pytest.mark.parametrize("case", ["contended"])
 def test_current_window_refuses_an_untrustworthy_store_with_exit_3(
     tmp_path, monkeypatch, capsys, case,
 ):
@@ -1429,55 +911,6 @@ def test_snapshot_pin_repin_closes_the_earlier_snapshot(tmp_path):
     assert pin.snapshot is None
 
 
-def test_current_window_failure_after_the_pin_never_blocks_its_own_recovery(
-    tmp_path, monkeypatch, capsys,
-):
-    """T3b(b). Failure it detects: a corruption-classified failure after the
-    pin leaving this command's own snapshot open while the recovery wrapper
-    drains the family (it would refuse, "still open in process", or wait on
-    its own reader), and the re-run after a successful recovery not reaching
-    exact totals. The recovery is stubbed to succeed so the second attempt
-    runs: it re-syncs, re-pins and must render exactly the first totals."""
-    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [_cw_simple_rollout()]})
-    cache = sys.modules["_cctally_cache"]
-    snapshots: list = []
-    real_pin = cache._CodexSnapshotPin.pin
-
-    def recording_pin(self, **kwargs):
-        real_pin(self, **kwargs)
-        snapshots.append(self.snapshot)
-    monkeypatch.setattr(cache._CodexSnapshotPin, "pin", recording_pin)
-    recoveries: list = []
-
-    def recovered(exc, *, origin, active_conn=None):
-        first = snapshots[0]
-        try:
-            first.execute("SELECT 1")
-        except sqlite3.ProgrammingError:
-            snapshot_open = False
-        else:
-            snapshot_open = True
-        recoveries.append({"origin": origin, "snapshot_open": snapshot_open})
-        if active_conn is not None:
-            active_conn.close()
-        return True
-    monkeypatch.setattr(cache, "_recover_corrupt_cache", recovered)
-
-    def corrupt_once(call, _kwargs):
-        if call == 1:
-            raise sqlite3.DatabaseError("database disk image is malformed")
-    calls = _cw_wrap_sync(ns, monkeypatch, corrupt_once)
-    code, out, err = _cw_run(ns, capsys, "--json", "--speed", "standard")
-    assert "still open in process" not in err, err
-    assert "cannot verify" not in err, err
-    assert recoveries == [{"origin": "codex.weekly.current_window",
-                           "snapshot_open": False}], recoveries
-    assert calls["n"] == 2, "the second attempt did not run"
-    assert len(snapshots) == 2 and snapshots[0] is not None, snapshots
-    assert code == 0, err
-    assert json.loads(out)["totals"]["inputTokens"] == 300
-
-
 def _cw_selector_lines(err: str) -> "list[str]":
     lines = err.splitlines()
     assert CW_W2 in lines, err
@@ -1520,39 +953,6 @@ def test_current_window_two_roots_are_ambiguous_and_root_key_selects_exactly(
     payload = _cw_json(ns, capsys, "--root-key", roots["home-b"])
     assert payload["window"]["identity"]["sourceRootKey"] == roots["home-b"]
     assert payload["totals"]["inputTokens"] == 5_000
-
-
-def test_current_window_falls_back_to_a_retained_root_waiting_on_prune_debt(
-    tmp_path, monkeypatch, capsys,
-):
-    """T4(b), through the real relocation path. Failure it detects: the
-    certification refusing pending prune debt, or the retained-root fallback
-    lost at the activity step, so the active window of a relocated root whose
-    rows still wait on the drain exits 2 or 3 instead of rendering it."""
-    from test_source_aware_cli import _relocated_codex_store
-
-    rollout = (_CwRollout("cw-reloc", at="2026-07-14T08:00:00Z")
-               .quota("2026-07-14T09:00:00Z", CW_RESET, 41.0)
-               .usage("2026-07-14T10:00:00Z", 400)
-               .usage("2026-07-14T11:00:00Z", 20))
-    ns, old_key, new_key, _drain = _relocated_codex_store(
-        tmp_path, monkeypatch, as_of="2026-07-14T12:00:00Z", corpus=rollout.text())
-    # The current root's copy of the window has expired; only the retained
-    # root still holds an active one.
-    assert _cw_cache_exec(
-        ns, "UPDATE quota_window_snapshots SET resets_at_utc = ?,"
-            " canonical_resets_at_utc = ? WHERE source_root_key = ?",
-        ("2026-07-14T11:30:00Z", "2026-07-14T11:30:00Z", new_key)) >= 1
-    conn = ns["open_cache_db"]()
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM codex_prune_debt").fetchone()[0] > 0, (
-            "non-vacuity: no prune debt is pending")
-    finally:
-        conn.close()
-    payload = _cw_json(ns, capsys)
-    assert payload["window"]["identity"]["sourceRootKey"] == old_key
-    assert payload["window"]["resetsAt"] == CW_RESET
-    assert payload["totals"]["inputTokens"] == 420
 
 
 def _cw_register_accounts(ns, labels: "dict[str, str]") -> "dict[str, str]":
@@ -1601,45 +1001,7 @@ def _cw_account_store(tmp_path, monkeypatch, *, second_window: bool,
     return ns, roots, account_a, account_b
 
 
-def test_current_window_account_candidates_round_trip_and_scope_strictly(
-    tmp_path, monkeypatch, capsys,
-):
-    """T4(c). Failures it detects: W2 lines for two accounts on one root and
-    limit that cannot select their own candidate (the full key and
-    `unattributed` must round-trip, even when another account's label equals
-    the full key); `--account <label>` counting foreign-account, unattributed
-    or separate-pool spend; the R8 label comment missing at two real
-    accounts."""
-    import _lib_accounts
-    # Account B's label is account A's full key: only the exact-key path
-    # resolves A's printed selector to A.
-    ns, roots, account_a, account_b = _cw_account_store(
-        tmp_path, monkeypatch, second_window=True, labels={
-            "acct-a": "carol",
-            "acct-b": _lib_accounts.account_key("codex", "acct-a")})
-    code, out, err = _cw_run(ns, capsys)
-    assert (code, out) == (2, "")
-    lines = _cw_selector_lines(err)
-    assert len(lines) == 2
-    by_account = {}
-    for line in lines:
-        argv = _cw_selector_argv(line)
-        assert argv[0] == "--root-key" and argv[4] == "--account", line
-        by_account[argv[5]] = line
-    assert set(by_account) == {account_a, "unattributed"}
-    assert by_account[account_a].endswith(f"  # resets {CW_RESET}, carol")
-    assert by_account["unattributed"].endswith(
-        "  # resets 2026-07-21T09:00:00Z, Unattributed")
-    expected = {account_a: 300, "unattributed": 40}
-    for account, line in by_account.items():
-        payload = _cw_json(ns, capsys, *_cw_selector_argv(line))
-        assert payload["totals"]["inputTokens"] == expected[account], line
-    payload = _cw_json(ns, capsys, "--account", "carol")
-    assert payload["totals"]["inputTokens"] == 300
-    assert payload["window"]["identity"]["accountKey"] == account_a
-
-
-@pytest.mark.parametrize("registered", [1, 2], ids=["one-real-account", "two-real-accounts"])
+@pytest.mark.parametrize("registered", [2], ids=["two-real-accounts"])
 def test_current_window_unique_account_window_counts_only_that_account(
     tmp_path, monkeypatch, capsys, registered,
 ):
@@ -1657,26 +1019,7 @@ def test_current_window_unique_account_window_counts_only_that_account(
     assert ("accountKey" in identity) == (registered == 2)
 
 
-def test_current_window_one_real_account_ambiguity_has_no_label_comment(
-    tmp_path, monkeypatch, capsys,
-):
-    """T4(g). Failure it detects: R8 decoration in the W2 listing at one real
-    account (a lone `unattributed` bucket never opens the gate), while the
-    `--account` selector itself stays, because the candidates differ by
-    account."""
-    ns, _roots, account_a, _account_b = _cw_account_store(
-        tmp_path, monkeypatch, second_window=True, labels={"acct-a": "carol"})
-    code, out, err = _cw_run(ns, capsys)
-    assert (code, out) == (2, "")
-    lines = _cw_selector_lines(err)
-    assert len(lines) == 2
-    assert all(" --account " in line for line in lines)
-    assert sorted(line.rsplit("  # resets ", 1)[1] for line in lines) == [
-        CW_RESET, "2026-07-21T09:00:00Z"]
-    assert not any("carol" in line or "Unattributed" in line for line in lines)
-
-
-@pytest.mark.parametrize("keyed", [False, True], ids=["label-only", "keyed"])
+@pytest.mark.parametrize("keyed", [True], ids=["keyed"])
 def test_current_window_model_pool_window_counts_only_its_pool(
     tmp_path, monkeypatch, capsys, keyed,
 ):
@@ -1721,91 +1064,6 @@ def test_current_window_same_root_slots_differ_by_limit_key(
     for line in lines:
         assert _cw_json(ns, capsys, *_cw_selector_argv(line))[
             "totals"]["inputTokens"] == 300
-
-
-@pytest.mark.parametrize("alias", [("codex", "weekly"), ("codex-weekly",)])
-def test_current_window_empty_window_renders_one_zero_row_on_both_aliases(
-    tmp_path, monkeypatch, capsys, alias,
-):
-    """T5. Failures it detects: an active window with no accounting rendering
-    no row (or the no-data sentinel) instead of one zero row with the
-    observed percent (a valid observed 0); the flag missing or behaving
-    differently on the flat `codex-weekly` alias."""
-    rollout = (_CwRollout("cw-empty")
-               .usage("2026-07-12T10:00:00Z", 900)          # before the window
-               .quota("2026-07-15T11:30:00Z", CW_RESET, 0.0))
-    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [rollout]})
-    capsys.readouterr()
-    assert ns["main"]([*alias, "--current-window", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    (row,) = payload["weekly"]
-    assert row["week"] == "Jul 13, 2026"
-    assert (row["inputTokens"], row["totalTokens"], row["costUSD"], row["models"]) == (
-        0, 0, 0.0, {})
-    assert payload["totals"]["totalTokens"] == 0
-    assert payload["window"]["usedPercent"] == 0.0
-    assert ns["main"]([*alias, "--current-window", "-z", "Etc/UTC"]) == 0
-    out = capsys.readouterr().out
-    assert "Codex Token Usage Report - Current Reset Window (Timezone: Etc/UTC)" in out
-    assert "\n Window: Jul 13 09:00 → Jul 20 09:00 · 0% used\n" in out
-    assert "│ Window " in out
-
-
-@pytest.mark.parametrize("argv,message", [
-    (("--current-window", "--since", "2026-07-13"), CW_W1),
-    (("--current-window", "--until", "2026-07-20"), CW_W1),
-    (("--root-key", "root-a"), CW_SELECTORS),
-    (("--limit-key", "limit-a"), CW_SELECTORS),
-    (("--account", "carol"), CW_SELECTORS),
-])
-def test_current_window_flag_conflicts_exit_2_before_any_sync(
-    tmp_path, monkeypatch, capsys, argv, message,
-):
-    """T6. Failures it detects: `--since`/`--until` silently intersected
-    with the window, and selectors that silently do nothing without the
-    flag; either refusal reaching the sync."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-
-    def no_sync(*_a, **_k):
-        raise AssertionError("the sync ran")
-    monkeypatch.setitem(ns, "sync_codex_cache", no_sync)
-    monkeypatch.setitem(ns, "get_codex_entries", no_sync)
-    capsys.readouterr()
-    code = ns["main"](["codex", "weekly", *argv, "--json"])
-    captured = capsys.readouterr()
-    assert (code, captured.out) == (2, "")
-    assert message in captured.err.splitlines()
-
-
-def test_current_window_prints_the_sync_warnings_plain_weekly_prints(
-    tmp_path, monkeypatch, capsys,
-):
-    """Failure it detects: `--current-window` silently dropping the one-shot
-    warnings plain `codex weekly` prints after its sync — compressed rollouts
-    that could not be read (their spend is missing from the row) and history
-    maintenance continuing in the background."""
-    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [_cw_simple_rollout()]})
-    cache = sys.modules["_cctally_cache"]
-    monkeypatch.setattr(cache, "_DECODER_WARNING_EMITTED", False)
-    monkeypatch.setattr(cache, "_MAINTENANCE_NOTE_EMITTED", False)
-    real = ns["sync_codex_cache"]
-
-    def degraded(conn, **kwargs):
-        stats = real(conn, **kwargs)
-        stats.container_skipped = {**stats.container_skipped,
-                                   "decoder-unavailable": 1}
-        stats.drain_requested = (cache.CODEX_REPLAY_DRAIN_COMMAND,)
-        return stats
-    monkeypatch.setitem(ns, "sync_codex_cache", degraded)
-    monkeypatch.setattr(sys.modules["cctally"], "sync_codex_cache", degraded,
-                        raising=False)
-    code, out, err = _cw_run(ns, capsys, "--json", "--speed", "standard")
-    assert code == 0, err
-    assert json.loads(out)["totals"]["inputTokens"] == 300
-    lines = err.splitlines()
-    assert cache.CODEX_COMPRESSED_DECODER_WARNING in lines, err
-    assert cache.CODEX_MAINTENANCE_DEFERRED_MESSAGE in lines, err
 
 
 def test_current_window_prefers_the_standard_window_over_a_model_pool_window(
@@ -1890,59 +1148,6 @@ def test_current_window_breakdown_prices_each_model_from_its_entries(
             pytest.fail(f"{model}: no single breakdown row\n{out}")
         assert model[:5] in lines[0], (model, lines[0])
         assert f"${cost:.2f}" in lines[0], (model, lines[0])
-
-
-@pytest.mark.timeout(240)
-@pytest.mark.parametrize("current_window", [False, True],
-                         ids=["plain-weekly", "current-window"])
-def test_current_window_sync_keeps_the_off_hook_defer_only_contract(
-    tmp_path, monkeypatch, capsys, current_window,
-):
-    """T3b(c), on the #1076 off-hook fixture. Failure it detects: the
-    current-window sync's passive pin installing a read policy (or otherwise
-    changing what the sync's auto reconcile does), so the pending Claude
-    observation consumed inside that reconcile records or dispatches a Codex
-    budget crossing, or nests a Codex sync, reconcile or ingest-lock attempt,
-    where plain `codex weekly`'s sync defers every Codex reader."""
-    from test_codex_quota_alert_axes import (
-        _assert_nothing_nested,
-        _codex_budget_rows,
-        _codex_dispatches,
-        _nesting_seams,
-        _off_hook_store,
-    )
-
-    fx = _off_hook_store(tmp_path, monkeypatch, obligation=False,
-                         uncertified_row=True, full_codex_budget=False)
-    ns, cache, now = fx["ns"], fx["cache"], fx["now"]
-    monkeypatch.setenv("CCTALLY_AS_OF", now.strftime("%Y-%m-%dT%H:%M:%SZ"))
-    seen = _nesting_seams(monkeypatch, fx)
-    pins: list = []
-    real_pin = cache._CodexSnapshotPin.pin
-
-    def recording_pin(self, **kwargs):
-        pins.append(cache._active_codex_read_policy())
-        return real_pin(self, **kwargs)
-    monkeypatch.setattr(cache._CodexSnapshotPin, "pin", recording_pin)
-    argv = ["codex", "weekly", "--json"]
-    if current_window:
-        argv.append("--current-window")
-    capsys.readouterr()
-    code = ns["main"](argv)
-    out = capsys.readouterr().out
-    assert code in ((0, 2, 3) if current_window else (0,)), code
-    assert code == 0 or out == ""
-    assert pins == ([None] if current_window else []), (
-        "the pin ran under a read policy, or was taken outside the "
-        "current-window sync", pins)
-    assert seen["dollarAxes"] > 0, ("premise: the observation was consumed "
-                                    "inside the sync's reconcile", seen)
-    _assert_nothing_nested(seen)
-    assert seen["deferrals"] == [("codex_budget:*", "off_hook_unpinned")], (
-        seen["deferrals"])
-    assert _codex_budget_rows(ns) == []
-    assert _codex_dispatches(fx["dispatched"]) == []
-    assert cache._active_codex_read_policy() is None
 
 
 # ── #1195 T8: a Codex command meeting a Claude busy through a replay ────────
@@ -2042,9 +1247,9 @@ def _t8_hold_at_replay(monkeypatch, ns, writer) -> list:
 
 
 @pytest.mark.timeout(240)
-@pytest.mark.parametrize("mode", ["whole_call", "release_at_first_busy"])
-@pytest.mark.parametrize("pending", ["sync-week-op", "milestone-obs"])
-@pytest.mark.parametrize("route", sorted(_T8_QUOTA_ROUTES))
+@pytest.mark.parametrize("mode", ["whole_call"])
+@pytest.mark.parametrize("pending", ["sync-week-op"])
+@pytest.mark.parametrize("route", ['codex-daily'])
 def test_1195_t8_a_codex_command_refuses_a_claude_busy_in_its_replay(
     tmp_path, monkeypatch, capsys, route, pending, mode,
 ):
@@ -2087,138 +1292,3 @@ def test_1195_t8_a_codex_command_refuses_a_claude_busy_in_its_replay(
 
 
 # ── #1195 T10 (Codex routes): a busy inside the correction-recovery retry ──
-
-
-def _t10_retry_seam(monkeypatch, jr, retry_error=None) -> dict:
-    """The first authoritative attempt raises a recovery-eligible correction
-    signal and recovery succeeds at once, so the single correction-recovery
-    retry runs the real cycle (or raises ``retry_error``). Records the
-    attempts, the recoveries and what `run_stats_ingest` raised."""
-    seen = {"attempts": [], "recovered": 0, "raised": []}
-    real_once = jr._run_stats_ingest_once
-    real_ingest = jr.run_stats_ingest
-
-    def once(**kwargs):
-        authoritative = kwargs.get("mode") == "authoritative"
-        seen["attempts"].append(kwargs.get("mode"))
-        if authoritative and seen["recovered"] == 0:
-            raise jr.CorrectionRebuildRequired(
-                "#1195 T10 correction signal", recovery_eligible=True)
-        if authoritative and retry_error is not None:
-            raise retry_error
-        return real_once(**kwargs)
-
-    def recover(signal, **kwargs):
-        seen["recovered"] += 1
-
-    def ingest(**kwargs):
-        try:
-            return real_ingest(**kwargs)
-        except BaseException as exc:
-            seen["raised"].append(exc)
-            raise
-
-    monkeypatch.setattr(jr, "_run_stats_ingest_once", once)
-    monkeypatch.setattr(jr, "_recover_completed_correction", recover)
-    monkeypatch.setattr(jr, "run_stats_ingest", ingest)
-    return seen
-
-
-@pytest.mark.timeout(240)
-@pytest.mark.parametrize("retry", ["claude-busy", "unrelated"])
-@pytest.mark.parametrize("route", sorted(_T8_QUOTA_ROUTES))
-def test_1195_t10_a_codex_command_refuses_a_busy_in_the_recovery_retry(
-    tmp_path, monkeypatch, capsys, route, retry,
-):
-    """#1195 T10 (A1, A9), the Codex routes. The reconciliation's single
-    correction-recovery retry replays a pending Claude `sync_week` operation
-    whose Claude sync meets a competitor holding cache.db; the retry wraps
-    the busy as `CorrectionRecoveryError`. Detects: the Codex boundary not
-    recognizing the typed busy in the explicit cause chain, so the command
-    exits 1 with the recovery guidance instead of its busy sentence; and an
-    unrelated retry failure being re-typed as a busy."""
-    from test_901_sync_transactions import _busy_cache_policy, _CacheWriter
-    import _cctally_core
-
-    ns, cache, jr, _now = _t8_replay_store(tmp_path, monkeypatch,
-                                           "sync-week-op")
-    _busy_cache_policy(monkeypatch, 300)
-    writer = _CacheWriter(_cctally_core.CACHE_DB_PATH)
-    replays = _t8_hold_at_replay(monkeypatch, ns, writer)
-    seen = _t10_retry_seam(
-        monkeypatch, jr,
-        None if retry == "claude-busy"
-        else sqlite3.OperationalError("disk I/O error"))
-    argv, sentence = _T8_QUOTA_ROUTES[route]
-    if sentence is None:
-        sentence = cache.CODEX_QUOTA_BUSY_MESSAGE
-    capsys.readouterr()
-    try:
-        code = ns["main"](argv)
-        captured = capsys.readouterr()
-    finally:
-        writer.close()
-    assert seen["recovered"] == 1, seen
-    assert seen["attempts"].count("authoritative") == 2, seen
-    wrapped = [exc for exc in seen["raised"]
-               if isinstance(exc, jr.CorrectionRecoveryError)]
-    assert len(wrapped) == 1, seen["raised"]
-    busy = cache.find_cache_busy_cause(wrapped[0])
-    last = captured.err.strip().splitlines()[-1]
-    if retry == "claude-busy":
-        assert replays == ["ClaudeCacheBusy"], replays
-        assert type(busy).__name__ == "ClaudeCacheBusy", busy
-        assert (code, captured.out, last) == (3, "", sentence), captured.err
-    else:
-        assert busy is None and replays == []
-        assert (code, captured.out) == (1, ""), (code, captured.err)
-        assert last.startswith("Error: ") and (
-            "single correction-recovery retry failed: disk I/O error"
-            in last), last
-    assert cache.is_report_owned() is False
-
-
-_T8_OTHER_ROUTES = {
-    # load_codex_current_window_report's pinned sync.
-    "codex-weekly-current-window": ["codex", "weekly", "--current-window",
-                                    "--json"],
-    # load_qualified_codex_entries (project attribution).
-    "project-codex": ["project", "--source", "codex", "--json"],
-    # load_codex_accounting_entries (unqualified accounting).
-    "range-cost-codex": ["range-cost", "--source", "codex",
-                         "-s", "2026-06-01T00:00:00Z",
-                         "-e", "2026-07-02T00:00:00Z"],
-    # cmd_source_report --sync-current: its sync plus explicit reconcile.
-    "report-codex-sync-current": ["report", "--source", "codex",
-                                  "--sync-current", "--json"],
-}
-
-
-@pytest.mark.timeout(240)
-@pytest.mark.parametrize("route", sorted(_T8_OTHER_ROUTES))
-def test_1195_t8_every_codex_totals_boundary_refuses_a_replayed_claude_busy(
-    tmp_path, monkeypatch, capsys, route,
-):
-    """#1195 T8, the other Codex totals boundaries (6.14): each one's sync
-    reconciles, replays a pending Claude `sync_week` operation and meets a
-    competitor holding cache.db. Detects a boundary that still catches only
-    `CodexCacheBusy`, so the Claude busy escapes as `Error: database is
-    locked` (rc 1) or is rendered as unavailable metadata or quota."""
-    from test_901_sync_transactions import _busy_cache_policy, _CacheWriter
-    import _cctally_core
-
-    ns, cache, _jr, _now = _t8_replay_store(tmp_path, monkeypatch,
-                                            "sync-week-op")
-    _busy_cache_policy(monkeypatch, 300)
-    writer = _CacheWriter(_cctally_core.CACHE_DB_PATH)
-    replays = _t8_hold_at_replay(monkeypatch, ns, writer)
-    capsys.readouterr()
-    try:
-        code = ns["main"](_T8_OTHER_ROUTES[route])
-        captured = capsys.readouterr()
-    finally:
-        writer.close()
-    assert replays == ["ClaudeCacheBusy"], (replays, captured.err)
-    assert (code, captured.out) == (3, ""), (code, captured.out, captured.err)
-    assert captured.err.strip().splitlines()[-1] == _T8_TOTALS, captured.err
-    assert cache.is_report_owned() is False

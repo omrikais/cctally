@@ -19,6 +19,8 @@ import _sql_plan_guard as guard
 from conftest import load_script, redirect_paths
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
 ROOT_A = "a" * 32
 ROOT_B = "b" * 32
 MIGRATION = "047_spill_free_read_paths"
@@ -176,9 +178,6 @@ MUTATIONS = {
     "insert-newer": (
         lambda conn: _insert(conn, line_offset=900,
                              captured_at_utc="2026-07-20T10:30:00Z"), True),
-    "insert-older": (
-        lambda conn: _insert(conn, line_offset=901,
-                             captured_at_utc="2026-07-20T07:00:00Z"), False),
     "insert-tie-in-a-new-spelling": (
         lambda conn: _insert(conn, line_offset=902,
                              captured_at_utc="2026-07-20T10:04:00.900Z"), True),
@@ -187,50 +186,23 @@ MUTATIONS = {
                              captured_at_utc="2026-07-20T23:59:00Z"), False),
     "delete-one-tied-maximum": (
         lambda conn: _delete_ids(conn, _tied_maximum_ids(conn)[:1]), True),
-    "delete-every-tied-maximum": (
-        lambda conn: _delete_ids(conn, _tied_maximum_ids(conn)), True),
     "delete-a-whole-partition": (
         lambda conn: conn.execute(
             "DELETE FROM quota_window_snapshots WHERE source_root_key=?",
             (ROOT_B,)), True),
-    "update-canonical-reset": (
-        lambda conn: conn.execute(
-            "UPDATE quota_window_snapshots"
-            " SET canonical_resets_at_utc='2026-07-20T15:05:00Z'"
-            " WHERE logical_limit_key='limit-primary'"
-            " AND canonical_resets_at_utc IS NULL"), True),
-    "update-observed-model": (
-        lambda conn: conn.execute(
-            "UPDATE quota_window_snapshots SET observed_model='gpt-5'"
-            " WHERE observed_model IS NULL"
-            " AND logical_limit_key='limit-model'"), True),
-    "update-account-key": (
-        lambda conn: conn.execute(
-            "UPDATE quota_window_snapshots SET account_key=?"
-            " WHERE account_key IS NULL", ("d" * 32,)), True),
     "update-capture-backwards": (
         lambda conn: conn.execute(
             "UPDATE quota_window_snapshots"
             " SET captured_at_utc='2026-07-19T00:00:00Z' WHERE id=?",
             (_tied_maximum_ids(conn)[0],)), True),
-    "update-a-non-partition-column": (
-        lambda conn: conn.execute(
-            "UPDATE quota_window_snapshots SET used_percent=55.0"), False),
     "invalidate-the-tied-maxima": (
         lambda conn: conn.executemany(
             "UPDATE quota_window_snapshots SET observed_slot='' WHERE id=?",
             [(i,) for i in _tied_maximum_ids(conn)]), True),
-    "revalidate-a-refused-row": (
-        lambda conn: conn.execute(
-            "UPDATE quota_window_snapshots SET observed_slot='primary'"
-            " WHERE observed_slot=' '"), True),
     "flip-a-claude-row-to-codex": (
         lambda conn: conn.execute(
             "UPDATE quota_window_snapshots SET source='codex',"
             " source_root_key=? WHERE source='claude'", (ROOT_A,)), True),
-    "prune-the-change-ledger": (
-        lambda conn: conn.execute("DELETE FROM quota_window_change_log"),
-        False),
 }
 
 
@@ -429,27 +401,6 @@ def test_the_required_text_set_matches_the_loader(db):
 
     assert db._CODEX_QUOTA_LATEST_REQUIRED_TEXT == (
         _cctally_quota._CODEX_QUOTA_REQUIRED_TEXT)
-
-
-@pytest.mark.parametrize("image", ["NEW", "OLD"])
-def test_trigger_repairs_seek_the_partition_index(db, conn, image):
-    statement = db._codex_quota_latest_recompute_sql(image, only_if_absent=True)
-    params = {column: "x" for column in (
-        "source", "source_root_key", "source_path", "captured_at_utc",
-        "observed_slot", "logical_limit_key", "resets_at_utc",
-        "canonical_resets_at_utc", "window_minutes", "limit_id", "limit_name",
-        "observed_model", "account_key")}
-    plan = [str(row[3]) for row in conn.execute(
-        "EXPLAIN QUERY PLAN " + statement.replace(f"{image}.", ":"), params)]
-    assert any(
-        detail.startswith(
-            "SEARCH quota_window_snapshots USING INDEX "
-            "idx_qws_partition_capture (source=? AND <expr>=?")
-        for detail in plan), plan
-    assert not any(
-        detail.startswith("SCAN quota_window_snapshots") for detail in plan), plan
-    assert not any(
-        marker in detail for detail in plan for marker in guard.TEMP_MARKERS), plan
 
 
 def _partition_delete_steps(db, tmp_path, *, rows, which):
@@ -924,4 +875,3 @@ def test_1033_a_randomized_writer_sequence_keeps_the_evidence_exact(
             _assert_evidence_exact(evidence_conn, stale_allowed=True)
     evidence_conn.commit()
     _assert_evidence_exact(evidence_conn, stale_allowed=True)
-

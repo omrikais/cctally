@@ -40,6 +40,11 @@ BUCKETS: "Mapping[str, tuple[str, int]]" = {
     "3p-weekly": ("third-party", 10080),
 }
 BUCKET_IDS = tuple(BUCKETS)
+#: Sibling 5-hour bucket for each weekly bucket (same pool, same frame).
+SIBLING_5H_BUCKET: "Mapping[str, str]" = {
+    "gemini-weekly": "gemini-5h",
+    "3p-weekly": "3p-5h",
+}
 POOLS = ("gemini", "third-party")
 POOL_LABELS = {"gemini": "Gemini", "third-party": "Third-party"}
 WINDOW_LABELS = {300: "5h", 10080: "weekly"}
@@ -82,6 +87,10 @@ _RECEIPT_ID_RE = re.compile(r"agq1-[0-9a-f]{32}", re.ASCII)
 #: Registration IDs are minted by setup (§6.13); this is their accepted shape.
 REGISTRATION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
 
+#: The largest ``remaining_fraction`` read as a full meter: Google reported
+#: 1.00196 just after a credit (#1253). Anything above it is malformed.
+_MAX_REMAINING_FRACTION = 1.01
+
 _RESET_BEFORE = dt.timedelta(days=1)
 _RESET_AFTER = dt.timedelta(days=30)
 _UTC = dt.timezone.utc
@@ -109,7 +118,8 @@ def _is_number(value) -> bool:
 
 
 def _valid_fraction(value) -> bool:
-    return _is_number(value) and math.isfinite(value) and 0 <= value <= 1
+    return (_is_number(value) and math.isfinite(value)
+            and 0 <= value <= _MAX_REMAINING_FRACTION)
 
 
 def format_utc_ms(when: dt.datetime) -> str:
@@ -174,7 +184,9 @@ def classify_bucket(raw, captured_at: dt.datetime) -> BucketReading:
 
     1. not an object → ``malformed_bucket``;
     2. ``disabled: true`` → ``disabled``;
-    3. a valid fraction and a valid reset → ``usable`` (an amount is ignored);
+    3. a valid fraction and a valid reset → ``usable`` (an amount is ignored;
+       a fraction is valid up to ``_MAX_REMAINING_FRACTION``, and one above 1
+       counts as 1, so it is exactly 0% used);
     4. a valid fraction, the reset missing or invalid → ``malformed_reset``;
     5. a fraction present but invalid → ``malformed_fraction``;
     6. only an amount → ``amount_only``;
@@ -192,7 +204,8 @@ def classify_bucket(raw, captured_at: dt.datetime) -> BucketReading:
         reset = parse_reset(reset_raw, captured_at)
         if reset is None:
             return BucketReading(STATE_UNUSABLE, "malformed_reset")
-        return BucketReading(STATE_USABLE, None, 100.0 * (1.0 - float(fraction)),
+        used_percent = 100.0 * (1.0 - min(1.0, float(fraction)))
+        return BucketReading(STATE_USABLE, None, used_percent,
                              reset_raw, format_utc_ms(reset))
     if "remaining_amount" in raw:
         return BucketReading(STATE_UNUSABLE, "amount_only")
@@ -304,6 +317,72 @@ def normalize_frame(payload_bytes: bytes, captured_at: dt.datetime) -> Frame:
                  agy_version=normalize_version(obj.get("version")), buckets=buckets,
                  unknown_buckets=unknown, countdowns=countdowns, terminal_width=width,
                  email=normalize_email(obj.get("email")))
+
+
+_LOGIN_STATUS_RE = re.compile(r"Signed\s+in\s+as\s+(\S+)", re.IGNORECASE)
+
+
+def parse_login_status_email(payload_bytes: bytes) -> "str | None":
+    """Extract and normalize the account email from ``agy login --status``
+    output (e.g. ``Signed in as user@example.com (Google OAuth).``)."""
+    try:
+        text = payload_bytes.decode("utf-8", errors="replace")
+    except Exception:
+        return None
+    match = _LOGIN_STATUS_RE.search(text)
+    if not match:
+        return None
+    token = match.group(1).strip(".,;:()<>\"'")
+    return normalize_email(token)
+
+
+def normalize_usage_json(payload_bytes: bytes, captured_at: dt.datetime, *,
+                         email: "str | None" = None,
+                         agy_version: "str | None" = None) -> Frame:
+    """Normalize one ``agy usage --json`` response into a ``Frame``.
+
+    Reads ``command.data.groups[].buckets[]`` through the same
+    ``classify_bucket`` rules as ``normalize_frame``. Returns a ``malformed``
+    frame if the JSON is invalid, not an object, or reports a non-SUCCESS
+    status. ``email`` (from ``agy login --status``) is normalized in memory
+    only and never persisted raw.
+    """
+    try:
+        obj = json.loads(payload_bytes.decode("utf-8"), object_pairs_hook=_no_duplicates)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return _empty_frame("malformed")
+    if not isinstance(obj, dict):
+        return _empty_frame("malformed")
+    status = obj.get("status")
+    if status is not None and status != "SUCCESS":
+        return _empty_frame("malformed")
+    command = obj.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return _empty_frame("malformed")
+    buckets = {b: ABSENT for b in BUCKET_IDS}
+    unknown = 0
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        raw_buckets = group.get("buckets")
+        if not isinstance(raw_buckets, list):
+            continue
+        for raw in raw_buckets:
+            if not isinstance(raw, dict):
+                unknown += 1
+                continue
+            key = raw.get("id")
+            if not isinstance(key, str) or key not in BUCKETS:
+                unknown += 1
+                continue
+            buckets[key] = classify_bucket(raw, captured_at)
+    state = "ok" if any(r.state != STATE_ABSENT for r in buckets.values()) else "no_quota"
+    return Frame(frame_state=state, plan="unknown",
+                 agy_version=normalize_version(agy_version), buckets=buckets,
+                 unknown_buckets=unknown, countdowns={}, terminal_width=None,
+                 email=normalize_email(email))
 
 
 def applicability(frame: Frame, bucket_id: str) -> str:

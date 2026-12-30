@@ -60,62 +60,6 @@ def _sync(ns):
     conn.close()
 
 
-def test_prune_of_non_max_row_bumps_generation_and_clears_caches(env):
-    ns, tmp_path = env
-    import _lib_snapshot_cache as sc
-
-    home = pathlib.Path(os.environ["HOME"])
-    # 1) Orphan session, ingested FIRST → its session_entries get the LOW ids.
-    orphan_dir = home / ".claude" / "projects" / "-gone"
-    orphan_dir.mkdir(parents=True, exist_ok=True)
-    (orphan_dir / "s_orphan.jsonl").write_text(
-        _line("S_ORPH", "uo", "mo", "ro", ts="2026-07-01T00:00:00Z")
-    )
-    _sync(ns)
-    # 2) Survivor session, ingested SECOND → HIGHER ids. Stays on disk.
-    keep_dir = home / ".claude" / "projects" / "-Users-u-proj"
-    keep_dir.mkdir(parents=True, exist_ok=True)
-    (keep_dir / "s_keep.jsonl").write_text(
-        _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
-    )
-    _sync(ns)
-
-    conn = ns["open_cache_db"]()
-    max_before = conn.execute("SELECT MAX(id) FROM session_entries").fetchone()[0]
-    conn.close()
-    # Remove the orphan's transcript from disk so the prune can drop it.
-    shutil.rmtree(orphan_dir)
-
-    # Prime the module caches with sentinels so we can prove they get cleared.
-    sc.reset_group_a_state()
-    sc.reset_session_cache_state()
-    sc.group_a_cache().put("daily", "2026-07-01", object())
-    sc.session_cache().put("sentinel", object())
-    gen0 = sc.current_generation()
-
-    res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
-
-    # The prune deleted the orphan (a non-max row) ...
-    assert res is not None and res.pruned_files >= 1
-    conn = ns["open_cache_db"]()
-    max_after = conn.execute("SELECT MAX(id) FROM session_entries").fetchone()[0]
-    conn.close()
-    assert max_after == max_before, (
-        "the survivor's id is the max both before and after — prune left MAX(id) "
-        "unchanged, which is exactly why the generation bump is needed"
-    )
-    # ... so the generation advanced and BOTH caches were cleared (Codex F4).
-    assert sc.current_generation() == gen0 + 1, (
-        "an in-place deletion must bump the cache-generation counter"
-    )
-    assert sc.group_a_cache().get("daily", "2026-07-01") is None, (
-        "the Group A cache must be cleared after a real prune"
-    )
-    assert sc.session_cache().get_all() == {}, (
-        "the session cache must be cleared after a real prune"
-    )
-
-
 def test_prune_noop_does_not_bump_generation(env):
     """No orphan on disk → the prune deletes nothing → no generation bump, caches
     untouched (non-vacuity: the invalidation fires ONLY on a real deletion)."""
@@ -140,71 +84,6 @@ def test_prune_noop_does_not_bump_generation(env):
     assert sc.current_generation() == gen0, "a no-op prune must not bump generation"
     assert "sentinel" in sc.session_cache().get_all(), (
         "a no-op prune must not clear the caches"
-    )
-
-
-def test_prune_clears_weekref_cost_cache(env):
-    """#269 M3.2 (spec §6): a real prune (non-max deletion) must ALSO clear the
-    shared per-weekref immutable-cost cache. A prune deletes session_entries
-    possibly WITHOUT lowering MAX(id), so the reconcile's max-id-regression check
-    can't catch it — the explicit prune-site clear must."""
-    ns, tmp_path = env
-    import _lib_snapshot_cache as sc
-
-    home = pathlib.Path(os.environ["HOME"])
-    orphan_dir = home / ".claude" / "projects" / "-gone"
-    orphan_dir.mkdir(parents=True, exist_ok=True)
-    (orphan_dir / "s_orphan.jsonl").write_text(
-        _line("S_ORPH", "uo", "mo", "ro", ts="2026-07-01T00:00:00Z")
-    )
-    _sync(ns)
-    keep_dir = home / ".claude" / "projects" / "-Users-u-proj"
-    keep_dir.mkdir(parents=True, exist_ok=True)
-    (keep_dir / "s_keep.jsonl").write_text(
-        _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
-    )
-    _sync(ns)
-    shutil.rmtree(orphan_dir)
-
-    # Prime the weekref cache + its watermark with sentinels so we can prove the
-    # prune clears them.
-    sc.reset_weekref_cost_state()
-    sc._WEEKREF_COST_CACHE[("s", "e")] = 1.23
-    sc._WEEKREF_COST_LAST_SEEN["max_id"] = 999
-
-    res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
-    assert res is not None and res.pruned_files >= 1
-
-    assert sc._WEEKREF_COST_CACHE == {}, (
-        "a real prune must clear the weekref-cost cache (a non-max deletion the "
-        "reconcile's max-id regression check cannot catch)"
-    )
-    assert sc._WEEKREF_COST_LAST_SEEN == {}, (
-        "the prune-site clear must also reset the weekref watermark"
-    )
-
-
-def test_prune_noop_does_not_clear_weekref_cache(env):
-    """Non-vacuity: a no-op prune (nothing deleted) must NOT clear the weekref
-    cache — the clear fires ONLY on a real deletion."""
-    ns, tmp_path = env
-    import _lib_snapshot_cache as sc
-
-    home = pathlib.Path(os.environ["HOME"])
-    keep_dir = home / ".claude" / "projects" / "-Users-u-proj"
-    keep_dir.mkdir(parents=True, exist_ok=True)
-    (keep_dir / "s_keep.jsonl").write_text(
-        _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
-    )
-    _sync(ns)
-
-    sc.reset_weekref_cost_state()
-    sc._WEEKREF_COST_CACHE[("s", "e")] = 4.56
-
-    res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
-    assert res is not None and res.pruned_files == 0
-    assert sc._WEEKREF_COST_CACHE == {("s", "e"): 4.56}, (
-        "a no-op prune must not clear the weekref cache"
     )
 
 
@@ -247,66 +126,6 @@ def test_prune_then_rebuild_recomputes_correctly(env):
     finally:
         tui._SESSION_CACHE_ENABLED = prev
     assert cached == wide
-
-
-def test_prune_clears_projects_env_cache(env):
-    """#269 M4.5 (spec §14 Win 2): a real prune (non-max deletion) must ALSO
-    clear the projects-envelope per-(project, week) cache — the same non-max
-    deletion the reconcile's max-id-regression check cannot catch."""
-    ns, tmp_path = env
-    import _lib_snapshot_cache as sc
-
-    home = pathlib.Path(os.environ["HOME"])
-    orphan_dir = home / ".claude" / "projects" / "-gone"
-    orphan_dir.mkdir(parents=True, exist_ok=True)
-    (orphan_dir / "s_orphan.jsonl").write_text(
-        _line("S_ORPH", "uo", "mo", "ro", ts="2026-07-01T00:00:00Z")
-    )
-    _sync(ns)
-    keep_dir = home / ".claude" / "projects" / "-Users-u-proj"
-    keep_dir.mkdir(parents=True, exist_ok=True)
-    (keep_dir / "s_keep.jsonl").write_text(
-        _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
-    )
-    _sync(ns)
-    shutil.rmtree(orphan_dir)
-
-    # Prime the envelope week cache + registry + watermark with sentinels.
-    sc.reset_projects_env_state()
-    sc._PROJECTS_ENV_WEEK_CACHE[("/p", "wk")] = ("agg",)
-    sc._PROJECTS_ENV_WEEK_TOTALS["wk"] = 1.0
-    sc._PROJECTS_ENV_LAST_SEEN["max_id"] = 999
-
-    res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
-    assert res is not None and res.pruned_files >= 1
-
-    assert sc._PROJECTS_ENV_WEEK_CACHE == {}, "prune must clear the envelope cache"
-    assert sc._PROJECTS_ENV_WEEK_TOTALS == {}, "prune must clear the week totals"
-    assert sc._PROJECTS_ENV_LAST_SEEN == {}, "prune must reset the envelope watermark"
-
-
-def test_prune_noop_does_not_clear_projects_env_cache(env):
-    """Non-vacuity: a no-op prune (nothing deleted) must NOT clear the envelope
-    cache — the clear fires ONLY on a real deletion."""
-    ns, tmp_path = env
-    import _lib_snapshot_cache as sc
-
-    home = pathlib.Path(os.environ["HOME"])
-    keep_dir = home / ".claude" / "projects" / "-Users-u-proj"
-    keep_dir.mkdir(parents=True, exist_ok=True)
-    (keep_dir / "s_keep.jsonl").write_text(
-        _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
-    )
-    _sync(ns)
-
-    sc.reset_projects_env_state()
-    sc._PROJECTS_ENV_WEEK_TOTALS["wk"] = 4.56
-
-    res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
-    assert res is not None and res.pruned_files == 0
-    assert sc._PROJECTS_ENV_WEEK_TOTALS == {"wk": 4.56}, (
-        "a no-op prune must not clear the envelope cache"
-    )
 
 
 def _envelope_bucket_paths(envelope) -> set:

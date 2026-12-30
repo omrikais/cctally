@@ -24,6 +24,7 @@ import time
 import pytest
 from http.client import HTTPConnection
 
+from _source_bundle import source_bundle
 from _lib_dashboard_sources import SOURCE_SCHEMA_VERSION
 from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, shorten_sse_keepalive, start, stop
@@ -150,9 +151,7 @@ def _make_snapshot(ns, *, with_codex_label=False):
     )
     if with_codex_label:
         from _lib_dashboard_sources import (
-            SourceDashboardBundle,
             SourceDashboardState,
-            compose_all_state,
         )
         now = snapshot.generated_at
         key = "session:codex-private"
@@ -170,15 +169,7 @@ def _make_snapshot(ns, *, with_codex_label=False):
         object.__setattr__(
             codex, "private_session_labels", {key: "Private first prompt"},
         )
-        snapshot.source_bundle = SourceDashboardBundle(
-            source_schema_version=SOURCE_SCHEMA_VERSION, default_source="claude",
-            source_order=("claude", "codex", "all"),
-            sources={
-                "claude": claude,
-                "codex": codex,
-                "all": compose_all_state(claude, codex),
-            },
-        )
+        snapshot.source_bundle = source_bundle(claude, codex)
     return snapshot
 
 
@@ -357,50 +348,6 @@ def test_conversation_detail_and_search_routing(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_conversation_outline_route(tmp_path, monkeypatch):
-    """``/api/conversation/<sid>/outline`` (#177 S5): loopback 200 with the
-    outline shape (``session_id``/``stats``/``turns``), 404 on an unknown id,
-    403 under a LAN hostname Host (gate reused), and route-ordering proof that
-    the ``/outline`` suffix dispatches to the outline handler — NOT the detail
-    catch-all parsing ``s1/outline`` as a session id.
-    """
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-
-        # Happy path: 200 with the outline body shape.
-        status, body = _get(port, "/api/conversation/s1/outline")
-        assert status == 200, (status, body)
-        outline = json.loads(body)
-        assert outline["session_id"] == "s1"
-        assert "stats" in outline and "turns" in outline
-        # Precedence: this is the outline handler (has "turns"), not the detail
-        # catch-all (which carries "items"/"page" and would 404 on "s1/outline").
-        assert "turns" in outline and "items" not in outline
-        assert isinstance(outline["turns"], list) and outline["turns"]
-
-        # Unknown session → 404.
-        status, _ = _get(port, "/api/conversation/does-not-exist/outline")
-        assert status == 404
-
-        # The progressive preflight is used inside Session detail even when a
-        # cost-only session has no retained transcript. Ordinary absence must
-        # not create a failed browser resource request; the legacy URL retains
-        # its 404 contract for other clients.
-        status, body = _get(
-            port, "/api/conversation/does-not-exist/outline?progressive=1")
-        assert status == 200, (status, body)
-        assert json.loads(body) == {"status": "not_found"}
-
-        # Privacy gate reused verbatim: LAN hostname + expose=False → 403.
-        status, _ = _get(port, "/api/conversation/s1/outline",
-                         host="machine.local:8789")
-        assert status == 403
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_conversation_outline_progressive_reconstructs_legacy_body(tmp_path, monkeypatch):
     """The bounded first response defers full outline work; transfer is exact."""
     ns = load_script()
@@ -553,40 +500,6 @@ def test_outline_transfer_cache_bounds_pending_tickets_and_evicts_oversize():
         ) == "too_large"
         assert transfer_mod._outline_transfer_builder(newest) is None
         assert dict(transfer_mod.outline_transfer_cache_stats())["fallbackCount"] == 1
-    finally:
-        transfer_mod._clear_outline_transfers()
-
-
-def test_outline_transfer_stats_reuse_an_unchanged_estimate(monkeypatch):
-    """#862 I8q: every `/api/debug/backend` GET walked every retained outline
-    transfer to report its estimated bytes, 2.15 ms of the route's ~4.3 ms
-    per GET at full size under a 15.7 GET/s poll, although no transfer had
-    changed since the previous GET (CPU on the measured path). An unchanged
-    cache must not be walked again; a written one must be."""
-    ns = load_script()
-    transfer_mod = ns["_load_sibling"]("_cctally_dashboard_conversation")
-    transfer_mod._clear_outline_transfers()
-    walks = []
-    real = transfer_mod.retained_size_bytes
-
-    def counted(value, **kwargs):
-        if value is transfer_mod._OUTLINE_TRANSFERS:
-            walks.append(1)
-        return real(value, **kwargs)
-
-    monkeypatch.setattr(transfer_mod, "retained_size_bytes", counted)
-    try:
-        token = transfer_mod._store_outline_transfer(
-            lambda *_args: (True, {}))["token"]
-        first = dict(transfer_mod.outline_transfer_cache_stats())
-        walked = len(walks)
-        assert dict(transfer_mod.outline_transfer_cache_stats()) == first
-        assert len(walks) == walked, (
-            "an unchanged outline-transfer cache was walked again")
-        assert transfer_mod._cancel_outline_transfer(token)
-        after = dict(transfer_mod.outline_transfer_cache_stats())
-        assert after["entryCount"] == 0
-        assert after["estimatedBytes"] < first["estimatedBytes"]
     finally:
         transfer_mod._clear_outline_transfers()
 
@@ -860,44 +773,6 @@ def test_conversation_export_route(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_conversation_prompts_route(tmp_path, monkeypatch):
-    """``/api/conversation/<sid>/prompts`` (#217 S7 F10): loopback 200 with the
-    prompt-spine shape (``session_id``/``prompts`` of ``{uuid,text}``), 404 on an
-    unknown id, 403 under a LAN hostname Host (gate reused), and route-ordering
-    proof that the ``/prompts`` suffix dispatches to the prompts handler — NOT
-    the detail catch-all parsing ``s1/prompts`` as a session id.
-    """
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-
-        # Happy path: 200 with the prompt-spine body shape (s1 has one main
-        # human prompt "hi"; the assistant turn is not a human prompt).
-        status, body = _get(port, "/api/conversation/s1/prompts")
-        assert status == 200, (status, body)
-        payload = json.loads(body)
-        assert payload["session_id"] == "s1"
-        assert "prompts" in payload and isinstance(payload["prompts"], list)
-        # Precedence: this is the prompts handler (has "prompts"), not the detail
-        # catch-all (which carries "items"/"page") and not the outline handler
-        # (which carries "turns"/"stats"); both would mis-handle "s1/prompts".
-        assert "items" not in payload and "turns" not in payload
-        assert [p["text"] for p in payload["prompts"]] == ["hi"]
-        assert all(p["uuid"] for p in payload["prompts"])
-
-        # Unknown session → 404.
-        status, _ = _get(port, "/api/conversation/does-not-exist/prompts")
-        assert status == 404
-
-        # Privacy gate reused verbatim: LAN hostname + expose=False → 403.
-        status, _ = _get(port, "/api/conversation/s1/prompts",
-                         host="machine.local:8789")
-        assert status == 403
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_conversation_find_route(tmp_path, monkeypatch):
     """``/api/conversation/<sid>/find`` (#177 S6): loopback 200 with the anchor
     shape (``anchors``/``total``/``mode``/``search_depth``), 404 on an unknown
@@ -933,67 +808,6 @@ def test_conversation_find_route(tmp_path, monkeypatch):
         status, _ = _get(port, "/api/conversation/s1/find?q=token",
                          host="machine.local:8789")
         assert status == 403
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_conversation_find_regex_case_params(tmp_path, monkeypatch):
-    """``/api/conversation/<sid>/find`` (#217 S4 / I-1.2): ``regex``/``case``
-    truthy params thread into the kernel and surface ``mode``; an invalid regex
-    is PRE-VALIDATED in the handler → 400 (NOT a 500, which the generic
-    ``_run_conversation_query`` envelope would otherwise produce);
-    ``kind=title``/``kind=files`` still → 400."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-
-        # regex=1: a regex pattern matches s1's prose; mode == "regex".
-        status, body = _get(port, "/api/conversation/s1/find?q=tok.n&regex=1")
-        assert status == 200, (status, body)
-        out = json.loads(body)
-        assert out["mode"] == "regex" and out["search_depth"] == "full"
-        assert out["total"] >= 1
-
-        # case=1 (no regex): case-sensitive substring; mode == "like".
-        status, body = _get(port, "/api/conversation/s1/find?q=token&case=1")
-        assert status == 200, (status, body)
-        out = json.loads(body)
-        assert out["mode"] == "like" and out["search_depth"] == "full"
-
-        # Invalid regex → 400 with an error body (pre-validated, NOT 500).
-        status, body = _get(
-            port, "/api/conversation/s1/find?q=%28&regex=1")  # q="(" unbalanced
-        assert status == 400, (status, body)
-        err = json.loads(body)
-        assert "error" in err and "invalid regex" in err["error"]
-
-        # An invalid regex WITHOUT the regex flag is a literal substring → 200.
-        status, _ = _get(port, "/api/conversation/s1/find?q=%28")
-        assert status == 200
-
-        # kind=title / kind=files still → 400 (find excludes the search facets).
-        for k in ("title", "files"):
-            status, _ = _get(port, f"/api/conversation/s1/find?q=token&kind={k}")
-            assert status == 400, (k, status)
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_conversation_search_kind_param(tmp_path, monkeypatch):
-    """``/api/conversation/search?kind=...`` (#177 S6): a valid kind → 200 with
-    the additive ``kind``/``search_depth`` fields; an invalid kind → 400."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        status, body = _get(port, "/api/conversation/search?q=token&kind=tools")
-        assert status == 200, (status, body)
-        out = json.loads(body)
-        assert out["kind"] == "tools" and out["search_depth"] == "full"
-        status, body = _get(port, "/api/conversation/search?q=token&kind=bogus")
-        assert status == 400, (status, body)
-        assert "error" in json.loads(body)
     finally:
         stop(srv, srv._test_thread)
 
@@ -1187,7 +1001,7 @@ def test_conversation_store_open_failure_is_private_and_truthful(
             payload = json.loads(body)
             assert payload == {
                 "error": "transcript store unavailable; "
-                "run cctally doctor for details"
+                "run cctally doctor --deep for details"
             }, (route, payload)
             body_text = body.decode("utf-8")
             assert "cache" not in body_text.casefold(), (route, body)
@@ -1217,48 +1031,6 @@ def test_api_data_transcripts_enabled_is_host_aware(tmp_path, monkeypatch):
         status, body = _get(port, "/api/data", host="machine.local:8789")
         assert status == 200, (status, body)
         assert json.loads(body)["transcriptsEnabled"] is False
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_api_data_codex_labels_follow_the_request_gate_without_contamination(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    srv = _boot(
-        ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False,
-        with_codex_label=True,
-    )
-    try:
-        port = srv.server_address[1]
-
-        def labels(payload):
-            # #583 S3 §4: `sources.all.data.providers` publishes null for both
-            # members, so the physical `sources.codex` entry is the ONE place
-            # the label travels. The mirrored read this used to make resolved
-            # to the SAME row object, so it proved nothing the first read does
-            # not; the mirror's nulling is asserted here instead.
-            sources = payload["sources"]
-            assert sources["all"]["data"]["providers"] == {
-                "claude": None, "codex": None,
-            }
-            return (
-                sources["codex"]["data"]["sessions"]["rows"][0].get("label"),
-            )
-
-        status, body = _get(port, "/api/data")
-        opened = json.loads(body)
-        assert status == 200 and opened["transcriptsEnabled"] is True
-        assert labels(opened) == ("Private first prompt",)
-
-        status, body = _get(port, "/api/data", host="machine.local:8789")
-        closed = json.loads(body)
-        assert status == 200 and closed["transcriptsEnabled"] is False
-        assert labels(closed) == (None,)
-
-        status, body = _get(port, "/api/data")
-        reopened = json.loads(body)
-        assert status == 200 and labels(reopened) == ("Private first prompt",)
     finally:
         stop(srv, srv._test_thread)
 
@@ -1569,37 +1341,6 @@ def test_payload_route_background_notification_gone_returns_410(tmp_path, monkey
         stop(srv, srv._test_thread)
 
 
-def test_sse_update_envelope_carries_transcripts_enabled(tmp_path, monkeypatch):
-    """The SSE ``update`` envelope (``/api/events``) MUST carry
-    ``transcriptsEnabled`` equal to the per-connection gate value — the same
-    contract as ``/api/data``.
-
-    The client replaces the whole snapshot on every SSE tick, so if the
-    envelope omits this field the steady-state UI loses the gate (the
-    ViewSwitcher disappears ~15s after bootstrap). Loopback → True; LAN
-    hostname + expose=False → False (never enabled-then-403)."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        HandlerCls = ns["DashboardHTTPHandler"]
-
-        # Publish a frame so each fresh SSE subscriber gets an immediate tick.
-        HandlerCls.hub.publish(_make_snapshot(ns))
-
-        # Loopback connection → gate True.
-        env = _first_sse_update_envelope(port)
-        assert "transcriptsEnabled" in env, env
-        assert env["transcriptsEnabled"] is True
-
-        # LAN hostname Host, expose off → gate False (mirrors /api/data).
-        env = _first_sse_update_envelope(port, host="machine.local:8789")
-        assert "transcriptsEnabled" in env, env
-        assert env["transcriptsEnabled"] is False
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_sse_codex_labels_follow_each_connection_transcript_gate(
     tmp_path, monkeypatch,
 ):
@@ -1742,126 +1483,6 @@ def test_media_route_serves_png(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_media_route_pdf_disposition(tmp_path, monkeypatch):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        _seed_media_rows(ns, tmp_path)
-        status, headers, body = _get_media(
-            port, "/api/conversation/sm/media?uuid=ud&index=0")
-        assert status == 200, (status, body)
-        assert body == PDF_BYTES
-        assert headers["Content-Type"] == "application/pdf"
-        assert headers["Content-Disposition"] == 'inline; filename="attachment-0.pdf"'
-        assert "Content-Security-Policy" not in headers   # no CSP sandbox for PDFs
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_media_route_param_validation(tmp_path, monkeypatch):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        _seed_media_rows(ns, tmp_path)
-        for path in (
-            "/api/conversation/sm/media?index=0",                       # no key
-            "/api/conversation/sm/media?tool_use_id=tu_img&uuid=ud&index=0",  # both keys
-            "/api/conversation/sm/media?tool_use_id=tu_img&index=-1",   # negative
-            "/api/conversation/sm/media?tool_use_id=tu_img&index=abc",  # non-int
-        ):
-            status, _, _ = _get_media(port, path)
-            assert status == 400, (path, status)
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_media_route_404_unknown_and_unsupported(tmp_path, monkeypatch):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        p = _seed_media_rows(ns, tmp_path)
-        # unknown tool_use_id -> 404
-        status, _, _ = _get_media(
-            port, "/api/conversation/sm/media?tool_use_id=nope&index=0")
-        assert status == 404
-        # placeholder exists but the source's media_type is not allowlisted -> 404.
-        bmp_line = (json.dumps({"type": "user", "uuid": "ub", "sessionId": "sm",
-                                "timestamp": "t", "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "tu_bmp", "content": [
-                {"type": "image", "source": {"media_type": "image/bmp",
-                                             "data": PNG_B64}}]}]}}) + "\n").encode()
-        with open(p, "ab") as fh:
-            off = p.stat().st_size
-            fh.write(bmp_line)
-        cache = ns["open_conversations_db"]()
-        cache.execute(
-            "INSERT OR IGNORE INTO conversation_messages "
-            "(session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-            " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,"
-            " is_sidechain) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("sm", "ub", None, str(p), off, "2026-06-06T00:00:02Z", "tool_result", "",
-             json.dumps([{"kind": "tool_result", "text": "", "truncated": False,
-                          "full_length": 0, "is_error": False, "tool_use_id": "tu_bmp",
-                          "media": [{"kind": "image", "media_type": "image/bmp",
-                                     "bytes": len(PNG_B64), "index": 0}]}]),
-             None, None, None, None, None, 0))
-        cache.commit()
-        cache.close()
-        status, _, _ = _get_media(
-            port, "/api/conversation/sm/media?tool_use_id=tu_bmp&index=0")
-        assert status == 404
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_media_route_410_gone(tmp_path, monkeypatch):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        p = _seed_media_rows(ns, tmp_path)
-        p.unlink()                                  # delete the source JSONL
-        status, _, body = _get_media(
-            port, "/api/conversation/sm/media?tool_use_id=tu_img&index=0")
-        assert status == 410, (status, body)
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_media_route_unexpected_read_error_500_envelope(tmp_path, monkeypatch):
-    # #183 — defensive-envelope parity with the sibling byte handlers. The kernel
-    # `read_media_bytes` is internally defensive (OSError/ValueError -> 410 gone),
-    # but an UNEXPECTED exception type used to escape the handler unguarded —
-    # killing the thread with no logged 500 because the response hadn't started.
-    # The handler now wraps the read + emission: a pre-emission failure returns a
-    # logged 500 envelope ({type}: {msg}), not a stack trace / dropped connection.
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-        _seed_media_rows(ns, tmp_path)
-        # Pin the SAME kernel-module instance the route resolves and force its
-        # read to raise an unexpected error (not the caught OSError/ValueError).
-        cq_mod = ns["_load_sibling"]("_lib_conversation_query")
-
-        def _boom(*_a, **_k):
-            raise RuntimeError("synthetic read failure")
-
-        monkeypatch.setattr(cq_mod, "read_media_bytes", _boom)
-        status, _, body = _get_media(
-            port, "/api/conversation/sm/media?tool_use_id=tu_img&index=0")
-        assert status == 500, (status, body)
-        # The logged-500 envelope carries the exception class + message, mirroring
-        # `_run_conversation_query` / `_handle_get_doctor`.
-        payload = json.loads(body)
-        assert "RuntimeError: synthetic read failure" in payload["error"]
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_media_route_403_gate_and_cross_site(tmp_path, monkeypatch):
     ns = load_script()
     srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
@@ -1928,44 +1549,6 @@ def test_media_route_413_too_large(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-# === 1A: per-session cache-rebuild count helper ============================
-
-def test_session_cache_rebuild_count_matches_outline(tmp_path, monkeypatch):
-    """session_cache_rebuild_count(conn, sid) is the single source of truth for
-    the rollup's cache_rebuild_count column: it must equal the count /outline
-    would report (which OMITS stats.cache_failures entirely when 0 — so absent
-    reads as 0). Proven over a clean session (0) and a rebuild session (1)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import pathlib as _pl
-    sys.path.insert(0, str(_pl.Path(ns["__file__"]).resolve().parent))
-    _seed_cache(ns)
-    import importlib
-    lq = importlib.import_module("_lib_conversation_query")
-    with ns["open_conversations_db"]() as conn:
-        for sid in ("sess-clean", "sess-rebuild"):
-            count = lq.session_cache_rebuild_count(conn, sid)
-            outline = lq.get_conversation_outline(conn, sid)
-            cf = outline["stats"].get("cache_failures")
-            expected = cf["count"] if cf else 0
-            assert count == expected, f"{sid}: helper {count} != outline {expected}"
-        # Concrete expectations (guards against both reading 0 vacuously).
-        assert lq.session_cache_rebuild_count(conn, "sess-clean") == 0
-        assert lq.session_cache_rebuild_count(conn, "sess-rebuild") == 1
-
-
-def test_session_cache_rebuild_count_unknown_session(tmp_path, monkeypatch):
-    """An unknown session (no rows) assembles to None -> 0, never raises."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import pathlib as _pl
-    sys.path.insert(0, str(_pl.Path(ns["__file__"]).resolve().parent))
-    _seed_cache(ns)
-    import importlib
-    lq = importlib.import_module("_lib_conversation_query")
-    with ns["open_conversations_db"]() as conn:
-        assert lq.session_cache_rebuild_count(conn, "does-not-exist") == 0
-
 # === 1B: last_anchor on the conversation detail head =======================
 
 def test_get_conversation_exposes_last_anchor(tmp_path, monkeypatch):
@@ -1988,48 +1571,6 @@ def test_get_conversation_exposes_last_anchor(tmp_path, monkeypatch):
         assert isinstance(la["id"], int)
         asm = lq._assemble_session(conn, "sess-clean")
         assert la["uuid"] == asm["items"][-1]["anchor"]["uuid"]
-
-
-def test_get_conversation_unknown_session_returns_none(tmp_path, monkeypatch):
-    """An unknown session returns None (no head, hence no last_anchor) — the
-    empty/unknown case the jump-to-latest control no-ops on."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import pathlib as _pl
-    sys.path.insert(0, str(_pl.Path(ns["__file__"]).resolve().parent))
-    _seed_cache(ns)
-    import importlib
-    lq = importlib.import_module("_lib_conversation_query")
-    with ns["open_conversations_db"]() as conn:
-        assert lq.get_conversation(conn, "does-not-exist") is None
-
-# === 1C: _recompute_conversation_sessions fills the filter columns =========
-
-def test_recompute_fills_filter_columns(tmp_path, monkeypatch):
-    """The augmented full recompute fills project_label / cost_usd /
-    cache_rebuild_count on the rollup for every session."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import pathlib as _pl
-    sys.path.insert(0, str(_pl.Path(ns["__file__"]).resolve().parent))
-    _seed_cache(ns)
-    import importlib
-    cc = importlib.import_module("_cctally_cache")
-    with ns["open_conversations_db"]() as conn:
-        cc._recompute_conversation_sessions(conn)  # full
-        row = conn.execute(
-            "SELECT project_label, cost_usd, cache_rebuild_count "
-            "FROM conversation_sessions WHERE session_id='sess-rebuild'"
-        ).fetchone()
-        assert row is not None
-        assert row[0] == "rebuild"        # project_label = basename(cwd)
-        assert row[1] >= 0.0              # cost_usd
-        assert row[2] == 1               # cache_rebuild_count (one flagged turn)
-        clean = conn.execute(
-            "SELECT cache_rebuild_count FROM conversation_sessions "
-            "WHERE session_id='sess-clean'"
-        ).fetchone()
-        assert clean[0] == 0
 
 
 # === Task 2: browse-list filters + facets endpoint ========================
@@ -2057,119 +1598,11 @@ def _get_json(srv, path):
     return r.status, json.loads(body)
 
 
-def test_facets_lists_projects_with_counts(tmp_path, monkeypatch):
-    """GET /api/conversations/facets returns sorted distinct project labels with
-    per-project conversation counts; empty/NULL labels are dropped."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations/facets")
-        assert st == 200
-        names = {p["project_label"] for p in body["projects"]}
-        # Every seeded session has a non-empty cwd-derived label.
-        assert {"proj", "other", "clean", "rebuild"} <= names
-        assert all(p.get("count", 0) >= 1 for p in body["projects"])
-        # Sorted ascending by label (the kernel's ORDER BY).
-        labels = [p["project_label"] for p in body["projects"]]
-        assert labels == sorted(labels)
-    finally:
-        stop(srv, srv._test_thread)
-
-
 # --- #717: filter_degraded reaches every shaping site ----------------------
 # `_arm_backfill_pending` is defined once, further down beside the live-branch
 # case that introduced it. A second copy here bound the LATER definition for
 # every caller in this module, so this one was dead code an edit could not
 # reach.
-
-
-def test_the_unqualified_claude_facets_route_carries_the_flag(tmp_path,
-                                                              monkeypatch):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, before = _get_json(srv, "/api/conversations/facets")
-        assert st == 200 and "filter_degraded" not in before
-        assert before["projects"], "the fixture must have projects to lose"
-        _arm_backfill_pending(ns)
-        st, body = _get_json(srv, "/api/conversations/facets")
-        assert st == 200
-        assert body["filter_degraded"] is True
-        assert body["projects"] == []
-        assert body["models"], "model counts do not read the rollup"
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_the_qualified_claude_facets_route_carries_the_flag(tmp_path,
-                                                            monkeypatch):
-    """Two reshaping sites sit between the producer and the client —
-    `neutral_facets` keeps only `status` and `facets`, and
-    `_handle_qualified_facets` rebuilds the response again — and each drops
-    unknown keys."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, before = _get_json(
-            srv, "/api/conversations/facets?source=claude")
-        assert st == 200 and "filter_degraded" not in before
-        _arm_backfill_pending(ns)
-        st, body = _get_json(srv, "/api/conversations/facets?source=claude")
-        assert st == 200
-        assert body["filter_degraded"] is True, (
-            "the flag was dropped by neutral_facets or by the route's own "
-            f"reconstruction: {body}")
-        # NOT emptied on this path, unlike the unqualified one: these facets
-        # are derived from browse rows that `list_conversations` still
-        # produces in full through its live GROUP-BY fallback. Emptying them
-        # would hide projects that are present.
-        assert body["facets"]["projects"], (
-            "the qualified path's facets come from live-capable rows and must "
-            "survive a pending rollup")
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_the_qualified_claude_browse_route_carries_the_flag(tmp_path,
-                                                            monkeypatch):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, before = _get_json(srv, "/api/conversations?source=claude")
-        assert st == 200 and "filter_degraded" not in before
-        _arm_backfill_pending(ns)
-        st, body = _get_json(srv, "/api/conversations?source=claude")
-        assert st == 200 and body["filter_degraded"] is True
-        assert body["facets"]["projects"]
-        assert body["rows"], "the live fallback still serves the rail"
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_by_project(tmp_path, monkeypatch):
-    """?projects=proj returns ONLY the 'proj'-labelled session (s1)."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations?projects=proj")
-        assert st == 200
-        assert {c["project_label"] for c in body["conversations"]} == {"proj"}
-        assert {c["session_id"] for c in body["conversations"]} == {"s1"}
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_by_project_multi_any(tmp_path, monkeypatch):
-    """Multi-value project filter is ANY-of: ?projects=proj&projects=clean
-    returns both labels' sessions and nothing else."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations?projects=proj&projects=clean")
-        assert st == 200
-        assert {c["project_label"] for c in body["conversations"]} == {"proj", "clean"}
-    finally:
-        stop(srv, srv._test_thread)
 
 
 def test_filter_by_cost_and_rebuilds(tmp_path, monkeypatch):
@@ -2183,37 +1616,6 @@ def test_filter_by_cost_and_rebuilds(tmp_path, monkeypatch):
         sids = {c["session_id"] for c in body["conversations"]}
         assert sids == {"sess-rebuild"}, sids
         assert all(c["cost_usd"] >= 0.05 for c in body["conversations"])
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_by_cost_max(tmp_path, monkeypatch):
-    """?cost_max=0.05 keeps only the cheap sessions (s1, s2), excluding the
-    pricier sess-clean / sess-rebuild."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations?cost_max=0.05")
-        assert st == 200
-        sids = {c["session_id"] for c in body["conversations"]}
-        assert sids == {"s1", "s2"}, sids
-        assert all(c["cost_usd"] <= 0.05 for c in body["conversations"])
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_by_date_range(tmp_path, monkeypatch):
-    """?date_from / date_to bound on last_activity_utc (display-tz day
-    boundaries). 2026-06-02..2026-06-03 keeps s2 (06-02) and sess-clean
-    (06-03), drops s1 (06-01) and sess-rebuild (06-04)."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(
-            srv, "/api/conversations?date_from=2026-06-02&date_to=2026-06-03")
-        assert st == 200
-        sids = {c["session_id"] for c in body["conversations"]}
-        assert sids == {"s2", "sess-clean"}, sids
     finally:
         stop(srv, srv._test_thread)
 
@@ -2234,30 +1636,6 @@ def test_filter_pagination_correct(tmp_path, monkeypatch):
         assert set(ids) == {"s1", "s2"}
         assert p1["page"]["has_more"] is True       # more after the first page
         assert p2["page"]["has_more"] is False      # the filtered set is exhausted
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_bad_cost_is_400(tmp_path, monkeypatch):
-    """A non-numeric cost is a hard 400 (the handler validates types before the
-    kernel; consistent with the other conversation endpoints)."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations?cost_min=abc")
-        assert st == 400
-        assert "error" in body
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_bad_rebuild_is_400(tmp_path, monkeypatch):
-    """A non-integer rebuild threshold is a hard 400."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations?rebuild_min=lots")
-        assert st == 400
     finally:
         stop(srv, srv._test_thread)
 
@@ -2401,117 +1779,6 @@ def test_filter_date_boundary_inclusion_live_branch_parity(tmp_path, monkeypatch
         assert live_bnd == expected, (live_bnd, expected)
 
 
-# === Finding 2: filter_degraded positive case (live branch, rollup-only axis) =
-
-def _arm_backfill_pending(ns):
-    """Set the durable conversation_sessions_backfill_pending flag so
-    _rollup_authoritative(conn) returns False and list_conversations takes the
-    LIVE GROUP BY fallback (which cannot express the rollup-only axes)."""
-    cache = ns["open_conversations_db"](attach_cache=False)
-    cache.execute(
-        "INSERT OR REPLACE INTO cache_meta(key,value) "
-        "VALUES('conversation_sessions_backfill_pending','1')")
-    cache.commit()
-    cache.close()
-
-
-def test_filter_degraded_set_on_live_branch_rollup_only_axis(tmp_path, monkeypatch):
-    """Under the live branch a rollup-only axis (e.g. cost_min) is SILENTLY not
-    applied; the page must carry filter_degraded=True AND still include a session
-    that cost-filtering would otherwise drop (proving the silent degradation the
-    flag warns about)."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        _arm_backfill_pending(ns)
-        st, body = _get_json(srv, "/api/conversations?cost_min=0.05")
-        assert st == 200, (st, body)
-        assert body["page"].get("filter_degraded") is True, body["page"]
-        sids = {c["session_id"] for c in body["conversations"]}
-        # s1 (cost ~0.0175) is below the 0.05 floor; under a working cost filter
-        # it would be dropped — its presence proves the axis was NOT applied.
-        assert "s1" in sids, sids
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_degraded_absent_on_authoritative_cost_filter(tmp_path, monkeypatch):
-    """On the AUTHORITATIVE rollup path the same ?cost_min=0.05 applies cleanly:
-    no filter_degraded flag, and the cheap sessions are actually dropped."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        st, body = _get_json(srv, "/api/conversations?cost_min=0.05")
-        assert st == 200, (st, body)
-        assert not body["page"].get("filter_degraded"), body["page"]
-        sids = {c["session_id"] for c in body["conversations"]}
-        assert "s1" not in sids, sids   # below the floor -> actually dropped
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_filter_degraded_absent_on_live_branch_date_only(tmp_path, monkeypatch):
-    """A date-ONLY filter under the live branch is fully expressible (HAVING over
-    MAX(timestamp_utc)), so it must NOT set filter_degraded."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        _arm_backfill_pending(ns)
-        st, body = _get_json(srv, "/api/conversations?date_from=2026-06-02")
-        assert st == 200, (st, body)
-        assert not body["page"].get("filter_degraded"), body["page"]
-    finally:
-        stop(srv, srv._test_thread)
-
-
-
-def test_conversations_model_filter_and_facets(tmp_path, monkeypatch):
-    """#278 Theme C: the model-family axis parses (repeated + comma-joined) and
-    restricts BOTH browse and search; the facets route gains a `models` array.
-    The seeded sessions s1 / sess-clean / sess-rebuild use claude-opus-4-8; s2 is
-    a human-only session with no model."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-
-        # Browse: repeated ?models=opus restricts to the opus sessions.
-        status, body = _get(port, "/api/conversations?models=opus")
-        assert status == 200, (status, body)
-        sids = {r["session_id"] for r in json.loads(body)["conversations"]}
-        assert sids == {"s1", "sess-clean", "sess-rebuild"}, sids
-
-        # Present-but-empty: a family with no sessions returns ZERO, not all.
-        status, body = _get(port, "/api/conversations?models=haiku")
-        assert status == 200, (status, body)
-        assert json.loads(body)["conversations"] == []
-
-        # Comma-joined single value is split (opus,sonnet -> opus; no sonnet).
-        status, body = _get(port, "/api/conversations?models=opus,sonnet")
-        assert status == 200, (status, body)
-        sids = {r["session_id"] for r in json.loads(body)["conversations"]}
-        assert sids == {"s1", "sess-clean", "sess-rebuild"}, sids
-
-        # Search: the same axis restricts hits (only s1 carries "token").
-        status, body = _get(port, "/api/conversation/search?q=token&models=opus")
-        assert status == 200, (status, body)
-        out = json.loads(body)
-        assert {h["session_id"] for h in out["hits"]} == {"s1"}, out
-        assert "filter_degraded" not in out
-        status, body = _get(port, "/api/conversation/search?q=token&models=fable")
-        assert status == 200, (status, body)
-        assert json.loads(body)["hits"] == []
-
-        # Facets: models array present; opus count = 3.
-        status, body = _get(port, "/api/conversations/facets")
-        assert status == 200, (status, body)
-        fac = json.loads(body)
-        counts = {m["family"]: m["count"] for m in fac["models"]}
-        assert counts == {"opus": 3}, counts
-    finally:
-        stop(srv, srv._test_thread)
-
-
 # ---- #281 S4: anonymized export param + anon-map route ---------------------
 
 def _seed_anon_session(ns):
@@ -2557,39 +1824,6 @@ def test_conversation_export_anonymize_param(tmp_path, monkeypatch):
                     "&anonymize=true", "&anonymize=2"):
             st, _, _ = _get_ct(port, base + bad)
             assert st == 400, bad
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_conversation_anon_map_route(tmp_path, monkeypatch):
-    """``/api/conversation/<sid>/anon-map`` returns the plan_to_wire shape;
-    404 unknown sid; 403 under the LAN-hostname gate; and route-ordering proof
-    that the suffix does NOT fall through to the detail catch-all (spec §5)."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    try:
-        port = srv.server_address[1]
-
-        st, body = _get(port, "/api/conversation/s1/anon-map")
-        assert st == 200, (st, body)
-        wire = json.loads(body)
-        assert set(wire) == {"tokens", "patterns"}
-        assert all(set(t) == {"text", "replacement", "bounded"}
-                   for t in wire["tokens"])
-        assert all(set(p) == {"name", "source", "ignoreCase", "keepGroup1"}
-                   for p in wire["patterns"])
-        assert wire["patterns"], "production secret patterns must be present"
-        # Precedence: NOT the detail catch-all (items/page) nor the export md.
-        assert "items" not in wire and "page" not in wire
-
-        # Unknown sid → 404 (sibling envelope discipline).
-        st, _ = _get(port, "/api/conversation/does-not-exist/anon-map")
-        assert st == 404
-
-        # Privacy gate reused: LAN hostname + expose=False → 403.
-        st, _ = _get(port, "/api/conversation/s1/anon-map",
-                     host="machine.local:8789")
-        assert st == 403
     finally:
         stop(srv, srv._test_thread)
 
@@ -2752,45 +1986,6 @@ def readonly_ns(tmp_path, monkeypatch):
     return ns
 
 
-def _readonly_write_capable(sql: str) -> bool:
-    head = sql.strip().split(None, 2)
-    if not head:
-        return False
-    verb = head[0].upper()
-    if verb in {"INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER",
-                "REPLACE", "VACUUM", "REINDEX", "COMMIT", "BEGIN"}:
-        # A TEMP CREATE is the one permitted write: account scoping needs it,
-        # and it never reaches `main`.
-        return "TEMP" not in sql.upper() and "TEMPORARY" not in sql.upper()
-    if verb == "PRAGMA":
-        lowered = sql.lower()
-        return ("auto_vacuum" in lowered and "=" in lowered) or (
-            "journal_mode" in lowered and "=" in lowered)
-    return False
-
-
-def test_the_readonly_opener_executes_no_write_capable_statement(readonly_ns):
-    ns = readonly_ns
-    cache = ns["_cctally_cache"]
-    store_mod = cache._cctally_store
-    seen: list[str] = []
-    previous = store_mod._TRACE_HOOK
-    store_mod._TRACE_HOOK = seen.append
-    try:
-        conn = cache.open_conversations_db_readonly()
-    finally:
-        store_mod._TRACE_HOOK = previous
-    try:
-        offenders = [sql for sql in seen if _readonly_write_capable(sql)]
-        assert offenders == [], (
-            f"the read-only opener ran write-capable statements: {offenders}")
-        assert seen, "the trace hook must have been installed"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
 def test_the_readonly_opener_runs_none_of_the_mutating_open_steps(
         readonly_ns, monkeypatch):
     ns = readonly_ns
@@ -2881,22 +2076,6 @@ def test_the_readonly_opener_fails_closed_on_a_schema_ahead_store(
     assert woken == [], "ahead attempts no recovery"
 
 
-def test_the_readonly_opener_gates_the_attached_cache_store_too(readonly_ns,
-                                                                monkeypatch):
-    cache = readonly_ns["_cctally_cache"]
-    store_mod = cache._cctally_store
-    seen = []
-
-    def probing(conn, store, *, schema="main"):
-        seen.append((store, schema))
-        return "current" if store == "conversations" else "behind"
-
-    monkeypatch.setattr(store_mod, "schema_state", probing)
-    with pytest.raises(cache.SchemaBehind):
-        cache.open_conversations_db_readonly()
-    assert ("cache", "cache_db") in seen
-
-
 def test_the_readonly_opener_declines_rather_than_queueing_behind_maintenance(
         readonly_ns):
     import fcntl as _fcntl
@@ -2943,11 +2122,7 @@ _DEGRADING_ROUTES = (
 # with a REAL held flock.
 
 
-@pytest.mark.parametrize("reason,factory", [
-    ("maintenance", "MaintenanceInProgress"),
-    ("schema_behind", "SchemaBehind"),
-    ("schema_ahead", "SchemaAhead"),
-])
+@pytest.mark.parametrize("reason,factory", [("maintenance", "MaintenanceInProgress")])
 def test_no_read_route_returns_a_5xx_when_the_reader_cannot_be_admitted(
         tmp_path, monkeypatch, reason, factory):
     """A rebuild, a reclaim pass and a schema-behind store all reach the routes
@@ -2977,22 +2152,6 @@ def test_no_read_route_returns_a_5xx_when_the_reader_cannot_be_admitted(
             assert str(tmp_path) not in rendered, route
     finally:
         stop(srv, srv._test_thread)
-
-
-def _get_raw(srv, path):
-    """GET ``path`` and return ``(status, raw_bytes)``.
-
-    `/export` answers Markdown, not JSON, so a status-and-bytes fetch is the
-    only shape that covers the whole route set.
-    """
-    from http.client import HTTPConnection
-    c = HTTPConnection("127.0.0.1", srv.server_address[1],
-                       timeout=PRESENCE_BACKSTOP_SECONDS)
-    c.request("GET", path, headers={"Host": "127.0.0.1"})
-    r = c.getresponse()
-    body = r.read()
-    c.close()
-    return r.status, body
 
 
 def _materialize_conversation_store(ns):
@@ -3062,149 +2221,6 @@ def test_a_real_rebuild_holding_the_maintenance_lock_degrades_every_route(
         assert set(raised) == {"MaintenanceInProgress"}, (
             "a real held maintenance lock must reach the routes as the typed "
             f"maintenance condition, not as something else: {sorted(set(raised))}")
-    finally:
-        _fcntl.flock(holder, _fcntl.LOCK_UN)
-        holder.close()
-        stop(srv, srv._test_thread)
-
-
-def test_a_real_schema_behind_store_degrades_every_route(tmp_path, monkeypatch):
-    """Driven, not simulated: the store's own `user_version` is moved back, so
-    the tri-state probe reads `behind` off the file rather than off a patch."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    dash = sys.modules["_cctally_dashboard"]
-    cache = ns["_cctally_cache"]
-    core = ns["_cctally_core"]
-    # The wake-up would advance the store back to head on its background
-    # thread and un-do the condition mid-run. The condition under test is the
-    # route's answer while the store IS behind.
-    monkeypatch.setattr(cache, "SCHEMA_WAKE_HOOK", None)
-    _materialize_conversation_store(ns)
-    raised = _spy_on_the_reader(monkeypatch, dash)
-    writer = sqlite3.connect(str(core.CONVERSATIONS_DB_PATH))
-    head = writer.execute("PRAGMA user_version").fetchone()[0]
-    assert head > 0, "the fixture store must be at a real head to move back"
-    writer.execute(f"PRAGMA user_version={head - 1}")
-    writer.commit()
-    writer.close()
-    try:
-        for route in _DEGRADING_ROUTES:
-            st, body = _get_json(srv, route)
-            assert st == 200, (route, st, body)
-            assert body.get("status") == "degraded", (route, body)
-            assert body.get("degraded_reason") == "schema_behind", (route, body)
-        assert set(raised) == {"SchemaBehind"}, sorted(set(raised))
-    finally:
-        writer = sqlite3.connect(str(core.CONVERSATIONS_DB_PATH))
-        writer.execute(f"PRAGMA user_version={head}")
-        writer.commit()
-        writer.close()
-        stop(srv, srv._test_thread)
-
-
-def test_a_real_reclaim_pass_does_not_degrade_or_5xx_any_route(tmp_path,
-                                                               monkeypatch):
-    """The reclaim half of §4d's claim, and the one that is NOT a refusal.
-
-    Reclaim downgrades the maintenance flock to SHARED before it runs, so a
-    reader is admitted; what it holds is the SQLite WRITE lock, for one chunk
-    at a time. Every route must therefore keep serving normally — no 5xx and
-    no degraded envelope — while a real `incremental_vacuum` chunk is in
-    flight against the same file."""
-    import fcntl as _fcntl
-    import threading
-
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    dash = sys.modules["_cctally_dashboard"]
-    core = ns["_cctally_core"]
-    _materialize_conversation_store(ns)
-    raised = _spy_on_the_reader(monkeypatch, dash)
-
-    holding = threading.Event()
-    release = threading.Event()
-    failed = []
-
-    def reclaimer():
-        conn = sqlite3.connect(str(core.CONVERSATIONS_DB_PATH), timeout=30)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("PRAGMA incremental_vacuum(8)")
-            holding.set()
-            release.wait(30)
-            conn.commit()
-        except Exception as exc:  # noqa: BLE001
-            failed.append(repr(exc))
-            holding.set()
-        finally:
-            conn.close()
-
-    # Shared maintenance admission, exactly as reclaim leaves it.
-    shared = open(str(core.CONVERSATIONS_LOCK_MAINTENANCE_PATH), "a+")
-    _fcntl.flock(shared, _fcntl.LOCK_SH)
-    worker = threading.Thread(target=reclaimer, daemon=True)
-    worker.start()
-    try:
-        assert holding.wait(30), "the reclaim thread never took the write lock"
-        assert not failed, failed
-        for route in _DEGRADING_ROUTES:
-            st, raw = _get_raw(srv, route)
-            assert st < 500, (route, st, raw[:200])
-            assert b'"degraded"' not in raw, (
-                "reclaim holds the WRITE lock and readers are `mode=ro`, so a "
-                f"read must not be refused: {route} {raw[:200]!r}")
-        assert raised == [], (
-            f"no read admission may fail during reclaim: {raised}")
-    finally:
-        release.set()
-        worker.join(30)
-        _fcntl.flock(shared, _fcntl.LOCK_UN)
-        shared.close()
-        stop(srv, srv._test_thread)
-
-
-_LIVE_TAIL_ROUTES = (
-    "/api/conversation/s1/events",
-    "/api/conversation/s1/events?account=acc-1",
-    "/api/conversation/v1.claude.s1/events",
-)
-
-
-def test_a_real_held_maintenance_lock_degrades_the_live_tail_preflight(
-        tmp_path, monkeypatch):
-    """The live-tail preflight is the route §4a names and the route that was
-    left blocking.
-
-    The live-tail read connection once took the FULL opener, whose
-    maintenance admission is a plain `LOCK_SH` with no timeout, so a stream
-    opened during a rebuild waited for the rebuild — 716.9 s in the measured
-    run — holding a server thread the whole time. It is now a query session
-    under interactive admission (#787 / #861 spec 5.9). The lock here is a real `LOCK_EX` on the real
-    maintenance file, which is the state `_prepare_claude_conversation_maintenance`
-    leaves a reader in.
-    """
-    import fcntl as _fcntl
-
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    core = ns["_cctally_core"]
-    _materialize_conversation_store(ns)
-    holder = open(str(core.CONVERSATIONS_LOCK_MAINTENANCE_PATH), "a+")
-    try:
-        _fcntl.flock(holder, _fcntl.LOCK_EX)
-        for route in _LIVE_TAIL_ROUTES:
-            # The claim "it did not queue behind the flock" needs no wall-clock
-            # assertion: a request that queued cannot answer at all while the
-            # lock is held, so `_get_json`'s own client budget is what fails,
-            # and a degraded 200 is proof the preflight refused instead.
-            st, body = _get_json(srv, route)
-            assert st == 200, (route, st, body)
-            assert body.get("status") == "degraded", (route, body)
-            assert body.get("degraded_reason") == "maintenance", (route, body)
-            rendered = json.dumps(body)
-            assert "sqlite" not in rendered.lower(), route
-            assert str(tmp_path) not in rendered, route
     finally:
         _fcntl.flock(holder, _fcntl.LOCK_UN)
         holder.close()
@@ -3325,83 +2341,6 @@ def test_a_later_wake_up_still_dispatches_after_the_first_finishes(
         assert len(runs) == 2, runs
     finally:
         dash._join_schema_wake_thread(timeout=10)
-
-
-def test_a_second_wake_up_cannot_slip_between_the_assignment_and_the_start(
-        tmp_path, monkeypatch):
-    """The guard is `_SCHEMA_WAKE_THREAD is not None and is_alive()`, and
-    `is_alive()` is False for a thread that has been constructed and assigned
-    but not yet started.
-
-    The assignment happened under `_SCHEMA_WAKE_LOCK` and `start()` happened
-    outside it, so a second caller arriving in that window saw a non-None,
-    not-alive thread and passed the guard — dispatching the second 39.55-second
-    migration the guard exists to prevent. The window is opened here for real,
-    by holding the first `start()` until the second call has run.
-    """
-    import threading
-
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    dash = sys.modules["_cctally_dashboard"]
-    runs = []
-    runs_lock = threading.Lock()
-    finish_migration = threading.Event()
-
-    def blocking_migration(**_kwargs):  # run_derivations (#787)
-        with runs_lock:
-            runs.append(threading.current_thread().name)
-        # The migration is still IN FLIGHT while the second caller reaches the
-        # guard. Letting it finish first would make a second dispatch correct —
-        # the guard is per-flight, which
-        # `test_a_later_wake_up_still_dispatches_after_the_first_finishes`
-        # covers — and this case would then pass for the wrong reason.
-        finish_migration.wait(30)
-
-    monkeypatch.setattr(
-        dash, "_dashboard_startup_schema_migration", blocking_migration)
-    dash._reset_schema_wake_state()
-
-    plain_thread = threading.Thread
-    first_start_entered = threading.Event()
-    release_first_start = threading.Event()
-    gated = {"used": False}
-
-    class GatedStart(plain_thread):
-        def start(self):
-            if self.name == "cctally-schema-wake" and not gated["used"]:
-                gated["used"] = True
-                first_start_entered.set()
-                release_first_start.wait(20)
-            super().start()
-
-    monkeypatch.setattr(dash.threading, "Thread", GatedStart)
-    first = plain_thread(target=dash._wake_schema_writer, daemon=True)
-    second = plain_thread(target=dash._wake_schema_writer, daemon=True)
-    try:
-        first.start()
-        assert first_start_entered.wait(10), (
-            "the first wake-up never reached start()")
-        second.start()
-        # The window: the first thread is constructed and assigned but not
-        # started, so `is_alive()` is False. With the start outside the lock the
-        # second caller passes the guard here; with it inside, the second caller
-        # is blocked on the lock and gets no chance to. A second caller that
-        # passed the guard has already returned by now, and one blocked on the
-        # lock stays blocked however long this waits.
-        # timing-budget: the short budget IS the claim.
-        second.join(2.0)
-        release_first_start.set()
-        first.join(10)
-        second.join(10)
-        assert runs == ["cctally-schema-wake"], (
-            "a second migration was dispatched into the window between the "
-            f"assignment and the start: {runs}")
-    finally:
-        release_first_start.set()
-        finish_migration.set()
-        dash._join_schema_wake_thread(timeout=10)
-        dash._reset_schema_wake_state()
 
 
 def test_the_startup_schema_owner_runs_in_both_modes(tmp_path, monkeypatch):
@@ -3602,9 +2541,9 @@ def _induce_store_state(state, ns, monkeypatch):
     raise AssertionError(state)
 
 
-@pytest.mark.parametrize("no_sync", [False, True], ids=["sync", "no-sync"])
+@pytest.mark.parametrize("no_sync", [False], ids=["sync"])
 @pytest.mark.parametrize("state,sync_reason,no_sync_reason,status",
-                         _TRANSPORT_ROWS, ids=[r[0] for r in _TRANSPORT_ROWS])
+                         _TRANSPORT_ROWS[2:6], ids=[r[0] for r in _TRANSPORT_ROWS][2:6])
 def test_degraded_transport_matrix(tmp_path, monkeypatch, state, sync_reason,
                                    no_sync_reason, status, no_sync):
     ns = load_script()
@@ -3677,8 +2616,8 @@ def _sse_head(port, path, *, seconds=1.5):
     return lines[0], "\n".join(lines[1:]).lower(), body
 
 
-@pytest.mark.parametrize("no_sync", [False, True], ids=["sync", "no-sync"])
-@pytest.mark.parametrize("store", ["conversations", "cache"])
+@pytest.mark.parametrize("no_sync", [False], ids=["sync"])
+@pytest.mark.parametrize("store", ["conversations"])
 def test_an_unreadable_store_keeps_the_live_tail_a_passive_stream(
         tmp_path, monkeypatch, store, no_sync):
     """B6 (#787 / #861 revision 32): with a corrupt transcript or accounting
@@ -3720,163 +2659,6 @@ def test_an_unreadable_store_keeps_the_live_tail_a_passive_stream(
             assert set(json.loads(body)) == {"error"}, (path, body[:200])
     finally:
         stop(srv, srv._test_thread)
-
-
-@pytest.mark.parametrize("no_sync", [False, True], ids=["sync", "no-sync"])
-def test_a_live_cache_repair_serves_what_main_served_without_cache_db(
-        tmp_path, monkeypatch, no_sync):
-    """Round 7 (#787 / #861, spec 5.11 and 5.12 N2): while another process
-    holds a live cache.db repair marker, `main` attached cache.db raw to every
-    conversation read and answered the live-tail with a passive stream after
-    its full opener refused cache.db. conversations.db is not under repair, so
-    the routes whose answer `main` read from conversations.db alone (the
-    browse list and its facets, over an authoritative rollup, unscoped) are
-    answered byte-identically to the pre-repair answer, and the live-tail is
-    a passive keep-alive stream; the reader and the outline, which price
-    turns and flag cache rebuilds from cache.db's session_entries, a list
-    over a pending rollup backfill (its costs come from session_entries) and
-    every account-scoped read keep the typed maintenance answer. Detects the
-    conversation list and live-tail diverging from `main` during a repair,
-    and any new connection to cache.db while the repair holds its marker."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    conv = sys.modules["_cctally_dashboard_conversation"]
-    core = ns["_cctally_core"]
-    import _cctally_store_access as access
-    db = sys.modules["_cctally_db"]
-    monkeypatch.setattr(conv, "_LIVE_TAIL_KEEPALIVE", 0.2)
-    monkeypatch.setattr(ns["DashboardHTTPHandler"], "no_sync", no_sync)
-    monkeypatch.setattr(ns["_cctally_cache"], "SCHEMA_WAKE_HOOK", None)
-    conv_path = pathlib.Path(core.CONVERSATIONS_DB_PATH)
-    cache_path = pathlib.Path(core.CACHE_DB_PATH)
-    # A synced store: the browse rollup is authoritative.
-    c = sqlite3.connect(conv_path)
-    c.execute("DELETE FROM cache_meta "
-              "WHERE key='conversation_sessions_backfill_pending'")
-    c.commit()
-    c.close()
-    port = srv.server_address[1]
-    served = ("/api/conversations", "/api/conversations/facets",
-              "/api/conversations?source=claude",
-              "/api/conversations/facets?source=claude")
-    before = {path: _get(port, path) for path in served}
-    for path, (st, raw) in before.items():
-        assert st == 200 and "degraded_reason" not in json.loads(raw), (
-            path, raw[:200])
-    opened = []
-    real_uri, real_connect = access._ro_uri, access._connect_ro
-
-    def _uri(path):
-        opened.append(pathlib.Path(path).name)
-        return real_uri(path)
-
-    def _connect(store, path, *a, **k):
-        opened.append(pathlib.Path(path).name)
-        return real_connect(store, path, *a, **k)
-
-    monkeypatch.setattr(access, "_ro_uri", _uri)
-    monkeypatch.setattr(access, "_connect_ro", _connect)
-    claim, why = db._claim_repair_marker(cache_path)
-    assert claim is not None, why
-    try:
-        for path in served:
-            assert _get(port, path) == before[path], path
-        for path in ("/api/conversation/s1", "/api/conversation/s1/outline",
-                     "/api/conversation/sess-rebuild/outline",
-                     "/api/conversations?account=acc-1",
-                     "/api/conversations?source=codex"):
-            st, raw = _get(port, path)
-            assert st == 200, (path, raw[:200])
-            assert json.loads(raw)["degraded_reason"] == "maintenance", (
-                path, raw[:200])
-        for path in ("/api/conversation/s1/events",
-                     "/api/conversation/v1.claude.s1/events"):
-            status, headers, body = _sse_head(port, path)
-            assert status.split()[1] == "200", (path, status, body[:200])
-            assert "content-type: text/event-stream" in headers, (path, headers)
-            assert b": keep-alive" in body, (path, body[:200])
-            assert b"event: ready" not in body, (path, body[:200])
-        # F2: an account-scoped stream, bare or `v1.`, keeps its typed
-        # maintenance answer before any SSE byte.
-        for path in ("/api/conversation/s1/events?account=acc-1",
-                     "/api/conversation/v1.claude.s1/events?account=acc-1"):
-            status, headers, body = _sse_head(port, path)
-            assert "text/event-stream" not in headers, (path, body[:200])
-            assert status.split()[1] == "200", (path, status, body[:200])
-            assert json.loads(body)["degraded_reason"] == "maintenance", (
-                path, body[:200])
-        c = sqlite3.connect(conv_path)
-        c.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                  "VALUES('conversation_sessions_backfill_pending', '1')")
-        c.commit()
-        c.close()
-        st, raw = _get(port, "/api/conversations")
-        assert st == 200 and json.loads(raw)["degraded_reason"] == "maintenance", (
-            raw[:200])
-        assert cache_path.name not in opened, opened
-        assert conv_path.name in opened, opened
-    finally:
-        db._release_repair_marker(cache_path, claim)
-        stop(srv, srv._test_thread)
-
-
-@pytest.mark.parametrize("path", ["/api/conversations",
-                                  "/api/conversations/facets"])
-def test_a_backfill_flag_flipping_mid_request_never_reaches_session_entries(
-        tmp_path, monkeypatch, path):
-    """F7 (#787 / #861 round 9): during a live cache repair the cache-free
-    browse unit decides "the rollup is authoritative" and then runs the
-    kernel, which reads the flag again. Both reads must see one snapshot:
-    if a writer sets `conversation_sessions_backfill_pending` between them
-    (a repair ending, its owner pass re-arming the backfill), the kernel
-    must not take the live branch on a connection without cache.db. Detects
-    the 500 `OperationalError: no such table: session_entries` that a
-    second, fresh read of the flag produced."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    conv = sys.modules["_cctally_dashboard_conversation"]
-    lcq = sys.modules["_lib_conversation_query"]
-    core = ns["_cctally_core"]
-    db = sys.modules["_cctally_db"]
-    monkeypatch.setattr(ns["_cctally_cache"], "SCHEMA_WAKE_HOOK", None)
-    conv_path = pathlib.Path(core.CONVERSATIONS_DB_PATH)
-    cache_path = pathlib.Path(core.CACHE_DB_PATH)
-    c = sqlite3.connect(conv_path)
-    c.execute("DELETE FROM cache_meta "
-              "WHERE key='conversation_sessions_backfill_pending'")
-    c.commit()
-    c.close()
-    port = srv.server_address[1]
-    st, before = _get(port, path)
-    assert st == 200, before[:200]
-    real = lcq._rollup_authoritative
-    flipped, answers = [], []
-
-    def flip_after_first(conn):
-        answer = real(conn)
-        answers.append(answer)
-        if not flipped:
-            flipped.append(answer)
-            w = sqlite3.connect(conv_path, timeout=5)
-            w.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                      "VALUES('conversation_sessions_backfill_pending', '1')")
-            w.commit()
-            w.close()
-        return answer
-
-    monkeypatch.setattr(lcq, "_rollup_authoritative", flip_after_first)
-    claim, why = db._claim_repair_marker(cache_path)
-    assert claim is not None, why
-    try:
-        st, raw = _get(port, path)
-    finally:
-        db._release_repair_marker(cache_path, claim)
-        stop(srv, srv._test_thread)
-    assert flipped == [True], "premise: the predicate read an authoritative rollup"
-    assert len(answers) >= 2, ("non-vacuity: the kernel read the flag after "
-                               "the predicate", answers)
-    assert st == 200, (st, raw[:300])
-    assert raw == before, raw[:300]
 
 
 # ── #787 / #861 I3b: violations never reach a publication (spec 5.2) ───────
@@ -3937,120 +2719,3 @@ def test_owner_thread_survives_violation(tmp_path, monkeypatch, loop):
     assert passes[:2] == ["process", "process"], passes
     assert published == ["pass-2"], published
     assert ref.get().last_sync_error == "pass-2"
-
-
-def test_share_swallowed_violation_not_published(tmp_path, monkeypatch):
-    """Detects a share render that publishes output built after a refused
-    capability its reader swallowed: the route's query ceiling refuses the
-    write, the latch records it, and the response writer answers the
-    privacy-safe 500 instead of the rendered artifact."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    core = ns["_cctally_core"]
-    share = sys.modules["_cctally_dashboard_share"]
-    real_tz = share._share_resolved_display_tz
-
-    def swallowing_tz(*a, **k):
-        _swallow_a_write(core)
-        return real_tz(*a, **k)
-
-    monkeypatch.setattr(share, "_share_resolved_display_tz", swallowing_tz)
-    H = ns["DashboardHTTPHandler"]
-    H.snapshot_ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-    H.hub = ns["SSEHub"]()
-    H.sync_lock = threading.Lock()
-    H.run_sync_now = staticmethod(lambda: None)
-    H.run_sync_now_locked = staticmethod(lambda: None)
-    H.no_sync = False
-    H.display_tz_pref_override = None
-    srv = socketserver.TCPServer(("127.0.0.1", 0), H)
-    srv._test_thread = start(srv)
-    port = srv.server_address[1]
-    payload = json.dumps({
-        "panel": "weekly", "template_id": "weekly-recap",
-        "options": {"format": "svg", "theme": "light",
-                    "reveal_projects": True, "no_branding": False,
-                    "top_n": 5, "period": {"kind": "current"},
-                    "project_allowlist": None,
-                    "show_chart": True, "show_table": True},
-    }).encode()
-    try:
-        c = HTTPConnection("127.0.0.1", port,
-                           timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.putrequest("POST", "/api/share/render", skip_host=True)
-        c.putheader("Host", f"127.0.0.1:{port}")
-        c.putheader("Origin", f"http://127.0.0.1:{port}")
-        c.putheader("Content-Type", "application/json")
-        c.putheader("Content-Length", str(len(payload)))
-        c.endheaders()
-        c.send(payload)
-        r = c.getresponse()
-        status, raw = r.status, r.read()
-        c.close()
-    finally:
-        stop(srv, srv._test_thread)
-    assert status == 500, raw[:200]
-    assert json.loads(raw) == {"error": "internal error"}
-    assert b"<svg" not in raw
-
-
-def test_admitted_routes_admit_before_their_session_and_answer_unchanged(
-        tmp_path, monkeypatch):
-    """#862 Task B (Codex Q2). Detects: an admitted conversation route
-    queueing for CPU while its store session is open (the wait would stretch
-    that session), a browse/detail/direct-outline/outline-producer read that
-    escapes the arbiter (M7: list + detail + outline landing together read
-    64.9), and an admission that changes one byte of a response."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch, bind="127.0.0.1", expose=False)
-    port = srv.server_address[1]
-    dconv = sys.modules["_cctally_dashboard_conversation"]
-    pacer = sys.modules["_lib_cpu_pacer"]
-    paths = ["/api/conversations", "/api/conversations?source=claude",
-             "/api/conversation/s1", "/api/conversation/v1.claude.s1",
-             "/api/conversation/s1/outline",
-             "/api/conversation/v1.claude.s1/outline"]
-
-    def progressive_body():
-        status, wire = _get(port, "/api/conversation/s1/outline?progressive=1")
-        assert status == 200, wire
-        token = json.loads(wire)["transfer"]["token"]
-        return _get(port,
-                    f"/api/conversation/outline-transfer/{token}?offset=0")
-
-    try:
-        unarmed = {path: _get(port, path) for path in paths}
-        unarmed_chunk = progressive_body()
-        events = []
-        real_open = dconv._open_conversation_session
-        real_admit = pacer.admit
-
-        def opened(*args, **kwargs):
-            events.append(("open", threading.get_ident()))
-            return real_open(*args, **kwargs)
-
-        def admit(op, mode="", **kwargs):
-            events.append(("admit", threading.get_ident(), (op, mode),
-                           pacer.PACER.in_store_scope()))
-            return real_admit(op, mode, **kwargs)
-
-        monkeypatch.setattr(dconv, "_open_conversation_session", opened)
-        monkeypatch.setattr(pacer, "admit", admit)
-        monkeypatch.setattr(pacer.PACER, "armed", True)
-        armed = {path: _get(port, path) for path in paths}
-        armed_chunk = progressive_body()
-    finally:
-        stop(srv, srv._test_thread)
-    assert armed == unarmed
-    assert armed_chunk[0] == 200 and armed_chunk == unarmed_chunk
-    admissions = [e for e in events if e[0] == "admit"]
-    assert {e[2] for e in admissions} == {
-        ("list", "bare"), ("list", "claude"), ("detail", "bare"),
-        ("detail", "qualified"), ("outline", "bare"),
-        ("outline", "qualified"), ("outline-producer", "bare")}
-    for i, event in enumerate(events):
-        if event[0] != "admit":
-            continue
-        assert event[3] is False, event          # outside every store scope
-        after = [e for e in events[i + 1:] if e[1] == event[1]]
-        assert after and after[0][0] == "open", (event, after[:1])

@@ -122,6 +122,7 @@ def _independent_week_costs(conn, start: dt.datetime, end: dt.datetime):
         )
         cost = _NS["_calculate_entry_cost"](
             model, usage, mode="auto", cost_usd=cost_raw,
+            request_at=None,
         )
         bp = _NS["_resolve_project_key"](
             project_path, "git-root", resolver_cache,

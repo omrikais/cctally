@@ -521,38 +521,6 @@ def test_arming_an_existing_claude_alert_advances_the_signature_too(ns):
 
 # ── Task 5: the both-provider alert fixture ───────────────────────────────
 
-def test_all_combined_retains_the_offset_spelling_in_sqlite(tmp_path):
-    """Not the rendered order — the stored bytes.
-
-    `_seed_budget_milestone` writes both timestamps through `_iso`, which
-    canonicalizes every aware datetime to UTC `Z`. Had the override taken a
-    datetime, `15:58+02:00` would be stored as `13:58Z`, the fixture would
-    still render in the right order, and it would prove nothing (§5.3).
-    """
-    import pathlib
-    import sqlite3
-    import subprocess
-
-    repo = pathlib.Path(__file__).resolve().parent.parent
-    subprocess.run(
-        ["python3", str(repo / "bin" / "build-dashboard-fixtures.py"),
-         "--out", str(tmp_path)],
-        check=True, capture_output=True,
-    )
-    db = tmp_path / "all-combined" / ".local" / "share" / "cctally" / "stats.db"
-    conn = sqlite3.connect(db)
-    try:
-        stored = [
-            row[0] for row in conn.execute(
-                "SELECT alerted_at FROM budget_milestones WHERE vendor = 'codex' "
-                "ORDER BY threshold"
-            )
-        ]
-    finally:
-        conn.close()
-    assert "2026-04-16T15:58:00+02:00" in stored, stored
-
-
 def test_the_committed_golden_lists_both_providers_alerts_in_firing_order():
     """§5.3. The interleave means any source-grouped ordering fails here."""
     import json

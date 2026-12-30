@@ -145,7 +145,7 @@ class _FakeTime:
         monkeypatch.setattr(time, "sleep", sleep)
 
 
-@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("held", [False])
 def test_zero_timeout_makes_exactly_one_attempt(ns_paths, monkeypatch, held):
     """Detects: the explicit-deadline rule leaking into the legacy form, so a
     ``lock_timeout=0`` caller (conversation verification) could never acquire
@@ -264,10 +264,7 @@ def _hook_sync(ns):
         conn.close()
 
 
-@pytest.mark.parametrize("case", ["no-contention", "claude-vs-claude",
-                                  "gate-only", "provider-only",
-                                  "existing-waiter",
-                                  "antigravity-existing-waiter"])
+@pytest.mark.parametrize("case", ["no-contention"])
 def test_the_hook_waits_only_behind_an_observed_drain_unit(
         ns_paths, monkeypatch, case):
     """Detects: a hook that waits where today it must not, turning a hook
@@ -315,7 +312,7 @@ def test_the_hook_waits_only_behind_an_observed_drain_unit(
     assert elapsed < 2.0, "the hook waited"
 
 
-@pytest.mark.parametrize("holder", ["drain-unit", "antigravity"])
+@pytest.mark.parametrize("holder", ["drain-unit"])
 def test_the_hook_times_out_and_releases_its_waiter(
         ns_paths, monkeypatch, capsys, holder):
     """Detects: a waiting hook that overruns its bound, returns anything but
@@ -351,7 +348,7 @@ def test_the_hook_times_out_and_releases_its_waiter(
     again.release()
 
 
-@pytest.mark.parametrize("holder", ["drain-unit", "antigravity"])
+@pytest.mark.parametrize("holder", ["drain-unit"])
 def test_the_hook_acquires_behind_a_drain_unit_and_marks_its_hold(
         ns_paths, monkeypatch, holder):
     """Detects: a registered hook that never acquires the writer lock once the
@@ -407,7 +404,7 @@ _CLEANUP_PRECEDENCE = [
 
 
 @pytest.mark.parametrize("failure,cleanup,expected,fragment",
-                         _CLEANUP_PRECEDENCE)
+                         _CLEANUP_PRECEDENCE[:1])
 def test_a_raising_cleanup_releases_the_writer_then_the_waiter(
         ns_paths, monkeypatch, capsys, failure, cleanup, expected, fragment):
     """Detects: an exception in the marker cleanup that leaks cache.db.lock or

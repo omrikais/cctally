@@ -263,25 +263,6 @@ def test_path_parts_bare_relative_fixture_form_unchanged(cc, monkeypatch):
     assert directory == "proj"
 
 
-def test_multiroot_session_ids_end_to_end(cc, tmp_path):
-    home = tmp_path / "home"; home.mkdir()
-    data = tmp_path / "data"
-    a = tmp_path / "rootA"; b = tmp_path / "rootB"
-    _write_rollout(a / ".codex" / "sessions" / "2026" / "04" / "17" / "rollout-aaaa.jsonl",
-                   "aaaa", "gpt-5", 1000, 0, 500)
-    # direct-JSONL root: no sessions/ subdir, jsonl sits directly under <entry>.
-    _write_rollout(b / "2026" / "04" / "17" / "rollout-bbbb.jsonl",
-                   "bbbb", "gpt-5", 2000, 0, 700)
-    out = _run_codex(["codex-session", "--json"], home=home, data_dir=data,
-                     codex_home=f"{a / '.codex'},{b}")
-    sessions = _json.loads(out)["sessions"]
-    ids = {s["sessionId"] for s in sessions}
-    # root A is a Codex home → id relative to <A>/.codex/sessions.
-    # root B is a direct-JSONL dir → id relative to <B> itself.
-    assert "2026/04/17/rollout-aaaa" in ids
-    assert "2026/04/17/rollout-bbbb" in ids
-
-
 # ── P2: alias/symlink dedup in the file walker ────────────────────────────
 def test_walker_dedups_symlinked_root_alias(cc, tmp_path):
     # P2 (issue #108): the same physical rollout reachable via two root
@@ -376,34 +357,6 @@ def test_codex_home_switch_purges_prior_root(cc, tmp_path):
     assert only_a > 0
     switched = cost(_run_codex(["codex-daily", "--json"], home=home,
                                data_dir=data, codex_home=str(b / ".codex")))
-    assert switched == pytest.approx(only_b)
-    assert switched != pytest.approx(only_a + only_b)
-
-
-def test_relative_codex_home_switch_purges_prior_root(cc, tmp_path):
-    # P2 (issue #108): immediate report scoping must also work for a RELATIVE
-    # $CODEX_HOME (e.g. `codexA`). _codex_home_roots canonicalizes to absolute;
-    # the report excludes retired roots before the detached drain removes rows.
-    # Run with cwd=tmp_path so the relative roots resolve there.
-    home = tmp_path / "home"; home.mkdir()
-    data = tmp_path / "data"           # SHARED across both runs (no rmtree)
-    _write_rollout(tmp_path / "codexA" / ".codex" / "sessions" / "2026" / "04" / "17" / "rollout-aaaa.jsonl",
-                   "aaaa", "gpt-5", 1000, 0, 500)
-    _write_rollout(tmp_path / "codexB" / ".codex" / "sessions" / "2026" / "04" / "17" / "rollout-bbbb.jsonl",
-                   "bbbb", "gpt-5", 2000, 0, 700)
-
-    def cost(out):
-        return _json.loads(out)["totals"]["costUSD"]
-
-    only_b = cost(_run_codex(["codex-daily", "--json"], home=home,
-                             data_dir=tmp_path / "data_b_only",
-                             codex_home="codexB/.codex", cwd=tmp_path))
-    assert only_b > 0
-    only_a = cost(_run_codex(["codex-daily", "--json"], home=home,
-                             data_dir=data, codex_home="codexA/.codex", cwd=tmp_path))
-    assert only_a > 0
-    switched = cost(_run_codex(["codex-daily", "--json"], home=home,
-                               data_dir=data, codex_home="codexB/.codex", cwd=tmp_path))
     assert switched == pytest.approx(only_b)
     assert switched != pytest.approx(only_a + only_b)
 

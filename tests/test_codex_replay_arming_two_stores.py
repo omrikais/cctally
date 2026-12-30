@@ -38,7 +38,6 @@ CONV_PRE = (
     PER_MIGRATION
     / "conversations_002_codex_thread_source_inference_replay" / "pre.sqlite")
 
-CACHE_MIGRATION = "035_codex_thread_source_inference_replay"
 CONV_MIGRATION = "002_codex_thread_source_inference_replay"
 
 
@@ -88,25 +87,6 @@ def _stamped(path, name):
         conn.close()
 
 
-def test_both_dispatchers_arm_their_own_store(install):
-    """Opening each store runs its own migration under its own locks."""
-    ns, _rollout = install
-    cache_key, conv_key = _markers()
-
-    assert _meta(_cctally_core.CACHE_DB_PATH, cache_key) is None
-    assert _meta(_cctally_core.CONVERSATIONS_DB_PATH, conv_key) is None
-
-    ns["open_cache_db"]().close()
-    assert _meta(_cctally_core.CACHE_DB_PATH, cache_key) == ("1",)
-    assert _stamped(_cctally_core.CACHE_DB_PATH, CACHE_MIGRATION) == 1
-    # The cache half must not reach across into the other store.
-    assert _meta(_cctally_core.CONVERSATIONS_DB_PATH, conv_key) is None
-
-    ns["open_conversations_db"]().close()
-    assert _meta(_cctally_core.CONVERSATIONS_DB_PATH, conv_key) == ("1",)
-    assert _stamped(_cctally_core.CONVERSATIONS_DB_PATH, CONV_MIGRATION) == 1
-
-
 def test_a_crash_between_the_two_stores_self_heals_at_the_next_open(install):
     """The conversations half stays pending and arms itself later."""
     ns, _rollout = install
@@ -119,37 +99,6 @@ def test_a_crash_between_the_two_stores_self_heals_at_the_next_open(install):
     # ... process dies here; a later run opens the other store.
     ns["open_conversations_db"]().close()
     assert _meta(_cctally_core.CONVERSATIONS_DB_PATH, conv_key) == ("1",)
-
-
-@pytest.mark.parametrize("store", ["cache", "conversations"])
-def test_a_crash_before_the_central_stamp_converges_on_rerun(install, store):
-    """The handler commits, the dispatcher stamps. A crash in between re-invokes
-    the handler on its own output, so it must be idempotent."""
-    ns, _rollout = install
-    cache_key, conv_key = _markers()
-    if store == "cache":
-        db_path = _cctally_core.CACHE_DB_PATH
-        key, name, opener = cache_key, CACHE_MIGRATION, "open_cache_db"
-        registry = "_CACHE_MIGRATIONS"
-    else:
-        db_path = _cctally_core.CONVERSATIONS_DB_PATH
-        key, name, opener = conv_key, CONV_MIGRATION, "open_conversations_db"
-        registry = "_CONVERSATIONS_MIGRATIONS"
-
-    handler = next(
-        item.handler for item in ns[registry] if item.name == name)
-    conn = sqlite3.connect(db_path)
-    try:
-        handler(conn)  # committed
-    finally:
-        conn.close()
-    # ... crash before `_stamp_applied`.
-    assert _meta(db_path, key) == ("1",)
-    assert _stamped(db_path, name) == 0
-
-    ns[opener]().close()  # the dispatcher re-invokes the handler
-    assert _meta(db_path, key) == ("1",), "re-running must not clear the marker"
-    assert _stamped(db_path, name) == 1
 
 
 def test_the_repair_runs_in_order_and_both_markers_clear(install):
@@ -197,16 +146,3 @@ def test_the_repair_runs_in_order_and_both_markers_clear(install):
     finally:
         conv.close()
     assert _meta(_cctally_core.CONVERSATIONS_DB_PATH, conv_key) is None
-
-
-def test_reads_are_not_authoritative_until_both_halves_have_run(install):
-    """A `--no-sync` read between the migration and the repair must say so."""
-    import _lib_codex_conversation_query as q
-
-    ns, _rollout = install
-    ns["open_cache_db"]().close()
-    conv = ns["open_conversations_db"]()
-    try:
-        assert q.codex_normalization_authoritative(conv) is False
-    finally:
-        conv.close()

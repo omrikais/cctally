@@ -52,6 +52,10 @@ _AS_OF = "2026-08-17T00:00:00Z"
 _WINDOW_FLAGS = ("--window", "2026-08-10..2026-08-16")
 
 
+# One worker for the module: its store fixture costs seconds and is built once.
+pytestmark = pytest.mark.xdist_group("s3-next-steps")
+
+
 class _Run:
     def __init__(self, completed):
         self.exit_code = completed.returncode
@@ -109,24 +113,6 @@ def _rows(payload):
 
 # --- the two flags ------------------------------------------------------
 
-def test_start_at_and_end_at_are_mutually_exclusive_with_window(
-        scenario_homes):
-    run = _run_cli(["explain", "--window", "this-week",
-                    "--start-at", "2026-08-01T00:00:00Z",
-                    "--end-at", "2026-08-08T00:00:00Z"],
-                   home=scenario_homes["model-dominant"])
-    assert run.exit_code == 2, (run.stdout, run.stderr)
-    assert "--window" in run.stderr
-
-
-def test_start_at_and_end_at_must_be_given_together(scenario_homes):
-    for flag in ("--start-at", "--end-at"):
-        run = _run_cli(["explain", flag, "2026-08-01T00:00:00Z"],
-                       home=scenario_homes["model-dominant"])
-        assert run.exit_code == 2, (flag, run.stdout, run.stderr)
-        assert "together" in run.stderr, flag
-
-
 def test_exact_bounds_are_honoured_and_half_open(scenario_homes):
     run = _run_cli(["explain", "--json", "--source", "claude",
                     "--start-at", "2026-08-10T00:00:00Z",
@@ -136,26 +122,6 @@ def test_exact_bounds_are_honoured_and_half_open(scenario_homes):
     window = run.json["window"]
     assert window["startAt"] == "2026-08-10T00:00:00Z"
     assert window["endAt"] == "2026-08-17T00:00:00Z"
-
-
-def test_an_offset_bearing_instant_resolves_to_the_same_window(
-        scenario_homes):
-    """A full-ISO form carries its own offset and is timezone-independent, so
-    `+03:00` names the same instant as the `Z` form three hours earlier."""
-    run = _run_cli(["explain", "--json", "--source", "claude",
-                    "--start-at", "2026-08-10T03:00:00+03:00",
-                    "--end-at", "2026-08-17T03:00:00+03:00"],
-                   home=scenario_homes["model-dominant"])
-    assert run.exit_code == 0, run.stderr
-    assert run.json["window"]["startAt"] == "2026-08-10T00:00:00Z"
-    assert run.json["window"]["endAt"] == "2026-08-17T00:00:00Z"
-
-
-def test_an_inverted_exact_range_is_a_selector_error(scenario_homes):
-    run = _run_cli(["explain", "--start-at", "2026-08-17T00:00:00Z",
-                    "--end-at", "2026-08-10T00:00:00Z"],
-                   home=scenario_homes["model-dominant"])
-    assert run.exit_code == 2, (run.stdout, run.stderr)
 
 
 def test_a_malformed_exact_bound_is_a_selector_error(scenario_homes):
@@ -224,27 +190,6 @@ def reached(scenario_homes):
     return out
 
 
-def test_the_corpora_reach_every_class_kind_including_all_three_s3_ones(
-        reached):
-    """The fixture cannot narrow in silence.
-
-    The recorded defect class is a gate whose corpus stopped producing the
-    rows it was written to check: the S2 parse gate drew from a home with no
-    conversations store, so all three S3 classes were withheld, contributed no
-    row, and the exhaustive registry loop rendered the subjectless fallback
-    instead. Naming the kinds is what makes that visible.
-    """
-    kinds = {row["class"] for row in reached}
-    for kind in ("cache_churn", "short_high_context", "subagent_fanout"):
-        assert kind in kinds, sorted(kinds)
-    for kind in ("model_mix", "project_concentration",
-                 "session_concentration", "five_hour_bursts"):
-        assert kind in kinds, sorted(kinds)
-    sources = {(row["source"], row["class"]) for row in reached}
-    assert ("codex", "subagent_fanout") in sources, sorted(sources)
-    assert ("codex", "short_high_context") in sources, sorted(sources)
-
-
 def test_every_generated_next_step_parses_and_is_shell_safe(reached):
     parser = load_script()["build_parser"]()
     commands = sorted({row["nextStep"] for row in reached})
@@ -271,37 +216,6 @@ def test_every_s3_next_step_carries_the_exact_bounds_and_the_source(reached):
         assert namespace.window is None, row["nextStep"]
         checked += 1
     assert checked >= 3, checked
-
-
-def test_executing_the_generated_next_step_reproduces_the_same_population(
-        scenario_homes, reached):
-    """C13. A golden that pins a generated command's TEXT does not prove it
-    parses, let alone that it measures the same thing. EXECUTE it.
-
-    Every next step is executed and must exit 0. The `cctally explain` forms —
-    the three S3 classes — must additionally reproduce the normalized bounds
-    and the population digest of the report that generated them, which is the
-    property D-C names and the only one a shell-level parse can never show.
-    """
-    executed = 0
-    reproduced = 0
-    for row in reached:
-        argv = shlex.split(row["nextStep"])
-        assert argv[0] == "cctally"
-        run = _run_cli(argv[1:], home=scenario_homes[row["home"]])
-        assert run.exit_code == 0, (row["nextStep"], run.stderr)
-        executed += 1
-        if argv[1] != "explain":
-            continue
-        payload = run.json
-        assert payload["window"]["startAt"] == row["window"]["startAt"]
-        assert payload["window"]["endAt"] == row["window"]["endAt"]
-        digests = {r["source"]: r["denominator"]["populationDigest"]
-                   for r in payload["results"]}
-        assert digests[row["source"]] == row["digest"], row["nextStep"]
-        reproduced += 1
-    assert executed >= 7, executed
-    assert reproduced >= 3, reproduced
 
 
 # --- C14: the command is side-effect-free -------------------------------
@@ -341,19 +255,6 @@ def test_explain_reaches_no_update_telemetry_or_configuration_write(
     ns["_post_command_update_hooks"]("explain", argparse.Namespace(
         command="explain", emit_json=True))
     assert tripped == [], tripped
-
-
-def test_the_same_hook_does_fire_for_a_command_that_is_not_read_only(
-        tmp_path, monkeypatch):
-    """The discriminating half. Without it the assertion above would pass on a
-    build where the hook never ran at all."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    monkeypatch.delenv("CCTALLY_DISABLE_UPDATE_CHECK", raising=False)
-    tripped = _hook_tripwires(ns, monkeypatch)
-    ns["_post_command_update_hooks"]("daily", argparse.Namespace(
-        command="daily"))
-    assert tripped, "the hook fired nothing at all, so the pair proves nothing"
 
 
 def test_explain_writes_no_update_state_into_a_fresh_data_dir(

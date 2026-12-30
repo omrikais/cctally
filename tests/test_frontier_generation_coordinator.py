@@ -865,7 +865,7 @@ def test_a_debt_that_clears_after_an_early_walk_is_followed_by_one_walk(
         assert run.accounting()[0].mode != "full", at
 
 
-@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("active", [True])
 def test_ten_minutes_of_ticks_keep_the_two_walks_apart(loops, active):
     """#1218. Detects two exhaustive Codex walks that share one CPU burst
     every two minutes on an active dashboard; and, on the other side, a

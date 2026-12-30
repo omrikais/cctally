@@ -205,6 +205,73 @@ def test_installed_binary_not_blocked(cctally_module, monkeypatch, tmp_path):
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
+# ── A data folder in another place (#1001) ───────────────────────────────
+def _moved_production(monkeypatch, tmp_path, where):
+    """The production folder of a user who keeps it on another disk. Returns the
+    folder that ``where`` names, reached by its own path."""
+    import _cctally_core
+    import _lib_data_dir
+
+    home = tmp_path / "home"
+    default = home / ".local" / "share" / "cctally"
+    active, retained = tmp_path / "disk" / "active", tmp_path / "disk" / "retained"
+    for folder, name in ((active, "a"), (retained, "r")):
+        folder.mkdir(parents=True)
+        _lib_data_dir.write_marker(
+            folder, {"folderId": name, "role": "active" if name == "a" else "retained"})
+    default.parent.mkdir(parents=True)
+    default.symlink_to(active)
+    _lib_data_dir.write_record(home, {
+        "active": {"path": str(active), "folderId": "a", "since": "2026-12-29T00:00:00Z"},
+        "move": None,
+        "retained": [{"path": str(retained), "folderId": "r"}]})
+    monkeypatch.setattr(_cctally_core, "_real_prod_data_dir", lambda: default)
+    if where == "the link is lost":
+        default.unlink()
+    elif where == "a retained copy":
+        return retained
+    elif where == "a retained copy that the user renamed":
+        return retained.rename(tmp_path / "disk" / "old data")
+    elif where in ("the record is damaged", "the checkout's own folder"):
+        default.unlink()
+        _lib_data_dir.record_path(home).write_text("{")
+        if where == "the checkout's own folder":
+            own = default.with_name("cctally-dev")
+            own.mkdir()
+            return own
+    return active
+
+
+@pytest.mark.parametrize("where", [
+    "the link is present", "the link is lost", "a retained copy",
+    "a retained copy that the user renamed", "the record is damaged"])
+def test_a_moved_data_folder_stays_protected(cctally_module, guarded, monkeypatch, tmp_path, where):
+    """A checkout migrates, rebuilds or prunes the user's real history, because
+    that history is on another disk."""
+    import _cctally_db
+    import _cctally_retention
+
+    folder = _moved_production(monkeypatch, tmp_path, where)
+    conn = _conn_at(folder / "stats.db")
+    with pytest.raises(cctally_module.ProdMigrationRefused):
+        cctally_module._run_pending_migrations(
+            conn, registry=_two_pending(cctally_module), db_label="stats.db")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert not _has_schema_migrations(conn)
+    assert _cctally_db._would_block_prod_stats(folder / "stats.db") is True
+    assert _cctally_retention.would_block_prod_retention(folder) is True
+
+
+def test_a_damaged_record_leaves_the_checkout_its_own_folder(
+        cctally_module, guarded, monkeypatch, tmp_path):
+    """One damaged file stops every development build."""
+    own = _moved_production(monkeypatch, tmp_path, "the checkout's own folder")
+    conn = _conn_at(own / "stats.db")
+    cctally_module._run_pending_migrations(
+        conn, registry=_two_pending(cctally_module), db_label="stats.db")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
 # ── main() surfacing ─────────────────────────────────────────────────────
 def test_main_exits_2_when_guard_fires(monkeypatch, tmp_path, capsys):
     """End-to-end: a checkout binary running a stats command against the real

@@ -259,6 +259,38 @@ describe('BlocksPanel source-bound detail routing (#319 Task 1)', () => {
   });
 });
 
+// #1168 — the All view can show an older Claude listing than the Claude view,
+// both with a block at one start. Without the row's key the modal opened the
+// other listing's block and its cost.
+describe('BlocksPanel names the listing it opens from (#1168)', () => {
+  const start_at = '2026-04-24T18:00:00Z';
+  const row = (label: string) => blockRow({ start_at, end_at: '2026-04-24T23:00:00Z', label });
+
+  it('All sends the clicked row\'s key and the Claude view none', () => {
+    const env = structuredClone(fixture) as unknown as Envelope;
+    env.sources!.claude.data!.quota.blocks = [
+      { ...row('first'), key: 'opaque:first', source: 'claude' },
+      { ...row('second'), key: 'opaque:second', source: 'claude' },
+    ];
+    env.blocks = { rows: [row('current')], total_cost_usd: 2 };
+    updateSnapshot(env);
+    render(<BlocksPanel />);
+
+    for (const [source, label, key] of [
+      ['all', 'first', 'opaque:first'],
+      ['all', 'second', 'opaque:second'],
+      ['claude', 'current', null],
+    ] as const) {
+      act(() => dispatch({ type: 'SET_ACTIVE_SOURCE', source }));
+      fireEvent.click(screen.getByRole('button', {
+        name: `Open detail for block starting ${label} [Etc/UTC]`,
+      }));
+      expect(getState().openBlockStartAt).toBe(start_at);
+      expect(getState().openBlockKey).toBe(key);
+    }
+  });
+});
+
 // #798 — the row must identify the same retained-facts decision that supplied
 // its displayed totals. This is deliberately independent of `is_active`: the
 // retained fixture is active by the wall clock even though its block is closed.

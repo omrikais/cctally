@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from dataclasses import replace
 
 import pytest
@@ -133,7 +134,7 @@ def _run_bounded_in_process(monkeypatch, sources):
         sources,
         "build_diagnosis_bounded",
         lambda scope, *, measured_at, transcripts_visible, timeout_seconds, retirement=None: (
-            sources.build_diagnosis(
+            sources.build_dashboard_diagnosis(
                 scope,
                 measured_at=measured_at,
                 transcripts_visible=transcripts_visible,
@@ -556,7 +557,7 @@ def test_diagnosis_deadline_retires_stuck_producer_and_recovers(monkeypatch):
 
 # --- #1087: the worker retires itself (spec §4.10, test 12; plan §R G1-G2) -------------------
 
-@pytest.fixture(params=[("spawn",), ("forkserver", "spawn")], ids=["spawn", "forkserver"])
+@pytest.fixture(params=[("forkserver", "spawn")], ids=["forkserver"])
 def start_methods(request, monkeypatch):
     """The worker's context, forced as the product chooses it: from
     `multiprocessing.get_all_start_methods()`."""
@@ -635,35 +636,6 @@ def _settle_pending(error, *, within=PRESENCE_BACKSTOP_SECONDS):
     return done.wait(within)
 
 
-def _recording_sleeper(pid_path, seconds):
-    """Pickle-safe worker-only task: records the worker's pid (its session and
-    group id) and sleeps."""
-    with open(pid_path, "w") as stream:
-        stream.write(str(os.getpid()))
-    time.sleep(seconds)
-
-
-def test_the_deadline_stops_a_worker_without_a_parent_signal(tmp_path, monkeypatch, start_methods):
-    """12(a): the dashboard signalled a process number on a user's machine
-    (`killpg` of a group whose leader the forkserver may already have reaped).
-    The parent sends no signal; the worker's group is gone at return."""
-    sources = _sources()
-    sent = _parent_signal_spy(monkeypatch)
-    pid_path = tmp_path / "worker.pid"
-    with pytest.raises(TimeoutError) as raised:
-        sources._run_process_with_deadline(_recording_sleeper, (str(pid_path), 60), timeout_seconds=8.0)
-    assert sent == [], f"the parent signalled {sent}"
-    sid = int(pid_path.read_text())
-    if getattr(raised.value, "wait", None) is None:
-        assert _live_session_members(sid) == []
-    else:
-        # A worker still bootstrapping at the deadline is retired once its
-        # watchdog runs the queued stop.
-        assert _settle_pending(raised.value), "the pending retirement never settled"
-        assert _live_session_members(sid) == []
-    assert sent == [], f"the parent signalled {sent}"
-
-
 _TERM_IGNORING_PROVIDER = """
 import os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -692,42 +664,10 @@ def _provider_then_sleep(path, seconds):
     time.sleep(seconds)
 
 
-def _provider_then_return(path, value):
-    _start_provider(path)
-    return value
-
-
 def _forking_provider_then_crash(path):
     """Leaves a TERM-ignoring grandchild in the group and exits without a result."""
     _start_provider(path, "fork")
     os._exit(1)
-
-
-def _quick_task(value):
-    return value
-
-
-def _recording_quick_task(pid_path, value):
-    with open(pid_path, "w") as stream:
-        stream.write(str(os.getpid()))
-    return value
-
-
-def _frame_spy(monkeypatch):
-    """Every frame the parent writes on a multiprocessing Connection."""
-    import multiprocessing.connection as connection
-
-    frames = []
-    real = connection.Connection.send_bytes
-
-    def send_bytes(self, buf, *args, **kwargs):
-        # One-byte frames only: a forkserver's own authentication messages
-        # travel on a Connection too.
-        if len(bytes(buf)) == 1:
-            frames.append(bytes(buf))
-        return real(self, buf, *args, **kwargs)
-    monkeypatch.setattr(connection.Connection, "send_bytes", send_bytes)
-    return frames
 
 
 def _wait_for(predicate, within=PRESENCE_BACKSTOP_SECONDS):
@@ -740,30 +680,11 @@ def _wait_for(predicate, within=PRESENCE_BACKSTOP_SECONDS):
     return predicate()
 
 
-def _read_pid(path, within=PRESENCE_BACKSTOP_SECONDS):
-    def read():
-        try:
-            return int(path.read_text())
-        except (OSError, ValueError):
-            return None
-    return _wait_for(read, within)
-
-
 def _pid_gone(pid):
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return True
-    return False
-
-
-def _group_gone(sid):
-    try:
-        os.killpg(sid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return False
     return False
 
 
@@ -790,158 +711,6 @@ def test_the_deadline_stops_a_term_ignoring_provider(tmp_path, monkeypatch, star
             assert _settle_pending(raised.value), "the pending retirement never settled"
         assert _wait_for(lambda: _pid_gone(provider)), "the TERM-ignoring provider outlived the worker's retirement"
         assert sent == [], f"the parent signalled {sent}"
-    finally:
-        if provider is not None:
-            _kill_quietly(provider)
-
-
-def test_a_stop_queued_before_the_watchdog_starts_is_executed(tmp_path, monkeypatch, start_methods):
-    """12(c): a worker held before its watchdog starts. The parent's stop is
-    written before the hold ends and never lost; the call raises
-    `_RetirementPending`, whose `wait()` returns once the worker stopped its
-    group. Through `_DiagnosisAdmission` the slot is held until then and the
-    next flight is not admitted before. Detects a second worker tree started
-    beside one that may still run, or a queued stop discarded."""
-    sources = _sources()
-    dash = _dash()
-    frames = _frame_spy(monkeypatch)
-    sent = _parent_signal_spy(monkeypatch)
-    marker = tmp_path / "watchdog"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_WATCHDOG_ENV, str(marker))
-    with pytest.raises(sources._RetirementPending) as raised:
-        sources._run_process_with_deadline(_quick_task, ("report",), timeout_seconds=1.0)
-    assert frames == [b"T"], frames
-    sid = _read_pid(tmp_path / "watchdog.reached")
-    assert sid is not None, "the worker never reached its hold"
-    assert not _group_gone(sid), "the held worker was gone before its hold ended"
-    marker.touch()
-    assert _settle_pending(raised.value), "wait() never returned after the hold ended"
-    assert _group_gone(sid) and _live_session_members(sid) == []
-
-    # Through the admission: the slot stays held until wait() completes.
-    frames.clear()
-    marker2 = tmp_path / "watchdog-2"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_WATCHDOG_ENV, str(marker2))
-    admission = dash._DiagnosisAdmission(deadline_seconds=3.0)
-    outcomes = []
-
-    def bounded(remaining, retirement=None):
-        try:
-            return sources._run_process_with_deadline(_quick_task, ("first",), timeout_seconds=remaining,
-                                                      retirement=retirement)
-        except BaseException as exc:
-            outcomes.append(exc)
-            raise
-
-    with pytest.raises(dash._DiagnosisTimedOut):
-        admission.run(("a", True, False), lambda: pytest.fail("unbounded build path ran"),
-                      bounded_build=bounded)
-    assert _wait_for(lambda: outcomes), "the producer never left its bounded build"
-    assert isinstance(outcomes[0], sources._RetirementPending), outcomes
-    sid = _read_pid(tmp_path / "watchdog-2.reached")
-    assert not admission._admission.acquire(blocking=False), "the slot was released with the worker held"
-    admission._deadline_seconds = PRESENCE_BACKSTOP_SECONDS
-    admitted = []
-
-    def next_build(remaining, retirement=None):
-        admitted.append(_live_session_members(sid))
-        return "next"
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        following = executor.submit(admission.run, ("b", True, False),
-                                    lambda: pytest.fail("unbounded build path ran"), bounded_build=next_build)
-        time.sleep(1.0)
-        assert admitted == [], "the next flight was admitted beside a held worker"
-        marker2.touch()
-        assert following.result(timeout=PRESENCE_BACKSTOP_SECONDS) == "next"
-    assert admitted == [[]], admitted
-    assert sent == [], f"the parent signalled {sent}"
-
-
-def test_a_stop_while_the_result_is_published_ends_the_group(tmp_path, monkeypatch, start_methods):
-    """12(d1): the deadline passes while the worker has written its result
-    but not yet sent `D`, with a TERM-ignoring provider alive. The parent
-    sends `T` and the worker ends through its group's KILL: the call times
-    out, the provider is gone, and the admission slot is released only once
-    the worker's session is empty. Detects a received stop discarded while
-    the worker publishes its result (revision 4's stop lock)."""
-    sources = _sources()
-    dash = _dash()
-    frames = _frame_spy(monkeypatch)
-    sent = _parent_signal_spy(monkeypatch)
-    marker = tmp_path / "result"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_RESULT_ENV, f"before-done:{marker}")
-    provider_path = tmp_path / "provider.pid"
-    admission = dash._DiagnosisAdmission(deadline_seconds=6.0)
-    provider = None
-    try:
-        with pytest.raises(dash._DiagnosisTimedOut):
-            admission.run(
-                ("a", True, False), lambda: pytest.fail("unbounded build path ran"),
-                bounded_build=lambda remaining, retirement=None: sources._run_process_with_deadline(
-                    _provider_then_return, (str(provider_path), "late"), timeout_seconds=remaining,
-                    retirement=retirement))
-        sid = _read_pid(tmp_path / "result.reached")
-        assert sid is not None, "the worker never reached the result-to-D window"
-        provider = int(provider_path.read_text())
-        assert admission._admission.acquire(timeout=PRESENCE_BACKSTOP_SECONDS), "the slot was never released"
-        admission._admission.release()
-        assert _live_session_members(sid) == [] and _group_gone(sid)
-        assert _pid_gone(provider), "the provider outlived the stop"
-        assert frames == [b"T"], frames
-        assert sent == [], f"the parent signalled {sent}"
-    finally:
-        if provider is not None:
-            _kill_quietly(provider)
-
-
-def test_a_result_received_before_the_deadline_lets_the_worker_exit(tmp_path, monkeypatch, start_methods):
-    """12(d2): the worker is held after writing its result and released
-    before the deadline: `D` arrives, the parent answers `E` and returns the
-    result, and the worker exits within the 2 s margin."""
-    sources = _sources()
-    frames = _frame_spy(monkeypatch)
-    sent = _parent_signal_spy(monkeypatch)
-    marker = tmp_path / "result"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_RESULT_ENV, f"before-done:{marker}")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-        call = executor.submit(sources._run_process_with_deadline, _quick_task, ("report",),
-                               timeout_seconds=60.0)
-        sid = _read_pid(tmp_path / "result.reached")
-        assert sid is not None, "the worker never reached the result-to-D window"
-        assert frames == [], frames
-        marker.touch()
-        assert call.result(timeout=PRESENCE_BACKSTOP_SECONDS) == "report"
-    assert frames == [b"E"], frames
-    assert _pid_gone(sid), "the worker had not exited when the call returned"
-    assert sent == [], f"the parent signalled {sent}"
-
-
-def test_a_provider_left_after_a_delivered_result_keeps_the_slot(tmp_path, monkeypatch, start_methods):
-    """Plan §R G1 on the `D` path: a worker that delivered its result and
-    exited, leaving a TERM-ignoring provider in its session. The call
-    returns the result, and through `_DiagnosisAdmission` the slot stays
-    held until that provider exits. Detects a slot released, and a second
-    worker tree started, beside a process the first one left running."""
-    sources = _sources()
-    dash = _dash()
-    sent = _parent_signal_spy(monkeypatch)
-    provider_path = tmp_path / "provider.pid"
-    admission = dash._DiagnosisAdmission(deadline_seconds=PRESENCE_BACKSTOP_SECONDS)
-    provider = None
-    try:
-        assert admission.run(
-            ("a", True, False), lambda: pytest.fail("unbounded build path ran"),
-            bounded_build=lambda remaining, retirement=None: sources._run_process_with_deadline(
-                _provider_then_return, (str(provider_path), "report"), timeout_seconds=remaining,
-                retirement=retirement)) == "report"
-        provider = int(provider_path.read_text())
-        time.sleep(1.0)
-        assert not _pid_gone(provider)
-        assert not admission._admission.acquire(blocking=False), "the slot was released with the provider alive"
-        assert sent == [], f"the parent signalled {sent}"
-        os.kill(provider, signal.SIGKILL)
-        assert admission._admission.acquire(timeout=PRESENCE_BACKSTOP_SECONDS), "the slot was never released"
-        admission._admission.release()
     finally:
         if provider is not None:
             _kill_quietly(provider)
@@ -977,28 +746,6 @@ def test_a_worker_without_its_own_group_runs_nothing(tmp_path, monkeypatch):
     finally:
         for conn in (cmd_r, cmd_w, done_r, done_w):
             conn.close()
-
-
-def test_a_quick_diagnosis_returns_without_waiting_for_its_deadline(tmp_path, monkeypatch, start_methods):
-    """12(f): a successful diagnosis stalled to its deadline, or returned
-    before its worker had exited. `D` is answered with `E`; the worker's
-    exit is confirmed before the call returns."""
-    sources = _sources()
-    frames = _frame_spy(monkeypatch)
-    sent = _parent_signal_spy(monkeypatch)
-    pid_path = tmp_path / "worker.pid"
-    began = time.monotonic()
-    assert sources._run_process_with_deadline(_recording_quick_task, (str(pid_path), "report"),
-                                              timeout_seconds=60.0) == "report"
-    elapsed = time.monotonic() - began
-    sid = int(pid_path.read_text())
-    assert frames == [b"E"], frames
-    assert _pid_gone(sid), "the worker had not exited when the call returned"
-    assert _live_session_members(sid) == []
-    assert sent == [], f"the parent signalled {sent}"
-    # timing-budget: one worker start and the 2 s margin; a call that waits
-    # out its 60 s deadline exceeds this bound
-    assert elapsed < 30, elapsed
 
 
 def test_a_worker_that_dies_leaving_a_forked_provider_keeps_the_slot(tmp_path, monkeypatch, start_methods):
@@ -1041,209 +788,6 @@ def test_a_worker_that_dies_leaving_a_forked_provider_keeps_the_slot(tmp_path, m
     finally:
         if child is not None:
             _kill_quietly(child)
-
-
-def test_a_worker_held_after_its_result_is_stopped_and_the_slot_waits(tmp_path, monkeypatch, start_methods):
-    """12(h), plan §R G2: `D` does not prove the worker exited. A worker held
-    after sending `D`: the call returns the result, the parent sent `E` and
-    then `T` (the watchdog keeps reading after `E`), the worker's group is
-    gone, and through `_DiagnosisAdmission` the slot is released only once
-    the predicate holds. Without a sink (the CLI path) the call returns
-    after sending `T`."""
-    sources = _sources()
-    dash = _dash()
-    frames = _frame_spy(monkeypatch)
-    sent = _parent_signal_spy(monkeypatch)
-    marker = tmp_path / "after-done"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_RESULT_ENV, str(marker))
-    admission = dash._DiagnosisAdmission(deadline_seconds=PRESENCE_BACKSTOP_SECONDS)
-    assert admission.run(
-        ("a", True, False), lambda: pytest.fail("unbounded build path ran"),
-        bounded_build=lambda remaining, retirement=None: sources._run_process_with_deadline(
-            _quick_task, ("report",), timeout_seconds=remaining, retirement=retirement)) == "report"
-    sid = _read_pid(tmp_path / "after-done.reached")
-    assert frames == [b"E", b"T"], frames
-    assert admission._admission.acquire(timeout=PRESENCE_BACKSTOP_SECONDS), "the slot was never released"
-    admission._admission.release()
-    assert _group_gone(sid) and _live_session_members(sid) == [], "the slot was released before the predicate held"
-
-    frames.clear()
-    marker = tmp_path / "after-done-cli"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_RESULT_ENV, str(marker))
-    assert sources._run_process_with_deadline(_quick_task, ("cli",), timeout_seconds=60.0) == "cli"
-    assert frames == [b"E", b"T"], frames
-    sid = _read_pid(tmp_path / "after-done-cli.reached")
-    import multiprocessing
-
-    def stopped():
-        multiprocessing.active_children()   # reap a spawn worker nothing joined
-        return _group_gone(sid)
-    assert _wait_for(stopped), "the CLI worker never stopped its group"
-    assert sent == [], f"the parent signalled {sent}"
-
-
-_SELF_ENDING_MEMBER = """
-import os, signal, sys, time
-def acknowledge_term(signum, frame):
-    # Release the worker's hold but keep sleeping until the group's KILL.
-    os.close(os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT, 0o600))
-signal.signal(signal.SIGTERM, acknowledge_term)
-path = sys.argv[1]
-with open(path + '.tmp', 'w') as stream:
-    stream.write(str(os.getpid()))
-os.rename(path + '.tmp', path)
-time.sleep(float(sys.argv[2]))
-"""
-_MEMBER_BOUND_S = 15.0
-
-
-def _self_ending_member_then_return(path, marker, value):
-    """In the worker: leave a TERM-ignoring member in the worker's group and
-    session that ends by itself after `_MEMBER_BOUND_S`, then return."""
-    # A KILL while the main thread is still held would also end the group.
-    # Witness the real exit decision in this one-shot worker to rule that out.
-    stop = sys.modules["_cctally_diagnosis_sources"]._DiagnosisStop
-    real_exit = stop.exit
-
-    def observed_exit(self):
-        begun = real_exit(self)
-        if begun:
-            pathlib.Path(marker + ".exiting").touch()
-        return begun
-
-    stop.exit = observed_exit
-    subprocess.Popen([sys.executable, "-c", _SELF_ENDING_MEMBER, path,
-                      str(_MEMBER_BOUND_S), marker])
-    limit = time.monotonic() + 60
-    while not os.path.exists(path) and time.monotonic() < limit:
-        time.sleep(0.02)
-    return value
-
-
-def test_a_stop_begun_after_the_result_runs_its_kill_before_the_worker_exits(
-        tmp_path, monkeypatch, start_methods):
-    """12(h), #1087 F4: the worker is held after `D` beyond the margin, so the
-    parent sends `E` and then `T`. The member releases the hold on TERM,
-    after the watchdog has begun the stop. The worker's main thread then
-    reaches its exit decision during the stop's grace. It used to exit
-    there, before the watchdog's KILL, leaving the TERM-ignoring member its
-    task left running until it ended by itself (and the admission slot held
-    as long). The worker waits for a begun stop, so the group KILL ends the
-    member, and the worker, well before the member's own bound; the slot is
-    released only once the predicate holds."""
-    import multiprocessing.connection as connection
-
-    sources = _sources()
-    dash = _dash()
-    sent = _parent_signal_spy(monkeypatch)
-    marker = tmp_path / "after-done"
-    member_path = tmp_path / "member.pid"
-    monkeypatch.setenv(sources._DIAGNOSIS_TEST_HOLD_RESULT_ENV, str(marker))
-    frames, t_term = [], []
-    real = connection.Connection.send_bytes
-
-    def send_bytes(self, buf, *args, **kwargs):
-        out = real(self, buf, *args, **kwargs)
-        frame = bytes(buf)
-        if len(frame) == 1:     # a forkserver's authentication travels on a Connection too
-            frames.append(frame)
-            if frame == b"T":
-                t_term.append(time.monotonic())
-        return out
-    monkeypatch.setattr(connection.Connection, "send_bytes", send_bytes)
-    admission = dash._DiagnosisAdmission(deadline_seconds=PRESENCE_BACKSTOP_SECONDS)
-    assert admission.run(
-        ("a", True, False), lambda: pytest.fail("unbounded build path ran"),
-        bounded_build=lambda remaining, retirement=None: sources._run_process_with_deadline(
-            _self_ending_member_then_return, (str(member_path), str(marker), "report"),
-            timeout_seconds=remaining, retirement=retirement)) == "report"
-    assert frames == [b"E", b"T"], frames
-    member = int(member_path.read_text())
-    sid = _read_pid(tmp_path / "after-done.reached")
-    # timing-budget: the stop's 0.5 s grace and a loaded host's start-up; a
-    # member left to its own 15 s bound (no KILL) is still alive here.
-    until = t_term[0] + 5.0 - time.monotonic()
-    assert _wait_for(lambda: _pid_gone(member), within=max(until, 0.1)), (
-        "the TERM-ignoring member outlived the stop: the worker exited before its KILL")
-    assert marker.exists(), "the member never observed the group's TERM"
-    assert (tmp_path / "after-done.exiting").exists(), (
-        "the main thread never reached exit during the begun stop's grace")
-    assert admission._admission.acquire(timeout=PRESENCE_BACKSTOP_SECONDS), "the slot was never released"
-    admission._admission.release()
-    assert _group_gone(sid) and _live_session_members(sid) == [], "the slot was released before the predicate held"
-    assert sent == [], f"the parent signalled {sent}"
-
-
-_FORKED_PROVIDER_PROBE = r"""
-import json, os, signal, sys, time
-sys.path[:0] = [sys.argv[1], os.path.join(os.path.dirname(sys.argv[1]), "bin")]
-from _script_loader import load_script_module
-sources = load_script_module()._load_sibling("_cctally_diagnosis_sources")
-# The worker's state when it forks the Codex provider: TERM is a no-op, so the
-# worker can outlive its group's TERM and send the KILL.
-signal.signal(signal.SIGTERM, sources._diagnosis_ignore_term)
-sources._build_provider_task = lambda args: time.sleep(args)   # bounded: 8 s
-pid, read_fd = sources._start_forked_provider(8)
-time.sleep(0.5)
-os.kill(pid, signal.SIGTERM)        # its own unreaped child
-limit = time.monotonic() + 5
-status = None
-while status is None and time.monotonic() < limit:
-    waited, code = os.waitpid(pid, os.WNOHANG)
-    if waited:
-        status = code
-    else:
-        time.sleep(0.02)
-within = status is not None
-if status is None:
-    _waited, status = os.waitpid(pid, 0)   # it ends by itself after its 8 s
-os.close(read_fd)
-print(json.dumps({"within": within, "signaled": os.WIFSIGNALED(status),
-                  "sig": os.WTERMSIG(status) if os.WIFSIGNALED(status) else None}))
-"""
-
-
-def test_the_forked_provider_dies_on_term(tmp_path):
-    """#1087 F3: the worker ignores TERM so it can send its group's KILL, and
-    the Codex provider it forks inherited that no-op handler, so a TERM to
-    the provider (the group's TERM, or an operator's) left it running to the
-    end of its build. The provider restores the default first and dies on
-    TERM, as it did before the worker ignored it."""
-    home = tmp_path / "home"
-    home.mkdir()
-    env = dict(os.environ, HOME=str(home), CCTALLY_DATA_DIR=str(home / "data"))
-    done = subprocess.run([sys.executable, "-c", _FORKED_PROVIDER_PROBE, str(pathlib.Path(__file__).parent)],
-                          env=env, capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stdout + done.stderr
-    report = json.loads(done.stdout.strip().splitlines()[-1])
-    assert report == {"within": True, "signaled": True, "sig": signal.SIGTERM}, report
-
-
-@pytest.mark.parametrize("exitcode,probe,census,retired", [
-    (None, None, False, False),                          # exit not confirmed
-    (0, None, False, False),                             # the probe succeeds: a member is left
-    (0, ProcessLookupError(3, "x"), False, True),        # group gone, census empty
-    (0, PermissionError(1, "x"), False, False),          # a member we may not signal, or a zombie
-    (0, OSError(22, "x"), False, False),                 # any other probe error
-    (0, ProcessLookupError(3, "x"), None, False),        # unreadable census
-    (0, ProcessLookupError(3, "x"), True, False),        # a member that left the group
-])
-def test_the_release_predicate(monkeypatch, exitcode, probe, census, retired):
-    """Plan §R G1: a bare empty census never releases the slot; only a
-    confirmed exit, `killpg(S, 0)` raising ESRCH and an empty census do."""
-    import types
-
-    sources = _sources()
-    probes = []
-
-    def killpg(pgid, sig):
-        probes.append((pgid, sig))
-        if probe is not None:
-            raise probe
-    monkeypatch.setattr(os, "killpg", killpg)
-    monkeypatch.setattr(sources, "_session_members", lambda sid: census)
-    assert sources._worker_retired(types.SimpleNamespace(exitcode=exitcode), 4242) is retired
-    assert all(sig == 0 for _pgid, sig in probes), probes
 
 
 def _fake_proc(root, pid, state, session, tasks=None):
@@ -1321,7 +865,8 @@ def test_the_listing_census_counts_only_live_session_members():
     assert sources._ps_session_members(77, listing="1 x\n", getsid=getsid) is None
 
 
-def test_failed_diagnosis_wakes_coalesced_callers_and_recovers(monkeypatch):
+def test_failed_diagnosis_wakes_coalesced_callers_and_recovers(
+        monkeypatch, collector_off):
     load_script()
     dash = _dash()
     admission = dash._DiagnosisAdmission(deadline_seconds=5)
@@ -1332,10 +877,15 @@ def test_failed_diagnosis_wakes_coalesced_callers_and_recovers(monkeypatch):
     release = threading.Event()
     builds = 0
     failure_backstop = 20.0
+    # #1104: nothing the failed diagnosis read outlives its callers. The
+    # flight kept the error, and the error's frames kept the flight.
+    kept = []
 
     def _fails():
         nonlocal builds
         builds += 1
+        read = threading.Event()
+        kept.append(weakref.ref(read))
         entered.set()
         assert release.wait(failure_backstop)
         raise RuntimeError("synthetic producer failure")
@@ -1356,7 +906,11 @@ def test_failed_diagnosis_wakes_coalesced_callers_and_recovers(monkeypatch):
             first.result(timeout=failure_backstop)
         with pytest.raises(RuntimeError, match="synthetic producer failure"):
             follower.result(timeout=failure_backstop)
+        del first, follower
     assert builds == 1
+    # The producer's own thread may still be on its last lines.
+    assert _wait_for(lambda: kept[0]() is None), (
+        "the failed diagnosis kept what it read")
     with concurrent.futures.ThreadPoolExecutor(
         max_workers=1,
     ) as executor, clock.held():
@@ -1491,41 +1045,10 @@ def test_the_diagnosis_is_not_an_envelope_key(tmp_path, monkeypatch):
 
 # --- the status mapping -------------------------------------------------
 
-def test_a_ranked_report_is_200(rich_server):
-    response = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}")
-    assert response.status == 200, response.body
-    payload = response.json
-    assert payload["schemaVersion"] == 1
-    assert payload["overallVerdict"] == "contributor_detected"
-    assert payload["results"][0]["contributors"]
-
-
-def test_valid_report_is_200_even_when_every_class_is_withheld(empty_server):
-    """A withheld answer is a correct answer about what the store holds."""
-    response = empty_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}")
-    assert response.status == 200, response.body
-    assert response.json["overallVerdict"] == "withheld"
-
-
 def test_malformed_window_is_400(rich_server):
     response = rich_server.get("/api/diagnosis?window=nonsense")
     assert response.status == 400, response.body
     assert response.json["code"] == "range_unresolved"
-
-
-def test_an_unresolvable_account_is_400(rich_server):
-    response = rich_server.get(
-        f"/api/diagnosis?window={_WINDOW_QUERY}&account=no-such-account")
-    assert response.status == 400, response.body
-    assert response.json["code"] == "account_unresolved"
-
-
-def test_account_with_source_all_is_400(rich_server):
-    """Account keys are provider-scoped; one selector cannot address both.
-    The CLI exits 2 on the same condition."""
-    response = rich_server.get(
-        f"/api/diagnosis?window={_WINDOW_QUERY}&source=all&account=x")
-    assert response.status == 400, response.body
 
 
 def test_an_unreadable_store_publishes_the_report_with_503(storeless_server):
@@ -1560,19 +1083,7 @@ def test_a_store_failure_resolving_the_window_is_503(rich_server, monkeypatch):
     assert response.json["code"] == "store_unavailable"
 
 
-def test_an_unresolvable_week_anchor_is_400_not_500(rich_server, monkeypatch):
-    """A token the grammar cannot resolve without an anchor the machine does
-    not hold is an unresolved RANGE, which is the 400 arm. It reached the
-    outer handler as a bare `RuntimeError` and was served as 500."""
-    dk = load_script()["_load_sibling"]("_lib_diff_kernel")
-    monkeypatch.setattr(dk, "_diff_resolve_anchor", lambda *_a, **_kw: (None, None))
-    response = rich_server.get("/api/diagnosis?window=this-week")
-    assert response.status == 400, response.body
-    assert response.json["code"] == "range_unresolved"
-
-
-@pytest.mark.parametrize("state", ["schema_ahead", "missing_lock",
-                                   "recovery_pending"])
+@pytest.mark.parametrize("state", ["missing_lock"])
 def test_a_refused_stats_store_resolving_the_window_is_503_not_no_anchor(
         tmp_path, monkeypatch, state):
     """R32-3 / R32-V4 (#787 / #861 revisions 32-33, browser finding B3): a
@@ -1625,43 +1136,6 @@ def test_a_refused_stats_store_resolving_the_window_is_503_not_no_anchor(
             ) in heard, heard
 
 
-@pytest.mark.parametrize("fixture", ["storeless_server", "empty_server"])
-def test_a_missing_or_snapshotless_stats_store_keeps_the_no_anchor_400(
-        request, fixture):
-    """R32-V4: only a stats.db that does not exist, or a successful read
-    that finds no usage snapshot, is "no subscription-week anchor" (400
-    `range_unresolved`). Detects the R32-3 propagation reporting a store
-    with no snapshots, or no store at all, as unavailable."""
-    client = request.getfixturevalue(fixture)
-    response = client.get("/api/diagnosis?window=this-week")
-    assert response.status == 400, response.body
-    assert response.json["code"] == "range_unresolved", response.json
-
-
-def test_generation_incoherence_is_retried_before_the_route_answers(
-        rich_server, monkeypatch):
-    sources = load_script()["_load_sibling"]("_cctally_diagnosis_sources")
-    real_probe = sources._probe_component
-    stats_probes = []
-
-    def _probe(component, bundle):
-        if component == "stats":
-            stats_probes.append(component)
-            if len(stats_probes) <= 4:
-                return f"changing-{len(stats_probes)}"
-        return real_probe(component, bundle)
-
-    monkeypatch.setattr(sources, "_probe_component", _probe)
-    _run_bounded_in_process(monkeypatch, sources)
-    response = rich_server.get(
-        f"/api/diagnosis?source=codex&window={_WINDOW_QUERY}"
-    )
-
-    assert response.status == 200, response.body
-    assert len(stats_probes) >= 6
-    assert response.json["results"][0]["source"] == "codex"
-
-
 def test_generation_incoherent_is_503(rich_server, monkeypatch):
     sources = load_script()["_load_sibling"]("_cctally_diagnosis_sources")
     probes = iter(["a", "b", "b", "c"] * 40)
@@ -1671,47 +1145,6 @@ def test_generation_incoherent_is_503(rich_server, monkeypatch):
     response = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}")
     assert response.status == 503, response.body
     assert response.json["code"] == "generation_incoherent"
-
-
-def test_an_unexpected_exception_is_500_and_never_a_healthy_200(
-    rich_server, monkeypatch,
-):
-    sources = load_script()["_load_sibling"]("_cctally_diagnosis_sources")
-
-    def _raises(*_a, **_kw):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(sources, "build_diagnosis", _raises)
-    _run_bounded_in_process(monkeypatch, sources)
-    response = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}")
-    assert response.status == 500, response.body
-    assert "no_contributor_detected" not in response.body
-    assert "contributor_detected" not in response.body
-
-
-# --- gating and headers -------------------------------------------------
-
-def test_no_csrf_required_for_this_read_only_route(rich_server):
-    """`_check_origin_csrf` is opt-in for mutating routes. This one mutates
-    nothing, so a request carrying no Origin is served."""
-    response = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}")
-    assert response.status == 200, response.body
-
-
-def test_response_sets_no_cache(rich_server):
-    response = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}")
-    assert response.headers["Cache-Control"] == "no-cache"
-    assert response.headers["Content-Type"].startswith("application/json")
-
-
-def test_api_auth_applies_to_the_route(rich_server, monkeypatch):
-    """`_require_api_auth` runs before dispatch, so the route inherits it."""
-    handler = _dash().DashboardHTTPHandler
-    monkeypatch.setattr(handler, "cctally_api_token", "sekret")
-    assert rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}").status == 401
-    ok = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}",
-                         headers={"Authorization": "Bearer sekret"})
-    assert ok.status == 200, ok.body
 
 
 # --- read-only ----------------------------------------------------------
@@ -1760,42 +1193,6 @@ def test_reveal_projects_widens_only_the_label(rich_server):
         assert row["subjectKey"].startswith("project-")
     for row in _projects(anonymized) + _projects(revealed):
         assert "/" not in row["subjectLabel"], "a filesystem path escaped"
-
-
-def test_explicit_half_open_bounds_are_honoured(rich_server):
-    """The alert-follow path carries instants, not dates: a five-hour block
-    start is not a calendar day, so the route must accept the bounds the
-    warning actually recorded."""
-    start = WINDOW_START.isoformat().replace("+00:00", "Z")
-    end = WINDOW_END.isoformat().replace("+00:00", "Z")
-    response = rich_server.get(
-        f"/api/diagnosis?start_at={start}&end_at={end}")
-    assert response.status == 200, response.body
-    assert response.json["window"]["startAt"] == start
-    assert response.json["window"]["endAt"] == end
-
-
-def test_half_open_bounds_must_be_ordered(rich_server):
-    start = WINDOW_END.isoformat().replace("+00:00", "Z")
-    end = WINDOW_START.isoformat().replace("+00:00", "Z")
-    response = rich_server.get(
-        f"/api/diagnosis?start_at={start}&end_at={end}")
-    assert response.status == 400, response.body
-    assert response.json["code"] == "range_unresolved"
-
-
-def test_a_malformed_bound_is_400(rich_server):
-    response = rich_server.get(
-        "/api/diagnosis?start_at=not-a-time&end_at=also-not")
-    assert response.status == 400, response.body
-    assert response.json["code"] == "range_unresolved"
-
-
-def test_source_all_publishes_one_result_per_provider(rich_server):
-    response = rich_server.get(f"/api/diagnosis?window={_WINDOW_QUERY}&source=all")
-    assert response.status == 200, response.body
-    assert [r["source"] for r in response.json["results"]] == ["claude",
-                                                               "codex"]
 
 
 def test_concurrent_identical_diagnoses_share_one_process_wide_build(

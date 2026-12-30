@@ -4,10 +4,14 @@
 // shells exist. This module therefore owns only the live source-state consumers:
 // warning selection for status/panel chrome and Sessions hydration/degradation.
 
+import { allComposition, allProviders } from './allComposition';
+import { PROVIDERS, PROVIDER_LABEL } from './providers';
 import type {
-  AllCombinedLeg,
+  AllCombined,
   AllCombinedQualification,
   AllSourceData,
+  DashboardSelection,
+  Envelope,
   SourceEntry,
   SourceFreshness,
   SourceFreshnessDomain,
@@ -29,6 +33,7 @@ export interface PanelGate {
 }
 
 const CAPABILITY_WARNING_DOMAINS = new Set([
+  'accounting',
   'hero',
   'daily',
   'weekly',
@@ -68,9 +73,41 @@ export function warningForDomain(
   domain: string,
 ): SourceWarning | null {
   if (warnings == null) return null;
-  return warnings.find(isSourceWideWarning)
-    ?? warnings.find((warning) => warning.domain === domain)
+  const faults = warnings.filter((warning) => !isOrdinaryWarning(warning));
+  return faults.find(isSourceWideWarning)
+    ?? faults.find((warning) => warning.domain === domain)
     ?? null;
+}
+
+// #1146 — what every reader who uses a Claude model inside Antigravity has:
+// calls with no price or no verified token count. It qualifies a figure and is
+// stated beside it; it is not a fault, so no chip may treat it as one.
+const ORDINARY_WARNINGS: ReadonlySet<string> = new Set([
+  'antigravity_priced_subset',
+  'antigravity_cost_unavailable',
+  'antigravity_verified_subset',
+  'antigravity_tokens_unavailable',
+  'antigravity_store_absent',
+]);
+
+export function isOrdinaryWarning(warning: SourceWarning): boolean {
+  return ORDINARY_WARNINGS.has(warning.code);
+}
+
+/** True when the view is `partial` only because of ordinary warnings. */
+export function isOrdinaryPartial(
+  env: Envelope | null, selection: DashboardSelection,
+): boolean {
+  const entry = env?.sources?.[selection];
+  if (entry == null || entry.availability !== 'partial' || entry.freshness !== 'fresh'
+    || entry.warnings.length === 0 || !entry.warnings.every(isOrdinaryWarning)) return false;
+  if (selection === 'antigravity') return true;
+  return selection === 'all'
+    && (['claude', 'codex'] as const).every((source) => {
+      const availability = env?.sources?.[source]?.availability;
+      return availability === 'ok' || availability === 'empty';
+    })
+    && isOrdinaryPartial(env, 'antigravity');
 }
 
 function rec(value: unknown): Record<string, unknown> | undefined {
@@ -115,7 +152,7 @@ export interface CombinedValue {
 export interface CombinedPresentation {
   // The figure to print, or `null` when it is withheld.
   value: CombinedValue | null;
-  legs: { claude: AllCombinedLeg; codex: AllCombinedLeg } | null;
+  legs: AllCombined['legs'] | null;
   // The providers that actually contribute to the sum, in display order. A
   // `current` leg contributes and is named even when it cannot resolve its own
   // period; only an `empty` leg is excluded.
@@ -126,15 +163,13 @@ export interface CombinedPresentation {
   unavailable: { code: string; message: string } | null;
 }
 
-const COMBINED_PROVIDERS: readonly SourceName[] = ['claude', 'codex'];
-
 export function combinedPresentation(
   entry: SourceEntry<AllSourceData> | null | undefined,
 ): CombinedPresentation {
-  const data = entry?.data ?? null;
-  const combined = data?.combined ?? null;
+  const data = allComposition(entry);
+  const combined = data.combined;
   if (combined == null) {
-    const unavailable = data?.combined_unavailable;
+    const unavailable = data.combined_unavailable;
     return {
       value: null,
       legs: null,
@@ -153,7 +188,7 @@ export function combinedPresentation(
   return {
     value: { costUsd: combined.cost_usd, totalTokens: combined.total_tokens },
     legs,
-    contributors: COMBINED_PROVIDERS.filter(
+    contributors: PROVIDERS.filter(
       (provider) => legs?.[provider]?.state === 'current',
     ),
     qualifications: combined.qualifications ?? [],
@@ -174,11 +209,13 @@ function legacyCombinedReason(
 // The heading names its actual contributors, so a reader is never told a
 // provider is in a total it is not in.
 export function combinedHeading(contributors: SourceName[]): string {
-  if (contributors.length === 2) return 'COMBINED · CURRENT CYCLES';
+  if (contributors.length > 1) return 'COMBINED · CURRENT CYCLES';
   if (contributors.length === 1) {
-    return contributors[0] === 'claude'
-      ? 'CLAUDE · CURRENT CYCLE'
-      : 'CODEX · CURRENT CYCLE';
+    const [only] = contributors;
+    // Antigravity's spend is counted by calendar week, not by a quota cycle.
+    return only === 'antigravity'
+      ? 'ANTIGRAVITY · THIS WEEK'
+      : `${PROVIDER_LABEL[only].toUpperCase()} · CURRENT CYCLE`;
   }
   return 'CURRENT CYCLES · NO DATA';
 }
@@ -197,6 +234,11 @@ function gatePhysicalSessions(view: SourceView, source: SourceName): PanelGate {
 
   if (isHydratingEntry(entry)) {
     return { mode: 'skeleton', noSuccessYet: false };
+  }
+
+  // The panel's own empty line says why Antigravity was not read yet.
+  if (source === 'antigravity' && rec(entry.data)?.sessions == null) {
+    return { mode: 'render', noSuccessYet: false };
   }
 
   const status = entry.capabilities?.sessions?.status;
@@ -233,7 +275,7 @@ export function gateSessions(view: SourceView): PanelGate {
     return gatePhysicalSessions(view, view.selection);
   }
 
-  const children = (['claude', 'codex'] as const).map((source) =>
+  const children = allProviders(view.env).map((source) =>
     gatePhysicalSessions(resolveSourceView(view.env, source), source));
   const visible = children.some((gate) =>
     gate.mode === 'render' || gate.mode === 'degraded');

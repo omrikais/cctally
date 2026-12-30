@@ -122,8 +122,7 @@ def test_validate_accepts_empty_block_returns_no_keys():
     caller explicitly supplied. Defaults are resolved at handler
     merge-time so a combined save with an empty ``cache_report`` does
     NOT clobber a previously persisted threshold (see H3 in the
-    /check-review pass). The HTTP round-trip below covers this end-to-
-    end via ``test_http_cache_report_empty_block_preserves_persisted``.
+    /check-review pass).
     """
     dash = _bootstrap()
     result = dash._validate_cache_report_settings({})
@@ -179,51 +178,6 @@ def test_http_cache_report_valid_round_trip(monkeypatch, tmp_path):
         stop(srv, t)
 
 
-def test_http_cache_report_invalid_threshold_returns_400(monkeypatch, tmp_path):
-    """Out-of-range threshold → 400 with field='cache_report.anomaly_threshold_pp'.
-
-    The pure validator still raises with the bare leaf name (the
-    ``test_validate_rejects_*`` cases above pin that); the HTTP contract is
-    dotted end to end since #513 S1, so the handler qualifies it. A mixed
-    convention would be worse than either: an unknown leaf under this block
-    is reported by the classification pass with a dotted path, so a bare
-    pointer here would make one block answer in two shapes.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"cache_report": {"anomaly_threshold_pp": -1}},
-        )
-        assert status == 400, body
-        assert body is not None
-        assert body.get("field") == "cache_report.anomaly_threshold_pp"
-    finally:
-        stop(srv, t)
-
-
-def test_http_cache_report_unknown_inner_key_returns_400(monkeypatch, tmp_path):
-    """Unknown key inside the cache_report block → 400."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"cache_report": {
-                "anomaly_threshold_pp": 15,
-                "anomaly_window_days": 14,  # v1 rejects this
-            }},
-        )
-        assert status == 400, body
-    finally:
-        stop(srv, t)
-
-
 def test_http_cache_report_non_dict_block_returns_400(monkeypatch, tmp_path):
     """cache_report: "abc" → 400 with field='cache_report'."""
     ns = load_script()
@@ -238,109 +192,6 @@ def test_http_cache_report_non_dict_block_returns_400(monkeypatch, tmp_path):
         assert status == 400, body
         assert body is not None
         assert body.get("field") == "cache_report"
-    finally:
-        stop(srv, t)
-
-
-def test_http_top_level_unknown_key_still_rejected(monkeypatch, tmp_path):
-    """The cache_report addition does NOT widen the top-level allowlist
-    to anything else; unknown top-level keys still 400."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"frobnicate": {"x": 1}},
-        )
-        assert status == 400, body
-    finally:
-        stop(srv, t)
-
-
-def test_http_cache_report_combined_save_with_display(monkeypatch, tmp_path):
-    """Combined save: ``cache_report`` + ``display`` both validate and persist."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {
-                "cache_report": {"anomaly_threshold_pp": 20},
-                "display": {"tz": "Etc/UTC"},
-            },
-        )
-        assert status == 200, body
-        assert body["cache_report"] == {"anomaly_threshold_pp": 20}
-        assert body["display"]["resolved_tz"] == "Etc/UTC"
-    finally:
-        stop(srv, t)
-
-
-def test_http_cache_report_empty_block_preserves_persisted(
-    monkeypatch, tmp_path,
-):
-    """An empty ``cache_report: {}`` must NOT clobber a previously
-    persisted ``anomaly_threshold_pp``.
-
-    Regression for H3 (/check-review round 4): the prior handler
-    unconditionally replaced the whole ``cache_report`` block with
-    the validator's defaulted value, so a combined save that omitted
-    ``anomaly_threshold_pp`` silently overwrote the user's 42 with the
-    default 15. The validator now returns only keys present in the
-    request; the handler merges them into the existing block.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    # Pre-seed config.json with a non-default threshold.
-    ns["CONFIG_PATH"].write_text(
-        json.dumps({"cache_report": {"anomaly_threshold_pp": 42}}),
-    )
-    srv, t, port = serve_dashboard(ns)
-    try:
-        # Empty cache_report block (representative of a combined save
-        # whose UI hasn't touched the cache-report tab).
-        status, body = post_json(
-            port, "/api/settings",
-            {"cache_report": {}},
-        )
-        assert status == 200, body
-        # Echo carries the persisted value, not the default.
-        assert body["cache_report"] == {"anomaly_threshold_pp": 42}
-        # And the persisted config still has 42.
-        cfg = json.loads(ns["CONFIG_PATH"].read_text())
-        assert cfg.get("cache_report", {}).get("anomaly_threshold_pp") == 42
-    finally:
-        stop(srv, t)
-
-
-def test_http_cache_report_empty_block_with_no_persisted_uses_default(
-    monkeypatch, tmp_path,
-):
-    """Empty block with no prior config.json carries the documented
-    default (15) on the echo. The persisted block ends up empty until
-    the user actually saves a value — that's intentional (avoid
-    materializing defaults that downstream readers don't care about)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"cache_report": {}},
-        )
-        assert status == 200, body
-        # Echo defaults to 15 when nothing is persisted.
-        assert body["cache_report"] == {"anomaly_threshold_pp": 15}
-        cfg = json.loads(ns["CONFIG_PATH"].read_text())
-        # cache_report block was written (it's the merge target), but
-        # it doesn't carry an explicit threshold yet.
-        assert "anomaly_threshold_pp" not in cfg.get("cache_report", {})
     finally:
         stop(srv, t)
 

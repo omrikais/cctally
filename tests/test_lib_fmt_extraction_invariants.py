@@ -1,7 +1,6 @@
 """Invariants for the C11 _lib_fmt extraction (#126).
 
-Guards the three properties the existing test_kernel_extraction_invariants.py
-does NOT cover (it only classifies _cctally_core symbols):
+Guards three properties:
 
   1. No literal `sys.modules["cctally"].X` def-shim for any _lib_fmt symbol
      in any bin/_lib_*.py sibling (locks in the Task-3 conversion). Scoped

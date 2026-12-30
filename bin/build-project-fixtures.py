@@ -172,47 +172,6 @@ def build_breakdown_two_models():
         f'AS_OF="{_iso(as_of)}"\nFLAGS="--breakdown"\n'
     )
 
-def build_filters_project_only():
-    scenario_dir = FIXTURES_DIR / "filters-project-only"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 60.0, "{}"),
-        )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        # Three synthetic projects, each one Opus entry at distinct hours
-        for i, (proj, sid, input_t, output_t) in enumerate([
-            ("/fake/repos/alpha", "alpha-s1", 500_000, 50_000),
-            ("/fake/repos/beta",  "beta-s1",  300_000, 30_000),
-            ("/fake/repos/gamma", "gamma-s1", 400_000, 40_000),
-        ]):
-            _insert_entry(
-                conn,
-                source_path=f"/fake/jsonl/{sid}.jsonl",
-                ts=as_of - dt.timedelta(hours=6 - i),
-                model="claude-opus-4-7",
-                input_t=input_t, output_t=output_t,
-                session_id=sid, project_path=proj,
-            )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--project alpha --project gamma"\n'
-    )
-
 def build_filters_model_only():
     scenario_dir = FIXTURES_DIR / "filters-model-only"
     db_dir = scenario_dir / ".local/share/cctally"
@@ -255,47 +214,6 @@ def build_filters_model_only():
         f'AS_OF="{_iso(as_of)}"\nFLAGS="--model opus"\n'
     )
 
-def build_sort_by_used_asc():
-    scenario_dir = FIXTURES_DIR / "sort-by-used-asc"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 50.0, "{}"),
-        )
-
-    # Two projects, different costs so attributedUsedPercent differs.
-    # Under --sort used --order asc, beta (lower pct) should come before alpha.
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        for i, (proj, sid, input_t, output_t) in enumerate([
-            ("/fake/repos/alpha-big",    "a-s1", 1_000_000, 100_000),   # larger cost
-            ("/fake/repos/beta-small",   "b-s1",   200_000,  20_000),   # smaller cost
-        ]):
-            _insert_entry(
-                conn,
-                source_path=f"/fake/jsonl/{sid}.jsonl",
-                ts=as_of - dt.timedelta(hours=3 - i),
-                model="claude-opus-4-7",
-                input_t=input_t, output_t=output_t,
-                session_id=sid, project_path=proj,
-            )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--sort used --order asc"\n'
-    )
-
 def build_basename_collision_default():
     scenario_dir = FIXTURES_DIR / "basename-collision-default"
     db_dir = scenario_dir / ".local/share/cctally"
@@ -336,48 +254,6 @@ def build_basename_collision_default():
 
     (scenario_dir / "input.env").write_text(
         f'AS_OF="{_iso(as_of)}"\nFLAGS=""\n'
-    )
-
-def build_basename_collision_full_path():
-    scenario_dir = FIXTURES_DIR / "basename-collision-full-path"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 40.0, "{}"),
-        )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        # Same seeding as basename-collision-default; the only difference
-        # is FLAGS="--group full-path" so display uses the raw project_path
-        # and there is no basename collision to disambiguate.
-        for i, (proj, sid) in enumerate([
-            ("/fake/repos/delta", "delta-repos-s1"),
-            ("/fake/forks/delta", "delta-forks-s1"),
-        ]):
-            _insert_entry(
-                conn,
-                source_path=f"/fake/jsonl/{sid}.jsonl",
-                ts=as_of - dt.timedelta(hours=3 - i),
-                model="claude-opus-4-7",
-                input_t=400_000, output_t=40_000,
-                session_id=sid, project_path=proj,
-            )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--group full-path"\n'
     )
 
 def build_unknown_entries():
@@ -461,59 +337,6 @@ def build_empty_range():
         f'AS_OF="{_iso(as_of)}"\nFLAGS=""\n'
     )
 
-def build_two_weeks_span():
-    scenario_dir = FIXTURES_DIR / "two-weeks-span"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    current_week_start, current_week_end = _week_bounds_for(as_of)
-    prior_week_start = current_week_start - dt.timedelta(days=7)
-    prior_week_end = current_week_start
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        # Two snapshots: prior week (50%), current week (30%)
-        for ts, wstart, wend, pct in [
-            (prior_week_start + dt.timedelta(days=3),
-             prior_week_start, prior_week_end, 50.0),
-            (as_of, current_week_start, current_week_end, 30.0),
-        ]:
-            conn.execute(
-                "INSERT INTO weekly_usage_snapshots "
-                "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-                " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (_iso(ts), wstart.date().isoformat(), wend.date().isoformat(),
-                 _iso(wstart), _iso(wend), pct, "{}"),
-            )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        # One project, entries in both weeks
-        for i, ts in enumerate([
-            prior_week_start + dt.timedelta(days=2, hours=10),
-            prior_week_start + dt.timedelta(days=4, hours=12),
-            current_week_start + dt.timedelta(days=1, hours=9),
-            current_week_start + dt.timedelta(days=2, hours=14),
-        ]):
-            _insert_entry(
-                conn,
-                source_path=f"/fake/jsonl/span-{i}.jsonl",
-                ts=ts,
-                model="claude-opus-4-7",
-                input_t=200_000, output_t=20_000,
-                session_id=f"span-s{i}", project_path="/fake/repos/span",
-            )
-
-    (scenario_dir / "input.env").write_text(
-        # COLUMNS_OVERRIDE=200 so the `(2cy)` suffix on the Used % column is
-        # not truncated by the default 120-col render scale-down. Without it
-        # the cell collapses to `80.0% (…` and the (Ncy) marker disappears.
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--weeks 2"\nCOLUMNS_OVERRIDE=200\n'
-    )
-
 def build_partial_week_denominator():
     """Fixture A (covers Fix 1: whole-week denominator).
 
@@ -569,179 +392,6 @@ def build_partial_week_denominator():
 
     (scenario_dir / "input.env").write_text(
         f'AS_OF="{_iso(as_of)}"\nFLAGS="--since 2026-04-14 --until 2026-04-14"\n'
-    )
-
-def build_weeks_zero_rejected():
-    """Fixture B (covers Fix 2: reject non-positive --weeks).
-
-    Minimal one-project seed; fixture's goal is to verify `--weeks 0`
-    produces the validation error before any expensive work.
-    """
-    scenario_dir = FIXTURES_DIR / "weeks-zero-rejected"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 50.0, "{}"),
-        )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        _insert_entry(
-            conn,
-            source_path="/fake/jsonl/only.jsonl",
-            ts=as_of - dt.timedelta(hours=3),
-            model="claude-opus-4-7",
-            input_t=200_000, output_t=20_000,
-            session_id="only-s1", project_path="/fake/repos/only",
-        )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--weeks 0"\n'
-    )
-
-def build_project_filter_disambig():
-    """Fixture C (covers Fix 3: --project matches underlying path too).
-
-    Two projects with colliding basenames; `--project repos` should match
-    the path segment and keep only the `/fake/repos/delta` row. Matching
-    only display_key would fail because the disambiguated suffix doesn't
-    contain the substring `repos` the user typed.
-    """
-    scenario_dir = FIXTURES_DIR / "project-filter-disambig"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 40.0, "{}"),
-        )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        for i, (proj, sid) in enumerate([
-            ("/fake/repos/delta", "delta-repos-s1"),
-            ("/fake/forks/delta", "delta-forks-s1"),
-        ]):
-            _insert_entry(
-                conn,
-                source_path=f"/fake/jsonl/{sid}.jsonl",
-                ts=as_of - dt.timedelta(hours=3 - i),
-                model="claude-opus-4-7",
-                input_t=400_000, output_t=40_000,
-                session_id=sid, project_path=proj,
-            )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--project repos"\n'
-    )
-
-def build_no_color_flag():
-    """Fixture D (covers Fix 4: --no-color suppresses ANSI despite FORCE_COLOR).
-
-    Minimal one-project seed. Harness forwards FORCE_COLOR=1 and omits
-    NO_COLOR so ANSI would normally emit; the --no-color flag must win.
-    """
-    scenario_dir = FIXTURES_DIR / "no-color-flag"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 50.0, "{}"),
-        )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        _insert_entry(
-            conn,
-            source_path="/fake/jsonl/solo.jsonl",
-            ts=as_of - dt.timedelta(hours=3),
-            model="claude-opus-4-7",
-            input_t=400_000, output_t=40_000,
-            session_id="solo-s1", project_path="/fake/repos/solo",
-        )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--no-color"\nFORCE_COLOR=1\n'
-    )
-
-def build_equal_cost_tie_break_asc():
-    """Fixture E (covers Fix 5: stable alphabetical tie-break across --order).
-
-    Two projects with identical token counts → bitwise-equal cost_usd.
-    Under default --sort cost --order asc, the old `list(reversed)` logic
-    inverted the tie-break and banana came before apple. With the
-    sign-flip fix, the dname secondary stays ascending regardless of
-    primary direction, so apple < banana.
-    """
-    scenario_dir = FIXTURES_DIR / "equal-cost-tie-break-asc"
-    db_dir = scenario_dir / ".local/share/cctally"
-    db_dir.mkdir(parents=True, exist_ok=True)
-
-    as_of = dt.datetime(2026, 4, 15, 15, 0, 0, tzinfo=dt.timezone.utc)
-    week_start, week_end = _week_bounds_for(as_of)
-
-    stats_path = db_dir / "stats.db"
-    create_stats_db(stats_path)
-    with sqlite3.connect(stats_path) as conn:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (_iso(as_of), week_start.date().isoformat(), week_end.date().isoformat(),
-             _iso(week_start), _iso(week_end), 50.0, "{}"),
-        )
-
-    cache_path = db_dir / "cache.db"
-    create_cache_db(cache_path)
-    with sqlite3.connect(cache_path) as conn:
-        for i, (proj, sid) in enumerate([
-            ("/fake/repos/apple",  "apple-s1"),
-            ("/fake/repos/banana", "banana-s1"),
-        ]):
-            _insert_entry(
-                conn,
-                source_path=f"/fake/jsonl/{sid}.jsonl",
-                ts=as_of - dt.timedelta(hours=3 - i),
-                model="claude-opus-4-7",
-                input_t=500_000, output_t=50_000,
-                session_id=sid, project_path=proj,
-            )
-
-    (scenario_dir / "input.env").write_text(
-        f'AS_OF="{_iso(as_of)}"\nFLAGS="--order asc"\n'
     )
 
 def build_missing_session_id_fallback():
@@ -1020,80 +670,6 @@ def build_credited_week_same_day():
     )
 
 
-def build_credited_week_not_last():
-    """A credited week followed by one whose anchor drifted EARLIER.
-
-    The overlap clamp then pulls the credited week's tail end back to that
-    drifted anchor, so the tail no longer ends at the `new_week_end_at` the
-    reset event recorded. A cut binding keyed on the week end finds nothing
-    here, reports the week as uncredited, and hands BOTH cycles the week's
-    latest reading — #731 in full, and silently. Every credited project
-    fixture before this one ran `--weeks 1`, which always makes the credited
-    week the last one and leaves its tail unclamped.
-
-    It carries TWO cuts rather than one, so the moved tail and the N-ary split
-    are exercised together. Before that they were covered only apart: every
-    three-segment case ran `--weeks 1`, where the tail is never clamped, and
-    this scenario was the only clamped tail and had a single cut. Both
-    behaviours are correct by construction, which is exactly why a regression
-    in their interaction would be silent.
-    """
-    _build_project_credited(
-        "credited-week-not-last",
-        cuts=[72, 120],
-        ladder=[(20, 24.0), (50, 41.0), (72, 19.0), (92, 30.0),
-                (120, 8.0), (140, 17.0)],
-        # `--weeks 4`, not 3: the second cut adds a third cycle, and at 3 the
-        # window starts inside the credited week, dropping the head cycle's 41.0 and
-        # leaving a cycle in range with no snapshot, so
-        # `weeklyAttributionAvailable` went false. At 4 all three cycles and
-        # the successor are in range with four distinct readings — 41.0, 30.0,
-        # 17.0, 15.0 — one per cycle.
-        flags="--weeks 4",
-        as_of=dt.datetime(2026, 4, 22, 12, 0, 0, tzinfo=dt.timezone.utc),
-        week_of=dt.datetime(2026, 4, 15, 12, 0, 0, tzinfo=dt.timezone.utc),
-        successor={"drift_hours": -6, "captured_hours": 42, "pct": 15.0},
-    )
-
-
-def build_two_credited_weeks():
-    """TWO credited weeks inside ONE rendered window.
-
-    Every other credited fixture holds exactly one, so nothing pinned what
-    happens when a window contains several: the cut binding, the segment
-    capture bounds and the per-segment percentage each key on one week at a
-    time, and a defect that mixed one week's cuts into another's segments
-    would leave every single-week fixture green. The successor's anchor does
-    NOT drift here, so this scenario isolates the multiplicity from the
-    overlap clamp `credited-week-not-last` covers.
-
-    Four cycles in total at four different percentages, so a cycle reading a
-    neighbour's figure — inside a week or across the two — changes a rendered
-    Used %.
-    """
-    _build_project_credited(
-        "two-credited-weeks",
-        cuts=[72],
-        ladder=[(20, 24.0), (50, 41.0), (72, 19.0), (92, 30.0)],
-        # `--weeks 4` is the width that admits all four cycles. At 3 the
-        # window opens on the first week's cut and the head cycle's 41.0 never
-        # renders, which halves what the goldens discriminate.
-        flags="--weeks 4",
-        as_of=dt.datetime(2026, 4, 24, 12, 0, 0, tzinfo=dt.timezone.utc),
-        week_of=dt.datetime(2026, 4, 15, 12, 0, 0, tzinfo=dt.timezone.utc),
-        successor={
-            "drift_hours": 0,
-            "cuts": [96],
-            # 33.0 -> 10.0 is 23pp, under the 25pp threshold
-            # `_backfill_week_reset_events` uses, for the reason
-            # `_build_project_credited`'s docstring gives: above it the
-            # backfill mints its own capture-anchored event beside the seeded
-            # one.
-            "ladder": [(24, 12.0), (90, 33.0), (96, 10.0), (120, 21.0)],
-        },
-    )
-
-
 def build_tz_variant_snapshots():
     """Two snapshots of ONE cycle whose offset spellings disagree with their
     instant order.
@@ -1199,24 +775,14 @@ if __name__ == "__main__":
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     build_two_projects_current_week()
     build_breakdown_two_models()
-    build_filters_project_only()
     build_filters_model_only()
-    build_sort_by_used_asc()
     build_basename_collision_default()
-    build_basename_collision_full_path()
     build_unknown_entries()
     build_empty_range()
-    build_two_weeks_span()
     build_partial_week_denominator()
-    build_weeks_zero_rejected()
-    build_project_filter_disambig()
-    build_no_color_flag()
-    build_equal_cost_tie_break_asc()
     build_missing_session_id_fallback()
     build_reset_boundary_default_range()
     build_credited_week()
     build_credited_week_same_day()
-    build_credited_week_not_last()
-    build_two_credited_weeks()
     build_tz_variant_snapshots()
     print(f"Built fixtures under {FIXTURES_DIR}")

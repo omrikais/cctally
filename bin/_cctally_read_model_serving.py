@@ -66,14 +66,13 @@ import _cctally_read_model_owner as owner
 from _lib_dashboard_sources import (
     CURRENT_WEEK_DEPENDENT_READS,
     SourceDashboardWarning,
-    compose_all_state,
+    compose_all_sources,
     degrade_source_state,
     unavailable_source_state,
 )
 
 PROVIDERS = ("claude", "codex")
-#: The rebuild origins whose base rows are being refilled (§5.1).
-REBUILD_ORIGINS = frozenset({"writer", "clear", "fence"})
+REBUILD_ORIGINS = db.REBUILD_ORIGINS
 
 #: The ``DataSnapshot`` fields Claude's cache rows feed (the top-level
 #: panels), with the value each takes while Claude is unavailable. The
@@ -263,8 +262,10 @@ def _is_placeholder(state) -> bool:
 
 def _frame_panels(frame) -> "dict[str, object]":
     """The frame's Claude panels, with the failed reads among them (#1179)
-    under the one key that is not a ``CLAUDE_FIELDS`` name."""
+    and the anchors of its Blocks rows (#1168) under the two keys that are
+    not ``CLAUDE_FIELDS`` names."""
     return {name: getattr(frame, name) for name in CLAUDE_FIELDS} | {
+        "blocks_panel_anchors": getattr(frame, "blocks_panel_anchors", None),
         "panel_read_failures": tuple(
             getattr(frame, "panel_read_failures", ()))}
 
@@ -296,7 +297,8 @@ def _failed_freeze(provider: str, frame, *, coherent: bool) -> Freeze:
     if not coherent or prior is None or _is_placeholder(prior):
         state = unavailable_source_state(provider, FAILED_WARNING)
         panels = ({name: make() for name, make in CLAUDE_FIELDS.items()}
-                  | {"panel_read_failures": tuple(PANEL_READ_FIELDS)}
+                  | {"blocks_panel_anchors": None,
+                     "panel_read_failures": tuple(PANEL_READ_FIELDS)}
                   if provider == "claude" else None)
     else:
         state = degrade_source_state(prior, FAILED_WARNING)
@@ -409,7 +411,8 @@ def retain_failed(snap, *, exempt: "frozenset[str] | None" = None):
         sources[provider] = held.state
         swapped = True
     if swapped:
-        sources["all"] = compose_all_state(sources["claude"], sources["codex"])
+        sources["all"] = compose_all_sources(
+            sources["claude"], sources["codex"], sources["antigravity"])
         changes["source_bundle"] = dataclasses.replace(bundle, sources=sources)
     if not getattr(snap, "last_sync_error", None):
         changes["last_sync_error"] = "; ".join(
@@ -896,8 +899,10 @@ def _apply(snap, frozen: "Mapping[str, Freeze]"):
             if found.panels is not None:
                 # A payload an older binary persisted lacks a field added
                 # since: it is served at its default, never the build's own.
-                panels = {name: make() for name, make
-                          in CLAUDE_FIELDS.items()} | dict(found.panels)
+                panels = ({name: make() for name, make
+                           in CLAUDE_FIELDS.items()}
+                          | {"blocks_panel_anchors": None}
+                          | dict(found.panels))
                 panels["sessions"] = _with_claude_titles(
                     panels.get("sessions"))
                 changes.update(panels)
@@ -906,6 +911,7 @@ def _apply(snap, frozen: "Mapping[str, Freeze]"):
             elif found.state is None or sources is None:
                 changes.update({name: make() for name, make
                                 in CLAUDE_FIELDS.items()})
+                changes["blocks_panel_anchors"] = None
                 changes["panel_read_failures"] = _served_read_failures(
                     snap, {})
         if sources is None:
@@ -921,7 +927,8 @@ def _apply(snap, frozen: "Mapping[str, Freeze]"):
                 state)
         sources[provider] = state
     if sources is not None:
-        sources["all"] = compose_all_state(sources["claude"], sources["codex"])
+        sources["all"] = compose_all_sources(
+            sources["claude"], sources["codex"], sources["antigravity"])
         changes["source_bundle"] = dataclasses.replace(
             bundle, sources=sources)
     return dataclasses.replace(snap, **changes)
@@ -986,15 +993,19 @@ def _strip_titles(provider: str, state, panels):
     return state, panels
 
 
+#: #1179, #1168: what a payload holds beside its panels, never among them. An
+#: older binary replaces its frame's fields with the panels by name and has no
+#: such field.
+_BESIDE_PANELS = ("panel_read_failures", "blocks_panel_anchors")
+
+
 def encode_payload(provider: str, state, panels, *, legs=None) -> bytes:
     state, panels = _strip_titles(provider, state, panels)
     tree = {"schema": PAYLOAD_SCHEMA, "provider": provider,
             "legs": None if legs is None else [int(x) for x in legs]}
-    if panels is not None and "panel_read_failures" in panels:
-        # #1179: beside the panels, never among them. An older binary replaces
-        # its frame's fields with the panels by name and has no such field.
-        tree["panel_read_failures"] = encode(
-            panels.pop("panel_read_failures"))
+    for name in _BESIDE_PANELS:
+        if panels is not None and name in panels:
+            tree[name] = encode(panels.pop(name))
     tree["state"], tree["panels"] = encode(state), encode(panels)
     return json.dumps(tree, separators=(",", ":"), sort_keys=True,
                       allow_nan=False).encode("utf-8")
@@ -1011,8 +1022,9 @@ def decode_payload(provider: str, payload: bytes):
             raise ValueError("malformed frozen payload legs")
         legs = tuple(legs)
     panels = decode(tree["panels"])
-    if panels is not None and "panel_read_failures" in tree:
-        panels["panel_read_failures"] = decode(tree["panel_read_failures"])
+    for name in _BESIDE_PANELS:
+        if panels is not None and name in tree:
+            panels[name] = decode(tree[name])
     return decode(tree["state"]), panels, legs
 
 

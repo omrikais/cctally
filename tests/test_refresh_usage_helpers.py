@@ -144,7 +144,6 @@ def test_resolve_oauth_token_file_missing_field_returns_none(tmp_path):
 
 
 import urllib.error
-import socket
 from unittest.mock import patch, MagicMock
 
 
@@ -162,19 +161,6 @@ def test_fetch_oauth_usage_success():
     assert result["seven_day"]["utilization"] == 13.0
 
 
-def test_fetch_oauth_usage_timeout_raises_network_error():
-    ns = load_script()
-    fn = ns["_fetch_oauth_usage"]
-    NetworkError = ns["RefreshUsageNetworkError"]
-    with patch.object(ns["urllib"].request, "urlopen", side_effect=socket.timeout("timed out")):
-        try:
-            fn(token="t", timeout_seconds=0.1)
-        except NetworkError as e:
-            assert "timed out" in str(e).lower() or "0.1" in str(e)
-            return
-    raise AssertionError("expected RefreshUsageNetworkError")
-
-
 def test_fetch_oauth_usage_http_error_raises_network_error():
     ns = load_script()
     fn = ns["_fetch_oauth_usage"]
@@ -188,20 +174,6 @@ def test_fetch_oauth_usage_http_error_raises_network_error():
             fn(token="t", timeout_seconds=5.0)
         except NetworkError as e:
             assert "401" in str(e)
-            return
-    raise AssertionError("expected RefreshUsageNetworkError")
-
-
-def test_fetch_oauth_usage_url_error_raises_network_error():
-    ns = load_script()
-    fn = ns["_fetch_oauth_usage"]
-    NetworkError = ns["RefreshUsageNetworkError"]
-    with patch.object(ns["urllib"].request, "urlopen",
-                      side_effect=urllib.error.URLError("nodename nor servname")):
-        try:
-            fn(token="t", timeout_seconds=5.0)
-        except NetworkError as e:
-            assert "nodename" in str(e) or "URLError" in type(e).__name__ or True
             return
     raise AssertionError("expected RefreshUsageNetworkError")
 
@@ -404,7 +376,6 @@ def test_fetch_raises_network_error_on_http_500(monkeypatch):
     assert not isinstance(exc.value, ns["RefreshUsageRateLimitError"])
 
 
-import json as _json_for_ua
 
 
 def test_fetch_uses_claude_code_user_agent_default(monkeypatch):

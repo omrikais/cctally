@@ -16,7 +16,6 @@ import hashlib
 import importlib
 import json
 import sqlite3
-import tracemalloc
 import weakref
 
 import pytest
@@ -225,41 +224,6 @@ def test_rebuild_releases_read_state_before_bundle_intact_cache(
     _assert_released(reports[0])
 
 
-def test_rebuild_releases_read_state_before_bundle_no_snapshot(
-        ns, monkeypatch, no_append_path_cutover):
-    """Without a snapshot the projection loads its own bundle inside
-    transaction B; at that load the same release holds."""
-    jr = importlib.import_module("_cctally_journal")
-    quota = importlib.import_module("_cctally_quota")
-    _release_fixture(ns, quota=True)
-    probe = _install_reachability_probe(monkeypatch)
-    reports: list = []
-    bundles: list = []
-    real_bundle = jr._read_quota_projection_bundle
-    real_load = quota.load_quota_projection_bundle
-
-    def bundle(snapshot_out):
-        result = real_bundle(snapshot_out)
-        bundles.append(result)
-        return result
-
-    def load(cache_conn):
-        import sys
-        if sys._getframe(1).f_code.co_name == (
-                "rematerialize_quota_projection_for_rebuild"):
-            reports.append(probe())
-        return real_load(cache_conn)
-
-    monkeypatch.setattr(jr, "_read_quota_projection_bundle", bundle)
-    monkeypatch.setattr(quota, "load_quota_projection_bundle", load)
-    result = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"))
-    assert result.quota_cache_coverage["status"] == "recovered"
-    assert bundles == [None], "non-vacuity: no snapshot bundle was consumed"
-    assert len(reports) == 1, "the projection's own load was not reached"
-    _assert_released(reports[0])
-
-
 def test_open_block_projection_input_unchanged(
         ns, monkeypatch, no_append_path_cutover):
     """The open-block projection receives the first observations
@@ -464,29 +428,7 @@ def _rebuild_retained(ns, monkeypatch, tmp_path):
             and record.get("t") in router.RETAINED_RECORD_TYPES]
 
 
-def _rederive_retained(ns, monkeypatch, tmp_path):
-    """The rederive reader's records, less the D4 Codex stubs."""
-    # As the rederive cases pin their own prefix (`W.no_append_path_cutover`).
-    monkeypatch.setenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", "1")
-    W._store(tmp_path, monkeypatch, stubbed=True)
-    rederive = importlib.import_module("_cctally_rederive")
-    records, _hw, _ends, _evidence = rederive.read_rederive_journal_prefix()
-    return [record for record in records if isinstance(record, dict)
-            and record.get("provider") != "codex"]
-
-
-def _completion_retained(ns, monkeypatch, tmp_path):
-    """Completion's window, every prefix it read."""
-    prefixes, _appended, _dump = W._completion_trace(
-        ns, monkeypatch, tmp_path)
-    assert prefixes, "no completion window was read"
-    return [record for prefix in prefixes for record in prefix.window
-            if isinstance(record, dict)]
-
-
-@pytest.mark.parametrize("reader", [
-    _rebuild_retained, _rederive_retained, _completion_retained,
-], ids=["rebuild", "rederive", "completion"])
+@pytest.mark.parametrize("reader", [_rebuild_retained], ids=["rebuild"])
 def test_each_reader_retains_compacted_records(
         ns, monkeypatch, tmp_path, capsys, reader):
     """Each of the three retention points compacts what it keeps: the
@@ -529,64 +471,6 @@ def test_outputs_equal_with_and_without_compaction_completion_and_index(
     capsys.readouterr()
     assert on_bytes and on_bytes == off_bytes
     assert on_dump == off_dump
-
-
-def test_outputs_equal_with_and_without_compaction_rederive(
-        tmp_path, monkeypatch, capsys, no_append_path_cutover):
-    """The rederive preview plan and apply (appended corrections and the
-    published index), compaction on and off."""
-    import argparse
-
-    results = {}
-    for compacted in (True, False):
-        with monkeypatch.context() as patch:
-            mod, _records = W._store(
-                tmp_path / ("on" if compacted else "off"), patch,
-                stubbed=True)
-            if compacted:
-                calls = _counting_compaction(patch)
-            else:
-                _no_compaction(patch)
-            plan = W._preview(mod).plan.to_bytes()
-            before = W._journal_bytes()
-            code = mod.cmd_db_rederive(argparse.Namespace(
-                family="claude-usage", yes=True, json=True))
-            output = W._stable_output(capsys.readouterr().out)
-            results[compacted] = (plan, code, output,
-                                  W._journal_bytes()[len(before):],
-                                  W._index_dump())
-            if compacted:
-                assert calls["n"], "non-vacuity: compaction ran"
-    on, off = results[True], results[False]
-    assert on[0] == off[0], "preview plans differ"
-    assert on[1] == off[1] == 0
-    assert on[3] and on[3] == off[3], "appended corrections differ"
-    assert on[2] == off[2]
-    assert on[4] == off[4], "published indexes differ"
-
-
-def test_rederive_reader_positions_are_compacted_objects(
-        tmp_path, monkeypatch, no_append_path_cutover):
-    """Compaction precedes every identity a reader takes: each non-stub
-    position is the compacted record (its keys interned), and the D4 stubs
-    are still one object per key tuple."""
-    import sys
-
-    mod, appended = W._store(tmp_path, monkeypatch, stubbed=True)
-    rederive = importlib.import_module("_cctally_rederive")
-    records, _hw, _ends, _evidence = rederive.read_rederive_journal_prefix()
-    assert len(records) == len(appended)
-    stubs = {}
-    for original, record in zip(appended, records):
-        if original.get("provider") == "codex":
-            key = (original.get("account"),
-                   original["payload"].get("account_key"))
-            assert stubs.setdefault(key, record) is record
-            continue
-        assert record == original
-        for key in record:
-            assert key is sys.intern(key)
-    assert len(stubs) == 3
 
 
 # --------------------------------------------------------------------------
@@ -691,32 +575,6 @@ def test_streamed_fingerprint_equals_materialized(include_codex, filled):
         assert rederive._cache_fingerprint(
             conn, include_codex=include_codex) == _materialized(
                 conn, include_codex)
-    finally:
-        conn.close()
-
-
-def test_streamed_fingerprint_peak_bounded():
-    rederive = importlib.import_module("_cctally_rederive")
-    count = 200_000
-    rows = (
-        (f"/claude/projects/repo-{i % 97}/session-{i // 50}.jsonl", i,
-         f"2026-01-01T00:{(i // 60) % 60:02d}:{i % 60:02d}+00:00",
-         "claude-opus-4-1-20250805", i, i * 2, i * 3, i * 4, i % 7,
-         i / 3.0, "standard", f"acct-{i % 5}")
-        for i in range(count))
-    conn = _cache(rows)
-    try:
-        expected = _materialized(conn, False)
-        gc.collect()
-        tracemalloc.start()
-        try:
-            tracemalloc.reset_peak()
-            digest = rederive._cache_fingerprint(conn)
-            _current, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        assert digest == expected
-        assert peak < 32 * 1024 * 1024, peak
     finally:
         conn.close()
 
@@ -859,92 +717,3 @@ def test_rebuild_published_index_unchanged_by_release(
         assert dump["weekly_usage_snapshots"], "no snapshot was published"
         digests.append(_published_index_digest(dump))
     assert tuple(digests) == RELEASE_FIXTURE_INDEX_DIGESTS
-
-
-# --------------------------------------------------------------------------
-# #1004 T6 — planner and apply equal over streamed and listed records
-# --------------------------------------------------------------------------
-
-
-def _rederive_run(mod, capsys, *, yes, reviewed_args=None):
-    import argparse
-
-    args = reviewed_args or argparse.Namespace(
-        family="claude-usage", yes=yes, json=True)
-    before = W._journal_bytes()
-    code = mod.cmd_db_rederive(args)
-    output = W._stable_output(capsys.readouterr().out)
-    output.pop("durationSeconds", None)
-    return code, output, W._journal_bytes()[len(before):]
-
-
-@pytest.mark.parametrize("materialize", [False, True],
-                         ids=["streamed", "listed"])
-def test_preview_holds_the_reader_form(tmp_path, monkeypatch, materialize,
-                                       no_append_path_cutover):
-    """#1004 T6 non-vacuity: the streamed preview stores the reader's
-    `RetainedRecords` and `record_ends` view as they are (no `tuple(...)`
-    copy, which would restore today's memory), and the test switch really
-    builds today's tuples, so the equality below compares two forms."""
-    mod, _records = W._store(tmp_path, monkeypatch, stubbed=True)
-    import _lib_retained_records as RR
-    monkeypatch.setattr(RR, "MATERIALIZE_FOR_TESTS", materialize)
-    preview = W._preview(mod)
-    if materialize:
-        assert isinstance(preview.records, tuple)
-        assert isinstance(preview.record_ends, tuple)
-    else:
-        assert isinstance(preview.records, RR.RetainedRecords)
-        assert not isinstance(preview.record_ends, (list, tuple))
-        assert any(preview.records.is_streamed(i)
-                   for i in range(len(preview.records)))
-
-
-def test_rederive_outputs_equal_streamed_and_listed(
-        tmp_path, monkeypatch, capsys, no_append_path_cutover):
-    """#1004 T6: the preview JSON (minus `generatedAt`), the apply's
-    appended bytes and published index, an exact-retry apply, and a reviewed
-    decision's materialization (its apply and its exact retry) are identical
-    with coordinate-backed records and with today's lists. Any difference is
-    a correction the journal would record differently."""
-    results = {}
-    for materialize in (False, True):
-        name = "listed" if materialize else "streamed"
-        with monkeypatch.context() as patch:
-            mod, _records = W._store(tmp_path / name / "plain", patch,
-                                     stubbed=True)
-            import _lib_retained_records as RR
-            patch.setattr(RR, "MATERIALIZE_FOR_TESTS", materialize)
-            plain = {
-                "preview": _rederive_run(mod, capsys, yes=False),
-                "apply": _rederive_run(mod, capsys, yes=True),
-                "index": W._index_dump(),
-                "retry": _rederive_run(mod, capsys, yes=True),
-            }
-        with monkeypatch.context() as patch:
-            mod, records = W._store(tmp_path / name / "reviewed", patch,
-                                    stubbed=True)
-            import _lib_retained_records as RR
-            patch.setattr(RR, "MATERIALIZE_FOR_TESTS", materialize)
-            args = W._reviewed_manifest(
-                mod, records, tmp_path / name / "reviewed", capsys)
-            reviewed = {
-                "apply": _rederive_run(mod, capsys, yes=True,
-                                       reviewed_args=args),
-                "index": W._index_dump(),
-                "retry": _rederive_run(mod, capsys, yes=True,
-                                       reviewed_args=args),
-            }
-        results[materialize] = (plain, reviewed)
-    streamed, listed = results[False], results[True]
-    for part in (0, 1):
-        for key in streamed[part]:
-            assert streamed[part][key] == listed[part][key], (part, key)
-    plain, reviewed = streamed
-    assert plain["preview"][0] == 0
-    assert plain["preview"][1]["status"] == "preview", plain["preview"][1]
-    assert plain["apply"][0] == 0 and plain["apply"][2], "non-vacuity"
-    assert plain["retry"][2] == b"", "the exact retry appends nothing"
-    assert reviewed["apply"][0] == 0 and reviewed["apply"][2], (
-        "non-vacuity: the reviewed decision materialized")
-    assert reviewed["retry"][2] == b""

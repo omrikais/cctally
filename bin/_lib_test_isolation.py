@@ -249,16 +249,16 @@ def _protected_root_candidates(env=None) -> list:
     try:
         import _cctally_core
 
-        prod = pathlib.Path(_cctally_core._real_prod_data_dir())
+        production = _cctally_core.protected_data_dirs()
         statusline = pathlib.Path(_cctally_core.STATUSLINE_OAUTH_CACHE_PATH)
     except Exception:
         home = _password_home()
-        prod = home / ".local" / "share" / "cctally"
+        production = (home / ".local" / "share" / "cctally",)
         statusline = pathlib.Path("/tmp/claude-statusline-usage-cache.json")
 
     home = _password_home()
     candidates = [
-        prod,
+        *production,
         home / ".local" / "share" / "cctally-dev",
         home / ".local" / "share" / "ccusage-subscription",
         home / ".claude",

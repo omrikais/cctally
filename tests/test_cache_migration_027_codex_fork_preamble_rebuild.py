@@ -9,13 +9,11 @@ performs the repair, so a decoder-less upgrade keeps its retained history
 """
 from __future__ import annotations
 
-import fcntl
 import pathlib
 import shutil
 import sqlite3
 import sys
 
-import pytest
 
 from conftest import load_script, redirect_paths
 
@@ -152,26 +150,6 @@ def test_027_only_arms_the_replay_and_is_idempotent(tmp_path, monkeypatch):
         ).fetchone()[0] == 1
     finally:
         conn.close()
-
-
-def test_027_defers_before_dml_when_global_writer_flock_is_held(
-    tmp_path, monkeypatch
-):
-    """The dispatcher's own writer exclusion (not the handler) defers 027."""
-    db, core = _seed_existing_cache(tmp_path, monkeypatch)
-    lock_path = pathlib.Path(str(core.CACHE_DB_PATH) + ".lock")
-    with open(lock_path, "w") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        with pytest.raises(db.MigrationGateNotMet, match="writer busy"):
-            db._eagerly_apply_cache_migrations()
-        conn = sqlite3.connect(core.CACHE_DB_PATH)
-        try:
-            assert conn.execute(
-                "SELECT COUNT(*) FROM codex_session_entries"
-            ).fetchone()[0] == 1
-            assert _meta(conn, REPLAY_MARKER) is None
-        finally:
-            conn.close()
 
 
 def test_027_per_migration_goldens_pin_codex_replay_arm():

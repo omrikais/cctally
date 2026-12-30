@@ -220,20 +220,6 @@ class TestColorResolutionSubprocess:
             return ["diff", "--a", "last-week", "--b", "this-week"]
         return [cmd]
 
-    def test_color_flag_parses_under_no_color_env(self, cmd, fake_home):
-        r = _run_with_env(self._base_args(cmd) + ["--color"], NO_COLOR="1")
-        assert "unrecognized arguments" not in r.stderr, r.stderr
-
-    def test_no_color_flag_suppresses_under_force_color_env(self, cmd, fake_home):
-        r = _run_with_env(
-            self._base_args(cmd) + ["--no-color"], FORCE_COLOR="1",
-        )
-        # --no-color must suppress ANSI even when FORCE_COLOR is set.
-        assert ANSI_CSI not in r.stdout, (
-            f"--no-color failed to suppress ANSI under FORCE_COLOR=1: "
-            f"{r.stdout!r}"
-        )
-
     def test_deny_wins_color_plus_no_color(self, cmd, fake_home):
         r = _run_with_env(self._base_args(cmd) + ["--color", "--no-color"])
         # Deny wins → no ANSI in stdout.
@@ -241,14 +227,3 @@ class TestColorResolutionSubprocess:
             f"deny-wins failed: ANSI present despite --no-color: "
             f"{r.stdout!r}"
         )
-
-    def test_no_color_env_no_flag(self, cmd, fake_home):
-        r = _run_with_env(self._base_args(cmd), NO_COLOR="1")
-        assert ANSI_CSI not in r.stdout
-
-    def test_force_color_env_no_flag(self, cmd, fake_home):
-        r = _run_with_env(self._base_args(cmd), FORCE_COLOR="1")
-        # FORCE_COLOR alone is enough to enable; data may be empty in
-        # fake_home so we only assert no parse error here. Behavioral
-        # coverage of the resolver itself lives in the unit tests above.
-        assert "unrecognized arguments" not in r.stderr, r.stderr

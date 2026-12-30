@@ -33,8 +33,7 @@ export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR"
 
 # Regenerate seeded fixture DBs into the scratch dir so goldens always
 # check against reproducible state without dirtying the tree.
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-cache-report-fixtures.py" "$SCRATCH_DIR" || {
+python3 "$REPO_ROOT/bin/build-cache-report-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: fixture builder bin/build-cache-report-fixtures.py exit status $?" >&2
     exit 1
 }

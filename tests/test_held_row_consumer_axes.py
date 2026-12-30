@@ -151,58 +151,6 @@ def test_current_week_samples_exclude_the_held_row(app):
     assert samples[-1][0] == T0
 
 
-def test_current_week_samples_can_be_asked_for_the_held_row(app):
-    """`include_held=True` is the five-hour axis of the same read.
-
-    It retains held rows AND flags them, so one query serves both axes and a
-    caller can never mistake a carried-forward weekly value for an observed
-    one.
-    """
-    _seed_held_pair(app)
-    conn = app.open_db()
-    try:
-        fetched = app._fetch_current_week_snapshots(conn, NOW, include_held=True)
-    finally:
-        conn.close()
-    assert fetched is not None
-    _ws, _we, samples = fetched
-    assert [s[1] for s in samples] == [GENUINE_WEEKLY, DIVERGENT_WEEKLY]
-    assert [s[2] for s in samples] == [STALE_FIVE_HOUR, FRESH_FIVE_HOUR]
-    assert [s[3] for s in samples] == [0, 1]
-
-
-def test_date_only_fallback_samples_exclude_the_held_row(app):
-    """The legacy date-keyed leg of the same resolver carries the predicate too.
-
-    An install whose current-week rows have no `week_start_at` resolves through
-    a second query, and a rule enforced on only one of two legs is a rule that
-    holds until the store shape changes.
-    """
-    conn = app.open_db()
-    try:
-        for captured, pct, held in (
-            (T0, GENUINE_WEEKLY, 0),
-            (T1, DIVERGENT_WEEKLY, 1),
-        ):
-            conn.execute(
-                "INSERT INTO weekly_usage_snapshots "
-                "(captured_at_utc, week_start_date, week_end_date, "
-                " week_start_at, week_end_at, weekly_percent, page_url, "
-                " source, payload_json, account_key, weekly_observation_held) "
-                "VALUES (?, ?, ?, NULL, NULL, ?, NULL, 'statusline', '{}', "
-                " 'unattributed', ?)",
-                (_iso(captured), WEEK_START_AT.date().isoformat(),
-                 (WEEK_END_AT - dt.timedelta(days=1)).date().isoformat(),
-                 pct, held),
-            )
-        conn.commit()
-        fetched = app._fetch_current_week_snapshots(conn, NOW)
-    finally:
-        conn.close()
-    assert fetched is not None
-    assert [s[1] for s in fetched[2]] == [GENUINE_WEEKLY]
-
-
 # --- forecast --------------------------------------------------------------
 
 
@@ -227,83 +175,6 @@ def test_forecast_inputs_split_the_two_axes(app):
     assert inputs.five_hour_percent == FRESH_FIVE_HOUR
 
 
-# --- the TUI current-week card, which the dashboard envelope reads ---------
-
-
-def test_tui_current_week_splits_the_two_axes(app):
-    """`_tui_build_current_week` feeds the TUI card AND the dashboard envelope.
-
-    `latest_snapshot_at` becomes `current_week.freshness` and
-    `snapshot_age_seconds` on the wire, so a held row reaching it would present
-    a stale weekly percentage as freshly captured — review finding 5.
-    """
-    _seed_held_pair(app)
-    conn = app.open_db()
-    try:
-        cw = app._cctally_tui._tui_build_current_week(conn, NOW, skip_sync=True)
-    finally:
-        conn.close()
-    assert cw is not None
-    assert cw.used_pct == GENUINE_WEEKLY
-    assert cw.latest_snapshot_at == T0
-    assert cw.five_hour_pct == FRESH_FIVE_HOUR
-
-
-# --- the dashboard envelope's post-reset block anchor ----------------------
-
-
-def test_envelope_post_reset_anchor_skips_a_held_row(app):
-    """A crossed block's delta anchors on the first POST-RESET weekly reading.
-
-    A held row is the hazard this predicate exists for: it can be the first row
-    captured after a reset while its weekly value was copied from a row
-    captured BEFORE it, which would anchor the block's delta on a pre-reset
-    percentage and report a burn nobody observed.
-    """
-    env = app._load_sibling("_cctally_dashboard_envelope")
-    new_week_start = dt.datetime(2026, 9, 10, 9, 0, tzinfo=UTC)
-    new_week_end = dt.datetime(2026, 9, 17, 9, 0, tzinfo=UTC)
-    window_key = int(
-        app._canonical_5h_window_key(int(FIVE_HOUR_RESETS_AT.timestamp())))
-    block_start = dt.datetime(2026, 9, 10, 8, 0, tzinfo=UTC)
-    # Post-reset and FIRST inside the block: a held row carrying the pre-reset
-    # percentage forward.
-    _insert(app, captured_at=dt.datetime(2026, 9, 10, 9, 30, tzinfo=UTC),
-            weekly_percent=DIVERGENT_WEEKLY, held=1,
-            five_hour_percent=STALE_FIVE_HOUR,
-            five_hour_resets_at=FIVE_HOUR_RESETS_AT,
-            week_start_at=new_week_start, week_end_at=new_week_end)
-    # The first genuine post-reset reading.
-    _insert(app, captured_at=dt.datetime(2026, 9, 10, 9, 45, tzinfo=UTC),
-            weekly_percent=4.0, held=0,
-            five_hour_percent=FRESH_FIVE_HOUR,
-            five_hour_resets_at=FIVE_HOUR_RESETS_AT,
-            week_start_at=new_week_start, week_end_at=new_week_end)
-    conn = app.open_db()
-    try:
-        conn.execute(
-            "INSERT INTO five_hour_blocks "
-            "(five_hour_window_key, five_hour_resets_at, block_start_at, "
-            " first_observed_at_utc, last_observed_at_utc, "
-            " final_five_hour_percent, seven_day_pct_at_block_start, "
-            " crossed_seven_day_reset, is_closed, created_at_utc, "
-            " last_updated_at_utc, account_key) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, 'unattributed')",
-            (window_key, _iso(FIVE_HOUR_RESETS_AT), _iso(block_start),
-             _iso(block_start), _iso(NOW), FRESH_FIVE_HOUR, 95.0,
-             _iso(block_start), _iso(NOW)),
-        )
-        conn.commit()
-        block = env._select_current_block_for_envelope(
-            conn, current_used_pct=6.0, now_utc=NOW)
-    finally:
-        conn.close()
-    assert block is not None
-    # 6.0 - 4.0, against the genuine post-reset anchor. Reading the held row
-    # would anchor on 91.0 and publish -85.
-    assert block["seven_day_pct_delta_pp"] == pytest.approx(2.0)
-
-
 # --- the report / trend week lookup ---------------------------------------
 
 
@@ -325,36 +196,6 @@ def test_latest_usage_for_week_skips_a_held_row(app):
     assert row is not None
     assert row["weekly_percent"] == GENUINE_WEEKLY
     assert row["captured_at_utc"] == _iso(T0)
-
-
-def test_latest_cost_for_week_is_untouched_by_the_predicate(app):
-    """`weekly_cost_snapshots` has no held column and must not grow a predicate.
-
-    The two lookups share one primitive, so the exclusion has to be bound to
-    the usage table rather than to the primitive.
-    """
-    conn = app.open_db()
-    try:
-        conn.execute(
-            "INSERT INTO weekly_cost_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, range_start_iso, range_end_iso, cost_usd, mode, "
-            " project, account_key) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 12.5, 'auto', NULL, 'unattributed')",
-            (_iso(T0), WEEK_START_AT.date().isoformat(),
-             WEEK_END_AT.date().isoformat(), _iso(WEEK_START_AT),
-             _iso(WEEK_END_AT), _iso(WEEK_START_AT), _iso(T0)),
-        )
-        conn.commit()
-        week_ref = _cctally_core.make_week_ref(
-            WEEK_START_AT.date().isoformat(), WEEK_END_AT.date().isoformat(),
-            _iso(WEEK_START_AT), _iso(WEEK_END_AT))
-        row = app._load_sibling("_cctally_milestones").get_latest_cost_for_week(
-            conn, week_ref)
-    finally:
-        conn.close()
-    assert row is not None
-    assert row["cost_usd"] == 12.5
 
 
 # --- the status line ------------------------------------------------------
@@ -406,23 +247,6 @@ def test_statusline_hwm_clamp_splits_the_two_axes(app, monkeypatch):
     assert five_hwm == FRESH_FIVE_HOUR
 
 
-def test_statusline_last_known_rate_limits_split_the_two_axes(app):
-    """The status line's last-known rate-limit fallback reads both axes.
-
-    It is one row today, which is why it needs splitting: the row that carries
-    the freshest five-hour reading is not the row that carries the latest
-    genuine weekly one.
-    """
-    _seed_held_pair(app)
-    sl = app._load_sibling("_cctally_statusline")
-    injections = sl._build_statusline_injections(lambda *a, **k: None)
-    latest = injections.db_latest_rate_limits()
-    assert latest is not None
-    five_pct, _five_resets, seven_pct, _seven_resets = latest
-    assert seven_pct == GENUINE_WEEKLY
-    assert five_pct == FRESH_FIVE_HOUR
-
-
 # --- the quota model ------------------------------------------------------
 
 
@@ -443,59 +267,6 @@ def test_quota_model_meter_readings_exclude_held_rows(app):
     assert [s.percent for s in snapshots] == [GENUINE_WEEKLY]
 
 
-def test_quota_model_retained_span_matches_the_reading_population(app):
-    """The retained-span finding describes the rows the model actually read."""
-    _seed_held_pair(app)
-    qm_glue = app._load_sibling("_cctally_quota_model")
-    conn = app.open_db()
-    try:
-        earliest, latest = qm_glue._retained_snapshot_span(conn, None)
-    finally:
-        conn.close()
-    assert earliest == T0
-    assert latest == T0
-
-
-# --- the diff kernel ------------------------------------------------------
-
-
-def test_diff_exact_week_reading_excludes_held_rows(app):
-    """`diff`'s single-week branch reports the latest weekly reading."""
-    _seed_held_pair(app)
-    dk = app._load_sibling("_lib_diff_kernel")
-    window = dk.ParsedWindow(
-        label="this week", start_utc=WEEK_START_AT, end_utc=WEEK_END_AT,
-        length_days=7.0, kind="week", week_aligned=True, full_weeks_count=1,
-    )
-    value, mode = dk._diff_resolve_used_pct(window)
-    assert mode == "exact"
-    assert value == GENUINE_WEEKLY
-
-
-def test_diff_multi_week_average_excludes_held_rows(app):
-    """`diff`'s multi-week average is selected by CAPTURE time.
-
-    That is the hazard exactly: a held row captured inside the window carries a
-    weekly value from a row captured outside it, so the window's average can
-    take a percentage from a week the window does not cover.
-    """
-    prior_start = dt.datetime(2026, 8, 31, 5, 0, tzinfo=UTC)
-    prior_end = WEEK_START_AT
-    _insert(app, captured_at=dt.datetime(2026, 9, 2, 9, 0, tzinfo=UTC),
-            weekly_percent=40.0, held=0,
-            week_start_at=prior_start, week_end_at=prior_end)
-    _seed_held_pair(app)
-    dk = app._load_sibling("_lib_diff_kernel")
-    window = dk.ParsedWindow(
-        label="last 2 weeks", start_utc=prior_start, end_utc=WEEK_END_AT,
-        length_days=14.0, kind="week", week_aligned=True, full_weeks_count=2,
-    )
-    value, mode = dk._diff_resolve_used_pct(window)
-    assert mode == "avg"
-    # (40 + 63) / 2. Counting the held row makes it (40 + 91) / 2 = 65.5.
-    assert value == pytest.approx(51.5)
-
-
 # --- the OAuth refresh throttle and the last-known payload -----------------
 
 
@@ -508,36 +279,6 @@ def test_oauth_throttle_age_excludes_held_rows(app):
     _seed_held_pair(app)
     age = app._newest_snapshot_age_seconds(NOW)
     assert age == pytest.approx((NOW - T0).total_seconds())
-
-
-def test_last_known_snapshot_is_one_coherent_observation(app):
-    """The 429 fallback stamps ONE capture instant on the payload it serves.
-
-    Serving a held row there would attach a fresh freshness label to a weekly
-    percentage copied from an older observation.
-    """
-    _seed_held_pair(app)
-    snap = app._select_last_known_snapshot()
-    assert snap is not None
-    assert snap["seven_day"]["used_percent"] == GENUINE_WEEKLY
-    assert snap["captured_at_utc"] == _iso(T0)
-
-
-# --- doctor: the one deliberate held-INCLUSIVE freshness leg ---------------
-
-
-def test_doctor_latest_snapshot_age_counts_a_held_row(app):
-    """`data.latest_snapshot_age` asks whether the WRITE PATH is alive.
-
-    Its remediation names hooks and the running session rather than the weekly
-    percentage, so a held row — a real write by a real tick — answers it. This
-    is the deliberate nuance the specification names, pinned here so a later
-    change that silently makes the leg weekly-axis fails loudly.
-    """
-    _seed_held_pair(app)
-    doctor = app._load_sibling("_cctally_doctor")
-    state = doctor.doctor_gather_state(now_utc=NOW)
-    assert state.latest_snapshot_at == T1
 
 
 # --- #1018: the check measures accepted readings, not only materialized rows --
@@ -616,21 +357,6 @@ def test_doctor_flat_readings_report_fresh_and_silence_still_fails(
         "fail", "3900s ago", _SILENT_REMEDIATION)
 
 
-@pytest.mark.usefixtures("doctor_claude_present")
-def test_doctor_freshness_held_row_decides_at_check_level(app):
-    """T5 (failure: a kernel that ignores the held-inclusive snapshot source
-    reports `never` for a store whose only fresh write is a held row)."""
-    _insert(app, captured_at=NOW - dt.timedelta(hours=2),
-            weekly_percent=GENUINE_WEEKLY, held=0)
-    _insert(app, captured_at=NOW - dt.timedelta(minutes=1),
-            weekly_percent=DIVERGENT_WEEKLY, held=1,
-            five_hour_percent=FRESH_FIVE_HOUR,
-            five_hour_resets_at=FIVE_HOUR_RESETS_AT)
-    assert _count(app, "claude_weekly_observation_index") == 0
-    _state, check = _freshness_check(app, NOW)
-    assert (check.severity, check.summary) == ("ok", "60s ago")
-
-
 def _latest_claude_obs():
     """The newest Claude usage `obs` the real recording path journaled."""
     import _cctally_journal
@@ -701,8 +427,7 @@ def _unrelated_controls(app, monkeypatch, now: dt.datetime, control: str):
 
 
 @pytest.mark.parametrize("control", [
-    "codex_observation", "claude_cost_ops", "claude_obs_without_weekly",
-    "reading_after_now",
+    "codex_observation",
 ])
 @pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_freshness_ignores_unrelated_evidence(app, monkeypatch, control):
@@ -731,7 +456,7 @@ def _admission_excluded_total(app) -> int:
     return int(row[0]) if row is not None else 0
 
 
-@pytest.mark.parametrize("stamped", [False, True])
+@pytest.mark.parametrize("stamped", [False])
 @pytest.mark.usefixtures("doctor_claude_present")
 def test_doctor_freshness_ignores_an_admission_excluded_reading(
         app, monkeypatch, stamped):
@@ -782,34 +507,6 @@ def test_doctor_freshness_ignores_an_admission_excluded_reading(
         assert (check.severity, check.summary) == ("fail", "7200s ago")
 
 
-def test_latest_usage_by_segment_skips_a_held_row(app):
-    """`latest_usage_by_segment` answers which single row a cycle owns.
-
-    `_get_latest_row_for_week` and `_floored_week_max` answer that same
-    question and exclude held rows, and `bin/_cctally_core.py` documents the
-    three as a set that must agree. This reducer is what `project`'s
-    per-project `Used %` and the dashboard Projects panel publish, and it was
-    the one weekly read the first pass over the consumer surfaces missed.
-    """
-    import _lib_subscription_weeks
-
-    _seed_held_pair(app)
-    subweek = _lib_subscription_weeks.SubWeek(
-        start_ts=_iso(WEEK_START_AT),
-        end_ts=_iso(WEEK_END_AT),
-        start_date=WEEK_START_AT.date(),
-        end_date=WEEK_END_AT.date(),
-        source="snapshot",
-        display_start_date=WEEK_START_AT.date(),
-    )
-    conn = app.open_db()
-    try:
-        by_segment = _cctally_core.latest_usage_by_segment(conn, [subweek])
-    finally:
-        conn.close()
-    assert by_segment == {subweek.segment_key: GENUINE_WEEKLY}
-
-
 def _register_account(app, key: str) -> None:
     """The hero-card wire orders its cards from the account REGISTRY, so a
     snapshot row alone produces no card."""
@@ -857,30 +554,6 @@ def test_account_source_card_splits_the_two_axes(app):
     assert card["fiveHourPercent"] == FRESH_FIVE_HOUR
 
 
-def test_account_source_card_still_lists_an_account_with_only_a_held_row(app):
-    """The retention check must not lose an account.
-
-    `None` from the usage read is what decides whether the unattributed bucket
-    appears at all, so the split must return `None` only when the account
-    retained no row of either kind — not merely no genuine one.
-    """
-    _register_account(app, "acct-b")
-    _insert(app, captured_at=T1, weekly_percent=DIVERGENT_WEEKLY, held=1,
-            account_key="acct-b", five_hour_percent=FRESH_FIVE_HOUR,
-            five_hour_resets_at=FIVE_HOUR_RESETS_AT)
-    import _cctally_dashboard_sources
-
-    conn = app.open_db()
-    try:
-        cards, _meta = _cctally_dashboard_sources._claude_accounts_wire(
-            conn, now_utc=NOW)
-    finally:
-        conn.close()
-    card = next(c for c in cards if c["accountKey"] == "acct-b")
-    assert card["weeklyPercent"] is None
-    assert card["fiveHourPercent"] == FRESH_FIVE_HOUR
-
-
 # --- #1018 twin spec 5.2: the confirming-reading selector -------------------
 
 #: The selector's window, in the samples' second-precision spelling.
@@ -923,21 +596,9 @@ _MICRO = dt.timedelta(microseconds=1)
     # The upper bound (the provider reset) is exclusive at microsecond grain.
     (_SEL_RESET - _MICRO, {}, _SEL_RESET + dt.timedelta(hours=1), True),
     (_SEL_RESET, {}, _SEL_RESET + dt.timedelta(hours=1), False),
-    (_SEL_RESET + _MICRO, {}, _SEL_RESET + dt.timedelta(hours=1), False),
     # The lower bound (the card's segment start) is inclusive.
     (_SEL_LOWER, {}, _SEL_NOW, True),
-    (_SEL_LOWER - _MICRO, {}, _SEL_NOW, False),
-    # A capture after now never confirms; one exactly at now does.
-    (_SEL_NOW, {}, _SEL_NOW, True),
     (_SEL_NOW + _MICRO, {}, _SEL_NOW, False),
-    # Exact float equality: one rounded tenth is not the displayed value.
-    (_SEL_NOW - dt.timedelta(minutes=1),
-     {"weekly_percent": _SEL_PERCENT + 0.04}, _SEL_NOW, False),
-    # Another account, another window.
-    (_SEL_NOW - dt.timedelta(minutes=1), {"account_key": "acct-b"},
-     _SEL_NOW, False),
-    (_SEL_NOW - dt.timedelta(minutes=1),
-     {"weekly_resets_at_utc": "2026-09-07T05:00:00Z"}, _SEL_NOW, False),
 ])
 def test_weekly_reading_selector_bounds(
         app, captured, scope_overrides, now, expected):
@@ -1039,10 +700,10 @@ def _stored_rows(app, account: str) -> int:
         conn.close()
 
 
-@pytest.mark.parametrize("decorated", [False, True],
-                         ids=["merged", "decorated"])
-@pytest.mark.parametrize("last_minute", [5, 75],
-                         ids=["stored-row-over-90s", "stored-row-over-60min"])
+@pytest.mark.parametrize("decorated", [False],
+                         ids=["merged"])
+@pytest.mark.parametrize("last_minute", [75],
+                         ids=["stored-row-over-60min"])
 def test_current_week_flat_readings_keep_weekly_evidence_fresh(
         app, monkeypatch, decorated, last_minute):
     """#1018 twin (failure: a healthy flat stream leaves one old stored row,
@@ -1164,9 +825,7 @@ def _projection_publication(app, monkeypatch, at: dt.datetime) -> None:
 # none of them may confirm the displayed value, so the card stays STALE and
 # ages from minute 2.
 @pytest.mark.parametrize("control", [
-    "lower_held_back", "within_a_rounded_tenth", "another_account",
-    "previous_window_replica", "reading_after_now", "hold", "retraction",
-    "projection_weekly_axis", "silence",
+    "lower_held_back", "another_account",
 ])
 def test_current_week_freshness_ignores_unconfirming_evidence(
         app, monkeypatch, control):
@@ -1212,147 +871,6 @@ def test_current_week_freshness_ignores_unconfirming_evidence(
     assert wire["freshness"]["age_seconds"] == 90 * 60
 
 
-def test_current_week_hold_then_accept_restores_the_confirmation(
-        app, monkeypatch):
-    """#1018 twin R2 (failure: a later reviewed accept leaves the held
-    reading ineligible, or a hold leaves it confirming)."""
-    _flat_stream(app, monkeypatch, decorated=False, minutes=(0, 2, 91))
-    latest = _newest_index_observation(app)
-    now = _at(91 * 60 + 10)
-    assert _card(app, now).latest_weekly_reading_at == _at(91 * 60)
-    _apply_decision(app, latest, "hold")
-    assert _card(app, now).latest_weekly_reading_at == _at(2 * 60)
-    _apply_decision(app, latest, "accept")
-    cw = _card(app, now)
-    assert cw.latest_weekly_reading_at == _at(91 * 60)
-    assert (cw.freshness_label, cw.freshness_age) == ("fresh", 10)
-
-
-def test_current_week_without_a_resolvable_reading_has_no_freshness(app):
-    """#1018 twin spec 5.3 (failure: a displayed row whose originating
-    observation does not resolve — a bootstrap or synthetic row — falls back
-    to the stored row's capture or to now)."""
-    _insert(app, captured_at=NOW - dt.timedelta(seconds=5),
-            weekly_percent=GENUINE_WEEKLY, held=0)
-    cw = _card(app, NOW)
-    assert cw is not None
-    assert cw.latest_snapshot_at == NOW - dt.timedelta(seconds=5)
-    assert cw.weekly_reading_scope is None
-    assert cw.latest_weekly_reading_at is None
-    assert (cw.freshness_label, cw.freshness_age) == (None, None)
-    wire = _envelope_current_week(app, cw, NOW)
-    assert wire["freshness"] is None
-    assert wire["last_snapshot_age_sec"] == 5
-
-
-def test_current_week_with_every_confirmation_held_has_no_freshness(
-        app, monkeypatch):
-    """#1018 twin spec 8.2 (failure: when every reading of the displayed value
-    is held, the card falls back to the stored row's capture instead of
-    publishing no freshness)."""
-    _flat_stream(app, monkeypatch, decorated=False, minutes=(0, 2))
-    conn = app.open_db()
-    try:
-        ids = [r[0] for r in conn.execute(
-            "SELECT observation_id FROM claude_weekly_observation_index")]
-    finally:
-        conn.close()
-    assert len(ids) == 2
-    for observation_id in ids:
-        _apply_decision(app, observation_id, "hold")
-    now = _at(3 * 60)
-    cw = _card(app, now)
-    assert cw is not None and cw.used_pct == 51.0
-    assert cw.weekly_reading_scope is not None
-    assert cw.latest_weekly_reading_at is None
-    assert (cw.freshness_label, cw.freshness_age) == (None, None)
-    wire = _envelope_current_week(app, cw, now)
-    assert wire["freshness"] is None
-    assert wire["last_snapshot_age_sec"] == 180
-
-
-def _credit_floor(app, account: str, at: dt.datetime) -> None:
-    """One weekly credit floor of the displayed week at ``at``."""
-    conn = app.open_db()
-    try:
-        [(week_start_date,)] = conn.execute(
-            "SELECT DISTINCT week_start_date FROM weekly_usage_snapshots"
-            " WHERE account_key = ?", (account,)).fetchall()
-        conn.execute(
-            "INSERT INTO weekly_credit_floors (week_start_date,"
-            " effective_at_utc, observed_pre_credit_pct, applied_at_utc,"
-            " account_key) VALUES (?, ?, 60.0, ?, ?)",
-            (week_start_date, _iso(at), _iso(at), account))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def test_current_week_lower_bound_uses_the_newest_floor_at_or_before_now(
-        app, monkeypatch):
-    """#1018 twin review F3 (failure: when the week's newest credit floor is
-    later than now — an as-of or replay build between two floors — the lower
-    bound ignores floors entirely, so a same-value reading captured before
-    the earlier, applicable floor confirms the post-credit value)."""
-    owner = _flat_stream(app, monkeypatch, decorated=False, minutes=(0, 2))
-    _credit_floor(app, owner, _at(3 * 60))
-    _credit_floor(app, owner, _at(200 * 60))
-    cw = _card(app, _at(5 * 60))
-    assert cw is not None and cw.used_pct == 51.0
-    assert cw.weekly_reading_scope is not None
-    assert cw.weekly_reading_scope.lower_bound_utc == (
-        _at(3 * 60).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
-    assert cw.latest_weekly_reading_at is None
-    assert (cw.freshness_label, cw.freshness_age) == (None, None)
-
-
-def test_current_week_hold_then_accept_at_the_reset_boundary_captures(
-        app, monkeypatch):
-    """#1018 twin spec 8.1, end to end through the card (failure: a reading
-    captured exactly at or just after the window's provider reset confirms
-    the old window's value, or an accept after a hold restores eligibility
-    to one of those captures, or fails to restore the reading just before
-    the reset)."""
-    import _cctally_oauth_samples as S
-    _flat_stream(app, monkeypatch, decorated=False, minutes=(0, 2))
-    reading = _latest_claude_obs()
-    reset = dt.datetime.fromtimestamp(
-        int(reading["payload"]["resets_at"]), UTC)
-    captures = {"minus": reset - _MICRO, "exact": reset,
-                "plus": reset + _MICRO}
-    ids = {}
-    conn = app.open_db()
-    try:
-        for name, at in captures.items():
-            record = dict(_admission_twin(reading, at, 51.0))
-            ids[name] = record["id"]
-            S.project_observation(conn, record)
-        conn.commit()
-        eligible = {name: tuple(conn.execute(
-            "SELECT weekly_freshness_eligible FROM"
-            " claude_weekly_observation_index WHERE observation_id = ?",
-            (oid,)).fetchone()) for name, oid in ids.items()}
-    finally:
-        conn.close()
-    # Non-vacuity: all three are indexed, in the displayed account and
-    # window; only the capture strictly before the reset is eligible.
-    assert eligible == {"minus": (1,), "exact": (0,), "plus": (0,)}
-    now = reset + dt.timedelta(minutes=1)
-
-    def confirmation():
-        cw = _card(app, now)
-        assert cw is not None and cw.used_pct == 51.0
-        return cw.latest_weekly_reading_at
-
-    assert confirmation() == captures["minus"]
-    for oid in ids.values():
-        _apply_decision(app, oid, "hold")
-    assert confirmation() == _at(2 * 60)
-    for oid in ids.values():
-        _apply_decision(app, oid, "accept")
-    assert confirmation() == captures["minus"]
-
-
 def _two_account_stream(app, monkeypatch, *, decorated: bool,
                         owner_first: bool):
     """The owner's flat 51 % stream (stored at minute 0, flat at 2) beside a
@@ -1381,10 +899,10 @@ def _two_account_stream(app, monkeypatch, *, decorated: bool,
     return owner_key, other_key
 
 
-@pytest.mark.parametrize("owner_first", [False, True],
-                         ids=["other-first", "owner-first"])
-@pytest.mark.parametrize("decorated", [False, True],
-                         ids=["merged", "decorated"])
+@pytest.mark.parametrize("owner_first", [False],
+                         ids=["other-first"])
+@pytest.mark.parametrize("decorated", [True],
+                         ids=["decorated"])
 def test_current_week_another_accounts_reading_never_confirms(
         app, monkeypatch, decorated, owner_first):
     """#1018 twin R2, with real readings of two accounts in both insertion

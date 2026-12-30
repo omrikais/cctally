@@ -379,9 +379,9 @@ fingerprint mismatch is reported first and separately, because it means the two
 captures describe different corpora and their hashes were never comparable — the
 generator changed, not the envelope. Pytest deliberately does not own this
 check: the corpus root is part of the capture contract, so a pytest temporary
-directory reproduces a different hash by construction. The authoritative suite
-owns the canonical-root verification through the private
-`bin/cctally-envelope-oracle-test` harness.
+directory reproduces a different hash by construction. Run the canonical-root
+verification by hand (`bin/cctally-snapshot-measure --corpus small --verify`)
+when a change must keep the envelope byte-identical.
 The full record, including the corpus fingerprint the hashes are keyed to, lives
 in `bench/baselines/envelope-oracle.json`. The current capture is 168,401 bytes
 — read the sidecar for the exact figure — with rebuild-stable SHA-256

@@ -8,6 +8,7 @@ import { SourceStatusChip } from './SourceStatusChip';
 import { UpdateBadge } from './UpdateBadge';
 import { ViewSwitcher } from '../conversations/ViewSwitcher';
 import { useClaudeWeek } from '../hooks/useClaudeWeek';
+import { useAntigravitySync } from '../hooks/useAntigravitySync';
 import { useSnapshot } from '../hooks/useSnapshot';
 import { useAccountScope } from '../hooks/useScopedSnapshot';
 import { codexCurrentWeekly, codexWeeklyChoicePublished } from '../lib/dashboardPresentation';
@@ -20,6 +21,7 @@ import { resolveSourceView } from '../store/sourceView';
 import { triggerSync } from '../store/sync';
 import { getState, subscribeStore } from '../store/store';
 import type {
+  AntigravityPool,
   DashboardSelection,
   Envelope,
   HeaderEnvelope,
@@ -40,8 +42,7 @@ function dispatchKey(key: string): void {
 }
 
 // #294 S5 §5.4 — build the provider-native condensed readout body. Returns null
-// when there is nothing to show (All mode, or Codex with no quota window to
-// name), which also suppresses the condensed row entirely.
+// when there is nothing to show (All mode, or no current quota window to name), which also suppresses the condensed row entirely.
 function buildCondensedReadout(
   activeSource: DashboardSelection,
   env: Envelope | null,
@@ -50,6 +51,25 @@ function buildCondensedReadout(
   codexScope: AccountScopeResult,
 ): ReactNode {
   if (activeSource === 'all') return null; // hidden under All
+  if (activeSource === 'antigravity') {
+    // One identity's two weekly pools. Several identities share no figure, and a
+    // reading of an ended cycle says nothing about the current one.
+    const sets = env?.sources?.antigravity?.data?.quota.sets ?? [];
+    if (sets.length !== 1) return null;
+    const used = (pool: AntigravityPool) => sets[0].windows.find((window) => (
+      window.pool_id === pool && window.window_minutes === 10_080 && window.current
+    ))?.used_percent ?? null;
+    const gemini = used('gemini');
+    const thirdParty = used('third-party');
+    if (gemini == null && thirdParty == null) return null;
+    return (
+      <>
+        <span className="topbar-condensed-pct">Gemini {fmt.pct0(gemini)}</span>
+        <span className="topbar-condensed-sep" aria-hidden="true"> · </span>
+        <span className="topbar-condensed-pct">Third-party {fmt.pct0(thirdParty)}</span>
+      </>
+    );
+  }
   if (activeSource === 'codex') {
     const focused = codexScope.accountKey != null;
     // #1222 — several accounts and none focused: no window stands for them all,
@@ -125,6 +145,9 @@ export function Header() {
   // hidden; under Claude it keeps the legacy Used% / resets-in line. It never
   // shows Claude copy while another source is active.
   const condensedBody = buildCondensedReadout(activeSource, env, header, claudeWeek, codexScope);
+  const { lastReading } = useAntigravitySync();
+  const syncTitle = activeSource === 'antigravity'
+    ? `Read new Antigravity data from this Mac (r) · ${lastReading}` : 'Sync now (r)';
   const showCondensed = view === 'dashboard' && heroScrolled && condensedBody != null;
   return (
     <header className={`topbar${showCondensed ? ' is-scrolled' : ''}`} data-view={view}>
@@ -227,8 +250,9 @@ export function Header() {
           type="button"
           className="topbar-sync"
           onClick={() => triggerSync()}
-          title="Sync now (r)"
-          aria-label="Sync now"
+          title={syncTitle}
+          aria-label={activeSource === 'antigravity'
+            ? `Read new Antigravity data from this Mac. ${lastReading}` : 'Sync now'}
           aria-describedby={env?.cache_upgrade ? 'sync-chip' : undefined}
         >
           <svg className="icon" aria-hidden="true">

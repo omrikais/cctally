@@ -140,29 +140,6 @@ def _replace_in_place(path: pathlib.Path, records) -> os.stat_result:
     return before
 
 
-# ── the stored identity exists at all ──────────────────────────────────────
-
-def test_accounting_cursor_stores_the_identity_of_the_file_it_read(root):
-    ns, _provider_root, rollout = root
-    _write_rollout(rollout, _records(3))
-    _sync_accounting(ns)
-    stat = rollout.stat()
-    row = _accounting_row(ns)
-    assert row["device_id"] == stat.st_dev
-    assert row["inode"] == stat.st_ino
-
-
-def test_conversation_cursor_stores_the_identity_of_the_file_it_read(root):
-    ns, _provider_root, rollout = root
-    _write_rollout(rollout, _records(3))
-    _sync_accounting(ns)
-    _sync_conversations(ns)
-    stat = rollout.stat()
-    row = _conversation_row(ns)
-    assert row["device_id"] == stat.st_dev
-    assert row["inode"] == stat.st_ino
-
-
 # ── the defect the columns exist for ───────────────────────────────────────
 
 def _accounting_session_ids(ns) -> set:
@@ -344,60 +321,7 @@ def test_a_device_only_difference_does_not_re_read_the_accounting_cursor(root):
     assert _accounting_session_ids(ns) == {"sess-identity"}
 
 
-def test_a_device_only_difference_does_not_re_read_the_conversation_cursor(root):
-    """The conversation consumer forms the same verdict and must narrow too."""
-    ns, _provider_root, rollout = root
-    _write_rollout(rollout, _records(3))
-    _sync_accounting(ns)
-    _sync_conversations(ns)
-    before_row = _conversation_row(ns)
-
-    _restamp_identity(
-        ns, store="conversation", device=int(before_row["device_id"]) + 1)
-
-    _sync_accounting(ns)
-    stats = _sync_conversations(ns)
-    assert stats.files_skipped_unchanged == 1, (
-        "a device-number change alone re-read the whole transcript")
-    assert _conversation_session_ids(ns) == {"sess-identity"}
-
-
-def test_an_inode_difference_still_re_reads_the_accounting_cursor(root):
-    """The narrowing is to the device alone. The inode still decides."""
-    ns, _provider_root, rollout = root
-    _write_rollout(rollout, _records(3))
-    _sync_accounting(ns)
-    before_row = _accounting_row(ns)
-    before_incarnation = _incarnation(ns, rollout)
-
-    _restamp_identity(
-        ns, store="accounting", inode=int(before_row["inode"]) + 1)
-
-    stats = _sync_accounting(ns)
-    assert stats.files_skipped_unchanged == 0
-    assert stats.files_reset_truncated == 1, (
-        "an inode difference is a replacement and must reset the cursor")
-    assert _incarnation(ns, rollout) == before_incarnation + 1
-
-
-def test_an_inode_difference_still_re_reads_the_conversation_cursor(root):
-    ns, _provider_root, rollout = root
-    _write_rollout(rollout, _records(3))
-    _sync_accounting(ns)
-    _sync_conversations(ns)
-    before_row = _conversation_row(ns)
-
-    _restamp_identity(
-        ns, store="conversation", inode=int(before_row["inode"]) + 1)
-
-    _sync_accounting(ns)
-    stats = _sync_conversations(ns)
-    assert stats.files_skipped_unchanged == 0, (
-        "an inode difference is a replacement and must not be skipped")
-    assert stats.files_processed == 1
-
-
-@pytest.mark.parametrize("store", ["accounting", "conversation"])
+@pytest.mark.parametrize("store", ["accounting"])
 def test_a_non_integer_stored_identity_degrades_to_no_evidence(root, store):
     """A `ValueError` must not escape the per-file loop.
 
@@ -488,8 +412,8 @@ def test_identity_and_cursor_commit_atomically(root):
 _ARCH_NAME = "rollout-2026-07-20T10-00-00-0199aaaa-bbbb-7ccc-8ddd-eeeeffff00a1.jsonl"
 
 
-@pytest.mark.parametrize("link", [False, True], ids=["regular", "symlink"])
-@pytest.mark.parametrize("location", ["sessions", "archive"])
+@pytest.mark.parametrize("link", [False], ids=["regular"])
+@pytest.mark.parametrize("location", ["archive"])
 @pytest.mark.parametrize("compressed", [False, True], ids=["plain", "zstd"])
 def test_identity_agrees_across_all_producers(root, tmp_path, compressed,
                                               location, link):

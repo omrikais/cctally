@@ -32,6 +32,12 @@ export CCTALLY_DISABLE_UPDATE_CHECK=1
 # `cctally db prune`, the worker entry point and the admission predicate all
 # stay directly testable — and they are, in tests/test_retention_worker.py.
 export CCTALLY_DISABLE_RETENTION_SWEEP=1
+
+# #1185: no harness may price from a fetched pack or reach its host, also when
+# it runs a copy of cctally without a .git folder. Off means the prices built
+# into this version, so every golden stays byte-identical.
+export CCTALLY_DISABLE_PRICING_UPDATES=1
+
 # #965: conversation transcript retention is measured against the wall clock,
 # and fixtures carry fixed dates, so a harness rebuilding a conversation store
 # from them would start deleting its own corpus once the fixtures turn 90 days

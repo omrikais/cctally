@@ -18,6 +18,8 @@ Owner A's final commit (tests/fixtures/901/doctor-baseline/). Required:
 - #1018 adds exactly five freshness-evidence details to the Latest usage
   snapshot check: no accepted reading, no unavailable reason, and an
   effective freshness equal to the baseline snapshot.
+- #1001 adds exactly the Data folder check (OK, the default path) and one OK
+  count.
 A whole-golden refresh cannot pass this: any other byte difference fails.
 """
 
@@ -135,6 +137,39 @@ def _split_compressed_rollouts(categories):
         out.append(dict(cat, checks=checks))
     assert found == [COMPRESSED_CHECK]
     return out
+
+
+#: #1001 (spec 4.10): `install` gains exactly `install.data_dir`, right after
+#: `install.mode`. Every baseline fixture uses the default path, so it is OK.
+DATA_DIR_ID = "install.data_dir"
+DATA_DIR_AFTER = "install.mode"
+_DEFAULT_PATH = "$HOME/.local/share/cctally"
+DATA_DIR_CHECK = {
+    "id": DATA_DIR_ID,
+    "title": "Data folder",
+    "severity": "ok",
+    "summary": f"{_DEFAULT_PATH} (default)",
+    "details": {"folder": _DEFAULT_PATH, "defaultPath": _DEFAULT_PATH,
+                "source": "default", "state": "default", "retainedCopies": [],
+                "leftovers": [], "unfinishedMove": None},
+}
+
+
+def _split_data_dir(categories):
+    """``categories`` without the #1001 check, which must equal DATA_DIR_CHECK."""
+    out, found = [], []
+    for cat in categories:
+        checks = []
+        for chk in cat["checks"]:
+            if chk["id"] == DATA_DIR_ID:
+                assert checks and checks[-1]["id"] == DATA_DIR_AFTER
+                found.append(chk)
+            else:
+                checks.append(chk)
+        out.append(dict(cat, checks=checks))
+    assert found == [DATA_DIR_CHECK]
+    return out
+
 
 #: #997 (rebuild resource bound, commit 502ec37dd): the `db` category gains
 #: exactly `db.rebuild_worker`, right after `db.version_ahead`. No baseline
@@ -426,7 +461,7 @@ def test_only_the_authorized_doctor_differences(scenario):
     cur_full = _load(CURRENT / scenario / "expected.json")
     cur = dict(cur_full)
     without_antigravity, antigravity = _split_antigravity_legs(
-        cur_full["categories"])
+        _split_data_dir(cur_full["categories"]))
     without_claude_cost, claude_cost = _split_claude_cost_attribution(
         without_antigravity)
     cur["categories"], legacy_writer = _split_legacy_writer(
@@ -465,7 +500,7 @@ def test_only_the_authorized_doctor_differences(scenario):
 
     # Counts, severity and the identity slice follow from those verdicts alone.
     expected_counts = dict(base["overall"]["counts"])
-    expected_counts["ok"] = expected_counts.get("ok", 0) + 5 + 3
+    expected_counts["ok"] = expected_counts.get("ok", 0) + 5 + 3 + 1
     expected_counts["warn"] = expected_counts.get("warn", 0) + 1
     assert cur["overall"]["counts"] == expected_counts
     # Every fixture already carries a WARN or FAIL, so the roll-up holds.
@@ -476,6 +511,8 @@ def test_only_the_authorized_doctor_differences(scenario):
         checks = []
         for chk in cat["checks"]:
             checks.append(chk)
+            if chk["id"] == DATA_DIR_AFTER:
+                checks.append(DATA_DIR_CHECK)
             if chk["id"] == LEGACY_WRITER_AFTER:
                 checks.append(legacy_writer)
             if chk["id"] == COMPRESSED_AFTER:

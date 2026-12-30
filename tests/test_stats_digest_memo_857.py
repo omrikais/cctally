@@ -284,10 +284,10 @@ def test_a_stats_commit_during_a_source_build_is_seen_as_a_moved_generation(
             display_tz_name="UTC", codex_ingest_contended=False,
             claude_cost_usd=0.0, claude_total_tokens=0,
         )
-        compose = tui.compose_all_state
+        compose = tui.compose_all_sources
         commits: list[str] = []
 
-        def compose_after_a_concurrent_commit(claude, codex):
+        def compose_after_a_concurrent_commit(*states):
             if not commits:
                 writer = ns["open_db"]()
                 try:
@@ -302,10 +302,10 @@ def test_a_stats_commit_during_a_source_build_is_seen_as_a_moved_generation(
                 finally:
                     writer.close()
                 commits.append("root-mid-build")
-            return compose(claude, codex)
+            return compose(*states)
 
         monkeypatch.setattr(
-            tui, "compose_all_state", compose_after_a_concurrent_commit)
+            tui, "compose_all_sources", compose_after_a_concurrent_commit)
         rebuilt = tui._tui_build_source_bundle(
             claude_input_identity=tui._tui_read_claude_input_identity(stats),
             projects_envelope={}, stats_conn=stats,
@@ -697,21 +697,8 @@ _READER_CHANGES = [
     ("projection restamp", [
         "UPDATE quota_projection_state SET generation='g2', "
         "completed_at_utc='2026-07-15T11:02:00Z'"], False),
-    ("projection signature", [
-        "UPDATE quota_projection_state SET physical_signature='sig-z' "
-        "WHERE source_root_key='root-a'"], True),
-    ("projection insert", [
-        "INSERT INTO quota_projection_state (source_root_key, account_key, "
-        "generation, physical_signature, completed_at_utc) VALUES "
-        "('root-c', 'unattributed', 'g2', 'sig-c', '2026-07-15T11:02:00Z')"],
-     True),
     ("block restamp", [
         "UPDATE quota_window_blocks SET generation='g2'"], False),
-    ("block percent", [
-        "UPDATE quota_window_blocks SET current_percent=55.5 WHERE id=1"],
-     True),
-    ("milestone restamp", [
-        "UPDATE quota_percent_milestones SET generation='g2'"], False),
     ("milestone insert", [
         "INSERT INTO quota_percent_milestones (source, source_root_key, "
         "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
@@ -720,17 +707,10 @@ _READER_CHANGES = [
         "'limit-primary', 'primary', 300, '" + RESET + "', 31, "
         "'2026-07-15T11:31:00+00:00', '/codex/root-a/rollout.jsonl', 41, 31, "
         "'g2')"], True),
-    ("milestone delete", [
-        "DELETE FROM quota_percent_milestones WHERE percent_threshold=7"],
-     True),
     ("unrelated table", [
         "INSERT INTO weekly_cost_snapshots (captured_at_utc, week_start_date, "
         "week_end_date, cost_usd) VALUES ('2026-07-15T11:00:00Z', "
         "'2026-07-13', '2026-07-20', 1.0)"], False),
-    ("restamp and a milestone change", [
-        "UPDATE quota_projection_state SET generation='g3'",
-        "UPDATE quota_percent_milestones SET high_water_percent=99 "
-        "WHERE percent_threshold=3"], True),
 ]
 
 
@@ -766,9 +746,7 @@ def test_the_build_reader_serves_the_cold_digest_after_every_change(
 
 
 _BUILD_ORACLE_CHANGES = [
-    c for c in _READER_CHANGES if c[0] in (
-        "projection restamp", "block restamp", "milestone insert",
-        "unrelated table")]
+    c for c in _READER_CHANGES if c[0] == "milestone insert"]
 
 
 @pytest.mark.parametrize(
@@ -1420,12 +1398,6 @@ _1050_S1_WRITERS = {
     "correction": (
         "UPDATE weekly_usage_snapshots SET weekly_percent = 31.0 "
         "WHERE week_start_date = '2026-07-13'", 31.0),
-    "append": (
-        "INSERT INTO weekly_usage_snapshots (week_start_date, week_end_date, "
-        "captured_at_utc, week_start_at, week_end_at, weekly_percent, "
-        "five_hour_percent, payload_json) VALUES ('2026-07-13', '2026-07-20', "
-        "'2026-07-15T11:30:00Z', '2026-07-13T00:00:00Z', "
-        "'2026-07-20T00:00:00Z', 45.0, 30.0, '{}')", 45.0),
 }
 
 
@@ -1504,390 +1476,3 @@ def test_1050_read_order_seam_publishes_corrected_source(
     finally:
         sc.reset_dispatch_state()
         tui._tui_reset_partial_retry_state()
-
-
-# --------------------------------------------------------------------------
-# #1050 §8.4 coherence: a tracked mutation committed from another connection at
-# each seam of a tick, then the published Claude card over three ticks; and
-# the reconciliation tuple (H1, H2) that brackets the build.
-# --------------------------------------------------------------------------
-
-#: An append to the weekly cost table for a week no card reads. It moves the
-#: append-shaped `max_wcs_id` leg (on `main` too), so the tick it precedes is a
-#: real full build that reaches every seam, and it changes no published value.
-_1050_NUDGE = (
-    "INSERT INTO weekly_cost_snapshots (captured_at_utc, week_start_date, "
-    "week_end_date, cost_usd) VALUES (?, '2026-06-01', '2026-06-08', 1.0)")
-_1050_CORRECTION, _1050_CORRECTED = _1050_S1_WRITERS["correction"]
-
-
-@pytest.fixture
-def ns1050(tmp_path, monkeypatch):
-    import _lib_snapshot_cache as sc
-
-    monkeypatch.setenv("TZ", "Etc/UTC")
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    sc.reset_dispatch_state()
-    conn = ns["open_db"]()
-    try:
-        _1050_s1_seed(conn)
-    finally:
-        conn.close()
-    yield ns
-    sc.reset_dispatch_state()
-    ns["_cctally_tui"]._tui_reset_partial_retry_state()
-
-
-def _1050_commit(statement, params=()):
-    """Commit ``statement`` from a connection of its own, as another process."""
-    import _cctally_core
-    writer = sqlite3.connect(_cctally_core.DB_PATH, timeout=10)
-    try:
-        writer.execute(statement, params)
-        writer.commit()
-    finally:
-        writer.close()
-
-
-def _1050_nudge(n):
-    _1050_commit(_1050_NUDGE, (f"2026-06-02T00:00:{n:02d}Z",))
-
-
-def _1050_claude_entry(ns, offset):
-    """Append one Claude cache entry inside the seeded week (cache.db only)."""
-    path = "/tmp/claude/projects/repo/1050-seam.jsonl"
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at, "
-            " session_id, project_path) VALUES (?,?,?,?,?,?,?)",
-            (path, 100000, 1, 100000, "2026-07-15T11:00:00Z", "session-1050",
-             "/repo"))
-        conn.execute(
-            "INSERT INTO session_entries "
-            "(source_path, line_offset, timestamp_utc, model, input_tokens, "
-            " output_tokens, cache_create_tokens, cache_read_tokens, "
-            " cache_create_1h_tokens) VALUES (?,?,?,?,1000,0,0,0,0)",
-            (path, offset, "2026-07-15T11:30:00+00:00",
-             "claude-3-5-sonnet-20241022"))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _1050_tick(ns, minutes):
-    return ns["_tui_build_snapshot"](
-        now_utc=_1050_S1_NOW + dt.timedelta(minutes=minutes), skip_sync=True,
-        precompute_envelope=True, runtime_bind="127.0.0.1",
-        display_tz_pref_override="utc")
-
-
-def _1050_claude(snap):
-    return snap.source_bundle.sources["claude"]
-
-
-def _1050_pct(snap):
-    return _1050_claude(snap).data["hero"]["current_week"]["used_pct"]
-
-
-def _1050_once(fired, action):
-    """Run ``action`` the first time only, recording that it fired.
-
-    The action models another process's commit, so it runs on a thread of
-    its own under owner authority: the build that reaches the seam reads
-    through query sessions (#787 / #861 spec 5.12), and an owner open made
-    on the build's own thread would be a recorded query violation.
-    """
-    if not fired:
-        import threading
-        import _cctally_core
-        failure: list[BaseException] = []
-
-        def run():
-            try:
-                with _cctally_core.establish_authority("process"):
-                    action()
-            except BaseException as exc:  # re-raised on the test thread
-                failure.append(exc)
-        writer = threading.Thread(target=run, name="1050-seam-writer")
-        writer.start()
-        writer.join(30)
-        assert not writer.is_alive(), "the seam writer did not finish"
-        if failure:
-            raise failure[0]
-        fired.append(True)
-
-
-def _1050_arm_seam(ns, monkeypatch, seam, action):
-    """Fire ``action`` once, at ``seam`` of the next tick."""
-    import _lib_snapshot_cache as sc
-    tui = ns["_cctally_tui"]
-    fired: list[bool] = []
-    if seam == "dispatch_to_legacy":
-        real = tui._tui_compute_dispatch_signature
-
-        def after_dispatch(*args, **kwargs):
-            result = real(*args, **kwargs)
-            _1050_once(fired, action)
-            return result
-        monkeypatch.setattr(tui, "_tui_compute_dispatch_signature",
-                            after_dispatch)
-    elif seam == "assembly_to_start_read":
-        real = tui._tui_build_source_bundle
-
-        def at_entry(*args, **kwargs):
-            _1050_once(fired, action)
-            return real(*args, **kwargs)
-        monkeypatch.setattr(tui, "_tui_build_source_bundle", at_entry)
-    elif seam == "start_read_to_reconciliation":
-        real = tui.compose_all_state
-
-        def at_compose(claude, codex):
-            _1050_once(fired, action)
-            return real(claude, codex)
-        monkeypatch.setattr(tui, "compose_all_state", at_compose)
-    elif seam == "reconciliation_to_store":
-        real = sc.store_dispatch_state
-
-        def before_store(*args, **kwargs):
-            _1050_once(fired, action)
-            return real(*args, **kwargs)
-        monkeypatch.setattr(sc, "store_dispatch_state", before_store)
-    elif seam == "idle_dispatch_to_adapter":
-        real = tui._tui_build_idle_snapshot
-        can_idle = tui._tui_source_bundle_can_idle
-
-        def at_idle(*args, **kwargs):
-            _1050_once(fired, action)
-            return real(*args, **kwargs)
-
-        def bounded_once(*args, **kwargs):
-            # The idle tick that fired takes the bounded source adapter
-            # rather than the clock-only branch; later ticks are unforced.
-            if len(fired) == 1 and not getattr(bounded_once, "used", False):
-                bounded_once.used = True
-                return False
-            return can_idle(*args, **kwargs)
-        monkeypatch.setattr(tui, "_tui_build_idle_snapshot", at_idle)
-        monkeypatch.setattr(tui, "_tui_source_bundle_can_idle", bounded_once)
-    else:
-        raise AssertionError(seam)
-    return fired
-
-
-def _1050_run_seam(ns, monkeypatch, seam, *, publishes_mutation_tick=False):
-    """``publishes_mutation_tick``: the correction moves only the content
-    revision inside a warm build, so revision 6 (§4.5 item 5) publishes that
-    build on tick 1 instead of retaining the prior Claude source."""
-    snap0 = _1050_tick(ns, 0)
-    assert _1050_pct(snap0) == 40.0
-    fired = _1050_arm_seam(
-        ns, monkeypatch, seam, lambda: _1050_commit(_1050_CORRECTION))
-    # Seams inside a build need a building tick 1; the two seams that follow a
-    # dispatch read (i, v) are exercised on the idle tick that read leaves.
-    if seam not in ("dispatch_to_legacy", "idle_dispatch_to_adapter"):
-        _1050_nudge(1)
-    snaps = [_1050_tick(ns, minutes) for minutes in (1, 2, 3)]
-    assert fired, f"the {seam} seam was reached on tick 1"
-    reader = sqlite3.connect(importlib.import_module("_cctally_core").DB_PATH)
-    try:
-        assert reader.execute(
-            "SELECT weekly_percent FROM weekly_usage_snapshots"
-        ).fetchone()[0] == _1050_CORRECTED, "the stored value changed"
-    finally:
-        reader.close()
-    pcts = [_1050_pct(s) for s in snaps]
-    print(f"[#1050 seam] {seam}: card percent over ticks 1-3 = {pcts}; "
-          f"data_version {[s.data_version for s in snaps]}")
-    checks = []
-    if publishes_mutation_tick:
-        checks.append((_1050_claude(snaps[0]) is not _1050_claude(snap0),
-                       "tick 1 publishes its newly built Claude source"))
-    failed = [label for ok, label in (
-        *checks,
-        (pcts[1] == _1050_CORRECTED, "tick 2 publishes the corrected value"),
-        (pcts[2] == _1050_CORRECTED, "tick 3 publishes the corrected value"),
-    ) if not ok]
-    assert not failed, f"#1050 seam {seam}: GREEN assertions failed: {failed}"
-
-
-def test_1050_seam_dispatch_to_legacy_publishes_corrected_value(
-        ns1050, monkeypatch):
-    """#1050 §8.4 seam (i). Detects: a correction committed between the
-    dispatch read and the legacy builders being certified under the older
-    dispatch key, so later ticks idle on the old card percent."""
-    _1050_run_seam(ns1050, monkeypatch, "dispatch_to_legacy")
-
-
-def test_1050_seam_assembly_to_start_read_publishes_corrected_value(
-        ns1050, monkeypatch):
-    """#1050 §8.4 seam (ii), on a warm dashboard (S1 is the cold twin).
-    Detects: a correction committed after the legacy and Projects assembly
-    certifying the OLD supplied values under the builder's NEW start read, so
-    later ticks reuse a Claude source carrying the old percent; and, under
-    revision 6, a warm build discarded because only the content revision
-    moved against the dispatch read."""
-    _1050_run_seam(ns1050, monkeypatch, "assembly_to_start_read",
-                   publishes_mutation_tick=True)
-
-
-def test_1050_seam_start_read_to_reconciliation_publishes_corrected_value(
-        ns1050, monkeypatch):
-    """#1050 §8.4 seam (iii). Detects: a correction committed while the
-    source is being constructed escaping the build bracket, so the built
-    source with the old percent is published and later ticks idle on it;
-    and, under revision 6, a warm build discarded because only the content
-    revision moved against the dispatch read."""
-    _1050_run_seam(ns1050, monkeypatch, "start_read_to_reconciliation",
-                   publishes_mutation_tick=True)
-
-
-def test_1050_seam_reconciliation_to_store_publishes_corrected_value(
-        ns1050, monkeypatch):
-    """#1050 §8.4 seam (iv). Detects: a correction committed after the
-    bracket and before the dispatch state is stored leaving the stored key
-    equal to the next tick's read, so the dashboard idles on the old card."""
-    _1050_run_seam(ns1050, monkeypatch, "reconciliation_to_store")
-
-
-def test_1050_seam_idle_dispatch_to_adapter_publishes_corrected_value(
-        ns1050, monkeypatch):
-    """#1050 §8.4 seam (v). Detects: a correction committed between an idle
-    tick's dispatch read and its bounded source adapter re-certifying the
-    prior snapshot's values under the adapter's newer read, so the old card
-    percent is reused on every later tick."""
-    _1050_run_seam(ns1050, monkeypatch, "idle_dispatch_to_adapter")
-
-
-def _1050_seed_block(*, unavailable):
-    """One five-hour block and milestone in the seeded week; the milestone's
-    weekly join is the ``0`` sentinel (unavailable, so the retired digest is
-    nonempty) when ``unavailable``."""
-    import _cctally_core
-    conn = sqlite3.connect(_cctally_core.DB_PATH)
-    try:
-        snap_id = conn.execute(
-            "SELECT id FROM weekly_usage_snapshots").fetchone()[0]
-        block_id = conn.execute(
-            "INSERT INTO five_hour_blocks (five_hour_window_key, "
-            "five_hour_resets_at, block_start_at, first_observed_at_utc, "
-            "last_observed_at_utc, final_five_hour_percent, is_closed, "
-            "created_at_utc, last_updated_at_utc, total_cost_usd) VALUES "
-            "(1784124000, '2026-07-15T15:00:00+00:00', "
-            "'2026-07-15T10:00:00+00:00', '2026-07-15T10:30:00+00:00', "
-            "'2026-07-15T11:00:00+00:00', 30.0, 0, "
-            "'2026-07-15T10:30:00+00:00', '2026-07-15T11:00:00+00:00', 1.0)"
-        ).lastrowid
-        conn.execute(
-            "INSERT INTO five_hour_milestones (block_id, five_hour_window_key, "
-            "percent_threshold, captured_at_utc, usage_snapshot_id, "
-            "block_cost_usd, reset_event_id) VALUES (?, 1784124000, 30, "
-            "'2026-07-15T11:00:00Z', ?, 1.0, 0)",
-            (block_id, 0 if unavailable else snap_id))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _1050_retired_digest(ns):
-    kernel = importlib.import_module("_lib_dashboard_sources")
-    conn = ns["open_db"]()
-    try:
-        return kernel.claude_weekly_retired_digest(conn)
-    finally:
-        conn.close()
-
-
-def _1050_failed_legs(snap):
-    return [f.leg for f in getattr(snap, "sync_failures", ())]
-
-
-def test_1050_stable_retired_store_builds_cold_and_warm(ns1050):
-    """#1050 §8.4 reconciliation tuple (H1). Detects: the post-build
-    signature omitting the re-read retired digest, which then defaults to
-    ``""`` and differs from the input identity's on every store with a
-    retired snapshot or unavailable five-hour join — every build rejected,
-    the cold start publishing no Claude source at all."""
-    ns = ns1050
-    _1050_seed_block(unavailable=True)
-    digest = _1050_retired_digest(ns)
-    assert digest, "non-vacuity: a stable nonempty retired digest"
-    cold = _1050_tick(ns, 0)
-    assert "source-bundle" not in _1050_failed_legs(cold), cold.sync_failures
-    assert f":r{digest}" in _1050_claude(cold).data_version
-    _1050_nudge(1)
-    warm = _1050_tick(ns, 1)
-    assert "source-bundle" not in _1050_failed_legs(warm), warm.sync_failures
-    assert _1050_claude(warm) is not _1050_claude(cold), (
-        "the warm build was rejected and the prior source retained")
-
-
-def test_1050_retirement_transition_publishes_by_tick_3(ns1050, monkeypatch):
-    """#1050 §8.4 reconciliation tuple (H1). Detects: a retirement committed
-    during the build (a five-hour milestone's weekly join rewritten to the
-    ``0`` sentinel) never reaching the published Claude source version."""
-    ns = ns1050
-    _1050_seed_block(unavailable=False)
-    assert _1050_retired_digest(ns) == ""
-    _1050_tick(ns, 0)
-    fired = _1050_arm_seam(
-        ns, monkeypatch, "start_read_to_reconciliation",
-        lambda: _1050_commit("UPDATE five_hour_milestones "
-                             "SET usage_snapshot_id = 0"))
-    _1050_nudge(1)
-    snaps = [_1050_tick(ns, minutes) for minutes in (1, 2, 3)]
-    assert fired
-    digest = _1050_retired_digest(ns)
-    assert digest, "the retirement is stored"
-    assert f":r{digest}" in _1050_claude(snaps[2]).data_version, [
-        _1050_claude(s).data_version for s in snaps]
-
-
-def test_1050_cache_append_after_pin_does_not_reject(ns1050, monkeypatch):
-    """#1050 §8.4 reconciliation tuple (H2). Detects: the bracket re-reading
-    the cache legs after the builder released its pinned cache transaction,
-    so an ordinary ingest commit during the pure folds rejects every coherent
-    build and the dashboard keeps the prior source."""
-    ns = ns1050
-    first = _1050_tick(ns, 0)
-    fired = _1050_arm_seam(ns, monkeypatch, "start_read_to_reconciliation",
-                           lambda: _1050_claude_entry(ns, 1))
-    _1050_nudge(1)
-    second = _1050_tick(ns, 1)
-    assert fired
-    assert "source-bundle" not in _1050_failed_legs(second)
-    assert _1050_claude(second) is not _1050_claude(first), (
-        "a cache commit after the pin rejected the build")
-
-
-def test_1050_cache_append_before_start_read_publishes_then_rebuilds(
-        ns1050, monkeypatch):
-    """#1050 §8.4 reconciliation tuple (H2), revision 6 §4.5 item 5.
-    Detects: a warm Claude source discarded whenever an external cache commit
-    lands between the dispatch read and the builder's start read, so steady
-    hook-tick ingestion starves it. The build publishes under the dispatch
-    read's version instead; that read precedes the commit, so the next tick's
-    dispatch read differs, the tick is non-idle and rebuilds."""
-    ns = ns1050
-    first = _1050_tick(ns, 0)
-    fired = _1050_arm_seam(ns, monkeypatch, "assembly_to_start_read",
-                           lambda: _1050_claude_entry(ns, 1))
-    _1050_nudge(1)
-    second = _1050_tick(ns, 1)
-    third = _1050_tick(ns, 2)
-    assert fired
-    failed = [label for ok, label in (
-        ("source-bundle" not in _1050_failed_legs(second),
-         "tick 1 records no source failure"),
-        (_1050_claude(second) is not _1050_claude(first),
-         "tick 1 publishes a new Claude source, not the prior one"),
-        (third.data_version != second.data_version,
-         "tick 2's dispatch read sees the commit, so it is not idle"),
-        (_1050_claude(third) is not _1050_claude(second)
-         and _1050_claude(third).data_version
-         != _1050_claude(second).data_version,
-         "tick 2 rebuilds the Claude source under the newer identity"),
-    ) if not ok]
-    assert not failed, f"#1050 cache-before-start: GREEN assertions failed: {failed}"

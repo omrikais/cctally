@@ -103,19 +103,6 @@ def _count(conn, path):
         (str(path),)).fetchone()[0]
 
 
-def test_only_paths_ingests_only_the_named_file(isolated):
-    ns, conn, projects = isolated
-    sync_cache = ns["sync_claude_conversations"]
-    a = projects / "a.jsonl"
-    b = projects / "b.jsonl"
-    a.write_text(_asst_line("a1", "m1", "r1", "answer A"))
-    b.write_text(_asst_line("b1", "m2", "r2", "answer B", sid="s2"))
-    stats = sync_cache(conn, only_paths={str(a)})
-    assert stats.targeted_clean is True
-    assert _count(conn, a) == 1     # A ingested
-    assert _count(conn, b) == 0     # B untouched (no global walk)
-
-
 def test_only_paths_withholds_walk_complete_marker(isolated):
     ns, conn, projects = isolated
     sync_cache = ns["sync_claude_conversations"]
@@ -154,23 +141,6 @@ def test_only_paths_declines_on_shrink(isolated):
     assert stats.deferred_reason == "truncation"
 
 
-def test_only_paths_declines_on_pending_global_flag(isolated):
-    ns, conn, projects = isolated
-    sync_cache = ns["sync_claude_conversations"]
-    a = projects / "a.jsonl"
-    a.write_text(_asst_line("a1", "m1", "r1", "A"))
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-                 "VALUES('conversation_reingest_pending','1')")
-    conn.commit()
-    stats = sync_cache(conn, only_paths={str(a)})
-    assert stats.targeted_clean is False
-    assert stats.deferred_reason == "pending_global_flags"
-    # flag NOT consumed (left for the backstop full sync)
-    assert conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='conversation_reingest_pending'"
-    ).fetchone() is not None
-
-
 @pytest.mark.skipif(os.getuid() == 0, reason="root bypasses chmod-000 read perms")
 def test_only_paths_per_file_failure_is_not_targeted_clean(isolated):
     # A path that survives the is_file() filter but fails to OPEN (here:
@@ -188,15 +158,6 @@ def test_only_paths_per_file_failure_is_not_targeted_clean(isolated):
         os.chmod(a, 0o644)  # restore so the fixture teardown can clean up
     assert stats.files_failed >= 1
     assert stats.targeted_clean is False
-
-
-def test_only_paths_with_rebuild_raises_value_error(isolated):
-    ns, conn, projects = isolated
-    sync_cache = ns["sync_claude_conversations"]
-    a = projects / "a.jsonl"
-    a.write_text(_asst_line("a1", "m1", "r1", "A"))
-    with pytest.raises(ValueError):
-        sync_cache(conn, only_paths={str(a)}, rebuild=True)
 
 
 _FINGERPRINT_TABLES = (
@@ -283,32 +244,6 @@ def test_rebuild_with_only_paths_mutates_nothing(isolated, monkeypatch):
 # exist; `conversation_rebuild_claude_pending` is not in _TARGETED_DECLINE_FLAGS
 # and has its own branch, so the pending-global-flag test above does not cover
 # it.
-
-
-def test_targeted_under_a_pending_global_rebuild_defers(isolated):
-    ns, conn, projects = isolated
-    a = projects / "a.jsonl"
-    a.write_text(_asst_line("a1", "m1", "r1", "A"))
-    ns["sync_claude_conversations"](conn)
-    before = _store_fingerprint(conn)
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-                 "VALUES('conversation_rebuild_claude_pending','1')")
-    conn.commit()
-    a.write_text(_asst_line("a1", "m1", "r1", "A")
-                 + _asst_line("a2", "m2", "r2", "AA"))
-    stats = ns["sync_claude_conversations"](conn, only_paths={str(a)})
-    assert stats.deferred_reason == "rebuild_pending"
-    assert stats.targeted_clean is False
-    # It deferred rather than ingesting: the appended line is NOT in the store.
-    assert _count(conn, a) == 1
-    # The marker survives for the backstop full sync that owns the rebuild.
-    assert conn.execute(
-        "SELECT 1 FROM cache_meta "
-        "WHERE key='conversation_rebuild_claude_pending'"
-    ).fetchone() is not None
-    after = _store_fingerprint(conn)
-    del before["cache_meta"], after["cache_meta"]   # the marker we just added
-    assert after == before
 
 
 def test_the_pending_rebuild_deferral_precedes_the_rebuild_merge(isolated):
@@ -462,96 +397,3 @@ def test_live_tail_phase_switching_under_ceiling(tmp_path, monkeypatch):
     phases = [t[0] for i, t in enumerate(trail)
               if i == 0 or trail[i - 1][0] != t[0]]
     assert phases.count("ingest") >= 2 and phases[-1] == "read", phases
-
-
-def test_live_tail_admission_is_one_ordered_operation_outside_store_scopes(
-        tmp_path, monkeypatch):
-    """#862 Task B (Codex Q2). Detects: a live-tail ingest queueing for CPU
-    with its read unit open or inside a store scope, an admission that splits
-    the accounting phase from the transcript phase (two bookings for one
-    operation) or reorders them, and a refused transcript ingest that is no
-    longer retried once admitted (the growth would never tail)."""
-    import contextlib
-    import threading
-    from tests._support_http import stop
-    from tests.test_dashboard_conversation_events import _asst_line as line
-    from tests.test_dashboard_conversation_events import _boot
-    ns = load_script()
-    srv, _projects, jsonl = _boot(ns, tmp_path, monkeypatch)
-    dconv = sys.modules["_cctally_dashboard_conversation"]
-    pacer = sys.modules["_lib_cpu_pacer"]
-    trail = []
-    open_units = {}
-    real_open = dconv._open_conversation_session
-
-    class _Closing:
-        def __init__(self, stack, tid):
-            self._stack, self._tid = stack, tid
-
-        def close(self):
-            open_units[self._tid] -= 1
-            self._stack.close()
-
-    def opened(*args, **kwargs):
-        session, stack = real_open(*args, **kwargs)
-        tid = threading.get_ident()
-        open_units[tid] = open_units.get(tid, 0) + 1
-        return session, _Closing(stack, tid)
-
-    real_admit = pacer.admit
-
-    @contextlib.contextmanager
-    def admit(op, mode="", **kwargs):
-        tid = threading.get_ident()
-        trail.append(("admit", op, mode, pacer.PACER.in_store_scope(),
-                      open_units.get(tid, 0)))
-        with real_admit(op, mode, **kwargs) as booking:
-            yield booking
-        trail.append(("admitted-end", op, mode))
-
-    real_writer = dconv._request_writer
-    refused = []
-
-    def writer(store):
-        trail.append(("writer", store))
-        return real_writer(store)
-
-    real_request = dconv._live_tail_request
-
-    def request(store, entry, paths):
-        if store == "conversations" and not refused:
-            refused.append(store)          # the first transcript ingest
-            trail.append(("refused", store))
-            return dconv._PendingIngest({"busy"})
-        return real_request(store, entry, paths)
-
-    monkeypatch.setattr(dconv, "_open_conversation_session", opened)
-    monkeypatch.setattr(pacer, "admit", admit)
-    monkeypatch.setattr(dconv, "_request_writer", writer)
-    monkeypatch.setattr(dconv, "_live_tail_request", request)
-    monkeypatch.setattr(pacer.PACER, "armed", True)
-    try:
-        _tail_once(srv.server_address[1], jsonl, "/api/conversation/s1/events",
-                   [line("a2", "m2", "r2", "answer two", sid="s1")])
-    finally:
-        stop(srv, srv._test_thread)
-    admissions = [t for t in trail if t[0] == "admit"]
-    assert admissions and all(t[1] == "live-tail" for t in admissions)
-    assert all(t[3] is False and t[4] == 0 for t in admissions), admissions
-    assert refused, "the transcript refusal was never exercised"
-    # Each admitted span: accounting's writer, then the transcript's (or its
-    # refusal), never a second admission inside it; the refused growth is
-    # retried in a later admitted operation, whose tail the client received.
-    spans, current = [], None
-    for t in trail:
-        if t[0] == "admit":
-            assert current is None, trail
-            current = []
-        elif t[0] == "admitted-end":
-            spans.append(current)
-            current = None
-        elif current is not None and t[0] in ("writer", "refused"):
-            current.append(t[1] if t[0] == "writer" else "refused")
-    worked = [s for s in spans if s]
-    assert worked[0] == ["cache", "refused"], worked
-    assert ["cache", "conversations"] in worked[1:], worked

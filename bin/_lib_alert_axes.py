@@ -78,8 +78,9 @@ AXIS_BY_ID: "dict[str, AlertAxisDescriptor]" = {d.id: d for d in AXIS_REGISTRY}
 BACKEND_ONLY_AXIS_REGISTRY: "tuple[AlertAxisDescriptor, ...]" = (
     AlertAxisDescriptor("quota", "QUOTA", "Quota", "quota_threshold_events"),
     # #1145 S2 §6.12: the vendor-wide Antigravity budget ladder. Its rows
-    # share `budget_milestones` (vendor='antigravity', account_key='*') and
-    # never reach the dashboard envelope or the TUI.
+    # share `budget_milestones` (vendor='antigravity', account_key='*'). They
+    # reach the dashboard in the Antigravity source's own alert list (#1146),
+    # which names this axis itself, and never the shared list or the TUI.
     AlertAxisDescriptor(
         "antigravity_budget", "BUDGET", "Antigravity budget", "budget_milestones",
         vendor="antigravity",

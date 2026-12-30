@@ -116,8 +116,8 @@ export default defineConfig({
     },
   },
   test: {
-    environment: 'jsdom',
     globals: true,
+    pool: 'threads',
     setupFiles: ['./__tests__/setup.ts'],
     // #281 S3 — the Playwright e2e suite lives in `e2e/*.spec.ts`. Vitest's
     // default `include` (`**/*.{test,spec}.?(c|m)[jt]s?(x)`) would otherwise
@@ -142,5 +142,13 @@ export default defineConfig({
     // (#221). Every stubGlobal call in the suite lives inside a beforeEach/it,
     // so re-stubbing per test is unaffected by this auto-unstub.
     unstubGlobals: true,
+    // A plain `.test.ts` file runs without a DOM: building jsdom for each of
+    // them cost a third of the run (#1249). One that needs a DOM says so with
+    // `// @vitest-environment jsdom` on its first line. Everything else
+    // (`.test.tsx`, `.test.mjs`) gets jsdom.
+    projects: [
+      { extends: true, test: { name: 'node', environment: 'node', include: ['**/*.test.ts'] } },
+      { extends: true, test: { name: 'dom', environment: 'jsdom', exclude: ['**/*.test.ts'] } },
+    ],
   },
 });

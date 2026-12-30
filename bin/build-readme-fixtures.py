@@ -1235,10 +1235,7 @@ MARKETING_DISPLAY_TZ = "America/Los_Angeles"
 # Deterministic 32-char hex placeholder for `collector.token`. cctally's
 # real `_default_config_data()` uses `secrets.token_hex(16)`, but the
 # marketing fixture must round-trip identically across builds (the
-# screenshot pipeline is byte-stable; the determinism harness in
-# `tests/test_build_readme_fixtures.py::test_deterministic_for_fixed_as_of`
-# verifies SQLite dumps but config.json should also stay byte-identical
-# across runs to make harness diffs easy to read). The value is a fixed
+# screenshot pipeline is byte-stable). The value is a fixed
 # constant — never used to authenticate against a real collector since
 # `bin/cctally cache-sync` against this fixture does not POST.
 _MARKETING_FIXTURE_COLLECTOR_TOKEN = "0123456789abcdef0123456789abcdef"

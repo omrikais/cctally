@@ -27,8 +27,7 @@ SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cctally-codex-weekly-fixtures-XXXXXX") 
 trap 'rm -rf "$SCRATCH_DIR"' EXIT
 export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR/codex-weekly"
 
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-codex-fixtures.py" "$SCRATCH_DIR" || {
+python3 "$REPO_ROOT/bin/build-codex-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: fixture builder bin/build-codex-fixtures.py exit status $?" >&2
     exit 1
 }

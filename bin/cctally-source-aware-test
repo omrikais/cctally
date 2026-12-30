@@ -385,9 +385,8 @@ expected_paths=()
 # `expected_paths[@]: unbound variable` and printed nothing at all.
 #
 # The destination is written out at the invocation rather than held in a
-# variable, for the same reason as the `--canaries` leg: `tests/
-# test_test_all_overlap_safety.py` reads the invocation to decide whether a
-# builder call writes into the committed fixture tree.
+# variable, so a reader sees at the call that the builder does not write into
+# the committed fixture tree.
 python3 "$REPO_ROOT/bin/build-source-aware-fixtures.py" --manifest \
     >"$SCRATCH/manifest.txt" 2>>"$RAW_LOG"
 manifest_rc=$?
@@ -472,10 +471,8 @@ _measure_artifacts
 # non-zero builder is reported as a builder failure; an empty list from a
 # builder that SUCCEEDED is the declaration refusal.
 # The destination is written out at the invocation rather than held in a
-# variable, because `tests/test_test_all_overlap_safety.py` reads this line to
-# decide whether a builder call writes into the committed fixture tree. It looks
-# for the destination ON the invocation, so hiding it behind a name reads to that
-# guard as an unredirected build.
+# variable, so a reader sees at the call that the builder does not write into
+# the committed fixture tree.
 python3 "$REPO_ROOT/bin/build-source-aware-fixtures.py" --canaries \
     >"$SCRATCH/canaries.txt" 2>>"$RAW_LOG"
 canary_rc=$?

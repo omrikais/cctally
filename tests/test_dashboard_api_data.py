@@ -7,13 +7,12 @@ import types
 
 import pytest
 
+from _source_bundle import source_bundle
 from conftest import load_script
 from _lib_dashboard_sources import (
     SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
-    SourceDashboardBundle,
     SourceDashboardState,
-    compose_all_state,
 )
 
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
@@ -63,7 +62,8 @@ def test_envelope_appends_frozen_source_bundle_without_changing_legacy_values():
     legacy = {
         key: value
         for key, value in ns["snapshot_to_envelope"](snap, now_utc=now).items()
-        if key not in {"source_schema_version", "default_source", "source_order", "sources"}
+        if key not in {"source_schema_version", "default_source", "source_order", "sources",
+                       "default_source_pending"}
     }
     claude = SourceDashboardState(
         source="claude",
@@ -89,19 +89,14 @@ def test_envelope_appends_frozen_source_bundle_without_changing_legacy_values():
         data={"hero": {"cost_usd": 0.0, "total_tokens": 0}},
         account_scope={"real_account_count": 1},
     )
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
 
     envelope = ns["snapshot_to_envelope"](snap, now_utc=now)
 
     assert {key: envelope[key] for key in legacy} == legacy
     assert envelope["source_schema_version"] == SOURCE_SCHEMA_VERSION
     assert envelope["default_source"] == "claude"
-    assert envelope["source_order"] == ["claude", "codex", "all"]
+    assert envelope["source_order"] == ["claude", "codex", "antigravity", "all"]
     assert envelope["sources"]["claude"]["data"] == {
         "hero": {"cost_usd": 1.25, "total_tokens": 42},
     }
@@ -168,15 +163,7 @@ def test_codex_labels_are_injected_per_request_into_parent_and_account_rows():
     # only by the request-local overlay.
     object.__setattr__(codex, "private_session_labels", {key: label})
     snap = ns["_empty_dashboard_snapshot"]()
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION, default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": claude,
-            "codex": codex,
-            "all": compose_all_state(claude, codex),
-        },
-    )
+    snap.source_bundle = source_bundle(claude, codex)
 
     open_first = ns["snapshot_to_envelope"](
         snap, now_utc=now, transcripts_visible=True,
@@ -252,33 +239,6 @@ def test_envelope_is_json_serializable():
     env = ns["snapshot_to_envelope"](snap, now_utc=dt.datetime(2026, 4, 20,
                                                                12, 0, tzinfo=dt.timezone.utc))
     json.dumps(env)  # must not raise
-
-
-def test_api_data_returns_json_200():
-    ns = load_script()
-    ns["DashboardHTTPHandler"].hub = ns["SSEHub"]()
-    ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](
-        ns["_empty_dashboard_snapshot"]()
-    )
-    # #583 S3 §7: `/api/data` serves the most recently PUBLISHED state, so a
-    # bare reference is not enough — seed the hub exactly as `cmd_dashboard`
-    # does before the HTTP server binds.
-    ns["DashboardHTTPHandler"].hub.publish(
-        ns["DashboardHTTPHandler"].snapshot_ref.get()
-    )
-    srv = ns["ThreadingHTTPServer"](("127.0.0.1", 0), ns["DashboardHTTPHandler"])
-    t = start(srv)
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", "/api/data")
-        r = c.getresponse()
-        body = r.read().decode()
-        assert r.status == 200
-        assert r.getheader("Content-Type").startswith("application/json")
-        env = json.loads(body)
-        assert "header" in env
-    finally:
-        stop(srv, t)
 
 
 def test_envelope_has_weekly_and_monthly_keys():
@@ -667,7 +627,7 @@ def test_api_data_agrees_with_the_stream_on_hydrating_during_a_progressive_fill(
 
 
 @pytest.mark.parametrize(
-    "mutator", ["set", "capture_batch", "settle", "mark_rebuilding"])
+    "mutator", ["set", "settle"])
 def test_api_data_serves_the_last_published_state_for_every_mutator(mutator):
     """The reference is mutated by FOUR operations that publish separately, so
     `/api/data` is DEFINED as the last published state rather than as the

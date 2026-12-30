@@ -268,6 +268,50 @@ def observation_gap_marginal_cell(marginal_value: Any, *, withheld: bool) -> str
     return OBSERVATION_GAP_CAUSE if withheld else "n/a"
 
 
+def _retired_five_hour_notes(milestone_list: list) -> list:
+    """The lines above the table about its retired 5h readings (#961). They
+    name `#` numbers, not thresholds: a table that merges two accounts can
+    hold one threshold twice."""
+    def where(numbers):
+        names = [str(number) for number in numbers]
+        return (f"row {names[0]}" if len(names) == 1
+                else f"rows {', '.join(names[:-1])} and {names[-1]}")
+
+    retired = []
+    effective: "dict[str, list[int]]" = {}
+    for number, entry in enumerate(milestone_list, start=1):
+        if not entry.get("fiveHourPercentRetired"):
+            continue
+        retired.append(number)
+        value = entry.get("effectiveFiveHourPercentAtCrossing")
+        if value is not None:
+            effective.setdefault(f"{value:.0f}%", []).append(number)
+    if not retired:
+        return []
+    return [
+        "Retired 5h reading: a later 5h credit retired the reading recorded "
+        f"in {where(retired)}."
+    ] + [f"Effective 5h reading: {value} in {where(numbers)}."
+         for value, numbers in effective.items()]
+
+
+@dataclass(frozen=True)
+class CreditRow:
+    """One quota credit to mark between two milestones (#1253).
+
+    ``position`` is the index in the milestone list that the row precedes, or
+    the list's length when no milestone follows the credit."""
+
+    position: int
+    delta_pp: float
+    captured_at_utc: str
+
+
+#: Above a table that marks a credit.
+CREDIT_NOTE = ("Credit: the row marks the first lower reading; Google does not "
+               "report when the credit was given.")
+
+
 def _render_percent_breakdown_terminal(
     *,
     week_start_date: str,
@@ -278,6 +322,7 @@ def _render_percent_breakdown_terminal(
     tz,
     empty_message: str = "No percent milestones recorded for this week.",
     gap_disclosure: "ObservationGapDisclosure | None" = None,
+    credits: "list[CreditRow] | None" = None,
 ) -> str:
     """Render the canonical weekly per-percent terminal design.
 
@@ -286,6 +331,9 @@ def _render_percent_breakdown_terminal(
     and must keep emitting the same bytes. Its indexes address positions in
     ``milestone_list``, so a caller must classify exactly the sequence it
     passes here.
+
+    ``credits`` (in time order) is OPTIONAL too, and only the Antigravity
+    command passes it. Its rows have no `#`, so milestone numbers do not move.
     """
     c = _cctally()
     withheld = (
@@ -302,6 +350,9 @@ def _render_percent_breakdown_terminal(
         lines.append(f"Week: {week_start_date}..{week_end_date}")
     if gap_disclosure is not None:
         lines.extend(c.observation_gap_notes(gap_disclosure, tz=tz))
+    lines.extend(_retired_five_hour_notes(milestone_list))
+    if credits:
+        lines.append(CREDIT_NOTE)
     if not milestone_list:
         lines.append(empty_message)
         return "\n".join(lines)
@@ -311,17 +362,27 @@ def _render_percent_breakdown_terminal(
     rows: list[list[str]] = []
     for idx, milestone in enumerate(milestone_list, start=1):
         percent = int(milestone["percentThreshold"])
-        cumulative = float(milestone["cumulativeCostUSD"])
+        cumulative_value = milestone["cumulativeCostUSD"]
         marginal_value = milestone["marginalCostUSD"]
         five_hour_value = milestone["fiveHourPercentAtCrossing"]
+        five_hour_cell = (f"{float(five_hour_value):.0f}%"
+                          if five_hour_value is not None else "n/a")
+        if milestone.get("fiveHourPercentRetired"):
+            separator = " · " if c._supports_unicode_stdout() else " - "
+            five_hour_cell += f"{separator}retired reading"
         rows.append([
             str(idx),
             f"{percent}%",
-            c._fmt_usd_accounting(cumulative, 6),
+            (c._fmt_usd_accounting(float(cumulative_value), 6)
+             if cumulative_value is not None else "n/a"),
             c.observation_gap_marginal_cell(
                 marginal_value, withheld=(idx - 1) in withheld),
-            f"{float(five_hour_value):.0f}%" if five_hour_value is not None else "n/a",
+            five_hour_cell,
         ])
+    for credit in reversed(credits or []):
+        rows.insert(credit.position, [
+            "", "⚡ CREDIT", f"{credit.delta_pp:+.1f}pp", "",
+            c._format_ts_compact(credit.captured_at_utc, tz=tz)])
     lines.append(c._boxed_table(
         headers, rows, ["right", "right", "right", "right", "right"],
     ))
@@ -441,11 +502,13 @@ def cmd_percent_breakdown(args: argparse.Namespace) -> int:
             if seg_row is not None:
                 active_segment = int(seg_row["id"])
 
-        milestones = [
-            m for m in c.get_milestones_for_week(
-                conn, week_start_date, account_key=acct_key)
-            if int(m["reset_event_id"] or 0) == active_segment
-        ]
+        with _store_access.read_group(conn):
+            milestones = [
+                m for m in c.get_milestones_for_week(
+                    conn, week_start_date, account_key=acct_key)
+                if int(m["reset_event_id"] or 0) == active_segment
+            ]
+            retired = c.retired_five_hour_crossings(conn, milestones)
 
         # #750 S3 §3.1: classify the rows this command is about to render, in
         # the order it renders them, so the disclosure's positions address
@@ -469,6 +532,14 @@ def cmd_percent_breakdown(args: argparse.Namespace) -> int:
             # from consecutive rows that share `capturedAt` and carry this key.
             if index in gap_disclosure.withheld_indexes:
                 entry["marginalCostWithheldCause"] = c.OBSERVATION_GAP_CAUSE
+            fact = retired.get(_milestone_value(m, "id"))
+            if fact is not None:
+                # #961: additive, and only on a crossing whose five-hour
+                # reading a later credit retired.
+                entry["fiveHourPercentRetired"] = True
+                entry["effectiveFiveHourPercentAtCrossing"] = (
+                    None if fact.effective_percent is None
+                    else round(fact.effective_percent, 1))
             milestone_list.append(entry)
 
         output = {

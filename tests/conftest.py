@@ -4,10 +4,13 @@ Loads the main script (which has no .py extension and is not a
 package) into a throwaway namespace so tests can exercise its
 internals without running the CLI.
 """
+import gc
 import json
 import os
 import pathlib
 import shutil
+import socket
+import socketserver
 import sys
 import threading
 import types
@@ -40,6 +43,9 @@ for _name, _value in (
     ("CCTALLY_DISABLE_DEV_AUTODETECT", "1"),
     ("CCTALLY_DISABLE_UPDATE_CHECK", "1"),
     ("CCTALLY_DISABLE_RETENTION_SWEEP", "1"),
+    # #1185: no test may price from a fetched pack or reach its host. A test
+    # of the pricing pack removes this with monkeypatch.delenv.
+    ("CCTALLY_DISABLE_PRICING_UPDATES", "1"),
     # #965: fixed-date transcript fixtures must not expire under the wall
     # clock. Honored only by checkout code with no retention setting; a test
     # that needs production retention removes it with monkeypatch.delenv or
@@ -67,6 +73,12 @@ for _name, _value in (
 for _name in ("CODEX_HOME", "ANTIGRAVITY_DATA_DIR", "DO_NOT_TRACK",
               "CCTALLY_DISABLE_TELEMETRY", "CI", "FORCE_COLOR", "NO_COLOR"):
     os.environ.pop(_name, None)
+
+# Two shared speed-ups (#1249): stopping a server waits out one poll, which is
+# 0.5 s by default, and starting an HTTP server looks its own address up in
+# DNS. A test that patches either one itself still wins.
+socketserver.BaseServer.serve_forever.__defaults__ = (0.01,)
+socket.getfqdn = lambda name="": name
 
 
 _AGENTMEM_TEST_POLICIES = {
@@ -148,8 +160,7 @@ if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
 
 # #966(c), spec 4.3: a direct pytest run that inherited the aggregator-owner
-# family (an outcome record, a run id, an evidence store) must not hand it to
-# any child; bin/cctally-test-all removes it at its own boundaries.
+# family (an outcome record, a run id) must not hand it to any child; bin/cctally-test-all removes it at its own boundaries.
 import _lib_test_generation as _owner_env  # noqa: E402
 
 _owner_env.scrub_owner_env(os.environ)
@@ -365,6 +376,39 @@ def _thread_census(node_id, phase, threads):
 
 
 @pytest.fixture
+def collector_off():
+    """Only reference counting frees while the test runs (#1104).
+
+    The dashboard never frees a reference cycle that a full collection met,
+    so code on its build path must leave none. With the collector off, a weak
+    reference to a dropped object is dead only if no cycle holds it.
+
+    The value is a function: the names of a module's functions whose frames an
+    error of this test still holds."""
+    def tracebacks():
+        return [o for o in gc.get_objects() if type(o) is types.TracebackType]
+
+    def held_frames(module):
+        held = set()
+        for tb in tracebacks():
+            frame = None if id(tb) in earlier else tb.tb_frame
+            while frame is not None:
+                if frame.f_globals.get("__name__") == module:
+                    held.add(frame.f_code.co_name)
+                frame = frame.f_back
+        return held
+
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    # pytest keeps a failed test's traceback.
+    earlier = {id(tb): tb for tb in tracebacks()}
+    yield held_frames
+    if was_enabled:
+        gc.enable()
+
+
+@pytest.fixture
 def release_sealed_tmp_path(tmp_path):
     """Release a test's deliberately sealed temporary tree after its assertions (#963).
 
@@ -478,10 +522,9 @@ def pytest_runtest_setup(item):
     """Reset the snapshot-cache accelerators before any fixture of the item.
 
     #1124 F6: pytest instantiates broader-scoped fixtures before any
-    function-scoped autouse fixture of the item, so the module-scoped
-    ``frames`` and ``route_bodies`` builds of
-    tests/test_dashboard_field_matrix.py used to inherit an earlier test's
-    accelerators and money-arithmetic watermark. Running here, before
+    function-scoped autouse fixture of the item, so a module-scoped build
+    used to inherit an earlier test's accelerators and money-arithmetic
+    watermark. Running here, before
     ``SetupState.setup``, means no fixture inherits them; the autouse
     ``_reset_snapshot_dispatch_state`` still runs the same reset before the
     test body.
@@ -710,6 +753,17 @@ def _w9_process_state():
 
 
 @pytest.fixture(autouse=True)
+def _data_dir_gate():
+    """#1001: give back the data-folder lock that an entry point run in this
+    process took. A program keeps it until it ends, and the next test uses
+    another folder."""
+    yield
+    gate = sys.modules.get("_lib_data_dir")
+    if gate is not None:
+        gate.release_gate()
+
+
+@pytest.fixture(autouse=True)
 def _bulk_pass_process_state():
     """#1157: forget the high-memory admission point and the bulk
     coordinator, both process-wide. An in-process dashboard enables the
@@ -927,7 +981,7 @@ def reset_snapshot_cache_test_state() -> None:
             _reset()
     # #1124: only after every clear returned, back to "no accelerator filled
     # yet". Left at an exact-money test's True, a later non-exact test's
-    # first guard call clears that test's own seeds (broad run #1123); False
+    # first guard call clears that test's own seeds (#1123); False
     # would do the same to the next exact-money test.
     _sc._ACCELERATOR_MONEY["exact"] = None
 
@@ -960,8 +1014,7 @@ def _reset_snapshot_dispatch_state():
             pass
     # #1196: the failed-walk record is process-wide by design, so a test
     # whose refresh walk failed would otherwise hold that provider degraded
-    # in every later test on its worker (the landing gate's
-    # test_the_published_envelope_is_unchanged_by_the_recorder).
+    # in every later test on its worker.
     _serving = sys.modules.get("_cctally_read_model_serving")
     if _serving is not None:
         _serving.forget_failed()
@@ -1307,8 +1360,7 @@ def redirect_paths(ns, monkeypatch, tmp_path):
     introspect values (e.g. `ns["CONFIG_PATH"].read_text()`) see the
     fixture-redirected paths instead of stale module-load snapshots.
     Tests must STILL patch via `monkeypatch.setattr(_cctally_core,
-    "X", v)` (the AST guard at `test_kernel_extraction_invariants.py`
-    enforces this for `test_*.py` files; conftest itself is exempt).
+    "X", v)`; conftest itself is exempt.
 
     Note: ``CHANGELOG_PATH`` is intentionally NOT redirected. It
     resolves to ``<repo>/CHANGELOG.md`` based on the binary's own
@@ -1430,6 +1482,11 @@ def redirect_paths(ns, monkeypatch, tmp_path):
         "TELEMETRY_LAST_BEAT_PATH": share / "telemetry.last-beat",
         "TELEMETRY_NOTICE_SHOWN_PATH": share / "telemetry.notice-shown",
         "TELEMETRY_FIRST_SEEN_PATH": share / "telemetry.first-seen",
+        "PRICING_PACK_PATH": share / "pricing-pack-v1.json",
+        "PRICING_UPDATE_STATE_PATH": share / "pricing-update-state.json",
+        "PRICING_UPDATE_LAST_FETCH_PATH": share / "pricing-update.last-fetch",
+        "PRICING_UPDATE_LOCK_PATH": share / "pricing-update.lock",
+        "PRICING_NOTICE_PATH": share / "pricing-notice.json",
         "CLAUDE_SETTINGS_PATH": tmp_path / ".claude" / "settings.json",
     }
 
@@ -1441,8 +1498,7 @@ def redirect_paths(ns, monkeypatch, tmp_path):
         # paths. NOT a second patch target — only the `_cctally_core`
         # patch above propagates to actual readers. This mirror is for
         # test introspection only; per-test `setitem(ns, "<PROMOTED>",
-        # …)` from a test_*.py file is still forbidden (AST guard at
-        # `tests/test_kernel_extraction_invariants.py`).
+        # …)` from a test_*.py file is still forbidden.
         monkeypatch.setitem(ns, name, value)
 
     # Note: `_cctally_db` used to require sibling-side re-patching of
@@ -1840,18 +1896,6 @@ def private_corpus(tmp_path):
         return data_dir
 
     return _build
-
-
-@pytest.fixture(scope="session")
-def tiny_corpus(shared_corpus):
-    """The built `tiny` corpus data dir — the cheap half of the >=10x pair.
-
-    Spec §7.1 needs one tick over two corpora whose Claude AND Codex row counts
-    differ by at least 10x. `tiny` and `small` differ by 14.3x and 12.5x and
-    both build in the ordinary suite; `large` is the maintainer receipt and is
-    far too slow for a gate under the pytest phase's --timeout=120.
-    """
-    return shared_corpus("tiny")
 
 
 # ── #825/#832 account-bound statusline spool helpers ──────────────────────

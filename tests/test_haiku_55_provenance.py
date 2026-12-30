@@ -6,7 +6,9 @@ a used token class at zero. For Claude Haiku 5.5 that rule must cover the four
 1-hour write rate, and a malformed or mixed declaration must count as a
 violation. The per-entry predicate must judge the card the entry was actually
 priced with (the selected one), and refuse a malformed declaration. The four
-Claude Sonnet 4/4.5 cards declare the same tier at 200,000 tokens.
+Claude Sonnet 4/4.5 cards declare the same tier at 200,000 tokens, and the
+three Claude 4.6 cards declared it until 13 March 2026 (#1231), so an entry's
+time decides which of their rates it is judged against.
 """
 from __future__ import annotations
 
@@ -77,7 +79,7 @@ def _haiku_violations(card):
 def _entry(**kw):
     base = dict(model=HAIKU, input_tokens=40_001, output_tokens=1_000,
                 cache_creation_tokens=40_000, cache_read_tokens=20_000,
-                cache_1h_tokens=20_000, speed=None)
+                cache_1h_tokens=20_000, speed=None, timestamp=None)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -219,6 +221,9 @@ SONNET_CARD = {**SONNET_FLAT,
 READ_200K = READ_TIER.replace("100k", "200k")
 STRAY_200K = STRAY.replace("100k", "200k")
 DERIVED_1H_200K = "cache_write_1h_above_200k_tokens"
+ENDS_AT = "whole_request_premium_ends_at"
+BEFORE_END = "2026-03-13T17:19:00.999999Z"
+AT_END = "2026-03-13T17:19:01Z"
 
 
 def _sonnet_card(drop=(), **changes):
@@ -256,10 +261,18 @@ def test_live_sonnet_cards_are_accepted_long_and_short():
      [*SONNET_TIER_KEYS, MARKER, DERIVED_1H_200K, STRAY_200K]),
     ({**SONNET_FLAT, "input_cost_per_token_above_300k_tokens": 6e-06},
      [MARKER, "input_cost_per_token_above_300k_tokens"]),
+    # #1231 A6: the end of a tier that no longer applies.
+    ({**SONNET_FLAT, ENDS_AT: AT_END}, [MARKER, ENDS_AT]),
+    (_sonnet_card(drop=(READ_200K,), **{ENDS_AT: AT_END}), [READ_200K]),
+    (_sonnet_card(**{ENDS_AT: 1773422341}), [ENDS_AT]),
+    (_sonnet_card(**{ENDS_AT: "2026-03-13T17:19:01"}), [ENDS_AT]),
+    (_sonnet_card(**{ENDS_AT: "not-a-time"}), [ENDS_AT]),
 ], ids=["no marker", "one orphan rate", "three of four rates", "mixed tiers",
         "marker True", "marker float", "marker of no tier",
         "missing base rate", "only an unrecognised 200K field",
-        "only a field of no tier"])
+        "only a field of no tier", "end without a tier",
+        "end with three of four rates", "end an integer",
+        "end without an offset", "end not a time"])
 def test_malformed_sonnet_declaration_is_reported_and_refused(card, expected):
     """Detects a malformed 200K declaration that provenance accepts, so that a
     genuine $0 close reads as proof of a missing card."""
@@ -287,3 +300,25 @@ def test_sonnet_entry_is_judged_at_the_card_its_prompt_selects():
     zero_premium = _sonnet_card(**{READ_200K: 0.0})
     assert not prov.claude_entry_rates_positive(zero_premium, short, live)
     assert not prov.claude_entry_rates_positive(zero_premium, long, live)
+
+
+@pytest.mark.parametrize("model", ("claude-opus-4-6", "claude-sonnet-4-6"))
+def test_claude_46_entry_is_judged_at_the_card_its_time_selects(model):
+    """Detects a retained Claude 4.6 close of early 2026 judged at rates that
+    did not price it: with a zero STANDARD read rate, a 250,000-token request
+    was read at the premium rate before the premium ended and at the zero rate
+    from then on, and a fast request always at the zero rate (#1231 A5)."""
+    live = pricing.current_pricing_snapshot()
+    assert [v for v in prov.claude_card_rate_violations(live)
+            if v[0] == model] == []
+    card = {**live.claude_pricing[model], "cache_read_input_token_cost": 0.0}
+    usage = dict(model=model, input_tokens=150_000, output_tokens=10_000,
+                 cache_creation_tokens=0, cache_read_tokens=100_000)
+
+    def accepted(**kw):
+        return prov.claude_entry_rates_positive(
+            card, _entry(**usage, **kw), live)
+
+    assert accepted(timestamp=BEFORE_END)
+    assert not accepted(timestamp=AT_END)
+    assert not accepted(timestamp=BEFORE_END, speed="fast")

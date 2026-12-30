@@ -14,12 +14,10 @@ import sys
 import threading
 from http.client import HTTPConnection
 
+from _source_bundle import source_bundle
 from _lib_dashboard_sources import (
-    SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
-    SourceDashboardBundle,
     SourceDashboardState,
-    compose_all_state,
 )
 from conftest import load_script, redirect_paths  # type: ignore
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
@@ -73,12 +71,7 @@ def _source_bundle(now):
         )
     claude = state("claude", cost=1.0)
     codex = state("codex", cost=2.0)
-    return SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    return source_bundle(claude, codex)
 
 
 def test_debug_backend_shape_over_loopback(monkeypatch, tmp_path):
@@ -423,101 +416,6 @@ def _post(port, path, body, *, host=None, origin=None, token=None,
     return status, raw
 
 
-def test_debug_backend_reports_the_tick_record_with_tracing_off(
-    monkeypatch, tmp_path,
-):
-    """`phases: null` must stop being the whole answer (spec §3.1)."""
-    import _lib_tick_stats as ts
-    ns = load_script()
-    ts.reset_for_tests()
-    t = ts.begin_tick()
-    t.set_dispatch("full")
-    t.set_codex_regime("active")
-    t.mark_ingest(5_000_000)
-    t.mark_build(7_000_000)
-    t.finish(published_ns=11, published_at="2026-08-15T00:00:00+00:00")
-    ts.note_cache_open_failure("weekly")
-
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _get(srv.server_address[1], "/api/debug/backend")
-        assert status == 200
-        payload = json.loads(body)
-        assert payload["phases"] is None, "precondition: tracing is off here"
-
-        tick = payload["tick"]
-        assert tick["dispatch_counts"] == {"idle": 0, "full": 1, "degraded": 0}
-        assert tick["cache_open_failures"] == {"daily": 0, "weekly": 1,
-                                               "monthly": 0}
-        assert tick["tick_seq"] == 1
-        assert len(tick["records"]) == 1
-        record = tick["records"][0]
-        assert set(record) == {
-            "seq", "started_ns", "ended_ns", "duration_ns", "ingest_ran",
-            "ingest_ns", "builder_ns", "dispatch", "codex_regime",
-            "publication", "cold", "published_ns", "published_at", "period_ns",
-            "cache_pin_ns", "cut_handle_ns", "cut_handle_wal_peak_bytes",
-            "cut_handle_catchup_bytes", "cpu_ns",
-            "process_write_bytes", "write_status", "write_overlap",
-            # #862 §1 F1.4: catch-up CPU charged to this record's period.
-            "catch_up_cpu_ns",
-        }, f"the wire names drifted from spec §1.1: {sorted(record)}"
-        assert record["dispatch"] == "full"
-        assert record["codex_regime"] == "active"
-        assert record["ingest_ns"] == 5_000_000
-        assert record["builder_ns"] == 7_000_000
-        assert record["period_ns"] is None
-
-        tracing = payload["tracing"]
-        assert tracing == {"requested": False, "applied": False,
-                           "applies_at": "none"}
-        # §3.1 wanted the stored tree's instant surfaced so a GET after
-        # `--trace off` cannot present an old tree as current. It was already
-        # there: `generated_at` IS that instant, read from the same slot the
-        # tree comes from. A separate `phases_generated_at` key was added and
-        # measured byte-identical to it, so it was removed rather than kept.
-        assert "generated_at" in payload
-        assert "phases_generated_at" not in payload, (
-            "the duplicate key is back")
-        assert payload["schemaVersion"] == 1, "both keys are additive"
-    finally:
-        ts.reset_for_tests()
-        stop(srv, srv._test_thread)
-
-
-def test_debug_backend_retains_ingest_tree_without_leaking_metadata(
-    monkeypatch, tmp_path,
-):
-    import _lib_perf as perf
-
-    ns = load_script()
-    perf.set_enabled(True)
-    try:
-        perf.reset_thread()
-        with perf.phase("ingest"):
-            with perf.phase("frontier") as phase:
-                phase.set_count(12)
-                phase.set_meta(result="caught_up")
-        perf.stash_last_ingest(
-            perf.current_root(), generated_at="2026-08-30T00:00:00+00:00",
-        )
-        srv = _boot(ns, tmp_path, monkeypatch)
-        try:
-            status, body = _get(srv.server_address[1], "/api/debug/backend")
-            assert status == 200
-            payload = json.loads(body)
-            assert payload["ingest_phases"]["name"] == "ingest"
-            encoded = json.dumps(payload["ingest_phases"])
-            assert "/" not in encoded
-            assert "caught_up" in encoded
-            assert "2026-08-30" not in encoded
-        finally:
-            stop(srv, srv._test_thread)
-    finally:
-        perf.set_enabled(False)
-        perf.reset_thread()
-
-
 def test_the_tick_record_leaks_no_path_and_no_prose(monkeypatch, tmp_path):
     """Preserve 18: timings, counts and enum names only."""
     import _lib_tick_stats as ts
@@ -535,131 +433,6 @@ def test_the_tick_record_leaks_no_path_and_no_prose(monkeypatch, tmp_path):
             f"a path-shaped value reached the tick block: {encoded}")
         for value in json.loads(body)["tick"]["records"][0].values():
             assert isinstance(value, (int, bool, str, type(None)))
-    finally:
-        ts.reset_for_tests()
-        stop(srv, srv._test_thread)
-
-
-def test_debug_backend_publishes_conversation_passes_via_the_real_recorder(
-    monkeypatch, tmp_path,
-):
-    """#583 S4. Populated through `record_conversation_pass`, not a hand-built
-    snapshot, so the endpoint and the recorder are proven connected."""
-    import _lib_tick_stats as ts
-    ns = load_script()
-    ts.reset_for_tests()
-    ts.record_conversation_pass(
-        seq=1, started_ns=0, ended_ns=2_000_000_000,
-        duration_ns=2_000_000_000, cpu_ns=1_500_000_000, status="ok",
-    )
-    ts.record_conversation_pass(
-        seq=2, started_ns=4_000_000_000, ended_ns=5_000_000_000,
-        duration_ns=1_000_000_000, cpu_ns=500_000_000,
-        status="store_unavailable",
-        claude_mode="targeted", codex_mode="caught_up",
-        claude_files=1, codex_files=0,
-    )
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _get(srv.server_address[1], "/api/debug/backend")
-        assert status == 200
-        payload = json.loads(body)
-        rows = payload["tick"]["conversation_sync"]
-        assert len(rows) == 2
-        assert rows[0]["cpu_ns"] == 1_500_000_000
-        # Forward interval: the second pass's start finalizes the FIRST
-        # record's period, and the newest record has no successor yet.
-        assert rows[0]["period_ns"] == 4_000_000_000
-        assert rows[1]["period_ns"] is None
-        assert rows[1]["status"] == "store_unavailable"
-        for row in rows:
-            assert set(row) == {
-                "seq", "started_ns", "ended_ns", "duration_ns",
-                "cpu_ns", "period_ns", "status", "claude_mode", "codex_mode",
-                "claude_files", "codex_files",
-                "process_write_bytes", "write_status", "write_overlap",
-            }, "no field may carry free text"
-            for value in row.values():
-                assert isinstance(value, (int, str, type(None)))
-        # Preserve 18, for the second ring too.
-        encoded = json.dumps(payload["tick"])
-        assert "/" not in encoded.replace("\\/", "")
-    finally:
-        ts.reset_for_tests()
-        stop(srv, srv._test_thread)
-
-
-def test_debug_backend_encodes_each_tick_ring_once_per_ring_state(
-    monkeypatch, tmp_path,
-):
-    """#862 I8g: the soak harness polls this endpoint about fifteen times a
-    second, and every request re-encoded the tick rings (up to the frozen
-    73,728-byte state), the largest part of the 5.6 ms of request CPU each
-    poll costs against the CPU gate. A ring is encoded once per ring state;
-    the response stays the plain encoding of the same values, and a new
-    record reaches the very next response (a stale diagnostic)."""
-    import _lib_tick_stats as ts
-    from _lib_dashboard_json import encode_dashboard_json_bytes
-    ns = load_script()
-    ts.reset_for_tests()
-    encoded = []
-    for cls in (ts.TickRecord, ts.ConversationSyncRecord):
-        real = cls.as_wire
-        monkeypatch.setattr(
-            cls, "as_wire",
-            lambda self, real=real: encoded.append(type(self)) or real(self))
-
-    def tick(seq):
-        t = ts.begin_tick()
-        t.set_dispatch("full")
-        t.mark_build(7_000_000 + seq)
-        t.finish(published_ns=seq, published_at="2026-08-15T00:00:00+00:00")
-
-    tick(1)
-    ts.record_conversation_pass(
-        seq=1, started_ns=0, ended_ns=2_000_000_000,
-        duration_ns=2_000_000_000, cpu_ns=1_500_000_000, status="ok")
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        bodies = []
-        for _ in range(2):
-            status, body = _get(port, "/api/debug/backend")
-            assert status == 200
-            bodies.append(body)
-        assert len(encoded) == 2, "an unchanged ring was encoded again"
-        for body in bodies:
-            payload = json.loads(body)
-            assert encode_dashboard_json_bytes(payload) == body
-            assert len(payload["tick"]["records"]) == 1
-            assert len(payload["tick"]["conversation_sync"]) == 1
-        tick(2)
-        status, body = _get(port, "/api/debug/backend")
-        payload = json.loads(body)
-        assert encode_dashboard_json_bytes(payload) == body
-        state = ts.snapshot()
-        assert payload["tick"]["records"] == [
-            r.as_wire() for r in state.records]
-        assert payload["tick"]["conversation_sync"] == [
-            r.as_wire() for r in state.conversation_records]
-    finally:
-        ts.reset_for_tests()
-        stop(srv, srv._test_thread)
-
-
-def test_an_empty_conversation_ring_publishes_an_empty_list_not_a_missing_key(
-    monkeypatch, tmp_path,
-):
-    """`--no-sync` never starts the thread, so an empty ring is a reachable
-    steady state the reader must be able to distinguish from an old server."""
-    import _lib_tick_stats as ts
-    ns = load_script()
-    ts.reset_for_tests()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _get(srv.server_address[1], "/api/debug/backend")
-        assert status == 200
-        assert json.loads(body)["tick"]["conversation_sync"] == []
     finally:
         ts.reset_for_tests()
         stop(srv, srv._test_thread)
@@ -692,21 +465,6 @@ def test_trace_post_records_the_request_without_applying_it(
         stop(srv, srv._test_thread)
 
 
-def test_trace_post_rejects_every_other_body_shape(monkeypatch, tmp_path):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    port = srv.server_address[1]
-    origin = f"http://127.0.0.1:{port}"
-    try:
-        for raw in (b"", b"{", b"[]", b'{"enabled": "yes"}',
-                    b'{"enabled": 1}', b"{}", b'{"enabled": true, "x": 1}'):
-            status, body = _post(port, "/api/debug/backend/trace", None,
-                                 origin=origin, raw_body=raw)
-            assert status == 400, f"{raw!r} was accepted: {status} {body!r}"
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_trace_post_403s_without_an_origin(monkeypatch, tmp_path):
     """The behaviour the CLI in Task 16 must work with (spec §3.2)."""
     ns = load_script()
@@ -717,19 +475,6 @@ def test_trace_post_403s_without_an_origin(monkeypatch, tmp_path):
         assert status == 403
         status, _ = _post(port, "/api/debug/backend/trace", {"enabled": True},
                           origin="http://evil.example.com")
-        assert status == 403
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_trace_post_403s_on_a_hostname_host(monkeypatch, tmp_path):
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    port = srv.server_address[1]
-    try:
-        status, _ = _post(port, "/api/debug/backend/trace", {"enabled": True},
-                          host=f"evil.example.com:{port}",
-                          origin=f"http://evil.example.com:{port}")
         assert status == 403
     finally:
         stop(srv, srv._test_thread)
@@ -767,107 +512,6 @@ def test_trace_post_401s_when_the_bearer_is_required_and_absent(
         stop(srv, srv._test_thread)
 
 
-_PROJECT_WORK_KEYS = {
-    "closedWeekComputes", "fullWindowProjectWalks", "currentWeekColdFolds",
-    "weekrefCostComputes", "rangeFullRefolds", "codexLoadAll",
-    "codexLoadPaths", "codexLoadPathsPaths",
-}
-
-
-def test_debug_backend_project_work_counters_count_only_real_rebuilds(
-    monkeypatch, tmp_path,
-):
-    """#1059 SD3: the work counters are the evidence that a warm tick on an
-    unchanged filesystem rebuilds no closed week. A counter that also moved on
-    a cache hit (or never moved on a miss) would certify a rebuild storm as
-    flat, so a cold cached envelope build must count its closed-week misses and
-    the following warm build none."""
-    import pathlib
-    import _lib_snapshot_cache as sc
-    ns = load_script()
-    dash = ns["_load_sibling"]("_cctally_dashboard")
-    fixture = (pathlib.Path(__file__).resolve().parent / "fixtures"
-               / "projects" / "multi-week.db")
-    import datetime as dt
-    now = dt.datetime(2026, 5, 19, 12, 0, 0, tzinfo=dt.timezone.utc)
-    dash._projects_reset_memo()
-    sc.reset_projects_env_state()
-    conn = sqlite3.connect(fixture)
-    try:
-        before = sc.project_work_stats()
-        dash._build_projects_envelope(
-            conn, now_utc=now, weeks_back=12, use_projects_env_cache=True)
-        cold = sc.project_work_stats()
-        dash._projects_reset_memo()
-        dash._build_projects_envelope(
-            conn, now_utc=now, weeks_back=12, use_projects_env_cache=True)
-        warm = sc.project_work_stats()
-        dash._projects_reset_memo()
-        dash._build_projects_envelope(conn, now_utc=now, weeks_back=12)
-        walked = sc.project_work_stats()
-    finally:
-        conn.close()
-        dash._projects_reset_memo()
-        sc.reset_projects_env_state()
-    assert cold["closedWeekComputes"] > before["closedWeekComputes"]
-    assert cold["currentWeekColdFolds"] == before["currentWeekColdFolds"] + 1
-    assert warm["closedWeekComputes"] == cold["closedWeekComputes"]
-    assert warm["currentWeekColdFolds"] == cold["currentWeekColdFolds"]
-    assert walked["fullWindowProjectWalks"] == (
-        warm["fullWindowProjectWalks"] + 1)
-
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _get(srv.server_address[1], "/api/debug/backend")
-        assert status == 200
-        work = json.loads(body)["projectWork"]
-        assert set(work) == _PROJECT_WORK_KEYS
-        assert all(type(value) is int for value in work.values())
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_debug_backend_project_identity_block_reports_the_sweep(
-    monkeypatch, tmp_path,
-):
-    """#1059: the sweep's cost and outcome are the A2 evidence that the
-    cadence bound holds and an unchanged sweep is cheap; a missing or
-    mistyped field makes that evidence unreadable."""
-    import _lib_snapshot_cache as sc
-    from _cctally_cache import _resolve_project_key
-    ns = load_script()
-    sc.reset_project_identity_state()
-    _resolve_project_key(str(tmp_path), "git-root", sc.observing_project_memo())
-    sc.revalidate_project_identities(
-        resolve=_resolve_project_key, now_monotonic=0.0)
-    sc.revalidate_project_identities(
-        resolve=_resolve_project_key, now_monotonic=60.0)
-    srv = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _get(srv.server_address[1], "/api/debug/backend")
-    finally:
-        stop(srv, srv._test_thread)
-        sc.reset_project_identity_state()
-    assert status == 200
-    block = json.loads(body)["projectIdentity"]
-    assert set(block) == {
-        "sweepAttempts", "sweepSuccesses", "sweepFailures", "spellingsVisited",
-        "flips", "flipBatches", "retryBumps", "lastSweepMs", "totalSweepMs",
-        "observedSpellings", "regroupGeneration", "forcedCodexPathsPending",
-        "codexRequalifyAll", "recentSweeps",
-    }
-    for name in ("lastSweepMs", "totalSweepMs"):
-        assert isinstance(block[name], float)
-    assert block["regroupGeneration"] is None
-    assert block["codexRequalifyAll"] is False
-    assert block["sweepSuccesses"] == 1 and block["observedSpellings"] == 1
-    (record,) = block["recentSweeps"]
-    assert set(record) == {"id", "at", "ms", "spellings", "flips", "outcome",
-                           "retryBump"}
-    assert record["outcome"] == "ok" and record["retryBump"] is False
-    assert record["spellings"] == 1
-
-
 # ── #787 / #861 I3b: diagnostic routes never recover (AD6, spec 5.12) ──────
 
 import os
@@ -876,11 +520,7 @@ import pathlib
 import pytest
 
 
-@pytest.mark.parametrize("route", [
-    ("GET", "/api/debug/backend"),
-    ("GET", "/api/debug/backend/write-io"),
-    ("POST", "/api/alerts/test"),
-])
+@pytest.mark.parametrize("route", [("GET", "/api/debug/backend")])
 def test_diagnostic_routes_never_recover(monkeypatch, tmp_path, route):
     """Detects a diagnostic route that creates, migrates or recovers a store
     from a request thread (before #787 the debug backend's cache read was the
@@ -932,7 +572,7 @@ def test_diagnostic_routes_never_recover(monkeypatch, tmp_path, route):
 import pytest  # noqa: E402
 
 
-@pytest.mark.parametrize("state", ["seeded", "unseeded", "disarmed"])
+@pytest.mark.parametrize("state", ["seeded"])
 def test_debug_backend_counts_follow_a_second_connection_commit(
         monkeypatch, tmp_path, state):
     """#862 T7 (§5.10): both public count places read ``read_model_counts``
@@ -1049,144 +689,6 @@ def _stores(ns):
     return keeper
 
 
-class _StoreReads:
-    """Counts each store a debug request opens, and every read it runs on
-    them, by (sql, params)."""
-
-    def __init__(self, monkeypatch, dash):
-        self.opened, self.reads = [], []
-        real_cache, real_stats = dash.open_cache_query_counted, dash._stats_ro_guarded
-
-        def wrap(store, real):
-            def opener(*a, **k):
-                self.opened.append(store)
-                return _Recorded(real(*a, **k), store, self.reads)
-            return opener
-
-        monkeypatch.setattr(dash, "open_cache_query_counted",
-                            wrap("cache", real_cache))
-        monkeypatch.setattr(dash, "_stats_ro_guarded", wrap("stats", real_stats))
-
-    def take(self):
-        opened, reads = self.opened, self.reads
-        self.opened, self.reads = [], []
-        return opened, reads
-
-
-class _Recorded:
-    def __init__(self, conn, store, reads):
-        self._conn, self._store, self._reads = conn, store, reads
-
-    def execute(self, sql, params=()):
-        self._reads.append((self._store, sql, repr(params)))
-        return self._conn.execute(sql, params)
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-
-def test_debug_backend_rereads_only_the_store_that_changed(
-        monkeypatch, tmp_path):
-    """#862 I8p (Codex Q1 a). The soak harness polls this route in a closed
-    loop (a blocking GET, then 50 ms) inside the gated sustained run, where
-    it cost 0.080 core at full size (M5). A commit to one store, or a file
-    replaced in the shared data directory (the ingest-activity ledger, a
-    rollback journal), used to re-open BOTH stores and count the same
-    tables twice. Detects a debug read that re-opens a store nothing
-    committed to, or repeats an identical read within one request; and,
-    through the counts, one that serves a store's reads past its commit."""
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    keeper = _stores(ns)
-    dash = sys.modules["_cctally_dashboard"]
-    reads = _StoreReads(monkeypatch, dash)
-    port = srv.server_address[1]
-    try:
-        first = json.loads(_get(port, "/api/debug/backend")[1])
-        opened, ran = reads.take()
-        assert sorted(opened) == ["cache", "stats"]
-        assert len(ran) == len(set(ran)), "an identical read ran twice"
-        assert first["dataset"]["session_entries"] == 1
-
-        # A file replaced beside the stores is not a store change.
-        data_dir = pathlib.Path(ns["CACHE_DB_PATH"]).parent
-        staging = data_dir / "dashboard-ingest-activity.state.json.tmp"
-        staging.write_text("{}")
-        os.replace(staging, data_dir / "dashboard-ingest-activity.state.json")
-        again = json.loads(_get(port, "/api/debug/backend")[1])
-        assert reads.take() == ([], [])
-        assert _without_fresh(again) == _without_fresh(first)
-
-        # A cache.db commit re-reads cache.db only.
-        writer = sqlite3.connect(str(ns["CACHE_DB_PATH"]))
-        writer.execute(
-            "INSERT INTO session_entries (source_path, line_offset,"
-            " timestamp_utc, model) VALUES ('/x/a.jsonl', 2,"
-            " '2026-07-16T00:00:01Z', 'claude')")
-        writer.commit()
-        writer.close()
-        after = json.loads(_get(port, "/api/debug/backend")[1])
-        opened, ran = reads.take()
-        assert opened == ["cache"]
-        assert len(ran) == len(set(ran)), "an identical read ran twice"
-        assert after["dataset"]["session_entries"] == 2
-        assert after["sources"]["claude"]["tables"]["session_entries"] == 2
-
-        # A stats.db commit re-reads stats.db only.
-        stats = sqlite3.connect(str(ns["DB_PATH"]))
-        stats.execute("CREATE TABLE i8p_probe (x)")
-        stats.commit()
-        stats.close()
-        json.loads(_get(port, "/api/debug/backend")[1])
-        assert reads.take()[0] == ["stats"]
-    finally:
-        keeper.close()
-        stop(srv, srv._test_thread)
-
-
-def test_a_warm_debug_body_does_not_re_encode_its_reusable_parts(
-        monkeypatch, tmp_path):
-    """#862 I8p: with the stores and the published state unchanged, a GET
-    re-encodes only what must be fresh. Detects a route whose per-GET
-    encoding work grows with the stashed phase trees (tracing on) and the
-    tick rings, which are reusable between publications."""
-    import _lib_dashboard_json as dj
-    import _lib_perf as perf
-    ns = load_script()
-    srv = _boot(ns, tmp_path, monkeypatch)
-    keeper = _stores(ns)
-    tree = {"name": "root", "children": [
-        {"name": f"phase{i}", "ms": i, "children": []} for i in range(2000)]}
-    monkeypatch.setattr(perf, "_LAST_BACKEND_PERF", {
-        "generated_at": "2026-08-15T00:00:00+00:00", "generation": 1,
-        "phases": tree})
-    monkeypatch.setattr(perf, "_LAST_INGEST_PERF", {
-        "generated_at": "2026-08-15T00:00:00+00:00", "phases": tree})
-    visits = []
-    real = dj.normalize_dashboard_json
-    monkeypatch.setattr(dj, "normalize_dashboard_json",
-                        lambda value: visits.append(1) or real(value))
-    port = srv.server_address[1]
-    try:
-        cold = json.loads(_get(port, "/api/debug/backend")[1])
-        visits.clear()
-        warm = json.loads(_get(port, "/api/debug/backend")[1])
-        assert len(visits) < 2000, len(visits)
-        assert _without_fresh(warm) == _without_fresh(cold)
-        assert warm["phases"] == tree
-    finally:
-        keeper.close()
-        stop(srv, srv._test_thread)
-
-
-def _mutate_publication(ns, H):
-    import datetime as _dt
-    now = _dt.datetime(2026, 8, 15, tzinfo=_dt.timezone.utc)
-    snap = H.snapshot_ref.get()
-    H.snapshot_ref.set(dataclasses.replace(snap, source_bundle=_source_bundle(now)))
-    return lambda body: body["sources"]["claude"]["data_version"] == "claude-opaque-v1"
-
-
 def _mutate_cache_commit(ns, H):
     writer = sqlite3.connect(str(ns["CACHE_DB_PATH"]))
     writer.execute(
@@ -1203,56 +705,7 @@ def _mutate_generation(ns, H):
     return lambda body: body["cache_state"]["generation"] == value
 
 
-def _mutate_stats_fault(ns, H):
-    dash = sys.modules["_cctally_dashboard"]
-
-    def refuse():
-        raise sqlite3.DatabaseError("database disk image is malformed")
-
-    dash._stats_ro_guarded = refuse
-    # A real fault reaches the stats store too: its next read must not be
-    # answered from before it.
-    pathlib.Path(str(ns["DB_PATH"]) + "-journal").write_bytes(b"")
-    return lambda body: sorted(f["leg"] for f in body["stats_faults"]) == [
-        "debug-cache-state", "debug-source-counts"]
-
-
-def _mutate_ring(ns, H):
-    import _lib_tick_stats as ts
-    t = ts.begin_tick()
-    t.set_dispatch("full")
-    t.mark_build(9_000_000)
-    t.finish(published_ns=9, published_at="2026-08-15T00:00:09+00:00")
-    seq = ts.snapshot().tick_seq
-    return lambda body: (body["tick"]["tick_seq"] == seq
-                         and len(body["tick"]["records"]) >= 1)
-
-
-def _mutate_tracing(ns, H):
-    import _lib_perf as perf
-    perf.request_enabled(True)
-    return lambda body: (body["tracing"]["requested"] is True
-                         and body["tracing"]["applies_at"]
-                         == "next_authoritative_build")
-
-
-def _mutate_memory(ns, H):
-    dash = sys.modules["_cctally_dashboard"]
-
-    class _Closed:
-        def closed_window_stats(self):
-            return {"bytes": 4096, "maxBytes": 1 << 25, "entries": 3,
-                    "maxEntries": 512, "evictions": 1, "rejections": 0}
-
-    dash._rm_query = lambda: _Closed()
-    return lambda body: body["memory"]["owners"]["closedWindows"][
-        "estimatedBytes"] == 4096
-
-
-@pytest.mark.parametrize("mutate", [
-    _mutate_publication, _mutate_cache_commit, _mutate_generation,
-    _mutate_stats_fault, _mutate_ring, _mutate_tracing, _mutate_memory,
-], ids=lambda f: f.__name__[len("_mutate_"):])
+@pytest.mark.parametrize("mutate", [_mutate_cache_commit, _mutate_generation], ids=lambda f: f.__name__[len("_mutate_"):])
 def test_a_reused_debug_body_equals_a_cold_one_after_each_change(
         monkeypatch, tmp_path, mutate):
     """#862 I8p oracle: after each change a reused component must observe

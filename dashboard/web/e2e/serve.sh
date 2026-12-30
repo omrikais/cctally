@@ -53,6 +53,7 @@ CODEX_ROOT_B="$RUNTIME/scratch/codex-b"
 export CODEX_HOME="$CODEX_ROOT_MAIN,$CODEX_ROOT_A,$CODEX_ROOT_B"
 export CCTALLY_DISABLE_DEV_AUTODETECT=1
 export CCTALLY_DISABLE_TELEMETRY=1
+export CCTALLY_DISABLE_PRICING_UPDATES=1
 # #965: keep the fixed-date reader corpus durable without a persisted setting
 # (docs/fixtures-gotchas.md, "Conversation retention is off in test
 # environments (#965)"). CCTALLY_AS_OF below is unrelated and stays.

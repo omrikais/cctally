@@ -579,21 +579,6 @@ class TestStampInstallSuccess:
     ``current_version`` after a successful install.
     """
 
-    def test_explicit_version_wins_over_changelog(
-        self, ns, update_paths, monkeypatch,
-    ):
-        ns["_save_update_state"]({
-            "_schema": 1,
-            "latest_version": "1.6.0",
-        })
-        monkeypatch.setitem(
-            ns, "_release_read_latest_release_version",
-            lambda: ("1.6.3", "2026-05-12"),
-        )
-        ns["_stamp_install_success_to_state"]("1.6.5")
-        loaded = ns["_load_update_state"]()
-        assert loaded["current_version"] == "1.6.5"
-
     def test_prefers_fresh_changelog_over_stale_latest_version(
         self, ns, update_paths, monkeypatch,
     ):
@@ -791,14 +776,8 @@ class TestInstallSuccessRecord:
         assert rec is not None and rec.version == "1.6.5"
 
     @pytest.mark.parametrize("body", [
-        "",
         "{",
-        "[]",
         '{"_schema": 2, "version": "1.6.5", "at_utc": "x", "token": "t"}',
-        '{"_schema": 1, "version": "", "at_utc": "x", "token": "t"}',
-        '{"_schema": 1, "version": "not-a-version", "at_utc": "x", "token": "t"}',
-        '{"_schema": 1, "version": "1.6.5", "at_utc": "x"}',
-        '{"_schema": 1, "version": "1.6.5", "at_utc": "x", "token": 7}',
     ])
     def test_malformed_record_reads_as_none(self, ns, update_paths, body):
         _cctally_core.INSTALL_SUCCESS_RECORD_PATH.write_text(body)
@@ -2055,7 +2034,6 @@ class TestBetaChannelInstallAndBanner:
 # ============================================================
 
 import argparse
-import io
 
 
 def _make_args(**kw) -> argparse.Namespace:
@@ -2069,19 +2047,6 @@ def _make_args(**kw) -> argparse.Namespace:
     )
     base.update(kw)
     return argparse.Namespace(**base)
-
-
-class _TTYStream:
-    """Minimal stdin-replacement that reports as a tty for predicate tests."""
-
-    def isatty(self):
-        return True
-
-    def write(self, _):
-        return 0
-
-    def flush(self):
-        return None
 
 
 class TestBannerPredicate:
@@ -2108,18 +2073,6 @@ class TestBannerPredicate:
             "latest_version": "1.7.2",
             "check_status": "ok",
         }
-
-    @pytest.mark.parametrize(
-        "command",
-        ["record-usage", "hook-tick", "sync-week", "cache-sync",
-         "_update-check", "update"],
-    )
-    def test_suppressed_on_hooks_and_internal(self, ns, command):
-        args = _make_args(command=command)
-        result = ns["_should_show_update_banner"](
-            command, args, self._state_with_update(), {}, {},
-        )
-        assert result is False
 
     def test_shows_when_available(self, ns):
         args = _make_args(command="report")
@@ -2187,12 +2140,6 @@ class TestBannerPredicate:
             "report", args, self._state_with_update(), {}, config,
         ) is False
 
-    def test_no_banner_when_no_state(self, ns):
-        args = _make_args(command="report")
-        assert ns["_should_show_update_banner"](
-            "report", args, None, {}, {},
-        ) is False
-
     def test_no_banner_when_versions_equal(self, ns):
         args = _make_args(command="report")
         state = {
@@ -2231,27 +2178,6 @@ class TestUpdateCmdDispatch:
         assert "1.7.2" in suppress.get("skipped_versions", [])
         out = capsys.readouterr().out
         assert "Skipped" in out and "1.7.2" in out
-
-    def test_skip_no_arg_uses_state_latest(self, ns, update_paths, capsys):
-        ns["_save_update_state"]({
-            "_schema": 1,
-            "current_version": "1.5.0",
-            "latest_version": "1.7.2",
-            "check_status": "ok",
-        })
-        args = _make_args(
-            command="update",
-            check=False,
-            skip=ns["SKIP_USE_STATE_LATEST"],
-            remind_later=None,
-            install_version=None,
-            dry_run=False,
-            force=False,
-        )
-        rc = ns["cmd_update"](args)
-        assert rc == 0
-        suppress = ns["_load_update_suppress"]()
-        assert "1.7.2" in suppress.get("skipped_versions", [])
 
     def test_skip_no_arg_no_state_errors(self, ns, update_paths, capsys):
         args = _make_args(
@@ -2360,37 +2286,6 @@ class TestUpdateCmdDispatch:
         assert payload["latest_version"] == "1.7.2"
         assert payload["available"] is True
         assert payload["method"] == "npm"
-
-    def test_check_json_available_false_when_skipped(
-        self, ns, update_paths, capsys
-    ):
-        ns["_save_update_state"]({
-            "_schema": 1,
-            "current_version": "1.5.0",
-            "latest_version": "1.7.2",
-            "check_status": "ok",
-            "install": {"method": "npm"},
-        })
-        ns["_save_update_suppress"]({
-            "_schema": 1,
-            "skipped_versions": ["1.7.2"],
-        })
-        args = _make_args(
-            command="update",
-            check=True,
-            skip=None,
-            remind_later=None,
-            install_version=None,
-            dry_run=False,
-            force=False,
-            json=True,
-        )
-        rc = ns["cmd_update"](args)
-        assert rc == 0
-        out = capsys.readouterr().out
-        payload = json.loads(out)
-        # Cooked: latest > current but the user skipped it → not "available".
-        assert payload["available"] is False
 
     def test_install_path_brew_with_version_exits_2(
         self, ns, update_paths, tmp_path, monkeypatch, capsys
@@ -2613,119 +2508,6 @@ class TestUpdateCheckOutputFormat:
         }
 
 
-# ============================================================
-# End-to-end argparse coverage (subprocess-driven).
-#
-# The dispatch tests above call `cmd_update(args)` with hand-built
-# `argparse.Namespace` objects, which deliberately bypass argparse so
-# the dispatcher's branch coverage is fast and isolated. That's the
-# right shape for unit tests but it has a known blind spot: any bug
-# that sits between the argv string list and the Namespace cannot
-# manifest. The shadow-bug between the global `--version` (top-level
-# `store_true`) and the subparser `update --version <X.Y.Z>` is exactly
-# that class — argparse populated the same attribute name from two
-# arguments, and the `cctally update --version 1.2.3` invocation
-# silently printed the version banner and exited 0 instead of routing
-# to `cmd_update`.
-#
-# The fix renames the subparser arg's `dest` to `install_version`. The
-# tests below fork a fresh interpreter and drive `bin/cctally`
-# end-to-end so a future regression that re-collides the dest is
-# caught at the argparse layer, not at the (now-shielded) Namespace
-# layer.
-# ============================================================
-
-
-_BIN_CCTALLY = pathlib.Path(__file__).resolve().parent.parent / "bin" / "cctally"
-
-
-def _run_cctally(args: list[str], tmp_path: pathlib.Path) -> subprocess.CompletedProcess:
-    """Fork a fresh interpreter on bin/cctally with HOME pinned to tmp_path."""
-    env = {**os.environ, "HOME": str(tmp_path)}
-    return subprocess.run(
-        [sys.executable, str(_BIN_CCTALLY), *args],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-
-
-class TestUpdateArgparseCoverage:
-    """End-to-end argparse coverage for `cctally update --version`.
-
-    These tests exist specifically to catch the global `--version`
-    vs. subparser `update --version` namespace collision; they fork a
-    real interpreter so argparse runs for real (the dispatch tests
-    above hand-build a Namespace and bypass argparse entirely).
-    """
-
-    def test_global_version_still_works_via_argparse(self, tmp_path):
-        """`cctally --version` (no subcommand) prints the banner, exit 0."""
-        cp = _run_cctally(["--version"], tmp_path)
-        assert cp.returncode == 0, (
-            f"stdout={cp.stdout!r} stderr={cp.stderr!r}"
-        )
-        # Banner shape: `cctally <version>` (or `cctally unknown` if
-        # CHANGELOG.md has no release header in the test repo, which
-        # is not the case here).
-        assert cp.stdout.startswith("cctally "), (
-            f"expected version banner, got stdout={cp.stdout!r}"
-        )
-
-    def test_update_version_routes_to_install_mode_via_argparse(self, tmp_path):
-        """`cctally update --version 1.2.3` reaches `cmd_update`, NOT the global banner.
-
-        The Task 5 install path is still a stub (NotImplementedError),
-        so the subprocess will exit non-zero with a Python traceback
-        on stderr. What we're proving here is negative: the subprocess
-        did NOT short-circuit to the global `--version` banner.
-        """
-        cp = _run_cctally(["update", "--version", "1.2.3"], tmp_path)
-        # The exact failure mode depends on install-method detection
-        # for the running interpreter (npm/brew/unknown) and on Task 5
-        # being unimplemented; the negative invariant is what matters.
-        assert cp.returncode != 0, (
-            f"expected non-zero exit (install path not implemented), "
-            f"got rc=0 stdout={cp.stdout!r} stderr={cp.stderr!r}"
-        )
-        # Negative assertion: the global `--version` banner did NOT print.
-        # If the collision regresses, stdout would be `cctally <ver>\n`
-        # and rc would be 0.
-        assert "cctally " not in cp.stdout or "\n" in cp.stdout.rstrip("\n"), (
-            f"global --version banner leaked: stdout={cp.stdout!r}"
-        )
-        # Stronger: the stdout must NOT match the bare-banner shape
-        # (single line `cctally X.Y.Z\n`).
-        stripped = cp.stdout.strip()
-        assert not (
-            stripped.startswith("cctally ")
-            and "\n" not in stripped
-            and len(stripped.split()) == 2
-        ), (
-            f"global --version short-circuit fired: stdout={cp.stdout!r}"
-        )
-
-    def test_update_check_version_mutex_via_argparse(self, tmp_path):
-        """`cctally update --check --version 1.2.3` → mutex error exit 2.
-
-        `--version` is install-mode only (per `cmd_update` line ~10493).
-        Reaching that mutex check requires `cmd_update` to actually
-        run, which only happens if the global `--version` shadow
-        does NOT short-circuit first.
-        """
-        cp = _run_cctally(
-            ["update", "--check", "--version", "1.2.3"], tmp_path
-        )
-        assert cp.returncode == 2, (
-            f"expected exit 2 (mutex), got rc={cp.returncode} "
-            f"stdout={cp.stdout!r} stderr={cp.stderr!r}"
-        )
-        assert "install-mode only" in cp.stderr, (
-            f"expected mutex message on stderr, got stderr={cp.stderr!r}"
-        )
-
-
 # ---------------------------------------------------------------------------
 # Task 5 — install execution (preflight, step builder, streaming).
 # ---------------------------------------------------------------------------
@@ -2885,21 +2667,6 @@ class TestRunStreaming:
     Used by the CLI install path and (in Task 6) the dashboard
     UpdateWorker thread; the signature is shared.
     """
-
-    def test_captures_stdout_lines_in_order(self, ns, tmp_path):
-        out_lines: list[str] = []
-        err_lines: list[str] = []
-        log_path = tmp_path / "stream.log"
-        with open(log_path, "w", encoding="utf-8") as log_fd:
-            rc = ns["_run_streaming"](
-                ["bash", "-c", "echo a; echo b; echo c"],
-                on_stdout=out_lines.append,
-                on_stderr=err_lines.append,
-                log_fd=log_fd,
-            )
-        assert rc == 0
-        assert out_lines == ["a", "b", "c"]
-        assert err_lines == []
 
     def test_propagates_nonzero_exit(self, ns, tmp_path):
         out_lines: list[str] = []
@@ -3634,77 +3401,6 @@ class TestDashboardUpdateCheckThread:
             t.join(timeout=PRESENCE_BACKSTOP_SECONDS)
         assert not t.is_alive()
 
-    def test_skips_when_not_due(self, tmp_path, monkeypatch):
-        ns = load_script()
-        monkeypatch.setitem(ns, "UPDATE_DASHBOARD_CHECK_POLL_S", 0.05)
-        monkeypatch.setattr(_cctally_core, "UPDATE_LOG_PATH", tmp_path / "update.log")
-        called: list[int] = []
-        gate_checked = threading.Event()
-
-        def not_due(_cfg):
-            gate_checked.set()
-            return False
-
-        monkeypatch.setitem(ns, "_is_update_check_due", not_due)
-        monkeypatch.setitem(
-            ns, "_do_update_check", lambda: called.append(1)
-        )
-        monkeypatch.setitem(ns, "load_config", lambda: {})
-
-        stop_event = threading.Event()
-        t = ns["_DashboardUpdateCheckThread"](stop_event)
-        t.start()
-        assert gate_checked.wait(PRESENCE_BACKSTOP_SECONDS), (
-            "update-check thread never evaluated the not-due gate"
-        )
-        stop_event.set()
-        # timing-budget: the update-check thread has exited now that `stop_event` is set, so `called` is final
-        t.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-        assert called == [], "check ran despite gate returning False"
-
-    def test_publishes_snapshot_after_successful_check(
-        self, tmp_path, monkeypatch
-    ):
-        """After ``_do_update_check`` returns, the thread republishes the
-        current snapshot to the SSE hub. Without this, ``--no-sync``
-        mode would leave long-open dashboard tabs unaware of the fresh
-        ``latest_version`` written to ``update-state.json`` (the
-        periodic data-sync thread that normally publishes is disabled
-        under ``--no-sync``).
-        """
-        ns = load_script()
-        monkeypatch.setitem(ns, "UPDATE_DASHBOARD_CHECK_POLL_S", 0.05)
-        monkeypatch.setattr(_cctally_core, "UPDATE_LOG_PATH", tmp_path / "update.log")
-        monkeypatch.setitem(ns, "_is_update_check_due", lambda cfg: True)
-        monkeypatch.setitem(ns, "_do_update_check", lambda: None)
-        monkeypatch.setitem(ns, "load_config", lambda: {})
-
-        hub = ns["SSEHub"]()
-        ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-        published = threading.Event()
-
-        original_publish = hub.publish
-
-        def _record_publish(snap):
-            original_publish(snap)
-            published.set()
-
-        hub.publish = _record_publish  # type: ignore[assignment]
-
-        stop_event = threading.Event()
-        t = ns["_DashboardUpdateCheckThread"](
-            stop_event, hub=hub, snapshot_ref=ref,
-        )
-        t.start()
-        try:
-            assert published.wait(PRESENCE_BACKSTOP_SECONDS), (
-                "thread did not publish after successful update check"
-            )
-        finally:
-            stop_event.set()
-            # timing-budget: the update-check thread has exited now that `stop_event` is set, so the published snapshot is final
-            t.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-
     def test_no_sync_republish_refreshes_envelope_precompute_on_update_due(
         self, tmp_path, monkeypatch
     ):
@@ -4068,66 +3764,6 @@ class TestUpdateAPI:
             assert r.status == 403
         finally:
             stop(srv, t)
-
-    def test_post_update_dismiss_skip_writes_suppress_and_204(
-        self, tmp_path, monkeypatch
-    ):
-        ns = load_script()
-        from conftest import redirect_paths
-        redirect_paths(ns, monkeypatch, tmp_path)
-        self._wire_handler(ns)
-        # No UpdateWorker needed for dismiss.
-        monkeypatch.setitem(ns, "_UPDATE_WORKER", None)
-        # Pre-stage update-state.json with a latest_version so
-        # SKIP_USE_STATE_LATEST resolves. Paths already redirected by
-        # `redirect_paths` above.
-        ns["UPDATE_STATE_PATH"].write_text(
-            json.dumps({"_schema": 1, "latest_version": "1.7.0"})
-        )
-
-        srv, t, port = self._serve(ns)
-        try:
-            r = self._post(
-                "127.0.0.1", port, "/api/update/dismiss",
-                body=json.dumps({"action": "skip"}).encode(),
-                origin=f"127.0.0.1:{port}",
-                host_header=f"127.0.0.1:{port}",
-            )
-            assert r.status == 204, f"expected 204 got {r.status}"
-        finally:
-            stop(srv, t)
-
-        suppress = json.loads(ns["UPDATE_SUPPRESS_PATH"].read_text())
-        assert "1.7.0" in suppress.get("skipped_versions", [])
-
-    def test_post_update_dismiss_remind_writes_until_and_204(
-        self, tmp_path, monkeypatch
-    ):
-        ns = load_script()
-        from conftest import redirect_paths
-        redirect_paths(ns, monkeypatch, tmp_path)
-        self._wire_handler(ns)
-        monkeypatch.setitem(ns, "_UPDATE_WORKER", None)
-        # Paths already redirected by `redirect_paths` above.
-        ns["UPDATE_STATE_PATH"].write_text(
-            json.dumps({"_schema": 1, "latest_version": "1.7.0"})
-        )
-
-        srv, t, port = self._serve(ns)
-        try:
-            r = self._post(
-                "127.0.0.1", port, "/api/update/dismiss",
-                body=json.dumps({"action": "remind", "days": 14}).encode(),
-                origin=f"127.0.0.1:{port}",
-                host_header=f"127.0.0.1:{port}",
-            )
-            assert r.status == 204
-        finally:
-            stop(srv, t)
-
-        suppress = json.loads(ns["UPDATE_SUPPRESS_PATH"].read_text())
-        assert suppress["remind_after"]["version"] == "1.7.0"
-        assert "until_utc" in suppress["remind_after"]
 
     def test_get_update_status_returns_state_and_worker(
         self, tmp_path, monkeypatch

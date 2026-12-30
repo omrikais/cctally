@@ -45,6 +45,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import _cctally_core
+import _lib_data_dir
 import _lib_five_hour
 import _lib_statusline
 import _lib_statusline_candidates as _candidates
@@ -205,7 +206,11 @@ def cmd_statusline(args: argparse.Namespace) -> int:
     # plumbing); a missing/invalid PATH raises SystemExit(2) inside
     # `_load_config_from_explicit_path` so this call already enforces
     # exit-2 on a bad --config.
-    cfg = c._load_claude_config_for_args(args)
+    # #1001 §4.4: without its data folder the line is still rendered, from
+    # stdin and the flags alone, and nothing is read or written there.
+    has_folder = _lib_data_dir.still_admitted()
+    cfg = (c._load_claude_config_for_args(args)
+           if has_folder or getattr(args, "config", None) else {})
     sl_cfg = (cfg.get("statusline") or {}) if isinstance(cfg, dict) else {}
     if not isinstance(sl_cfg, dict):
         sl_cfg = {}
@@ -281,17 +286,22 @@ def cmd_statusline(args: argparse.Namespace) -> int:
 
     # Build injections (DB + transcript file IO).
     inj = _build_statusline_injections(warn_once)
+    if not has_folder:
+        inj = _statusline_injections_without_data(inj)
 
     # `_command_as_of()` honors the `CCTALLY_AS_OF` testing hook so the
     # golden harness can pin "now" for deterministic block-remaining and
     # 5h/7d countdown numbers. Falls back to wall-clock UTC otherwise.
     now = _command_as_of()
     try:
-        line = _lib_statusline.render_statusline(inp, sargs, inj, now)
+        line = _lib_statusline.render_statusline(
+            inp, sargs, inj, now, has_data=has_folder)
     except Exception as exc:  # pragma: no cover — defensive
         eprint(f"cctally statusline: render failed: {exc}")
         return 1
     print(line)
+    if not has_folder:
+        return 0
 
     # Persist the CC-provided rate_limits as the PRIMARY automatic usage
     # writer (spec 2026-07-17-usage-statusline-fallback). This is a pure
@@ -8581,7 +8591,9 @@ def _spawn_continuation(kind: str, fd: int, argument: "str | None" = None) -> bo
         subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
-            pass_fds=(fd,), env=env)
+            # #1001 §4.3: the data folder stays locked until the child, which
+            # is admitted by itself, has its own lock.
+            pass_fds=(fd, *_lib_data_dir.held_fds()), env=env)
         return True
     except Exception:
         return False
@@ -9471,6 +9483,19 @@ def _read_last_assistant_usage(transcript_path):
     return None
 
 
+def _statusline_injections_without_data(inj):
+    """``inj`` for a status line that may not use its data folder (#1001 §4.4).
+    The context share needs only the payload and Claude Code's transcript, so
+    that port stays. The cost ports are not called: `render_statusline` leaves
+    those amounts out."""
+    return dataclasses.replace(
+        inj,
+        hwm_clamp=lambda _five, _seven: (None, None),
+        db_latest_rate_limits=lambda: None,
+        quota_regimes=lambda: (),
+    )
+
+
 def _build_statusline_injections(warn_once):
     """Wire DB- and FS-backed implementations for the kernel's injection ports.
 
@@ -9525,6 +9550,7 @@ def _build_statusline_injections(warn_once):
             try:
                 total += c._calculate_entry_cost(
                     r[1], usage, mode="auto", cost_usd=r[6],
+                    request_at=r[0],
                 )
             except Exception:
                 continue
@@ -9563,6 +9589,7 @@ def _build_statusline_injections(warn_once):
                     continue
                 total += c._calculate_entry_cost(
                     e.model, e.usage, mode="auto", cost_usd=e.cost_usd,
+                    request_at=e.timestamp,
                 )
             except Exception:
                 continue
@@ -9610,6 +9637,22 @@ def _build_statusline_injections(warn_once):
                 return (float(b.cost_usd or 0.0), remaining_s, elapsed_s)
         return None
 
+    def _stored_reading_account(conn) -> "str | None":
+        """The account the stored readings of this render are limited to
+        (#1038), so that another one's percentage is not shown as this
+        session's. None reads every row: no other account is recorded, or
+        this one could not be resolved at this moment."""
+        import _cctally_account
+        account = _statusline_active_account()
+        if account is None:
+            return None
+        try:
+            scoped = _cctally_account.merged_data_may_be_anothers(
+                conn, "claude", account)
+        except sqlite3.Error:
+            scoped = False
+        return account if scoped else None
+
     def _hwm_clamp(five_resets, seven_resets):
         c = _cctally()
         five_hwm = None
@@ -9634,12 +9677,15 @@ def _build_statusline_injections(warn_once):
                     key = c._canonical_5h_window_key(int(five_resets))
                     # HELD-INCLUSIVE (#769 S11, #824): a five-hour maximum over
                     # a five-hour window, and a held row's five-hour value is
-                    # the writing tick's own.
+                    # the writing tick's own. Two accounts can share one
+                    # window key, so several accounts scope it (#1038).
+                    owner = _stored_reading_account(conn)
                     row = conn.execute(
                         "SELECT MAX(five_hour_percent) "
                         "FROM weekly_usage_snapshots "
-                        "WHERE five_hour_window_key = ?",
-                        (key,),
+                        "WHERE five_hour_window_key = ?"
+                        + ("" if owner is None else " AND account_key = ?"),
+                        (key,) if owner is None else (key, owner),
                     ).fetchone()
                     if row and row[0] is not None:
                         five_hwm = float(row[0])
@@ -9753,14 +9799,21 @@ def _build_statusline_injections(warn_once):
             # retires a stale replica in place (its five-hour fields NULL, its
             # weekly evidence kept), and a lagging capture can make that
             # retired row the newest one; a weekly-only observation is the
-            # same shape. Neither is a five-hour reading. This reader selects
-            # no account, so the selection adds no account predicate either.
-            five_reading = _lib_five_hour.latest_five_hour_reading(conn)
+            # same shape. Neither is a five-hour reading.
+            #
+            # #1038: with several accounts both legs take the active one's
+            # newest reading, the account the rate-change marker beside them
+            # belongs to.
+            owner = _stored_reading_account(conn)
+            five_reading = _lib_five_hour.latest_five_hour_reading(
+                conn, account_key=owner)
             weekly_row = conn.execute(
                 "SELECT weekly_percent, week_end_at, week_end_date "
                 "FROM weekly_usage_snapshots "
                 "WHERE weekly_observation_held = 0 "
-                "ORDER BY captured_at_utc DESC, id DESC LIMIT 1"
+                + ("" if owner is None else "AND account_key = ? ")
+                + "ORDER BY captured_at_utc DESC, id DESC LIMIT 1",
+                () if owner is None else (owner,),
             ).fetchone()
             if five_reading is None and not weekly_row:
                 return None
@@ -9797,6 +9850,14 @@ def _build_statusline_injections(warn_once):
                     seven_resets = int(end_dt.timestamp())
                 except Exception:
                     seven_resets = None
+            if owner is not None:
+                # Switching back to an account can reach a reading from long
+                # ago: one of a window that has reset is not current usage.
+                now_epoch = int(_command_as_of().timestamp())
+                if five_resets is not None and five_resets <= now_epoch:
+                    five_pct = five_resets = None
+                if seven_resets is not None and seven_resets <= now_epoch:
+                    seven_pct = seven_resets = None
             return (five_pct, five_resets, seven_pct, seven_resets)
         except Exception:
             return None
@@ -9875,16 +9936,38 @@ def _build_statusline_injections(warn_once):
         correction facts cannot be verified (no marker is asserted). The
         facts are read — through the fail-fast read-only opener, which never
         waits, recovers or writes — only when a change is active.
+
+        #1038: the regimes are the active account's own, the identity that
+        scopes the readings beside the marker (`rate_change_account`). The
+        gate that decides it needs the same facts connection, so a prompt
+        with no active change in either candidate bucket still opens no
+        store.
         """
         try:
             glue = _cctally()._load_sibling("_cctally_quota_model")
             state = glue.read_stored_state_readonly()
             if state is None:
                 return ()
+            import _cctally_store
+            import _lib_meter_rate_change as mrc
+            account = _statusline_active_account()
+            if not any(mrc.active_rate_change(glue.stored_regimes(state, key))
+                       for key in {None, account}):
+                return ()
             calibration = _cctally()._load_sibling(
                 "_cctally_quota_calibration")
-            return tuple(calibration.marker_regimes(
-                None, regimes=glue.stored_regimes(state, None)))
+            conn = _cctally_store.stats_open_readonly_failfast()
+            if conn is None:
+                return ()
+            try:
+                usable, key = calibration.rate_change_account(conn, account)
+                if not usable:
+                    return ()
+                return tuple(calibration.marker_regimes(
+                    key, regimes=glue.stored_regimes(state, key),
+                    stats_conn=conn))
+            finally:
+                conn.close()
         except Exception:                              # noqa: BLE001
             return ()
 

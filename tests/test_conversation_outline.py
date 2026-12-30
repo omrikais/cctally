@@ -471,7 +471,8 @@ def test_outline_cache_saved_usd_present_and_positive():
     stats = cq.get_conversation_outline(c, "cfo")["stats"]
     assert "cache_saved_usd" in stats
     expected = cq._cache_read_saved_usd(
-        _MODEL, 130_000, speed=None, prompt_tokens=10 + 1_000 + 130_000
+        _MODEL, 130_000, speed=None, prompt_tokens=10 + 1_000 + 130_000,
+        request_at=None,
     )   # a2 has cr=0 -> no add
     assert expected > 0
     assert abs(stats["cache_saved_usd"] - expected) < 1e-12
@@ -576,7 +577,8 @@ def test_outline_subagent_costs_keystone_cost_once():
     assert "abc" in sc
     # Independent: the cost helper over the subagent turn's exact usage row.
     expected = round(cq._entry_cost(
-        _MODEL, 10, 20, 0, 0, None, cc_1h=None, speed=None), 6)
+        _MODEL, 10, 20, 0, 0, None, cc_1h=None, speed=None,
+        request_at=None), 6)
     assert expected > 0
     assert abs(sc["abc"] - expected) < 1e-9
     # The main-session cost is NOT in the map (None subagent_key is excluded).
@@ -614,7 +616,8 @@ def test_outline_subagent_costs_covers_empty_meta_bucket():
     # ...but its cost is still covered.
     assert "xyz" in out["subagent_costs"]
     expected = round(cq._entry_cost(
-        _MODEL, 50, 60, 0, 0, None, cc_1h=None, speed=None), 6)
+        _MODEL, 50, 60, 0, 0, None, cc_1h=None, speed=None,
+        request_at=None), 6)
     assert abs(out["subagent_costs"]["xyz"] - expected) < 1e-9
 
 
@@ -658,9 +661,11 @@ def test_outline_subagent_costs_sum_matches_bucket_total():
            msg_id="mb", req_id="rb", inp=300, out=400, cc=0, cr=0)
     out = cq.get_conversation_outline(c, "ms")
     a = round(cq._entry_cost(
-        _MODEL, 100, 200, 0, 0, None, cc_1h=None, speed=None), 6)
+        _MODEL, 100, 200, 0, 0, None, cc_1h=None, speed=None,
+        request_at=None), 6)
     b = round(cq._entry_cost(
-        _MODEL, 300, 400, 0, 0, None, cc_1h=None, speed=None), 6)
+        _MODEL, 300, 400, 0, 0, None, cc_1h=None, speed=None,
+        request_at=None), 6)
     assert abs(out["subagent_costs"]["q"] - (a + b)) < 1e-9
 
 

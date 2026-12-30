@@ -102,8 +102,9 @@ def test_every_allowed_key_has_exactly_one_rendered_disposition(manifest):
     from _cctally_config import ALLOWED_CONFIG_KEYS
 
     # 38 since #661 S2 added `alerts.rate_change_enabled`; 43 since #1145 S2
-    # added the vendor-wide `budget.antigravity` block and its four leaves.
-    assert len(ALLOWED_CONFIG_KEYS) == 43
+    # added the vendor-wide `budget.antigravity` block and its four leaves; 44
+    # since #1185 added `pricing.auto_update`.
+    assert len(ALLOWED_CONFIG_KEYS) == 44
     for key in ALLOWED_CONFIG_KEYS:
         entries = [e for e in manifest if e["key"] == key]
         assert len(entries) == 1, f"{key} has {len(entries)} dispositions"
@@ -130,12 +131,14 @@ def test_the_partition_matches_the_specified_counts(manifest):
     assert counts == {
         # 14 since #661 S2 made `alerts.rate_change_enabled` editable. Every
         # other alert toggle in this estate is editable, and a switch a user
-        # has to reach for the CLI to flip is one they will not find.
-        "editable": 14,
+        # has to reach for the CLI to flip is one they will not find. 15 since
+        # #1146 made the Antigravity budget's alert toggle editable.
+        "editable": 15,
         "readOnly": 1,
         "disclosed": 3,
-        # 25 since #1145 S2: the Antigravity budget block and its four leaves
-        # are CLI-only, because the dashboard does not mirror that budget.
+        # 24: of the Antigravity budget, only the alert toggle is editable. The
+        # dashboard never sets an amount, a period or a threshold. 25 since
+        # #1185 added the price-update opt-out, which only the CLI writes.
         "cliOnly": 25,
     }
 
@@ -191,6 +194,7 @@ def test_every_entry_states_a_section_a_default_and_a_command(manifest):
 # purpose-built wrapper exists, the wrapper is what the row must name.
 PINNED_COMMANDS = {
     "telemetry.enabled": "cctally telemetry off",
+    "pricing.auto_update": "cctally config set pricing.auto_update false",
     "budget.codex": "cctally budget set 200 --vendor codex",
     "budget.codex.amount_usd": "cctally budget set 200 --vendor codex",
     "budget.weekly_usd": "cctally budget set 200",

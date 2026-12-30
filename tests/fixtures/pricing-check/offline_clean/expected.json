@@ -4,7 +4,7 @@
         "coverageComplete": false,
         "drift": [],
         "shape": [],
-        "snapshotDate": "2026-12-06",
+        "snapshotDate": "2026-12-30",
         "status": "ok"
     },
     "coverage": [],
@@ -21,7 +21,7 @@
     "expiredSuppressions": [],
     "litellmSource": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
     "schemaVersion": 1,
-    "snapshotDate": "2026-12-26",
+    "snapshotDate": "2026-12-29",
     "staleSuppressions": [],
     "status": "ok"
 }

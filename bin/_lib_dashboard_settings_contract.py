@@ -42,6 +42,7 @@ SETTINGS_LEAF_DISPOSITIONS = {
     "budget.project_alerts_enabled": WRITABLE,
     "budget.codex.alerts_enabled": WRITABLE,
     "budget.codex.projected_enabled": WRITABLE,
+    "budget.antigravity.alerts_enabled": WRITABLE,
     # #143: answered 200 and drives the forward-only reconcile, never stored.
     "budget.period": KNOWN_IGNORED,
     # #134: CLI-only amounts, preserved from the persisted block on a merge.

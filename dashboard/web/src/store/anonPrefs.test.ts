@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ANON_MODE_KEY, loadAnonMode, saveAnonMode } from './anonPrefs';
 

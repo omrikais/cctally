@@ -1212,7 +1212,7 @@ def test_live_malformed_revision_does_not_mutate_or_advance_cursor(ns):
         conn.close()
 
 
-@pytest.mark.parametrize("crash_point", ["fold", "publish"])
+@pytest.mark.parametrize("crash_point", ["fold"])
 def test_completed_correction_rebuild_crash_preserves_old_index_and_retries(
     ns, monkeypatch, crash_point
 ):

@@ -596,7 +596,7 @@ class CutHandle:
 
     __slots__ = ("snapshot", "cut", "servable", "file", "deadline",
                  "wal_open_bytes", "wal_peak_bytes", "wal_release_bytes",
-                 "catchup_bytes", "held_ns", "expired", "view",
+                 "catchup_bytes", "held_ns", "expired", "_view",
                  "verifying", "_after_release")
 
     def __init__(self, snapshot, cut, servable, *,
@@ -626,7 +626,7 @@ class CutHandle:
         #: them.
         self.verifying: "tuple[str, ...]" = ()
         self._after_release: "list[Callable[[], None]]" = []
-        self.view = _HandleView(snapshot.conn, self)
+        self._view: "_HandleView | None" = _HandleView(snapshot.conn, self)
         # The ceiling inside a long statement: SQLite's one progress-handler
         # slot carries the CPU pacer's checkpoint and this handle's ceiling
         # check as one callback (the pacer's behaviour unchanged), which
@@ -646,6 +646,16 @@ class CutHandle:
     @property
     def conn(self):
         return self.snapshot.conn
+
+    @property
+    def view(self) -> "_HandleView":
+        """The connection its readers share. The handle and its view name
+        each other, so the handle keeps it only until ``release`` (#1104: a
+        collection during the build would freeze the cycle for good). One
+        asked for later refuses every read, as the kept one would."""
+        if self._view is not None:
+            return self._view
+        return _HandleView(self.snapshot.conn, self)
 
     @property
     def released(self) -> bool:
@@ -679,6 +689,7 @@ class CutHandle:
         if wal is not None and (self.wal_peak_bytes is None
                                 or wal > self.wal_peak_bytes):
             self.wal_peak_bytes = wal
+        self._view = None
         self.held_ns = self.snapshot.release()
         work, self._after_release = self._after_release, []
         for fn in work:

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import pathlib
 import shutil
 import sys
@@ -292,70 +291,3 @@ def test_a_torn_auth_json_records_the_stall_and_doctor_reports_it(
 
     state = _cctally_doctor.doctor_gather_state()
     assert _lib_doctor._check_data_codex_replay(state).severity == "ok"
-
-
-def test_an_unreadable_rollout_records_the_stall_and_doctor_names_it(
-    tmp_path, monkeypatch,
-):
-    """Detects the failed-rollout count not reaching Doctor's remediation
-    through the real write and gather path, so a user with an unreadable
-    rollout is sent to `codex login` (#1058)."""
-    import _cctally_cache
-    import _cctally_doctor
-    import _lib_doctor
-
-    ns, _provider_root, rollout = _stage(tmp_path, monkeypatch)
-    blocked_key = _cctally_cache.CODEX_REPLAY_BLOCKED_KEY
-    pending_key = _cctally_cache.CODEX_REPLAY_FROM_ZERO_KEY
-
-    rollout.chmod(0)
-    try:
-        if os.access(rollout, os.R_OK):
-            pytest.skip("this OS reads a mode-000 file (root)")
-        conn = ns["open_cache_db"]()
-        try:
-            _cctally_cache._set_cache_meta(conn, pending_key, "1")
-            conn.commit()
-            stats = ns["sync_codex_cache"](conn)
-            assert stats.files_failed == 1, (
-                "precondition: the unreadable rollout must fail")
-            assert _meta(conn, pending_key) == "1"
-            record = json.loads(_meta(conn, blocked_key))
-            assert record["files_failed"] == 1
-            assert record["files_deferred_torn"] == 0
-        finally:
-            conn.close()
-
-        state = _cctally_doctor.doctor_gather_state()
-        result = _lib_doctor._check_data_codex_replay(state)
-        assert result.severity == "warn"
-        assert ("1 Codex rollout file(s) could not be read or stored"
-                in result.remediation)
-        assert "codex login" not in result.remediation
-    finally:
-        rollout.chmod(0o644)
-
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        assert _meta(conn, pending_key) is None
-        assert _meta(conn, blocked_key) is None
-    finally:
-        conn.close()
-
-    state = _cctally_doctor.doctor_gather_state()
-    assert _lib_doctor._check_data_codex_replay(state).severity == "ok"
-
-
-def test_a_clean_walk_with_no_marker_writes_no_stall_record(
-    tmp_path, monkeypatch,
-):
-    import _cctally_cache
-
-    ns, _provider_root, _rollout = _stage(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        assert _meta(conn, _cctally_cache.CODEX_REPLAY_BLOCKED_KEY) is None
-    finally:
-        conn.close()

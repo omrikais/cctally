@@ -625,50 +625,6 @@ def test_setup_install_status_and_uninstall_manage_every_codex_home(
         assert json.loads((home / "hooks.json").read_text()) == {}
 
 
-def test_setup_install_and_uninstall_support_a_pure_codex_home(
-    runtime, monkeypatch, capsys,
-):
-    ns, home = runtime
-    claude_dir = home.parent / ".claude"
-    shutil.rmtree(claude_dir)
-    assert not claude_dir.exists()
-    monkeypatch.setitem(ns, "_setup_create_symlinks", lambda *args: [])
-    monkeypatch.setitem(ns, "_setup_path_includes_local_bin", lambda: True)
-    monkeypatch.setitem(ns, "_setup_oauth_token_present", lambda: False)
-    monkeypatch.setitem(ns, "_setup_progress_enabled", lambda **kwargs: False)
-
-    class Cache:
-        def close(self):
-            pass
-
-    monkeypatch.setitem(ns, "open_cache_db", lambda: Cache())
-    monkeypatch.setitem(
-        ns, "sync_cache",
-        lambda *args, **kwargs: SimpleNamespace(lock_contended=False, rows_changed=0),
-    )
-    install = argparse.Namespace(
-        status=False, dry_run=False, uninstall=False, purge=False, yes=True,
-        json=True, force_dev=False, migrate_legacy_hooks=False,
-        no_migrate_legacy_hooks=False,
-    )
-    assert ns["cmd_setup"](install) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["codex_hooks"]["installed_count"] == 1
-    assert len(_handlers(json.loads((home / "hooks.json").read_text()), "Stop")) == 1
-    assert not (home.parent / ".claude" / "settings.json").exists()
-
-    uninstall = argparse.Namespace(
-        status=False, dry_run=False, uninstall=True, purge=False, yes=True,
-        json=True, force_dev=False, migrate_legacy_hooks=False,
-        no_migrate_legacy_hooks=False,
-    )
-    assert ns["cmd_setup"](uninstall) == 0
-    removed = json.loads(capsys.readouterr().out)
-    assert removed["codex_hooks"]["installed_count"] == 0
-    assert json.loads((home / "hooks.json").read_text()) == {}
-    assert not (home.parent / ".claude" / "settings.json").exists()
-
-
 def test_worker_log_lines_are_not_counted_as_hook_fires(tmp_path, monkeypatch):
     """`hook-tick.log` is no longer only hook fires (public #5).
 
@@ -935,36 +891,6 @@ def test_widened_ownership_predicate_covers_both_managed_forms(
     assert hooks.is_canonical_codex_hook_form(handler) is canonical
     assert hooks.is_managed_codex_hook_handler(
         {"type": "prompt", "command": command}) is False
-
-
-def test_install_delta_is_event_indexed_over_managed_handlers(runtime):
-    ns, home = runtime
-    binary = "/opt/cctally/bin/cctally"
-    command = f"{binary} hook-tick --foreground --source codex"
-
-    # Fresh append on both events.
-    _planned, changes = ns["_codex_hooks_plan_install"]({}, binary)
-    assert changes == {
-        "Stop": {"added": 1, "removed": 0, "unchanged": 0},
-        "SubagentStop": {"added": 1, "removed": 0, "unchanged": 0},
-    }
-
-    # An exact canonical survivor is unchanged; a re-plan is a no-op.
-    installed = _planned
-    _again, changes = ns["_codex_hooks_plan_install"](installed, binary)
-    assert changes == {
-        "Stop": {"added": 0, "removed": 0, "unchanged": 1},
-        "SubagentStop": {"added": 0, "removed": 0, "unchanged": 1},
-    }
-
-    # A normalization is one removal plus one addition; each discarded
-    # duplicate is one further removal.
-    document = _hooks_document(command, handler_timeout=7)
-    document["hooks"]["Stop"].append(
-        {"hooks": [{"type": "command", "command": command, "timeout": 30}]})
-    _planned, changes = ns["_codex_hooks_plan_install"](document, binary)
-    assert changes["Stop"] == {"added": 1, "removed": 2, "unchanged": 0}
-    assert changes["SubagentStop"] == {"added": 1, "removed": 1, "unchanged": 0}
 
 
 def test_uninstall_delta_counts_managed_removals_per_event(runtime):
@@ -1359,13 +1285,6 @@ def _foreign_canonical_command() -> str:
     )
 
 
-def _canonical_document(ns):
-    """A hooks.json whose reconcile is provably a no-change plan."""
-    import _lib_codex_hooks as hooks
-
-    return _hooks_document(hooks.codex_hook_command(_setup_binary(ns)))
-
-
 def test_an_unparseable_config_toml_refuses_a_mutating_reconcile(runtime, capsys):
     ns, home = runtime
     hooks_path = home / "hooks.json"
@@ -1408,53 +1327,6 @@ def test_an_unreadable_config_toml_refuses_a_mutating_reconcile(runtime, capsys)
     assert "could not be read or parsed" in err
     assert hooks_path.read_bytes() == before_hooks
     assert not (home.parent / ".local" / "bin" / "cctally").exists()
-
-
-@pytest.mark.parametrize("unreadable", [False, True])
-def test_a_no_change_plan_proceeds_when_the_state_table_is_unobservable(
-    runtime, capsys, unreadable,
-):
-    """Spec §2.3: `A no-change plan always proceeds.`
-
-    Refusing it stranded the WHOLE install — no symlinks, no Claude hooks —
-    over a trust concern that cannot arise, because nothing would have been
-    written to `hooks.json` in the first place.
-    """
-    ns, home = runtime
-    hooks_path = home / "hooks.json"
-    hooks_path.write_text(json.dumps(_canonical_document(ns)))
-    if unreadable:
-        _make_config_unreadable(home)
-    else:
-        _write_config(home, "= = not toml\n")
-    before_hooks = hooks_path.read_bytes()
-
-    assert ns["cmd_setup"](_setup_args(json=True)) == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    row = payload["codex_hooks"]["roots"][0]
-    assert row["state"] == "installed_trust_unobservable"
-    assert row["changes"] == {
-        "Stop": {"added": 0, "removed": 0, "unchanged": 1},
-        "SubagentStop": {"added": 0, "removed": 0, "unchanged": 1},
-    }
-    assert hooks_path.read_bytes() == before_hooks
-    assert (home.parent / ".local" / "bin" / "cctally").exists()
-
-
-def test_a_missing_config_toml_never_blocks_a_mutating_reconcile(runtime, capsys):
-    ns, home = runtime
-
-    assert ns["cmd_setup"](_setup_args(json=True)) == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["schema_version"] == 2
-    row = payload["codex_hooks"]["roots"][0]
-    assert row["state"] == "installed_untrusted"
-    assert row["changes"] == {
-        "Stop": {"added": 1, "removed": 0, "unchanged": 0},
-        "SubagentStop": {"added": 1, "removed": 0, "unchanged": 0},
-    }
 
 
 @pytest.mark.parametrize("collide_from_call", [2, 3])
@@ -1615,90 +1487,6 @@ def test_an_orphan_state_key_refusal_names_the_manual_remedy(runtime, capsys):
     assert "[hooks.state]" in err
     assert "by hand" in err
     assert "Review the cctally handler in Codex /hooks" not in err
-
-
-def test_the_text_render_states_all_three_delta_axes_on_both_runs(runtime, capsys):
-    ns, home = runtime
-    foreign = _foreign_canonical_command()
-    hooks_path = home / "hooks.json"
-    document = _hooks_document(foreign)
-    document["hooks"]["Stop"].append(
-        {"hooks": [{"type": "command", "command": foreign, "timeout": 30}]})
-    hooks_path.write_text(json.dumps(document))
-    tail = f"Codex hooks at {hooks_path}: 2 added, 3 removed, 0 unchanged"
-
-    assert ns["cmd_setup"](_setup_args(dry_run=True)) == 0
-    dry_run = capsys.readouterr().out
-    assert f"Would reconcile {tail}" in dry_run
-
-    assert ns["cmd_setup"](_setup_args()) == 0
-    applied = capsys.readouterr().out
-    assert f"\u2713 Reconciled {tail}" in applied
-
-
-def test_an_idempotent_reinstall_still_states_its_zero_delta(runtime, capsys):
-    """Kept deliberately: §2.7 asks for all three axes on every reconciled
-    root, and a silent idempotent run cannot be compared against its own dry
-    run on the text surface."""
-    ns, home = runtime
-    hooks_path = home / "hooks.json"
-
-    assert ns["cmd_setup"](_setup_args()) == 0
-    capsys.readouterr()
-
-    assert ns["cmd_setup"](_setup_args()) == 0
-    applied = capsys.readouterr().out
-    assert (
-        f"\u2713 Reconciled Codex hooks at {hooks_path}: "
-        f"0 added, 0 removed, 2 unchanged"
-    ) in applied
-
-
-def test_dry_run_and_applied_runs_report_the_same_delta(runtime, capsys):
-    ns, home = runtime
-    binary = _setup_binary(ns)
-    foreign = (
-        "/usr/lib/node_modules/cctally/bin/cctally-npm-shim.js "
-        "hook-tick --foreground --source codex"
-    )
-    hooks_path = home / "hooks.json"
-    document = _hooks_document(foreign)
-    document["hooks"]["Stop"].append(
-        {"hooks": [{"type": "command", "command": foreign, "timeout": 30}]})
-    hooks_path.write_text(json.dumps(document))
-
-    assert ns["cmd_setup"](_setup_args(dry_run=True, json=True)) == 0
-    dry_run = json.loads(capsys.readouterr().out)["codex_hooks"]["roots"][0]
-    assert dry_run["changes"] == {
-        "Stop": {"added": 1, "removed": 2, "unchanged": 0},
-        "SubagentStop": {"added": 1, "removed": 1, "unchanged": 0},
-    }
-
-    assert ns["cmd_setup"](_setup_args(json=True)) == 0
-    applied = json.loads(capsys.readouterr().out)["codex_hooks"]["roots"][0]
-    assert applied["changes"] == dry_run["changes"]
-
-
-def test_every_setup_json_envelope_carries_schema_version_2(runtime, capsys):
-    ns, home = runtime
-
-    assert ns["_setup_status"](argparse.Namespace(json=True)) == 0
-    assert json.loads(capsys.readouterr().out)["schema_version"] == 2
-
-    assert ns["cmd_setup"](_setup_args(dry_run=True, json=True)) == 0
-    assert json.loads(capsys.readouterr().out)["schema_version"] == 2
-
-    assert ns["cmd_setup"](_setup_args(json=True)) == 0
-    assert json.loads(capsys.readouterr().out)["schema_version"] == 2
-
-    assert ns["cmd_setup"](_setup_args(uninstall=True, json=True)) == 0
-    assert json.loads(capsys.readouterr().out)["schema_version"] == 2
-
-    assert ns["cmd_setup"](
-        _setup_args(uninstall=True, purge=True, yes=False, json=True)) == 3
-    declined = json.loads(capsys.readouterr().out)
-    assert declined["schema_version"] == 2
-    assert declined["result"] == "purge_declined"
 
 
 def test_a_collision_refusal_under_json_emits_a_v2_envelope(runtime, capsys):

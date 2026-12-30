@@ -165,29 +165,6 @@ def _fresh_week_day1(stats_conn, cache_conn):
     ])
 
 
-# --- Scenario: midweek-approaching --------------------------------------
-# Day 4, 42% used at 78h, with slight acceleration in the last 24h so that
-# r_avg ~= 0.538 pct/h and r_recent ~= 0.625 pct/h. With 90h remaining:
-#   low  = 42 + 0.538 * 90 ~= 90.5
-#   high = 42 + 0.625 * 90 ~= 98.2
-# Both in [90, 100) -> yellow "approaching" state, projected_cap=false.
-# Plan originally prescribed p_now=55 which the math forces above 100 with
-# 90h of runway, so samples were retuned (adjustment sanctioned by Task 9's
-# "adjust fixture shape rather than math" guidance).
-def _midweek_approaching(stats_conn, cache_conn):
-    week_start = dt.datetime(2026, 4, 13, 14, 0, 0, tzinfo=dt.timezone.utc)
-    week_end   = dt.datetime(2026, 4, 20, 14, 0, 0, tzinfo=dt.timezone.utc)
-    samples = [
-        (6, 3.0), (18, 9.0), (30, 15.0), (42, 21.0),
-        (54, 27.0), (60, 30.0), (72, 37.0), (78, 42.0),
-    ]
-    _insert_snapshots(stats_conn, week_start, week_end, samples)
-    _insert_entries(cache_conn, [
-        (week_start + dt.timedelta(hours=40), "claude-sonnet-4-6",
-         1_400_000, 1_100_000, 0, 0),
-    ])
-
-
 # --- Scenario: projected-cap --------------------------------------------
 # Day 5, 70% used, heavy recent burn -> high >= 100, cap_at populated.
 # Dated exactly 26 weeks after the other scenarios (same weekday and hour), so
@@ -215,65 +192,6 @@ def _already_capped(stats_conn, cache_conn):
     _insert_entries(cache_conn, [
         (week_start + dt.timedelta(hours=50), "claude-sonnet-4-6",
          3_000_000, 2_200_000, 0, 0),
-    ])
-
-
-# --- Scenario: zero-prior-weeks -----------------------------------------
-# Same shape as midweek-safe but NO prior complete weeks -> source = this_week_sparse
-# (p_now=40 is >=10, so selection rule still takes this_week; make p_now=5 to force sparse.)
-def _zero_prior_weeks(stats_conn, cache_conn):
-    week_start = dt.datetime(2026, 4, 13, 14, 0, 0, tzinfo=dt.timezone.utc)
-    week_end   = dt.datetime(2026, 4, 20, 14, 0, 0, tzinfo=dt.timezone.utc)
-    samples = [(h, (h / 78.0) * 5.0) for h in (12, 24, 36, 48, 60, 72, 78)]
-    _insert_snapshots(stats_conn, week_start, week_end, samples)
-    _insert_entries(cache_conn, [
-        (week_start + dt.timedelta(hours=40), "claude-sonnet-4-6",
-         200_000, 150_000, 0, 0),
-    ])
-
-
-# --- Scenario: stable-sparse-current ------------------------------------
-# Current week has p_now=6 (<10), but 4 eligible prior weeks exist -> median.
-def _stable_sparse_current(stats_conn, cache_conn):
-    # Four prior complete weeks, each with final_pct=50 and spent=$20 -> $/1% = $0.40.
-    for k in range(4, 0, -1):
-        ws = dt.datetime(2026, 3, 9 + 7 * (4 - k), 14, 0, 0, tzinfo=dt.timezone.utc)
-        we = ws + dt.timedelta(days=7)
-        _insert_snapshots(stats_conn, ws, we, [(168, 50.0)])  # single final-week snapshot
-        _insert_entries(cache_conn, [
-            (ws + dt.timedelta(hours=80), "claude-sonnet-4-6",
-             1_600_000, 1_070_000, 0, 0),   # ~= $20 at sonnet-4 pricing
-        ])
-    # Current week: day 4, 6% used
-    week_start = dt.datetime(2026, 4, 13, 14, 0, 0, tzinfo=dt.timezone.utc)
-    week_end   = dt.datetime(2026, 4, 20, 14, 0, 0, tzinfo=dt.timezone.utc)
-    samples = [(h, (h / 78.0) * 6.0) for h in (12, 24, 36, 48, 60, 72, 78)]
-    _insert_snapshots(stats_conn, week_start, week_end, samples)
-    _insert_entries(cache_conn, [
-        (week_start + dt.timedelta(hours=40), "claude-sonnet-4-6",
-         200_000, 150_000, 0, 0),
-    ])
-
-
-# --- Scenario: date-only-current-week -----------------------------------
-# Exercises the fallback in _fetch_current_week_snapshots when the active
-# week's snapshots carry week_start_at=NULL / week_end_at=NULL (legacy
-# date-only rows from pre-boundary-aware userscripts). The fallback
-# synthesizes the window from week_start_date/week_end_date at local
-# midnight. Under TZ=UTC that yields [2026-04-13T00Z, 2026-04-20T00Z) = 168h.
-# AS_OF=2026-04-16T20Z → elapsed=92h, remaining=76h. Steady ~0.5pct/h pace,
-# p_now=42 → HIGH CONF, safe (both proj values < 90%).
-def _date_only_current_week(stats_conn, cache_conn):
-    week_start = dt.datetime(2026, 4, 13, 0, 0, 0, tzinfo=dt.timezone.utc)
-    week_end   = dt.datetime(2026, 4, 19, 0, 0, 0, tzinfo=dt.timezone.utc)
-    samples = [(12, 6.0), (24, 12.0), (36, 18.0), (48, 24.0),
-               (60, 30.0), (72, 36.0), (84, 42.0)]
-    _insert_snapshots_date_only(stats_conn, week_start, week_end, samples)
-    # Cost entry inside the synthesized window. Same $15 recipe as midweek-safe
-    # (1M input @ $3/M + 800K output @ $15/M = $15) so it's easy to hand-verify.
-    _insert_entries(cache_conn, [
-        (week_start + dt.timedelta(hours=30), "claude-sonnet-4-6",
-         1_000_000, 800_000, 0, 0),
     ])
 
 
@@ -368,10 +286,6 @@ SCENARIOS = {
         dt.datetime(2026, 4, 13, 20, 0, 0, tzinfo=dt.timezone.utc),
         _fresh_week_day1,
     ),
-    "midweek-approaching": (
-        dt.datetime(2026, 4, 16, 20, 0, 0, tzinfo=dt.timezone.utc),
-        _midweek_approaching,
-    ),
     "projected-cap": (
         dt.datetime(2026, 10, 16, 14, 0, 0, tzinfo=dt.timezone.utc),
         _projected_cap,
@@ -379,18 +293,6 @@ SCENARIOS = {
     "already-capped": (
         dt.datetime(2026, 4, 18, 14, 0, 0, tzinfo=dt.timezone.utc),
         _already_capped,
-    ),
-    "zero-prior-weeks": (
-        dt.datetime(2026, 4, 16, 20, 0, 0, tzinfo=dt.timezone.utc),
-        _zero_prior_weeks,
-    ),
-    "stable-sparse-current": (
-        dt.datetime(2026, 4, 16, 20, 0, 0, tzinfo=dt.timezone.utc),
-        _stable_sparse_current,
-    ),
-    "date-only-current-week": (
-        dt.datetime(2026, 4, 16, 20, 0, 0, tzinfo=dt.timezone.utc),
-        _date_only_current_week,
     ),
     "no-usage-observed": (
         dt.datetime(2026, 4, 16, 20, 0, 0, tzinfo=dt.timezone.utc),

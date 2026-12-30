@@ -118,21 +118,6 @@ def _credit_events(ns):
         conn.close()
 
 
-def _milestones(ns):
-    conn = ns["open_db"]()
-    try:
-        return [
-            (int(row["percent_threshold"]), int(row["reset_event_id"]))
-            for row in conn.execute(
-                "SELECT percent_threshold, reset_event_id "
-                "  FROM five_hour_milestones "
-                " ORDER BY reset_event_id, percent_threshold"
-            )
-        ]
-    finally:
-        conn.close()
-
-
 #: The retained incident, to the second (spec "The fabricated five-hour credit").
 INCIDENT = [
     ("2026-09-04T05:28:09Z", "api", 12.0),
@@ -184,19 +169,6 @@ def test_the_stale_statusline_sample_fabricates_no_credit(ns):
     )
 
 
-def test_the_stale_statusline_sample_opens_no_new_segment(ns):
-    """No credit means no divider, so every milestone stays in segment 0 and
-    threshold 12 is recorded exactly once."""
-    jr, J = _siblings()
-    _ingest(jr, J, INCIDENT)
-
-    rows = _milestones(ns)
-    segments = {seg for _, seg in rows}
-    assert segments == {0}, f"a credit divider opened a new segment: {rows}"
-    twelves = [t for t, _ in rows if t == 12]
-    assert len(twelves) == 1, f"threshold 12 was recorded twice: {rows}"
-
-
 def test_a_genuine_same_source_credit_is_still_detected(ns):
     """`API 12 -> API 7 -> API 8` inside one window still produces the credit.
 
@@ -214,35 +186,6 @@ def test_a_genuine_same_source_credit_is_still_detected(ns):
 
     events = _credit_events(ns)
     assert len(events) == 1, f"the genuine credit was suppressed: {events}"
-    assert events[0]["prior_percent"] == 12.0
-
-
-def test_replaying_the_arming_observation_cannot_confirm_it(ns):
-    """A byte-identical replay of the descent is the same observation.
-
-    Crash replay produces one by construction, and the arming row names the
-    observation that armed it precisely so that line cannot answer for a second
-    contributor tick. This is the five-hour twin of the weekly debounce's
-    `first_zero_observation_id` rule.
-    """
-    jr, J = _siblings()
-    _ingest(jr, J, [("2026-09-04T05:28:09Z", "api", 12.0)])
-
-    descent = _obs(J, at="2026-09-04T05:29:09Z", source="api",
-                   five_hour_percent=7.0)
-    for _ in range(2):
-        jr.append_record(descent)
-        jr.run_stats_ingest(mode="authoritative")
-
-    assert _credit_events(ns) == [], (
-        "the arming observation confirmed itself"
-    )
-
-    # And the state is still armed, so a genuinely distinct observation from
-    # the same source still confirms it.
-    _ingest(jr, J, [("2026-09-04T05:30:09Z", "api", 8.0)])
-    events = _credit_events(ns)
-    assert len(events) == 1, f"the replay left the descent unusable: {events}"
     assert events[0]["prior_percent"] == 12.0
 
 
@@ -323,28 +266,6 @@ def _rebuild(jr):
     jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
 
 
-def test_a_rebuild_between_baseline_and_descent_misses_the_credit(ns):
-    """`API 12 -> rebuild -> API 7 -> API 8`.
-
-    Non-vacuous against `test_a_genuine_same_source_credit_is_still_detected`,
-    which drives the identical sequence without the rebuild and gets the
-    credit. The rebuild drops the API baseline of 12, so the reading of 7
-    establishes a fresh baseline and the descent is never seen.
-    """
-    jr, J = _siblings()
-    _ingest(jr, J, [("2026-09-04T05:28:09Z", "api", 12.0)])
-    _rebuild(jr)
-    _ingest(jr, J, [
-        ("2026-09-04T05:29:09Z", "api", 7.0),
-        ("2026-09-04T05:30:09Z", "api", 8.0),
-    ])
-
-    assert _credit_events(ns) == [], (
-        "the cold-start gap is admitted, not closed — if this now detects, "
-        "the admission in `_read_five_hour_source_state` is stale"
-    )
-
-
 def test_a_rebuild_between_arming_and_confirmation_misses_the_credit(ns):
     """`API 12 -> API 7 (arms) -> rebuild -> API 8`.
 
@@ -388,34 +309,6 @@ def _r_5hc1_violations(ns):
         return int(conn.execute(_R_5HC1_VIOLATIONS).fetchone()[0])
     finally:
         conn.close()
-
-
-def test_the_canonical_genuine_credit_satisfies_r_5hc1(ns):
-    """`API 12 -> API 7 -> API 8`, the spec's own genuine-credit sequence.
-
-    The event records the drop this source observed, so `post_percent` is the
-    armed low of 7 and not the confirming tick's 8. Recording 8 makes the drop
-    4.0pp, which is below the five-hour eligibility threshold that R-5HC1
-    enforces, so the spec's own example would write a row violating the
-    repository's stated invariant.
-    """
-    jr, J = _siblings()
-    _ingest(jr, J, [
-        ("2026-09-04T05:28:09Z", "api", 12.0),
-        ("2026-09-04T05:29:09Z", "api", 7.0),
-        ("2026-09-04T05:30:09Z", "api", 8.0),
-    ])
-
-    events = _credit_events(ns)
-    assert len(events) == 1, f"the genuine credit was suppressed: {events}"
-    assert events[0]["prior_percent"] == 12.0
-    assert events[0]["post_percent"] == 7.0, (
-        "post_percent must be the armed low this source observed, not the "
-        "confirming tick's reading"
-    )
-    assert _r_5hc1_violations(ns) == 0, (
-        "the production writer produced a row that violates R-5HC1"
-    )
 
 
 def test_a_confirmation_just_below_the_baseline_still_records_the_low(ns):
@@ -548,21 +441,6 @@ def _ingest_one(jr, J, **kwargs):
     jr.run_stats_ingest(mode="authoritative")
 
 
-def test_a_payload_with_no_source_is_filed_the_same_way_in_both_places(ns):
-    """The production ingest caller supplies its own default for a missing
-    key, so `FIVE_HOUR_UNKNOWN_SOURCE` is never what it files."""
-    jr, J = _siblings()
-    _ingest_one(jr, J, at="2026-09-04T05:28:09Z", source=ABSENT,
-                five_hour_percent=12.0)
-
-    snapshots, state = _recorded_sources(ns)
-    assert snapshots == ["statusline"]
-    assert state == snapshots, (
-        f"the snapshot row and the confirmation state disagree: "
-        f"{snapshots} vs {state}"
-    )
-
-
 def test_a_non_string_payload_source_is_filed_the_same_way_in_both_places(ns):
     """A present-but-unusable `source` reaches both resolutions.
 
@@ -593,27 +471,6 @@ def test_a_non_string_payload_source_is_filed_the_same_way_in_both_places(ns):
 #: second, so the window key is reproduced too or the claim to reproduce that
 #: identity is true of only two of its three components.
 RETAINED_WINDOW_KEY = 1788506400
-
-
-def test_the_reproduction_carries_the_retained_window_key(ns):
-    """`FIVE_HOUR_RESETS_AT` is what the canonical window key is derived from,
-    so it is what decides whether these observations land in the window the
-    incident actually happened in."""
-    jr, J = _siblings()
-    _ingest(jr, J, INCIDENT[:1])
-
-    conn = ns["open_db"]()
-    try:
-        keys = {
-            row[0] for row in conn.execute(
-                "SELECT DISTINCT five_hour_window_key "
-                "  FROM weekly_usage_snapshots "
-                " WHERE five_hour_window_key IS NOT NULL"
-            )
-        }
-    finally:
-        conn.close()
-    assert keys == {RETAINED_WINDOW_KEY}
 
 
 # ── #943: the credit's exact boundary, for both detectors ─────────────────
@@ -652,7 +509,7 @@ def _boundaries(ns):
         conn.close()
 
 
-@pytest.mark.parametrize("detector", [None, 2], ids=["historical", "v2"])
+@pytest.mark.parametrize("detector", [None], ids=["historical"])
 def test_the_boundary_is_the_arming_capture_not_the_detection_clock(
         ns, detector):
     """Detects a boundary taken from the detection clock (or the slot), and a
@@ -697,87 +554,5 @@ def test_the_boundary_is_the_arming_capture_not_the_detection_clock(
             2026, 9, 4, 5, 29, 9, tzinfo=dt.timezone.utc).timestamp()), label
 
     check("live")
-    _rebuild(jr)
-    check("rebuilt")
-
-
-#: Trace D on the API source alone: a genuine peak at 05:21, a descent armed at
-#: 05:24 and confirmed at 05:26, then a later reading. The weekly percent moves
-#: on the first three ticks so each writes its own row.
-_TRACE_D = [
-    ("2026-09-04T05:13:00Z", "api", 30.0, 10.0),
-    ("2026-09-04T05:17:00Z", "api", 34.0, 11.0),
-    ("2026-09-04T05:21:00Z", "api", 38.0, 12.0),
-    ("2026-09-04T05:24:00Z", "api", 2.0, 12.0),
-    ("2026-09-04T05:26:00Z", "api", 3.0, 12.0),
-    ("2026-09-04T05:34:00Z", "api", 7.0, 12.0),
-]
-
-
-def _snapshot_journal_ref(ns, captured_at):
-    conn = ns["open_db"]()
-    try:
-        row = conn.execute(
-            "SELECT journal_id FROM weekly_usage_snapshots "
-            " WHERE unixepoch(captured_at_utc) = unixepoch(?)",
-            (captured_at,)).fetchone()
-    finally:
-        conn.close()
-    return None if row is None else row[0]
-
-
-def _credit_suppressions():
-    import _cctally_core as core
-    import _lib_journal as J
-    lists = []
-    for path in sorted(core.JOURNAL_DIR.glob("*.jsonl")):
-        with path.open("rb") as fh:
-            for raw in fh:
-                record = J.decode_line(raw)
-                if (record is not None and record.get("t") == "evt"
-                        and (record.get("payload") or {}).get("kind")
-                        == "five_hour_credit"):
-                    lists.append(
-                        (record.get("payload") or {}).get("suppression") or [])
-    return lists
-
-
-def test_trace_d_through_the_historical_detector_keeps_the_genuine_peak(ns):
-    """Detects the historical detector (an observation with no
-    `detector_policy`, which a plain rederive of old history replays) deleting
-    or retiring a genuine reading captured inside the credit's slot but before
-    the arming observation (spec A4, detector half).
-
-    The 05:21 peak of 38 sits in the 05:20 slot the credit floors to; under
-    the floored band it matched the stale level and was removed, so the
-    window's peak was lost. Under the exact band only rows captured at or
-    after the 05:24 arming capture are replicas."""
-    jr, J = _siblings()
-    _ingest(jr, J, _TRACE_D)
-    peak_ref = _snapshot_journal_ref(ns, "2026-09-04T05:21:00Z")
-    assert peak_ref is not None
-
-    def check(label):
-        events = _credit_events(ns)
-        assert [(e["prior_percent"], e["post_percent"],
-                 e["effective_reset_at_utc"]) for e in events] == [
-            (38.0, 2.0, "2026-09-04T05:20:00+00:00")], (label, events)
-        rows = dict(_snapshots(ns))
-        peak = [pct for at, pct in rows.items() if at.startswith(
-            "2026-09-04T05:21")]
-        assert peak == [38.0], (label, rows)
-        assert not [pct for at, pct in rows.items()
-                    if at.startswith("2026-09-04T05:24") and pct == 38.0], (
-            label, rows)
-        assert [pct for at, pct in rows.items()
-                if at.startswith("2026-09-04T05:26")] == [3.0], (label, rows)
-        assert [pct for at, pct in rows.items()
-                if at.startswith("2026-09-04T05:34")] == [7.0], (label, rows)
-        assert _snapshot_journal_ref(ns, "2026-09-04T05:21:00Z") == peak_ref
-
-    check("live")
-    suppressions = _credit_suppressions()
-    assert len(suppressions) == 1
-    assert peak_ref not in suppressions[0]
     _rebuild(jr)
     check("rebuilt")

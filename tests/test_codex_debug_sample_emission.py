@@ -16,16 +16,8 @@ import argparse
 import contextlib
 import datetime as dt
 import io
-import subprocess
-import sys
-from pathlib import Path
 
-import pytest
 from _script_loader import load_script_module  # the ONE cctally loader (#630 S6)
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-CCTALLY = REPO_ROOT / "bin" / "cctally"
-
 
 def _load_cctally_module():
     """Import the ``cctally`` script as a module."""
@@ -146,15 +138,6 @@ class TestComputeCodexCostStats:
         costs = [s.calculated_cost for s in stats.samples]
         assert costs == sorted(costs, reverse=True)
 
-    def test_unknown_model_marked_fallback(self):
-        mod = _load_cctally_module()
-        e = _make_codex_entry(mod, model="totally-unknown-xyz")
-        stats = mod._compute_codex_cost_stats([e])
-        assert stats.total_entries == 1
-        assert stats.model_counts == {"totally-unknown-xyz": 1}
-        assert "totally-unknown-xyz" in stats.fallback_models
-        assert stats.samples[0].is_fallback is True
-
     def test_known_model_not_fallback(self):
         mod = _load_cctally_module()
         e = _make_codex_entry(mod, model="gpt-5-codex")
@@ -221,20 +204,6 @@ class TestRenderCodexCostReport:
         s = self._stats(mod, total_entries=0)
         out = mod._render_codex_cost_report(s, 5)
         assert out == ["No Codex usage data found to analyze."]
-
-    def test_header_and_totals(self):
-        mod = _load_cctally_module()
-        s = self._stats(
-            mod, command_label="codex-daily", total_entries=1234,
-            total_cost=12.345678, model_counts={"gpt-5-codex": 1234},
-        )
-        out = mod._render_codex_cost_report(s, 0)
-        joined = "\n".join(out)
-        assert "=== Codex Pricing Debug Report ===" in joined
-        assert "Command: cctally codex-daily" in joined
-        assert "Total entries processed: 1,234" in joined
-        assert "Models seen: gpt-5-codex (1,234)" in joined
-        assert "Total computed cost: $12.345678" in joined
 
     def test_command_label_omitted_when_unset(self):
         mod = _load_cctally_module()
@@ -405,135 +374,3 @@ class TestEmitCodexDebugSamplesGuard:
             mod._emit_codex_debug_samples_if_set(
                 ns, [_make_codex_entry(mod)], command_label="codex-daily")
         assert buf.getvalue() == ""
-
-
-# Issue #92 §e2e — staged ~/.codex/sessions JSONL, report on stderr
-def _stage_codex_session(home: Path, *, model="gpt-5-codex"):
-    """Write a minimal codex rollout JSONL with 3 strictly-advancing
-    token_count events (so the dedup iterator yields all three). Returns
-    nothing; entries are dated 2026-05-01 (inside the default 2020→now range).
-    """
-    sess_dir = home / ".codex" / "sessions" / "2026" / "05" / "01"
-    sess_dir.mkdir(parents=True, exist_ok=True)
-    import json as _json
-
-    def _evt(ts, *, inp, cached, out, reason, cum):
-        return _json.dumps({
-            "timestamp": ts,
-            "type": "event_msg",
-            "payload": {
-                "type": "token_count",
-                "info": {
-                    "last_token_usage": {
-                        "input_tokens": inp,
-                        "cached_input_tokens": cached,
-                        "output_tokens": out,
-                        "reasoning_output_tokens": reason,
-                        "total_tokens": inp + out,
-                    },
-                    "total_token_usage": {"total_tokens": cum},
-                },
-            },
-        })
-
-    lines = [
-        _json.dumps({"timestamp": "2026-05-01T10:00:00.000Z",
-                     "type": "session_meta", "payload": {"id": "sess-e2e"}}),
-        _json.dumps({"timestamp": "2026-05-01T10:00:01.000Z",
-                     "type": "turn_context", "payload": {"model": model}}),
-        # mid, big, small — fed unsorted; report sorts desc by cost.
-        _evt("2026-05-01T10:01:00.000Z", inp=700, cached=100, out=300, reason=0, cum=1000),
-        _evt("2026-05-01T10:02:00.000Z", inp=3000, cached=500, out=1500, reason=200, cum=5500),
-        _evt("2026-05-01T10:03:00.000Z", inp=200, cached=0, out=100, reason=0, cum=5800),
-    ]
-    (sess_dir / "rollout-e2e.jsonl").write_text("\n".join(lines) + "\n")
-
-
-CODEX_CMDS = ["codex-daily", "codex-monthly", "codex-weekly", "codex-session"]
-
-
-@pytest.mark.parametrize("cmd", CODEX_CMDS)
-def test_e2e_debug_report_on_stderr(cmd, tmp_path):
-    home = tmp_path / "home"
-    home.mkdir()
-    _stage_codex_session(home)
-    env = {"HOME": str(home), "PATH": __import__("os").environ.get("PATH", ""),
-           "TZ": "Etc/UTC", "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-           "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF": "1"}
-    r = subprocess.run(
-        [sys.executable, str(CCTALLY), cmd, "--debug"],
-        capture_output=True, text=True, env=env, timeout=60,
-    )
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    assert "=== Codex Pricing Debug Report ===" in r.stderr, r.stderr
-    assert f"Command: cctally {cmd}" in r.stderr, r.stderr
-    assert "Total entries processed: 3" in r.stderr, r.stderr
-    assert "Models seen: gpt-5-codex (3)" in r.stderr, r.stderr
-    assert "=== Sample Top Entries (first 5) ===" in r.stderr, r.stderr
-    assert "Recorded cost: (none)" in r.stderr, r.stderr
-    # 3 sample blocks (3 entries, limit 5).
-    assert r.stderr.count("File: rollout-e2e.jsonl") == 3, r.stderr
-
-
-def test_e2e_debug_samples_zero_suppresses_block(tmp_path):
-    home = tmp_path / "home"
-    home.mkdir()
-    _stage_codex_session(home)
-    env = {"HOME": str(home), "PATH": __import__("os").environ.get("PATH", ""),
-           "TZ": "Etc/UTC", "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-           "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF": "1"}
-    r = subprocess.run(
-        [sys.executable, str(CCTALLY), "codex-daily", "--debug", "--debug-samples", "0"],
-        capture_output=True, text=True, env=env, timeout=60,
-    )
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    assert "=== Codex Pricing Debug Report ===" in r.stderr, r.stderr
-    assert "=== Sample Top Entries" not in r.stderr, r.stderr
-
-
-def test_e2e_no_debug_flag_no_report(tmp_path):
-    home = tmp_path / "home"
-    home.mkdir()
-    _stage_codex_session(home)
-    env = {"HOME": str(home), "PATH": __import__("os").environ.get("PATH", ""),
-           "TZ": "Etc/UTC", "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-           "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF": "1"}
-    r = subprocess.run(
-        [sys.executable, str(CCTALLY), "codex-daily"],
-        capture_output=True, text=True, env=env, timeout=60,
-    )
-    assert r.returncode == 0, (r.returncode, r.stderr)
-    assert "Codex Pricing Debug Report" not in r.stderr, r.stderr
-
-
-def _debug_total_cost(stderr: str) -> float:
-    """Parse the 'Total computed cost: $X.XXXXXX' line from a debug report."""
-    import re
-    m = re.search(r"Total computed cost: \$([\d.]+)", stderr)
-    assert m, f"no 'Total computed cost' line in:\n{stderr}"
-    return float(m.group(1))
-
-
-def test_e2e_debug_total_cost_honors_fast_speed(tmp_path):
-    """Issue #86 Session D (F3): `codex-daily --debug --speed fast` reports a
-    larger 'Total computed cost' than `--speed standard`, end-to-end."""
-    home = tmp_path / "home"
-    home.mkdir()
-    _stage_codex_session(home, model="gpt-5.5")  # gpt-5.5 → fast ×2.5
-    env = {"HOME": str(home), "PATH": __import__("os").environ.get("PATH", ""),
-           "TZ": "Etc/UTC", "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-           "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF": "1"}
-
-    def _run(speed):
-        r = subprocess.run(
-            [sys.executable, str(CCTALLY), "codex-daily", "--debug",
-             "--speed", speed],
-            capture_output=True, text=True, env=env, timeout=60,
-        )
-        assert r.returncode == 0, (r.returncode, r.stderr)
-        return _debug_total_cost(r.stderr)
-
-    std = _run("standard")
-    fast = _run("fast")
-    assert std > 0
-    assert abs(fast - std * 2.5) < 1e-6

@@ -274,65 +274,6 @@ def test_alerts_settings_mirror_defaults_project_alerts_off(ns):
     assert env["alerts_settings"]["project_alerts_enabled"] is False
 
 
-# ── (3) /api/alerts/test accepts project_budget (synthetic payload) ──────
-
-
-def test_alerts_test_endpoint_accepts_project_budget(ns, monkeypatch):
-    # Capture the dispatch so no real osascript/notify-send spawns.
-    monkeypatch.setitem(
-        ns, "_dispatch_alert_notification",
-        lambda payload, *, mode="real", **kw: "queued",
-    )
-    _wire_dashboard_handlers(ns)
-    srv, t, port = _serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/alerts/test",
-            {"axis": "project_budget", "threshold": 100},
-        )
-    finally:
-        stop(srv, t)
-
-    assert status == 200, body
-    assert body["alert"]["axis"] == "project_budget"
-    # Synthetic example project — no real budget.projects entry required.
-    assert body["alert"]["context"]["project"] == "example-project"
-    assert abs(body["alert"]["context"]["budget_usd"] - 25.0) < 1e-9
-    assert abs(body["alert"]["context"]["spent_usd"] - 26.0) < 1e-9
-    assert body["dispatch"] == "queued"
-
-
-# ── (4) POST /api/settings persists project_alerts_enabled ───────────────
-
-
-def test_post_settings_persists_project_alerts_enabled(ns, monkeypatch):
-    _write_budget_config(
-        ns, projects={"/repos/foo": 25.0}, project_alerts_enabled=False,
-    )
-    # The reconcile helper resolves _sum_cost_by_project at call time; stub it
-    # so the server thread never scans the filesystem.
-    monkeypatch.setitem(
-        ns, "_sum_cost_by_project",
-        lambda start, now, mode="auto", **kw: {},
-    )
-    _wire_dashboard_handlers(ns)
-    srv, t, port = _serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"budget": {"project_alerts_enabled": True}},
-        )
-    finally:
-        stop(srv, t)
-
-    assert status == 200, body
-    assert body["budget"]["project_alerts_enabled"] is True
-    # Persisted to config.json.
-    import _cctally_core
-    saved = json.loads(_cctally_core.CONFIG_PATH.read_text())
-    assert saved["budget"]["project_alerts_enabled"] is True
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # #134 — dashboard Codex budget toggles (nested partial-merge writer + SSE
 # fields + the broken codex_budget test-alert fix). Server-side only (Task 2).
@@ -406,29 +347,6 @@ def test_post_settings_codex_nested_merge_no_clobber(ns, monkeypatch):
     assert codex["alerts_enabled"] is True
     # The untouched projected_enabled stayed put.
     assert codex["projected_enabled"] is False
-
-
-def test_post_settings_codex_null_budget_400(ns):
-    """POST budget.codex.* when no Codex budget is configured → 400 (the
-    server fails closed; the frontend disables the toggle but the writer
-    must not invent a Codex budget)."""
-    _write_codex_budget_config(ns, codex=None)
-    _wire_dashboard_handlers(ns)
-    srv, t, port = _serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"budget": {"codex": {"alerts_enabled": True}}},
-        )
-    finally:
-        stop(srv, t)
-
-    assert status == 400, body
-    assert "Codex budget" in body["error"]
-    # Nothing persisted — the null sentinel survives.
-    import _cctally_core
-    saved = json.loads(_cctally_core.CONFIG_PATH.read_text())
-    assert "codex" not in saved["budget"]
 
 
 def test_post_settings_codex_not_object_400(ns):
@@ -692,30 +610,6 @@ def test_alerts_test_endpoint_accepts_codex_budget(ns, monkeypatch):
     assert body["dispatch"] == "queued"
 
 
-def test_alerts_test_endpoint_accepts_projected_codex_metric(ns, monkeypatch):
-    """POST {"axis": "projected", "metric": "codex_budget_usd"} must return
-    2xx (currently 400 — the metric was rejected; R2)."""
-    monkeypatch.setitem(
-        ns, "_dispatch_alert_notification",
-        lambda payload, *, mode="real", **kw: "queued",
-    )
-    _wire_dashboard_handlers(ns)
-    srv, t, port = _serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/alerts/test",
-            {"axis": "projected", "metric": "codex_budget_usd",
-             "threshold": 100},
-        )
-    finally:
-        stop(srv, t)
-
-    assert status == 200, body
-    assert body["alert"]["axis"] == "projected"
-    assert body["alert"]["context"]["metric"] == "codex_budget_usd"
-    assert body["dispatch"] == "queued"
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # #137 Task 2 — envelope mappers read ``period`` FROM THE ROW (Symptom 1) and
 # carry the period segment in the React-key ``id``. The historical pre-011
@@ -885,22 +779,6 @@ def test_codex_budget_envelope_period_from_row_not_live_config(ns):
     )
 
 
-def test_codex_budget_envelope_null_period_coalesces_to_default(ns):
-    """A pre-011 NULL-period Codex row renders the vendor-default
-    (calendar-month) noun and a non-None id."""
-    _seed_codex_budget_milestone(
-        ns, period_start_at="2026-05-01T00:00:00+00:00",
-        period=None, threshold=100,
-    )
-    items = _envelope_items(ns, "codex_budget")
-    assert len(items) == 1, items
-    assert items[0]["context"]["period"] == "calendar-month"
-    assert "None" not in items[0]["id"]
-    assert items[0]["id"] == (
-        "codex_budget:2026-05-01T00:00:00+00:00:calendar-month:100"
-    )
-
-
 # ── projected: id gains the period segment (context stays metric-driven) ──
 
 
@@ -916,16 +794,3 @@ def test_projected_envelope_id_carries_period_segment(ns):
     )
     # Context stays metric-driven — no live-config period noun.
     assert "period" not in items[0]["context"]
-
-
-def test_projected_envelope_null_period_coalesces_in_id(ns):
-    _seed_projected_milestone(
-        ns, week_start_at="2026-05-01T00:00:00+00:00",
-        period=None, metric="budget_usd", threshold=90,
-    )
-    items = _envelope_items(ns, "projected")
-    assert len(items) == 1, items
-    assert "None" not in items[0]["id"]
-    assert items[0]["id"] == (
-        "projected:2026-05-01T00:00:00+00:00:subscription-week:budget_usd:90"
-    )

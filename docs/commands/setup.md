@@ -16,7 +16,8 @@ from the `agy` CLI's status line is a separate, opt-in mode:
 | `cctally setup --dry-run` | Show planned changes; modify nothing |
 | `cctally setup --status` | Report current install state |
 | `cctally setup --uninstall` | Remove hooks + symlinks; keep history |
-| `cctally setup --uninstall --purge` | Also wipe `~/.local/share/cctally/` |
+| `cctally setup --uninstall --purge` | Also delete cctally's data folder |
+| `cctally setup --data-dir <folder>` | Install, and keep the data in `<folder>` (see [below](#choosing-the-data-folder---data-dir)) |
 | `cctally setup --antigravity [--status \| --dry-run \| --uninstall]` | Install, inspect or remove `agy`'s status-line registration only (see [below](#antigravity-status-line---antigravity)) |
 
 ## Common flags
@@ -26,6 +27,24 @@ from the `agy` CLI's status line is a separate, opt-in mode:
 - `--force-dev` — allow setup to run from a git checkout (see Dev-checkout refusal)
 - `--migrate-legacy-hooks` — auto-accept the legacy-hook migration prompt (install-mode only)
 - `--no-migrate-legacy-hooks` — auto-decline the legacy-hook migration prompt (install-mode only)
+
+## Choosing the data folder (`--data-dir`)
+
+cctally keeps its data in `~/.local/share/cctally`. To keep it somewhere else, for example on a larger disk, name the folder when you install:
+
+```bash
+cctally setup --data-dir /Volumes/Big/cctally
+```
+
+- The folder above the new one has to exist. cctally creates the last part, private to you.
+- `~/.local/share/cctally` becomes a link to the folder, so every cctally command and hook finds it.
+- A folder that already holds cctally data is used as it is. This is how you come back after you renamed the disk, restored a backup or lost the link, and how you register a link that you made yourself.
+- An installation that already has data is refused, because its history would be hidden. Move it with [`cctally data-dir move`](data-dir.md).
+- With `--dry-run` it says whether the folder can be used and changes nothing. It cannot be combined with `--status`, `--uninstall`, `--antigravity` or `--antigravity-hooks`.
+
+[data-dir.md](data-dir.md) lists the folders that are not suitable, and explains what happens when the disk is disconnected.
+
+**Uninstall.** `cctally setup --uninstall` keeps the data and the link, and says where the data is. If the link is gone or leads to another folder, `~/.local/share/cctally-location.json` stays too, so that a new installation finds the data instead of starting with an empty history. With `--purge` it deletes the folder that the link leads to, then the link. It refuses with exit 3, before it removes any hook, when the disk is disconnected, when a move is not finished, or when you made the link yourself and never registered it; it then names the folder. Copies that an earlier move left are listed and kept. Under `CCTALLY_DATA_DIR`, `--data-dir` is refused with exit 2, and `--uninstall --purge` deletes the folder that the variable names. The recorded choice and its data stay.
 
 ## Dev-checkout refusal
 
@@ -356,14 +375,27 @@ An interrupted install or uninstall is finished or rolled back by the next mutat
 
 **Exit codes** for `--antigravity`: `0` done (or nothing to do); `1` no `agy` CLI directory, for install, and for uninstall while a registration is still recorded (the directory may be a link to a volume that is not mounted, and retiring the registration then would leave its line in `agy`'s settings with nothing to remove it); `2` refused (`drifted`, `managed_elsewhere`, `receiver_missing`, a settings file that is not one JSON object, is larger than 1 MiB or whose status line is not a command, a data directory inside an Antigravity directory, the dev-checkout refusal, or a refused flag); `3` try again (another setup holds the lock, a publication is still running, or uninstall could not record every pending reading in time).
 
+## Antigravity App/IDE quota hooks (`--antigravity-hooks`)
+
+```bash
+cctally setup --antigravity-hooks              # install global PostInvocation/Stop hook
+cctally setup --antigravity-hooks --status     # report the state; writes nothing
+cctally setup --antigravity-hooks --dry-run    # show the planned edit; writes nothing
+cctally setup --antigravity-hooks --uninstall  # remove cctally's hook entry
+```
+
+The Antigravity App and IDE do not emit `statusLine` callbacks, so `--antigravity-hooks` registers an opt-in `cctally-quota` entry in `~/.gemini/config/hooks.json` for `PostInvocation` and `Stop`. On each fire the receiver returns `{}` immediately so the agent loop never blocks, skips `agy` CLI turns when `setup --antigravity` is already installed, and spawns a detached, throttled (60 s) background capture using `agy --log-file /dev/null login --status` and `agy --log-file /dev/null usage --json` (zero tokens consumed). Unchanged readings are skipped; changed readings fold into the same Antigravity quota store used by [`cctally antigravity percent-breakdown`](antigravity-percent-breakdown.md) and [`cctally antigravity quota`](antigravity-quota.md).
+
+Install preserves all unrelated hooks in `~/.gemini/config/hooks.json`, keeps a dated backup and manifest under `<data dir>/antigravity-setup/`, and `--uninstall` removes only the `cctally-quota` entry (removing the file if install created it and no other hooks remain).
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Hard prerequisite failure |
-| 2 | Partial: symlinks created but settings.json write failed |
-| 3 | User declined a confirmation under non-`--yes` mode |
+| 1 | Hard prerequisite failure, including a data folder that cannot be used |
+| 2 | Partial: symlinks created but settings.json write failed. Also an unsuitable `--data-dir` folder or a wrong combination of flags; then nothing was changed |
+| 3 | User declined a confirmation under non-`--yes` mode. Also `--data-dir` or `--uninstall` refused because of the current state; then nothing was changed |
 
 ## Migrating from a prior install pattern
 

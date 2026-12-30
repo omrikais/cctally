@@ -1,13 +1,12 @@
 # Pre-change canonical rebuild dumps (#496 S4)
 
-These two files are the equivalence oracle for #496 session S4 ("Make the rebuild read path cheap"). They were captured from the **pre-change** `rebuild_stats_index` at commit `26bd50f5f`, before the streaming read path replaced the two whole-journal traversals. The pre-change implementation does not survive that change, so the reference has to be retained rather than recomputed.
+This file is the equivalence oracle for #496 session S4 ("Make the rebuild read path cheap"). It was captured from the **pre-change** `rebuild_stats_index` at commit `26bd50f5f`, before the streaming read path replaced the two whole-journal traversals. The pre-change implementation does not survive that change, so the reference has to be retained rather than recomputed.
 
-## What each file pins
+## What it pins
 
-Both are the `canonical_view` of a `tests/_rebuild_worker_496_s4.py` dump: every row of every table in `_REBUILD_COUNT_TABLES`, all of `journal_effective_events` ordered by `event_id`, `journal_protocol_violations`, `accounts.last_seen_utc`, the cache's `codex_file_accounts` and `codex_file_incarnations`, and a row count plus SHA-256 digest over `quota_window_snapshots` (12,000-odd rows would otherwise be an unreadable multi-megabyte file; the digest still detects drift in any column of any row). Two nonce-valued columns are canonicalized to stable ordinals — `quota_percent_milestones.generation` is minted per re-materialization, so two identical rebuilds legitimately disagree on its literal value.
+It is the `canonical_view` of a `tests/_rebuild_worker_496_s4.py` dump: every row of every table in `_REBUILD_COUNT_TABLES`, all of `journal_effective_events` ordered by `event_id`, `journal_protocol_violations`, `accounts.last_seen_utc`, the cache's `codex_file_accounts` and `codex_file_incarnations`, and a row count plus SHA-256 digest over `quota_window_snapshots` (12,000-odd rows would otherwise be an unreadable multi-megabyte file; the digest still detects drift in any column of any row). Two nonce-valued columns are canonicalized to stable ordinals — `quota_percent_milestones.generation` is minted per re-materialization, so two identical rebuilds legitimately disagree on its literal value.
 
 - `tier1-full-prefix.json` — an unpinned rebuild over the whole Tier 1 fixture. Exercises inline cutover capture.
-- `tier1-pinned-before-cutover.json` — a rebuild pinned to the line boundary immediately before the canonical cutover op. Placement alone never reaches the §5.1 suffix fallback, because an unpinned rebuild always uses the current full high-water; this scenario is what proves the pinned-prefix answer is unchanged. Its `accounts.last_seen_utc` for the Claude account is `2024-01-01T02:18:00Z` against the full prefix's `02:29:00Z`, and both resolve the same cutover account — a rebuild that lost the fallback would restamp every legacy Claude observation to `unattributed` and move that column.
 
 ## The fixture they were captured over
 

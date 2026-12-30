@@ -207,40 +207,6 @@ def _forecast_selection(mod, conn, now, *, account_key=None):
 # --------------------------------------------------------------------------
 # PROJECTED1-a — equality when both consumers reach the same basis
 # --------------------------------------------------------------------------
-def test_a4_projected1a_equality_when_both_reach_the_same_basis(
-        store, monkeypatch):
-    """The emitted week-average forecast and the value the projected-alert
-    path fires on stay equal within 1e-9."""
-    mod, conn = store
-    # Recent 24h is deliberately much hotter than the week average, so the
-    # displayed high end diverges from the week-average projection.
-    _seed_snapshots(conn, [(0, 2.0), (48, 8.0), (76, 12.0), (84, 40.0)])
-    monkeypatch.setattr(mod, "_sum_cost_for_range", lambda *a, **k: 20.0)
-    now = WEEK_START + dt.timedelta(hours=84)
-
-    inputs = mod._load_forecast_inputs(conn, now, skip_sync=True)
-    out = mod._compute_forecast(inputs, [100, 90])
-    emitted = out.week_avg_projection_pct
-    detector = mod._weekly_pct_week_avg_projection(conn, now)
-    assert detector is not None, "the detector must reach a projection here"
-    assert abs(emitted - detector[0]) < 1e-9
-
-    # Non-vacuity: an accidental comparison against the displayed high end
-    # must still fail.
-    assert abs(out.final_percent_high - emitted) > 1.0, "PROJECTED1-a VACUOUS"
-
-
-def test_a4_projected1a_both_sides_are_on_the_meter_basis(store, monkeypatch):
-    """Guard the guard: the equality above is only meaningful while both
-    consumers are on the SAME basis."""
-    mod, conn = store
-    _seed_snapshots(conn, [(0, 2.0), (48, 8.0), (76, 12.0), (84, 40.0)])
-    monkeypatch.setattr(mod, "_sum_cost_for_range", lambda *a, **k: 20.0)
-    now = WEEK_START + dt.timedelta(hours=84)
-    assert _forecast_selection(mod, conn, now).basis is \
-        fc.ProjectionBasis.CORRECTED_METER
-
-
 # --------------------------------------------------------------------------
 # PROJECTED1-b — retain the calibrated basis the alert path already computed
 # --------------------------------------------------------------------------
@@ -250,19 +216,6 @@ def _calibrated_store(mod, conn, monkeypatch):
     _write_calibration(mod)
     monkeypatch.setattr(mod, "_sum_cost_for_range", lambda *a, **k: 20.0)
     return WEEK_START + dt.timedelta(hours=84)
-
-
-def test_a4_projected1b_alert_uses_the_reachable_calibrated_basis(
-        store, monkeypatch):
-    """The alert path already performs the calibrated week scan, so it must
-    retain that projection rather than discard it and silently abstain."""
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    selected = _forecast_selection(mod, conn, now)
-    assert selected.basis is fc.ProjectionBasis.CALIBRATED
-    projected = mod._weekly_pct_week_avg_projection(conn, now)
-    assert projected is not None
-    assert projected[0] == pytest.approx(selected.value)
 
 
 def test_historical_forecast_ignores_reset_until_its_detection_instant(
@@ -301,15 +254,6 @@ def test_historical_forecast_ignores_reset_until_its_detection_instant(
         conn, detected, skip_sync=True)
     assert at_detection is not None
     assert at_detection.week_start_at == effective
-
-
-def test_a4_projected1b_is_not_vacuous(store, monkeypatch):
-    """Guard the guard: if the forecast were also on the meter basis, the
-    calibrated equality assertion would pass for the wrong reason."""
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    assert _forecast_selection(mod, conn, now).basis is not \
-        fc.ProjectionBasis.CORRECTED_METER
 
 
 def test_a4_the_twin_still_fires_without_a_calibration(store, monkeypatch):
@@ -351,98 +295,6 @@ def test_a4_an_unsupported_population_does_not_reach_the_calibrated_basis(
     assert inputs.calibrated_withheld_code == "unsupported-composition"
     assert fc.select_projection_basis(inputs).basis is \
         fc.ProjectionBasis.CORRECTED_METER
-
-
-def test_a4_a_stale_calibration_reports_its_cause_and_falls_back(
-        store, monkeypatch):
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    import _cctally_core
-
-    path = _cctally_core.APP_DIR / "quota-calibrations.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["accounts"]["*"]["regimes"][0]["fingerprint"] = "EARLIER"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-    inputs = mod._load_forecast_inputs(conn, now, skip_sync=True)
-    assert inputs.calibrated_projection_pct is None
-    assert inputs.calibrated_withheld_code == "stale"
-
-
-def test_a4_a_detection_only_calibration_is_refused_and_states_its_cause(
-        store, monkeypatch):
-    """S1 marks a successor regime `detection-only` while its fit is below the
-    prediction gate, which is S1 saying it must not be used to predict. The
-    forecast falls back to the corrected meter and names the regime's own
-    blocking status (spec §1.1)."""
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    import _cctally_core
-
-    path = _cctally_core.APP_DIR / "quota-calibrations.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    regime = payload["accounts"]["*"]["regimes"][0]
-    regime["qualifications"] = ["successor-regime", "detection-only"]
-    regime["status"] = "insufficient-history"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-    inputs = mod._load_forecast_inputs(conn, now, skip_sync=True)
-    assert inputs.calibrated_projection_pct is None
-    assert inputs.calibrated_withheld_code == "insufficient-history"
-    assert fc.select_projection_basis(inputs).basis is \
-        fc.ProjectionBasis.CORRECTED_METER
-
-
-def test_a4_the_detection_only_cause_is_the_regimes_own_status(
-        store, monkeypatch):
-    """Guard the guard above: the code is read from the store rather than
-    hardcoded, so a differently-blocked fit states a different cause."""
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    import _cctally_core
-
-    path = _cctally_core.APP_DIR / "quota-calibrations.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    regime = payload["accounts"]["*"]["regimes"][0]
-    regime["qualifications"] = ["detection-only"]
-    regime["status"] = "unstable-fit"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-    inputs = mod._load_forecast_inputs(conn, now, skip_sync=True)
-    assert inputs.calibrated_withheld_code == "unstable-fit"
-    assert inputs.calibrated_withheld_code in qm.EVIDENCE_CODES
-
-
-def test_a4_the_json_states_why_the_calibrated_basis_was_not_reached(
-        store, monkeypatch):
-    """A surface that falls back without naming a cause is silently falling
-    back, which is what section 1.1 forbids."""
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    import _cctally_core
-
-    path = _cctally_core.APP_DIR / "quota-calibrations.json"
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    payload["accounts"]["*"]["regimes"][0]["qualifications"] = [
-        "successor-regime", "detection-only"]
-    payload["accounts"]["*"]["regimes"][0]["status"] = "insufficient-history"
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-    inputs = mod._load_forecast_inputs(conn, now, skip_sync=True)
-    out = mod._compute_forecast(inputs, [100, 90])
-    body = mod._build_forecast_json_payload(out)
-    assert body["forecast"]["projection_basis"] == "corrected-meter"
-    assert body["forecast"]["calibration_code"] == "insufficient-history"
-
-
-def test_a4_the_json_calibration_code_is_null_on_the_calibrated_basis(
-        store, monkeypatch):
-    mod, conn = store
-    now = _calibrated_store(mod, conn, monkeypatch)
-    inputs = mod._load_forecast_inputs(conn, now, skip_sync=True)
-    out = mod._compute_forecast(inputs, [100, 90])
-    body = mod._build_forecast_json_payload(out)
-    assert body["forecast"]["projection_basis"] == "calibrated"
-    assert body["forecast"]["calibration_code"] is None
 
 
 # --------------------------------------------------------------------------

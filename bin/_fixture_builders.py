@@ -296,9 +296,7 @@ def create_stats_db(path: Path) -> None:
 
     Production adds `journal_id` to nine further stats tables through that
     same open-time ALTER; those stay as they are, because no fixture seeds a
-    value into them. `tests/test_fixture_builder_contract.py` derives that
-    boundary rather than restating it, so a third table gaining a seeded
-    stamp fails there instead of drifting silently.
+    value into them. If a third table gains a seeded stamp, add it here too.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -687,10 +685,8 @@ def _self_test_create_stats_db() -> None:
         # store some scenario opened through `_cctally_core` gained it from
         # the open-time ALTER. `_retained_block_facts_many` SELECTs it, so a
         # store without it makes the reader fall back to recomputation
-        # instead of failing. Nothing in the estate executes this module, so
-        # the enforced form of this check is
-        # `tests/test_fixture_builder_contract.py`; this assertion keeps the
-        # self-test honest for a maintainer running it by hand.
+        # instead of failing. Nothing in the estate executes this module;
+        # this assertion keeps the self-test honest for a maintainer running it by hand.
         fhb_cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(five_hour_blocks)")}
         assert "journal_id" in fhb_cols, \

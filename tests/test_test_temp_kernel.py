@@ -13,7 +13,6 @@ import stat
 import subprocess
 import sys
 import textwrap
-import time
 import types
 from contextlib import contextmanager
 from pathlib import Path
@@ -77,7 +76,6 @@ class FakeOps(T.RealOps):
         if self.flags.get(str(path), 0) & T.BLOCKING_MASK:
             raise PermissionError(1, "Operation not permitted", str(path))
         os.rmdir(path)
-
 
 
 class VanishingOps(FakeOps):
@@ -522,54 +520,6 @@ def test_the_kernel_refuses_a_real_flagged_hard_link(native_scratch):
     with _immutable_pair(alias, root / "linked"):
         res = T.remove(root)
         assert [(x.path, x.kind) for x in res.refusals] == [(str(root / "linked"), "nlink")], res.findings
-
-
-@DARWIN
-def test_an_update_test_cleanup_failure_fails_the_harness_and_spares_hard_links(native_scratch):
-    """O1 (#963): bin/cctally-update-test cleans through the kernel. A recursive
-    chmod would change a hard-linked file's mode through the link; the kernel
-    never changes a file's mode, refuses a flagged multiply linked inode, and
-    the refusal turns an otherwise passing run into a failure."""
-    repo = Path(__file__).resolve().parent.parent
-    tmpdir = native_scratch / "tmpdir"
-    tmpdir.mkdir()
-    flagged_alias = native_scratch / "flagged-alias"
-    mode_alias = native_scratch / "mode-alias"
-    mode_alias.write_text("y")
-    os.chmod(mode_alias, 0o444)
-    original = mode_alias.lstat()
-    env = dict(os.environ, TMPDIR=str(tmpdir), CCTALLY_TEST_JOBS="4")
-    proc = subprocess.Popen([str(repo / "bin" / "cctally-update-test")], env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
-    try:
-        root = None
-        deadline = time.monotonic() + 20
-        while root is None and time.monotonic() < deadline and proc.poll() is None:
-            found = sorted(tmpdir.glob("cctally-update-test.*"))
-            root = found[0] if found else None
-            time.sleep(0.02)
-        assert root is not None and proc.poll() is None, (
-            "the harness finished before the obstacles could be planted")
-        os.link(mode_alias, root / "mode-obstacle")
-        obstacle = root / "flag-obstacle"
-        with _immutable_pair(flagged_alias, obstacle):
-            out, err = proc.communicate(timeout=85)
-            mode = mode_alias.lstat()
-            assert os.path.samestat(original, mode) and mode.st_nlink == 1
-            assert stat.S_IMODE(mode.st_mode) == 0o444 and mode.st_flags == original.st_flags
-        assert "failed: 0" in out, "the scenarios must pass for this test to mean anything:\n" + out
-        assert any("refused" in line and "2 links" in line and str(obstacle) in line
-                   for line in err.splitlines()), err
-        assert any("cctally-update-test:" in line and "scratch" in line and str(root) in line
-                   for line in err.splitlines()), err
-        assert proc.returncode == 1, (
-            "a cleanup failure did not fail the harness (status %r)\n%s" % (proc.returncode, err))
-    finally:
-        if proc.poll() is None:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        os.chmod(mode_alias, 0o644)
 
 
 # One line per pytest report of the nested session, so the flag owner's

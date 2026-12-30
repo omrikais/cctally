@@ -1,164 +1,94 @@
-"""Per-test durations for an evidence run (#630 S1, F3).
+"""One pytest leg's report for bin/cctally-test-all: what was collected, what
+ran, and how long each test took.
 
-Loaded with `-p tests._pytest_durations_plugin` by bin/cctally-test-all on
-evidence runs that are authoritative or set CCTALLY_PYTEST_DURATIONS=1 (the
-nightly broad run). Never enabled through pytest.ini or
-conftest.py: both would change behaviour for anyone running pytest directly,
-and conftest.py belongs to another session.
+Loaded with `-p tests._pytest_durations_plugin`; it writes JSON to
+CCTALLY_DURATIONS_PATH when the session ends, and does nothing without that
+variable or inside an xdist worker (xdist hands `-p` on to its workers, and the
+controller receives every worker's reports). A leg killed outright leaves no
+file, which the aggregator reads as an incomplete leg.
 
-xdist propagates `-p` to workers, so the writer is disabled in any process
-that carries `workerinput`. The controller receives every worker's serialized
-setup/call/teardown report, which is the same population pytest's own
-durations summary aggregates.
+    {"exitStatus": int, "collected": int,
+     "tests": {node id: [outcome, seconds]},   # finished tests only
+     "unfinished": [node id],                  # collected, never finished
+     "lostWorkers": [worker id], "collectErrors": [node id]}
 
-The underscore prefix keeps this file out of collection and out of the
-`test_*.py` estate scan. There is deliberately no `tests/__init__.py`: both
-pytest invocations run `python3 -m pytest` from the repository root, so `-m`
-puts that root on `sys.path` and `tests` resolves as a namespace package.
+A test is finished once its teardown is reported. The report xdist invents for
+the test a crashed worker was running (phase `???`) finishes nothing, so that
+test is `unfinished`: its worker died, so its result is unknown. Outcomes are
+pytest's own: an expected failure counts as skipped.
 """
-import gzip
 import json
-import math
 import os
-import time
+
+import pytest
 
 _OUT_ENV = "CCTALLY_DURATIONS_PATH"
-_LEG_ENV = "CCTALLY_DURATIONS_LEG"
-
-# Level 6 rather than gzip's default 9: the artifact enters the evidence
-# retention budget, and 9 buys a few percent for a large multiple of the CPU
-# on a file written while the suite is still running.
-_COMPRESS_LEVEL = 6
+_RANK = {"passed": 0, "skipped": 1, "failed": 2}
 
 
 def plain_nodeid(nodeid):
     """``nodeid`` without the ``@<group>`` suffix `--dist loadgroup` adds.
 
-    An xdist worker running under ``--dist loadgroup`` appends ``@<group>`` to
-    the node id of every item carrying an ``xdist_group`` mark (bin/
-    cctally-test-all runs the pytest phase that way; tests/conftest.py
-    ``_assign_xdist_groups``). The estate declares plain ids, so the suffix is
-    removed by xdist's own rule: the last ``@`` must follow the last ``]``,
-    and here also the last ``::``, so an ``@`` inside a parameter id or a
-    directory name is kept. Kept in sync with the twin in the other recorder
-    by tests/test_xdist_group_suffix.py; each plugin is copied alone into
-    scratch estates, so neither imports the other."""
+    xdist's own rule: the last ``@`` must follow the last ``]``, and here also
+    the last ``::``, so an ``@`` inside a parameter id or a directory is kept."""
     at = nodeid.rfind("@")
     if at > nodeid.rfind("]") and at > nodeid.rfind("::"):
         return nodeid[:at]
     return nodeid
 
 
-def _writer_is_disabled(config):
-    return hasattr(config, "workerinput") or not os.environ.get(_OUT_ENV)
-
-
-def _exit_status_int(exitstatus):
-    """pytest hands over an `ExitCode`, an int, or (rarely) a string.
-
-    Recorded as a plain int so the artifact stays readable by a consumer that
-    knows nothing about pytest's enum; an unrecognisable value is recorded as
-    None, which the merge treats as a footer that cannot vouch for its own
-    population.
-    """
-    try:
-        return int(exitstatus)
-    except (TypeError, ValueError):
-        return None
-
-
-def _report_timestamp(report, attribute):
-    """Keep a report's epoch seconds, or explicitly retain the unknown value."""
-    value = getattr(report, attribute, None)
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if math.isfinite(value):
-            return value
-    return None
-
-
-class _DurationsWriter:
-    """Holds the open handle.
-
-    A module-level `pytest_runtest_logreport(report)` receives only the report
-    and cannot reach the config that owns the file, so the writer is an
-    instance registered at configure time. `_writer_is_disabled` stays
-    module-level so the worker guard can be called directly by a test.
-    """
-
-    def __init__(self, path, leg, distributed=False):
-        self._distributed = distributed
-        self._lifecycle = {
-            "configuredAt": time.time(),
-            "sessionStartedAt": None,
-            "collectionStartedAt": None,
-            "collectionFinishedAt": None,
-            "sessionFinishedAt": None,
-        }
-        self._handle = gzip.open(
-            path, "wt", encoding="utf-8", compresslevel=_COMPRESS_LEVEL
-        )
-        self._leg = leg
-        self._count = 0
-
-    def pytest_sessionstart(self, session):
-        self._lifecycle["sessionStartedAt"] = time.time()
-
-    def pytest_collection(self, session):
-        # xdist's controller skips local collection; its collection hook is a
-        # dispatch boundary, not evidence of when workers collected tests.
-        if not self._distributed:
-            self._lifecycle["collectionStartedAt"] = time.time()
+class LegReport:
+    def __init__(self, path):
+        self.path = path
+        self.collected = set()
+        self.running = {}      # node id -> [outcome, seconds], until its teardown
+        self.tests = {}
+        self.lost_workers = []
+        self.collect_errors = set()
 
     def pytest_collection_finish(self, session):
-        if not self._distributed:
-            self._lifecycle["collectionFinishedAt"] = time.time()
+        # Empty on an xdist controller, which collects nothing itself.
+        self.collected.update(plain_nodeid(item.nodeid) for item in session.items)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node, ids):
+        self.collected.update(map(plain_nodeid, ids))
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node, error):
+        # `keyboard-interrupt` is how xdist reports a worker that stopped in
+        # order (a collection error, --maxfail); it lost nothing by itself.
+        if error and error != "keyboard-interrupt":
+            self.lost_workers.append(node.gateway.id)
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.collect_errors.add(report.nodeid)
 
     def pytest_runtest_logreport(self, report):
-        worker_id = getattr(report, "worker_id", None)
-        self._handle.write(json.dumps({
-            "nodeId": plain_nodeid(report.nodeid),
-            "phase": report.when,
-            "durationSeconds": round(report.duration, 6),
-            "outcome": report.outcome,
-            "leg": self._leg,
-            "workerId": worker_id if isinstance(worker_id, str) and worker_id else None,
-            "startedAt": _report_timestamp(report, "start"),
-            "finishedAt": _report_timestamp(report, "stop"),
-        }) + "\n")
-        self._count += 1
+        if report.when not in ("setup", "call", "teardown"):
+            return
+        node = plain_nodeid(report.nodeid)
+        state = self.running.setdefault(node, ["passed", 0.0])
+        state[1] += report.duration
+        if _RANK[report.outcome] > _RANK[state[0]]:
+            state[0] = report.outcome
+        if report.when == "teardown":
+            self.tests[node] = [state[0], round(state[1], 3)]
 
     def pytest_sessionfinish(self, session, exitstatus):
-        self._lifecycle["sessionFinishedAt"] = time.time()
-        # The footer is the completeness signal the merge reads, and it needs
-        # BOTH facts. A leg whose process was killed outright — a worker
-        # crash, the aggregator's own TERM-then-KILL of the pytest process
-        # group — never reaches this hook, so its file ends without a footer.
-        # But reaching the hook is not the same as having run the collected
-        # tests: `_pytest.main.wrap_session` calls `pytest_sessionfinish` from
-        # its `finally` block on every path where `initstate >= 2`, including
-        # after the `except BaseException` arm that sets INTERNAL_ERROR and
-        # after a KeyboardInterrupt. So the real exit status is recorded here
-        # and the merge decides completeness from it. Writing an unconditional
-        # `sessionFinished: True` and discarding `exitstatus` published
-        # `complete: true` over a truncated population.
-        self._handle.write(json.dumps({
-            "footer": True,
-            "leg": self._leg,
-            "records": self._count,
-            "sessionFinished": True,
-            "exitStatus": _exit_status_int(exitstatus),
-            "lifecycle": self._lifecycle,
-        }) + "\n")
-        self._handle.close()
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump({
+                "exitStatus": int(exitstatus),
+                "collected": len(self.collected),
+                "tests": self.tests,
+                "unfinished": sorted(self.collected - set(self.tests)),
+                "lostWorkers": self.lost_workers,
+                "collectErrors": sorted(self.collect_errors),
+            }, handle)
 
 
 def pytest_configure(config):
-    if _writer_is_disabled(config):
-        return
-    config.pluginmanager.register(
-        _DurationsWriter(os.environ[_OUT_ENV],
-                         os.environ.get(_LEG_ENV, "pytest"),
-                         distributed=bool(getattr(getattr(config, "option", None),
-                                                  "numprocesses", None))),
-        name="cctally-durations-writer",
-    )
+    path = os.environ.get(_OUT_ENV)
+    if path and not hasattr(config, "workerinput"):
+        config.pluginmanager.register(LegReport(path), "cctally-leg-report")

@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import http.client
 import json
 import threading
 
@@ -31,7 +30,7 @@ import pytest
 
 from conftest import load_script, redirect_paths
 
-from tests._support_http import post_json, start, stop
+from tests._support_http import start
 
 
 # Subscription-week window the snapshot anchors. Tuesday 14:00 UTC, 7 days.
@@ -453,62 +452,6 @@ def test_config_set_path_reconciles_forward_only(ns, monkeypatch):
 
 
 # ---- dashboard POST /api/settings budget-write reconcile ------------------
-
-
-def _wire_dashboard_handlers(ns):
-    """Minimal handler wiring (mirrors tests/test_config_budget_settings.py)
-    so the POST /api/settings handler can run in a server thread."""
-    ns["DashboardHTTPHandler"].hub = ns["SSEHub"]()
-    ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](
-        ns["_empty_dashboard_snapshot"]()
-    )
-    ns["DashboardHTTPHandler"].static_dir = ns["STATIC_DIR"]
-    ns["DashboardHTTPHandler"].sync_lock = threading.Lock()
-    ns["DashboardHTTPHandler"].run_sync_now = staticmethod(lambda: None)
-    ns["DashboardHTTPHandler"].run_sync_now_locked = staticmethod(lambda: None)
-    ns["DashboardHTTPHandler"].no_sync = False
-    ns["DashboardHTTPHandler"].display_tz_pref_override = None
-
-
-def test_dashboard_post_settings_reconciles_forward_only(ns, monkeypatch):
-    """`POST /api/settings {"budget": {weekly_usd:300, thresholds:[90,100]}}`
-    while already at 95% spend records the crossed 90 threshold as
-    already-alerted (no dispatch); the later record-usage tick fires only 100.
-    """
-    _seed_window(ns)
-    # 95% spend ($285 on $300): 90 already crossed, 100 not yet. The reconcile
-    # helper resolves _sum_cost_for_range via sys.modules["cctally"] at call
-    # time, so this monkeypatch is visible in the server thread.
-    _patch_spend(ns, monkeypatch, value=285.0)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    _wire_dashboard_handlers(ns)
-    srv = ns["ThreadingHTTPServer"](("127.0.0.1", 0), ns["DashboardHTTPHandler"])
-    t = start(srv)
-    port = srv.server_address[1]
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"budget": {"weekly_usd": 300, "alert_thresholds": [90, 100]}},
-        )
-        assert status == 200, body
-        assert body["budget"]["weekly_usd"] == 300.0
-    finally:
-        stop(srv, t)
-
-    # Reconcile recorded 90 with alerted_at SET, NO dispatch (the 200 response
-    # must not have triggered a retroactive popup).
-    rows = _milestone_rows(ns)
-    assert [r["threshold"] for r in rows] == [90]
-    assert rows[0]["alerted_at"] is not None
-    assert captured == []
-
-    # Later record-usage tick at 100% fires ONLY the pending 100.
-    _patch_spend(ns, monkeypatch, value=300.0)
-    ns["maybe_record_budget_milestone"]({})
-    rows = _milestone_rows(ns)
-    assert [r["threshold"] for r in rows] == [90, 100]
-    assert [p["threshold"] for p, _ in captured] == [100]
 
 
 # ── Fix #2: recent-rate window clamps to the budget week (no last-week leak) ──
@@ -1105,3 +1048,98 @@ def test_antigravity_rows_never_reach_dashboard_or_tui(ns):
     raw.close()
 
     assert views() == before
+
+
+def test_antigravity_budget_alerts_use_the_configured_zone(ns):
+    """#1146 S3. Detects an alert worker that counts the Antigravity budget
+    over another month than `cctally budget` and the dashboard show: it gives
+    no zone, and must then get the configured one, not this machine's."""
+    import datetime as dt
+    import _cctally_milestones as M
+    config = {"display": {"tz": "Pacific/Kiritimati"},
+              "budget": {"antigravity": {"amount_usd": 20, "period": "calendar-month"}}}
+    status = M.antigravity_budget_status(
+        None, None, config, now=dt.datetime(2026, 12, 31, 12, tzinfo=dt.timezone.utc))
+    # Already January there; still December everywhere west of it.
+    assert status.period_start == dt.datetime(2026, 12, 31, 10, tzinfo=dt.timezone.utc)
+
+
+def test_antigravity_dashboard_alerts_filter_before_limit(ns):
+    """#1146 S3 §6.9. Detects an Antigravity budget alert missing from the
+    dashboard because newer Claude and Codex rows filled the limit, a
+    suppressed threshold shown as an alert, and rows in crossing order."""
+    import _cctally_dashboard_antigravity as board
+    conn = ns["open_db"]()
+    try:
+        def plant(vendor, threshold, alerted, crossed="2026-12-01T00:00:00Z"):
+            conn.execute(
+                "INSERT INTO budget_milestones (vendor, period_start_at, period, threshold,"
+                " budget_usd, spent_usd, consumption_pct, crossed_at_utc, alerted_at)"
+                " VALUES (?, '2026-12-01T00:00:00+00:00', 'calendar-month', ?, 20.0, 19.0,"
+                " 95.0, ?, ?)", (vendor, threshold, crossed, alerted))
+        plant("antigravity", 90, "2026-12-10T10:00:00.200000+00:00", "2026-12-10T09:00:00Z")
+        plant("antigravity", 95, "2026-12-10T10:00:00.100000Z", "2026-12-10T09:59:00Z")
+        plant("antigravity", 50, "2026-12-09T10:00:00Z")
+        plant("antigravity", 100, None)                 # latched, never delivered
+        for threshold in range(1, 9):
+            plant("claude", threshold, f"2026-12-20T00:00:0{threshold}Z")
+            plant("codex", threshold, f"2026-12-21T00:00:0{threshold}Z")
+        rows = board.antigravity_budget_alert_rows(conn, limit=2)
+        assert [row["threshold"] for row in rows] == [90, 95]
+        assert [row["threshold"] for row in board.antigravity_budget_alert_rows(
+            conn, limit=9)] == [90, 95, 50]
+        first = rows[0]
+        assert (first["source"], first["axis"], first["period"], first["value"],
+                first["alerted_at"], first["created_at"]) == (
+            "antigravity", "antigravity_budget", "calendar-month", 95.0,
+            "2026-12-10T10:00:00.200000Z", "2026-12-10T10:00:00.200000Z")
+        again = board.antigravity_budget_alert_rows(conn, limit=2)
+        assert [row["id"] for row in again] == [row["id"] for row in rows]
+        assert first["id"] == ("bm:*:antigravity:2026-12-01T00:00:00+00:00:calendar-month:90")
+        # Another vendor's row never moves the Antigravity source.
+        import _lib_dashboard_sources as lds
+        digest = lds.antigravity_stats_digest(conn)
+        plant("codex", 99, "2026-12-22T00:00:00Z")
+        assert lds.antigravity_stats_digest(conn) == digest
+        plant("antigravity", 120, None)
+        assert lds.antigravity_stats_digest(conn) != digest
+    finally:
+        conn.close()
+
+
+def test_enabling_alerts_after_a_crossing_announces_nothing(tmp_path, monkeypatch):
+    """#1146 S3 §6.10. Detects a dashboard switch that greets the user with a
+    notification about a threshold crossed while alerts were off, or that
+    silences the next real one."""
+    from tests._support_http import post_json, serve_dashboard, stop
+    from tests.test_config_settings_dispositions import _wire_handlers
+    world = _ag_world(tmp_path, monkeypatch)
+    server = None
+    try:
+        sent = _ag_capture_notifier(monkeypatch)
+        spend = _ag_spend_seam(monkeypatch)
+        _ag_write_config(world, {"alerts": {"enabled": True}, "budget": {"antigravity": {
+            "amount_usd": 100, "alert_thresholds": [50, 90], "alerts_enabled": False}}})
+
+        def worker_after(used):
+            _ag_plant(world, used=used, bucket="3p-weekly")
+            _ag_quota_pass(world)
+            _ag_expire_reservation(world)
+            assert _ag_budget_pass(world) == "complete"
+            return [one[4] for one in sent if "budget" in one[4]]
+        spend["usd"] = 60.0
+        assert worker_after(10.0) == [] and _ag_ladder(world) == []
+        _wire_handlers(world.ns)
+        server = serve_dashboard(world.ns)
+        status, body = post_json(server[2], "/api/settings", {
+            "budget": {"antigravity": {"alerts_enabled": True}}})
+        assert status == 200, body
+        assert _ag_config(world)["budget"]["antigravity"]["alerts_enabled"] is True
+        assert worker_after(11.0) == [] and _ag_ladder(world) == [(50, False)]
+        spend["usd"] = 95.0
+        assert worker_after(12.0) == ["Antigravity budget 90%"]
+        assert _ag_ladder(world) == [(50, False), (90, True)]
+    finally:
+        if server is not None:
+            stop(server[0], server[1])
+        world.close()

@@ -21,6 +21,9 @@ import {
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { openShareModal } from '../store/shareSlice';
+import { AntigravityPanel, AntigravitySection } from '../components/AntigravityPanel';
+import { allProviders } from '../lib/allComposition';
+import { TREND_UNAVAILABLE } from '../lib/antigravity';
 import {
   failedSources,
   panelReadState,
@@ -174,6 +177,16 @@ function TrendSection({
 // a pair of source-owned charts/tables, never a chronology formed by sorting
 // independent reset axes together.
 export function TrendPanel() {
+  const source = useSyncExternalStore(subscribeStore, () => getState().activeSource);
+  if (source !== 'antigravity') return <ProviderTrendPanel />;
+  return (
+    <AntigravityPanel kind="trend" title="$/1% Trend" icon="bar-chart" accent="accent-amber">
+      <div className="panel-empty">{TREND_UNAVAILABLE}</div>
+    </AntigravityPanel>
+  );
+}
+
+function ProviderTrendPanel() {
   const env = useScopedSnapshot();
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const presentation = presentationTrend(env, activeSource);
@@ -279,6 +292,11 @@ export function TrendPanel() {
                 <TrendSection section={section} trendOverride={trendOverride} composed read={readOf(section)} />
               </section>
             ))}
+            {allProviders(env).includes('antigravity') && (
+              <AntigravitySection id="trend-panel" title="$ per 1% trend">
+                <div className="provider-section-reason">{TREND_UNAVAILABLE}</div>
+              </AntigravitySection>
+            )}
           </div>
         ) : single ? (
           <TrendSection section={single} trendOverride={trendOverride} composed={false} read={readOf(single)} />

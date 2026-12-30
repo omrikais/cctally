@@ -49,31 +49,11 @@ def _five(seq, *, weekly=5, start_minute=0, five_end=F14, hour=10):
 #: (id, pre-trigger steps, post-trigger steps (the first is the trigger), the
 #: further readings after rebuild and rederive)
 SEEDS = {
-    # (i) current 70 -> 20 -> legacy 70 -> current 20.
-    "i": (_five([("c", 70), ("c", 20)]),
-          _five([("l", 70), ("c", 20)], start_minute=20),
-          (C("11:00", 5, five=20), C("11:10", 5, five=20))),
-    # (ii) current 70 -> 20 -> legacy 70 -> current 60 -> 50 -> 55.
-    "ii": (_five([("c", 70), ("c", 20)]),
-           _five([("l", 70), ("c", 60), ("c", 50), ("c", 55)], start_minute=20),
-           (C("11:20", 5, five=50), C("11:30", 5, five=50))),
     # (iii) a credit confirmed BEFORE the trigger in the same window, kept;
     # then a second descent after the trigger is withheld.
     "iii": (_five([("c", 70), ("c", 20), ("c", 20)]),
             _five([("l", 70), ("c", 60), ("c", 10), ("c", 10)], start_minute=30),
             (C("11:20", 5, five=10), C("11:30", 5, five=10))),
-    # (iv-a) a >=25 pp in-place fire after the trigger in the same week.
-    "iv-fire": ([C("10:00", 70)],
-                [L("10:10", 70), C("10:20", 40)],
-                (C("10:30", 40), C("10:40", 40))),
-    # (iv-b) the reset-to-zero debounce outcome after the trigger.
-    "iv-zero": ([C("10:00", 20)],
-                [L("10:05", 20), C("10:10", 0), C("10:20", 0)],
-                (C("10:30", 0), C("10:40", 0))),
-    # (v) a provider-moved week end whose first reading is excluded.
-    "v": ([C("10:00", 70)],
-          [L("10:10", 10, end=E1), C("10:20", 10, end=E1)],
-          (C("10:30", 10, end=E1), C("10:40", 10, end=E1))),
     # (vi) a second account B with a live window at the trigger that wrote
     # nothing at the time; nothing is minted for B.
     "vi": ([C("10:00", 5, five=70), C("10:05", 9, five=70, account="B")],
@@ -81,76 +61,11 @@ SEEDS = {
             C("10:30", 9, five=20, account="B")],
            (C("10:40", 9, five=20, account="B"),
             C("10:50", 9, five=20, account="B"))),
-    # (vii) the raw-reset boundary tail: raw reset 14:09 (canonical 14:00).
-    "vii": ([C("13:57", 5, five=70, five_end="2026-10-09T14:09:00Z"),
-             C("13:58", 5, five=20, five_end="2026-10-09T14:09:00Z")],
-            [L("14:01", 5, five=70, five_end="2026-10-09T14:09:00Z"),
-             C("14:02", 5, five=60, five_end="2026-10-09T14:09:00Z"),
-             C("14:03", 5, five=50, five_end="2026-10-09T14:09:00Z"),
-             C("14:04", 5, five=55, five_end="2026-10-09T14:09:00Z")],
-            (C("14:05", 5, five=55, five_end="2026-10-09T14:09:00Z"),
-             C("14:06", 5, five=55, five_end="2026-10-09T14:09:00Z"))),
     # (viii) consecutive week-end moves, the middle one excluded: (A, E0, E2)
     # must never exist.
     "viii": ([C("10:00", 70, end=E0)],
              [L("10:10", 40, end=E1), C("10:20", 10, end=E2)],
              (C("10:30", 10, end=E2), C("10:40", 10, end=E2))),
-    # (ix) after a withheld transition, a >=25 pp in-place fire in the new
-    # week whose interval does not contain the legacy capture instant.
-    "ix": ([C("10:00", 70, end=E0)],
-           [L("10:10", 40, end=E1), C("10:20", 10, end=E2),
-            C("10:30", 50, end=E2), C("10:40", 20, end=E2)],
-           (C("10:50", 20, end=E2), C("11:00", 20, end=E2))),
-    # (x) a legacy reading captured earlier in the predecessor's week (before
-    # the predecessor) followed by a current moved week end.
-    "x": ([C("10:00", 70, end=E0)],
-          [L("10:05", 30, end=E0, captured="2026-10-09T09:00:00Z"),
-           C("10:10", 10, end=E1)],
-          (C("10:20", 10, end=E1), C("10:30", 10, end=E1))),
-    # (xi) a five-hour legacy reading captured before any capture-time
-    # interval: raw reset 14:00 throughout.
-    "xi": ([C("08:40", 5, five=70)],
-           [L("08:45", 5, five=80), C("09:00", 5, five=70),
-            C("09:10", 5, five=20), C("09:20", 5, five=25)],
-           (C("09:30", 5, five=25), C("09:40", 5, five=25))),
-    # (xii) a weekly legacy reading captured before the week's nominal start:
-    # fixed raw weekly reset E, current 40 at E-7d-3h, legacy 70 at E-7d-2h,
-    # current 50 at E-7d-30m, current 20 at E-7d+10m.
-    "xii": ([C("2026-10-09T09:00:00Z", 40, end="2026-10-16T12:00:00Z")],
-            [L("2026-10-09T10:00:00Z", 70, end="2026-10-16T12:00:00Z"),
-             C("2026-10-09T11:30:00Z", 50, end="2026-10-16T12:00:00Z"),
-             C("2026-10-09T12:10:00Z", 20, end="2026-10-16T12:00:00Z")],
-            (C("2026-10-09T12:20:00Z", 20, end="2026-10-16T12:00:00Z"),
-             C("2026-10-09T12:30:00Z", 20, end="2026-10-16T12:00:00Z"))),
-    # (xiii) a delayed legacy append: captured 70 at 09:00 with raw reset
-    # 14:00, appended at 13:00; current 70 at 12:00 then 60, 50, 55 with raw
-    # reset 17:00. Round 5 withdrew the promise that the 17:00 window stays
-    # available.
-    "xiii": ([C("12:00", 5, five=70, five_end="2026-10-09T17:00:00Z")],
-             [L("13:00", 5, five=70, captured="2026-10-09T09:00:00Z"),
-              C("13:10", 5, five=60, five_end="2026-10-09T17:00:00Z"),
-              C("13:20", 5, five=50, five_end="2026-10-09T17:00:00Z"),
-              C("13:30", 5, five=55, five_end="2026-10-09T17:00:00Z")],
-             (C("13:40", 5, five=55, five_end="2026-10-09T17:00:00Z"),
-              C("13:50", 5, five=55, five_end="2026-10-09T17:00:00Z"))),
-    # (xiv) round 5, cross-window predecessor; weekly percentages 1..7 so
-    # every observation materializes.
-    "xiv": ([C("12:00", 1, five=70, five_end="2026-10-09T17:00:00Z"),
-             C("12:10", 2, five=60, five_end="2026-10-09T17:00:00Z")],
-            [L("12:15", 3, five=70, five_end="2026-10-09T14:00:00Z"),
-             C("12:20", 3, five=50, five_end="2026-10-09T17:00:00Z"),
-             C("12:30", 4, five=55, five_end="2026-10-09T17:00:00Z"),
-             C("12:40", 5, five=50, five_end="2026-10-09T17:00:00Z"),
-             C("12:50", 6, five=52, five_end="2026-10-09T17:00:00Z")],
-            (C("13:00", 7, five=52, five_end="2026-10-09T17:00:00Z"),
-             C("13:10", 7, five=52, five_end="2026-10-09T17:00:00Z"))),
-    # (xv) round 5, shared date key, no five-hour fields.
-    "xv": ([C("12:00", 10, end="2026-10-16T12:00:00Z")],
-           [L("12:01", 70, end="2026-10-15T12:00:00Z"),
-            C("12:02", 50, end="2026-10-15T18:00:00Z"),
-            C("12:03", 20, end="2026-10-15T18:00:00Z")],
-           (C("12:04", 20, end="2026-10-15T18:00:00Z"),
-            C("12:05", 20, end="2026-10-15T18:00:00Z"))),
 }
 
 

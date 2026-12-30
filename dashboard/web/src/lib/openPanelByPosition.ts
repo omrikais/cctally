@@ -36,7 +36,9 @@ export function openPanelByPosition(position: number): void {
     const blocks = presentationBlocks(env, s.activeSource);
     const row = blocks.find((item) => item.is_active) ?? blocks[0];
     if (row?.source === 'claude') {
-      dispatch({ type: 'OPEN_MODAL', kind: 'block', blockStartAt: row.start_at });
+      dispatch({
+        type: 'OPEN_MODAL', kind: 'block', blockStartAt: row.start_at, blockKey: row.key,
+      });
     } else if (row) {
       // #1198 — the selected row names its OWN account, exactly as the row
       // click and ⤢ do (`openBlockDetail`, #769 S9 QA P2). Two accounts that

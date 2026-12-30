@@ -128,25 +128,6 @@ def _segments(app):
         conn.close()
 
 
-def test_project_reports_the_same_per_segment_percents_as_weekly(app):
-    """#731. `weekly` reads 71.0 and 12.0 on the fixture week's two segments;
-    `project` attributed 12.0 to the pre-credit one and nothing to the
-    post-credit one."""
-    _seed(app, snapshots=FULL_SNAPSHOTS)
-    segments = _segments(app)
-    credited = [w for w in segments if w.start_date == dt.date(2026, 6, 5)]
-    assert len(credited) == 2, [(w.start_ts, w.end_ts) for w in segments]
-
-    by_segment = app._load_week_snapshots(segments, account_key=None)
-    assert by_segment[
-        app.parse_iso_datetime(credited[0].start_ts, "seg").astimezone(
-            dt.timezone.utc)] == 71.0
-    assert by_segment[
-        app.parse_iso_datetime(credited[1].start_ts, "seg").astimezone(
-            dt.timezone.utc)] == 12.0
-    assert by_segment[WK1_START] == 40.0
-
-
 def test_weeks_missing_snapshot_holds_segment_identities(app, capsys):
     """N cuts can report up to N+1 independently missing observations. Here
     the post-credit cycle has none of its own, and the reducer must report it

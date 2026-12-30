@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // dashboard/web/src/hooks/useDebouncedValue.test.ts
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';

@@ -135,7 +135,8 @@ def _expected_cost_and_tokens(ns, entries=_ENTRIES) -> tuple[float, int]:
             cache_1h_tokens=cc1h or None,
             speed=None,
         )
-        cost += calculate(_MODEL, usage, mode="auto", cost_usd=None)
+        cost += calculate(
+            _MODEL, usage, mode="auto", cost_usd=None, request_at=None)
         tokens += inp + out + cc + cr
     return cost, tokens
 

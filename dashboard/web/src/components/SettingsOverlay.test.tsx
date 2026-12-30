@@ -443,6 +443,40 @@ describe('<SettingsOverlay /> per-project budget alerts toggle', () => {
   });
 });
 
+// #1146 — the one Antigravity setting the dashboard can write.
+describe('<SettingsOverlay /> Antigravity budget alerts', () => {
+  const toggle = () => screen.getByRole('checkbox', { name: /Antigravity budget alerts/ }) as HTMLInputElement;
+
+  it('is disabled with the command that sets a budget until one exists', () => {
+    render(<SettingsOverlay />);
+    seedAlertsConfig({ antigravity_budget_configured: false });
+    openSettings();
+    expect(toggle().disabled).toBe(true);
+    expect(within(toggle().closest('fieldset')!)
+      .getByText('cctally budget set 50 --vendor antigravity')).toBeInTheDocument();
+  });
+
+  it('sends only itself, and takes a refusal back to the toggle that caused it', async () => {
+    const refusal = 'What Antigravity already spent this period is not known yet.';
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit): Promise<Response> =>
+      new Response(JSON.stringify({
+        error: refusal, code: 'antigravity_not_read', field: 'budget.antigravity.alerts_enabled',
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<SettingsOverlay />);
+    seedAlertsConfig({ antigravity_budget_configured: true, antigravity_budget_alerts_enabled: false });
+    openSettings();
+    expect(toggle().disabled).toBe(false);
+    fireEvent.click(toggle());
+    fireEvent.click(screen.getByRole('button', { name: /^Save/ }));
+    expect((await screen.findByRole('alert')).textContent).toContain(refusal);
+    await waitFor(() => expect(document.activeElement).toBe(toggle()));
+    const [, init] = fetchMock.mock.calls.find(([url]) => url === '/api/settings')!;
+    expect(JSON.parse(init!.body as string)).toEqual({ budget: { antigravity: { alerts_enabled: true } } });
+    expect(toggle().checked).toBe(true);
+  });
+});
+
 // Codex budget toggles (#134). Two dashboard-writable sub-leaves of the
 // nested `budget.codex` block: `alerts_enabled` and `projected_enabled`.
 // Both render DISABLED + a CLI hint when no Codex budget exists

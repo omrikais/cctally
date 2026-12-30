@@ -23,20 +23,10 @@ import _lib_antigravity_wire as wire
 import _lib_pricing
 
 
-#: Models whose native token relation (output = thinking + visible; input
-#: exclusive of cache read) is verified (§6.8). An explicit name list,
-#: independent of the price table: adding or expiring a card never changes
-#: verification, and no ``gemini-`` prefix test decides it.
+#: The verified-relation list (§6.8). It is `_lib_pricing`'s own list object,
+#: because a pricing pack carries it (#1185): read it live, never copy it.
 ANTIGRAVITY_VERIFIED_RELATION_MODELS = (
-    "gemini-4-hydrogen",
-    "gemini-4-neon",
-    "gemini-4-carbon",
-    "gemini-4-argon",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.8-flash",
-    "gemini-3.1-pro-preview",
-)
+    _lib_pricing.ANTIGRAVITY_VERIFIED_RELATION_MODELS)
 #: The revision of the §6.4 supported-vector rule this kernel implements;
 #: part of ``antigravity_accounting_identity``.
 SUPPORTED_VECTOR_RULE_REVISION = 1
@@ -565,6 +555,15 @@ def unpriced_line(totals: Aggregate, model_label=None) -> "str | None":
             f" could not be priced ({reasons}) and are excluded from Cost.")
 
 
+def unverified_line(totals: Aggregate, model_label=None) -> "str | None":
+    """The unverified-relation footnote (§6.10), ``model_label`` as above."""
+    if not totals.unverified_calls:
+        return None
+    return (f"{totals.unverified_calls} calls"
+            f" ({_models_text(totals.unverified_models, model_label)}) have unverified"
+            " token relations and are excluded from Total Tokens.")
+
+
 def _display_date(stamp: str, tz) -> str:
     instant = _instant(stamp)
     local = instant.astimezone(tz) if tz is not None else instant.astimezone()
@@ -602,10 +601,9 @@ def footer_lines(coverage: CoverageResult, totals: Aggregate, *, tz=None,
     line = unpriced_line(totals, model_label)
     if line:
         lines.append(line)
-    if totals.unverified_calls:
-        lines.append(f"{totals.unverified_calls} calls"
-                     f" ({_models_text(totals.unverified_models, model_label)}) have unverified"
-                     " token relations and are excluded from Total Tokens.")
+    line = unverified_line(totals, model_label)
+    if line:
+        lines.append(line)
     if coverage.unresolved_calls:
         lines.append(f"{coverage.unresolved_calls} calls lack the identity or time"
                      " needed to count them and are excluded.")

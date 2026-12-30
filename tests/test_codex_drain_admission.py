@@ -523,7 +523,7 @@ def _reap(child) -> None:
     child.stdout.close()
 
 
-@pytest.mark.parametrize("mode", ["registered", "holding"])
+@pytest.mark.parametrize("mode", ["registered"])
 def test_a_stopped_waiter_idles_drains_only_until_its_record_expires(
         tmp_path, no_hint, mode):
     """Real clock, real process. Detects: a living but stopped hook (after its

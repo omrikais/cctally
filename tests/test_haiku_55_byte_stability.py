@@ -52,6 +52,11 @@ Sonnet 4/4.5 cards, restricted to the grid points #930 must not move: prompt
 captured the same way, from ``bin/`` as exported from the base commit
 12c0c722f, never from the changed code: that run also reproduced each card's
 former full digest, and all four restricted digests were equal.
+
+The three Claude 4.6 cards had a premium over 200,000 prompt tokens until
+2026-03-13T17:19:01Z (#1231). Every pin above is evaluated for a request AT that
+instant, where no card may move; ``test_claude_46_requests_outside_the_premium``
+covers the requests before it that the premium never applied to.
 """
 from __future__ import annotations
 
@@ -68,6 +73,8 @@ import _lib_cache_report as cache_report  # noqa: E402
 import _lib_cost_provenance as prov  # noqa: E402
 
 HAIKU55 = "claude-haiku-5-5"
+BEFORE_END = "2026-03-13T17:19:00.999999Z"
+AT_END = "2026-03-13T17:19:01Z"
 SONNETS = ("claude-sonnet-4-20250514", "claude-4-sonnet-20250514",
            "claude-sonnet-4-5", "claude-sonnet-4-5-20250929")
 
@@ -217,15 +224,16 @@ def _grid():
                             yield i, o, cc, cr, h, speed
 
 
-def _canonical_line(model, i, o, cc, cr, h, speed):
+def _canonical_line(model, i, o, cc, cr, h, speed, request_at=AT_END):
     usage = pricing.claude_usage_dict(
         cache_1h_tokens=h, speed=speed, input_tokens=i, output_tokens=o,
         cache_creation_tokens=cc, cache_read_tokens=cr)
-    kernel = pricing._calculate_entry_cost(model, usage, mode="calculate")
+    kernel = pricing._calculate_entry_cost(
+        model, usage, mode="calculate", request_at=request_at)
     saved, wasted, net = cache_report._compute_entry_cache_dollars(
         model, cc, cr, input_tokens=i, pricing=pricing.CLAUDE_MODEL_PRICING,
         cache_1h_tokens=usage.get("cache_creation_1h_input_tokens"),
-        speed=speed)
+        speed=speed, request_at=request_at)
     return (f"{i}|{o}|{cc}|{cr}|{h}|{speed}|{kernel.hex()}|{saved.hex()}|"
             f"{wasted.hex()}|{net.hex()}\n")
 
@@ -252,14 +260,16 @@ def _usage(kw):
 
 def test_kernel_cost_is_byte_stable():
     for model, kw, kernel_hex, _s, _w, _n in EXPECTED:
-        got = pricing._calculate_entry_cost(model, _usage(kw), mode="calculate")
+        got = pricing._calculate_entry_cost(
+            model, _usage(kw), mode="calculate", request_at=AT_END)
         assert got.hex() == kernel_hex, (model, kw, got.hex(), kernel_hex)
 
 
 def _creation_only(model, creation, one_hour):
     return pricing._calculate_entry_cost(model, pricing.claude_usage_dict(
         cache_1h_tokens=one_hour, speed=None,
-        cache_creation_tokens=creation), mode="calculate").hex()
+        cache_creation_tokens=creation), mode="calculate",
+        request_at=AT_END).hex()
 
 
 def test_creation_forms_keep_their_base_card_bits():
@@ -298,7 +308,7 @@ def test_cache_report_is_byte_stable():
             input_tokens=kw["input_tokens"],
             pricing=pricing.CLAUDE_MODEL_PRICING,
             cache_1h_tokens=usage.get("cache_creation_1h_input_tokens"),
-            speed=usage.get("speed"))
+            speed=usage.get("speed"), request_at=AT_END)
         assert tuple(v.hex() for v in got) == (saved_hex, wasted_hex, net_hex), (
             model, kw)
 
@@ -336,3 +346,18 @@ def test_sonnet_requests_at_or_under_200k_are_byte_stable():
     got = {model: _card_digest(model, _at_or_under_200k())
            for model in SONNETS}
     assert got == dict.fromkeys(SONNETS, SONNET_AT_OR_UNDER_200K_DIGEST)
+
+
+def test_claude_46_requests_outside_the_premium_are_byte_stable():
+    """Detects the dated premium moving a Claude 4.6 amount it never applied
+    to: a fast request, or one at or under 200,000 prompt tokens, before the
+    premium ended equals the same request after it (#1231 A7)."""
+    points = [p for p in _grid()
+              if p[5] == "fast" or p[0] + p[2] + p[3] <= 200_000]
+    assert {p[5] for p in points} == {None, "fast"}
+    for model in ("claude-opus-4-6", "claude-opus-4-6-20260205",
+                  "claude-sonnet-4-6"):
+        moved = [p for p in points
+                 if _canonical_line(model, *p, request_at=BEFORE_END)
+                 != _canonical_line(model, *p)]
+        assert moved == [], model

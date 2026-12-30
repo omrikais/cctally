@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Spec §12.1 guards for the `B` binding (composer):
 //   shareModal === null && composerModal === null && inputMode === null
 //   && update.modalOpen === false && !mobile.

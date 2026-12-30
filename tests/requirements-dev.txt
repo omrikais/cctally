@@ -43,7 +43,7 @@
 # Those two stay optional-by-detection for an ad-hoc local run; a gate installs
 # them. The next two are NOT optional — each backs a fail-closed gate:
 #   PyYAML         -- the real Actions YAML parser behind the workflow contract
-#                     gate (tests/test_test_all_observability.py). Without it,
+#                     gate (tests/test_private_ci_routing.py). Without it,
 #                     malformed workflow YAML would fail at collection rather
 #                     than pass as an unvalidated skip.
 #   shellcheck-py  -- supplies the audited ShellCheck executable that

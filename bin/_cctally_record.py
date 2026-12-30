@@ -2673,6 +2673,7 @@ def _block_totals_reprice(
             )
             cost = _calculate_entry_cost(
                 entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
+                request_at=entry.timestamp,
             )
             yield PricedEntry(
                 model=entry.model,

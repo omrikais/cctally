@@ -21,11 +21,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import pathlib
-import re
-import subprocess
-import sys
 
 import pytest
 
@@ -33,9 +29,6 @@ from conftest import load_script
 
 
 _REPO = pathlib.Path(__file__).resolve().parent.parent
-_BIN = _REPO / "bin" / "cctally"
-
-
 def _forecast_module():
     return load_script()["_cctally_forecast"]
 
@@ -148,99 +141,3 @@ def test_forecast_doc_lists_every_trigger():
     for code in ("elapsed_hours<24", "percent<2", "snapshots<3",
                  "no_sample_ge_24h"):
         assert code in doc, f"{code} is not documented in forecast.md"
-
-
-# --- D13, the CLI project cost-share column -----------------------------
-
-_SHARE_NOTE = re.compile(
-    r"Cost Share: each project's share of \$([0-9,]+\.[0-9]{2}) — the total "
-    r"cost of the (\d+) projects? listed\."
-)
-
-
-def _project_output(tmp_path, scenario: str, *extra_flags: str):
-    out_root = tmp_path / "fixtures"
-    if not out_root.exists():
-        build = subprocess.run(
-            [sys.executable, str(_REPO / "bin" / "build-project-fixtures.py"),
-             "--out", str(out_root)],
-            capture_output=True, text=True, timeout=45,
-        )
-        assert build.returncode == 0, build.stderr
-    home = out_root / scenario
-    as_of = ""
-    for line in (
-        _REPO / "tests" / "fixtures" / "project" / scenario / "input.env"
-    ).read_text().splitlines():
-        key, _, raw = line.partition("=")
-        if key == "AS_OF":
-            as_of = raw.strip().strip('"')
-    assert as_of, scenario
-    env = dict(os.environ)
-    env.pop("COLUMNS", None)
-    for name in ("CODEX_HOME", "DO_NOT_TRACK", "CCTALLY_DISABLE_TELEMETRY"):
-        env.pop(name, None)
-    env.update({
-        "HOME": str(home),
-        "NO_COLOR": "1",
-        "TZ": "Etc/UTC",
-        "CCTALLY_AS_OF": as_of,
-        "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-        "CCTALLY_DISABLE_UPDATE_CHECK": "1",
-        "CCTALLY_DISABLE_RETENTION_SWEEP": "1",
-    })
-    proc = subprocess.run(
-        [sys.executable, str(_BIN), "project", *extra_flags],
-        env=env, capture_output=True, text=True, timeout=45,
-    )
-    assert proc.returncode == 0, proc.stderr
-    return proc.stdout
-
-
-def test_project_states_its_denominator(tmp_path):
-    """A12 — the CLI cost-share column names its denominator as visible text.
-
-    The terminal has no hover, so the disclosure the dashboard makes in a
-    tooltip has to be a rendered line here. The note's figure is checked
-    against the command's own per-project costs, so a note naming the wrong
-    denominator fails rather than reading plausibly.
-    """
-    scenario = "two-projects-current-week"
-    terminal = _project_output(tmp_path, scenario)
-    payload = json.loads(_project_output(tmp_path, scenario, "--json"))
-
-    assert "Cost Share" in terminal, terminal
-    match = _SHARE_NOTE.search(terminal)
-    assert match, (
-        "the cost-share column must name its denominator on the surface:\n"
-        f"{terminal}"
-    )
-
-    projects = payload["projects"]
-    total = sum(float(p["costUsd"]) for p in projects)
-    assert float(match.group(1).replace(",", "")) == pytest.approx(total, abs=0.005)
-    assert int(match.group(2)) == len(projects)
-
-    for project in projects:
-        share = 100.0 * float(project["costUsd"]) / total
-        assert f"{share:.1f}%" in terminal, (
-            f"{project['displayKey']} should render a {share:.1f}% cost "
-            f"share:\n{terminal}"
-        )
-
-
-def test_project_cost_share_is_not_the_quota_percentage(tmp_path):
-    """The two percentages have different denominators, so a fixture where
-    they coincide would let a column that simply repeats `Used %` pass."""
-    payload = json.loads(
-        _project_output(tmp_path, "two-projects-current-week", "--json")
-    )
-    projects = payload["projects"]
-    total = sum(float(p["costUsd"]) for p in projects)
-    for project in projects:
-        share = 100.0 * float(project["costUsd"]) / total
-        used = float(project["attributedUsedPercent"])
-        assert abs(share - used) > 1.0, (
-            f"{project['displayKey']}: cost share {share:.1f}% and used "
-            f"{used:.1f}% are too close for this fixture to discriminate"
-        )

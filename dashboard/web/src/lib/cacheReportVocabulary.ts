@@ -19,6 +19,7 @@
 // bin/_lib_cache_report_wire.py is what publishes the field these names read.
 import type { CacheAnomalyReason } from '../types/envelope';
 import { fmt } from './fmt';
+import { isSourceName, type SourceName } from './providers';
 
 /** Anything row-shaped enough to carry a cache percentage. */
 export interface CachePercentRow {
@@ -141,6 +142,21 @@ const CODEX: CacheVocabulary = Object.freeze({
   thresholdLegend: (thresholdPp: number) => `${thresholdPp}pp reuse drop`,
 });
 
+// Antigravity reports cache reads and nothing about cache writes, so it has no
+// waste, no net and no anomaly rule; its own report component says so (#1146).
+const ANTIGRAVITY: CacheVocabulary = Object.freeze({
+  ...CODEX,
+  percentLabel: 'From cache',
+  percentLabelInline: 'from cache',
+  percentColumnHeader: 'Cache read %',
+  timelineHeading: 'Cache read %',
+  sparklineLabel: 'Cache read % timeline',
+});
+
+const VOCABULARY: Record<SourceName, CacheVocabulary> = {
+  claude: CLAUDE, codex: CODEX, antigravity: ANTIGRAVITY,
+};
+
 /**
  * The vocabulary one source renders with.
  *
@@ -151,5 +167,5 @@ const CODEX: CacheVocabulary = Object.freeze({
  * invent a narrowing at every site.
  */
 export function cacheVocabulary(source: string): CacheVocabulary {
-  return source === 'codex' ? CODEX : CLAUDE;
+  return isSourceName(source) ? VOCABULARY[source] : CLAUDE;
 }

@@ -8,8 +8,7 @@ deliberately, never skips — when either required frontend binary is absent.
 That makes ``npm ci`` a hard requirement of the bundle rather than a per-lane
 convenience. ``.github/workflows/ci-linux-matrix.yml`` previously ran
 ``actions/setup-node`` without ``npm ci`` on purpose, which after F23 failed the
-lane on every tag push, on the weekly cron and on the private manual pre-cut
-gate, across all three Python versions — and, because that workflow publishes to
+lane on every tag push — and, because that workflow publishes to
 the public mirror, on the public repository as well.
 
 The fix is the provisioning step, not a weakened harness. A declared skip

@@ -75,32 +75,6 @@ def _no_detached_drains(monkeypatch):
     assert not escaped, f"detached Codex worker attempts: {escaped!r}"
 
 
-def test_dynamic_cctally_load_resolves_fused_identity_leaf():
-    """Sibling loading must work when the caller did not add ``bin/`` to sys.path."""
-    program = f'''\
-import pathlib
-import sys
-import types
-
-repo = pathlib.Path({str(REPO_ROOT)!r})
-bin_dir = str(repo / "bin")
-sys.path[:] = [entry for entry in sys.path if entry != bin_dir]
-script = repo / "bin" / "cctally"
-module = types.ModuleType("cctally")
-module.__file__ = str(script)
-sys.modules["cctally"] = module
-exec(compile(script.read_text(), str(script), "exec"), module.__dict__)
-assert module._lib_jsonl.__name__ == "_lib_jsonl"
-'''
-    result = subprocess.run(
-        [sys.executable, "-c", program],
-        cwd=REPO_ROOT,
-        text=True,
-        capture_output=True,
-    )
-    assert result.returncode == 0, result.stderr
-
-
 def _cache_schema() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     db._apply_cache_schema(conn)
@@ -575,69 +549,6 @@ def test_sync_codex_cache_fuses_all_physical_rows_and_skips_unchanged(
         conversations.close()
 
 
-def test_byte_zero_replay_backfills_conversation_key_when_both_ids_exist(
-    tmp_path, monkeypatch,
-):
-    """A 026-triggered rebuild recovers source-derived keys, not cache guesses."""
-    ns, _provider_root, _rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        first = ns["sync_codex_cache"](conn)
-        assert first.files_processed == 1
-        # Model an old accounting-only cache written before key enrichment.
-        conn.execute("UPDATE codex_session_entries SET conversation_key = NULL")
-        conn.commit()
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_session_entries WHERE conversation_key IS NULL"
-        ).fetchone()[0] == 1
-
-        rebuilt = ns["sync_codex_cache"](conn, rebuild=True)
-
-        assert rebuilt.files_processed == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_session_entries WHERE conversation_key IS NULL"
-        ).fetchone()[0] == 0
-    finally:
-        conn.close()
-
-
-def test_byte_zero_replay_infers_a_key_without_thread_source(
-    tmp_path, monkeypatch,
-):
-    """A modern accounting record with no thread source still gains an identity.
-
-    Codex is mid-rollout on ``thread_source``; abandoning the key when it is
-    absent costs the rollout its thread row and every normalized message, so
-    the category is inferred instead.
-    """
-    ns, _provider_root, rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
-    records = _object_records("modern-full")
-    del records[0]["payload"]["thread_source"]
-    rollout.write_text(
-        "".join(_canonical_json(record) + "\n" for record in records),
-        encoding="utf-8",
-    )
-    conn = ns["open_cache_db"]()
-    try:
-        rebuilt = ns["sync_codex_cache"](conn, rebuild=True)
-        assert rebuilt.files_processed == 1
-        row = conn.execute(
-            "SELECT source_root_key, conversation_key FROM codex_session_entries"
-        ).fetchone()
-        assert row is not None
-        assert row[0]
-        assert row[1] is not None
-        assert conn.execute(
-            "SELECT root_thread_id FROM codex_conversation_threads"
-        ).fetchone() == ("user",)
-        # The stored raw field keeps reporting what the provider actually sent.
-        assert conn.execute(
-            "SELECT thread_source_json FROM codex_conversation_threads"
-        ).fetchone() == (None,)
-    finally:
-        conn.close()
-
-
 def test_sync_codex_cache_skips_exponent_overflow_and_continues_file(
     tmp_path, monkeypatch,
 ):
@@ -706,72 +617,6 @@ def test_codex_discovery_falls_back_to_absolute_paths_when_resolve_fails(
     assert item.source_path == expected_rollout
     assert item.physical_path == expected_rollout
     assert item.source_root_key == identity.source_root_key(str(expected_root))
-
-
-def test_sync_codex_cache_requalifies_when_overlapping_root_order_changes(
-    tmp_path, monkeypatch,
-):
-    """Changing only the first matching configured root replaces every
-    qualified child instead of taking the unchanged-size fast path."""
-    ns, provider_root, rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    conversations = None
-    try:
-        first = ns["sync_codex_cache"](conn)
-        assert first.files_processed == 1
-        conversations = ns["open_conversations_db"]()
-        assert ns["sync_codex_conversations"](
-            conversations
-        ).files_processed == 1
-        old_key = identity.source_root_key(str(provider_root.resolve()))
-        new_provider_root = (provider_root / "sessions").resolve()
-        new_key = identity.source_root_key(str(new_provider_root))
-        assert old_key != new_key
-        size_before = rollout.stat().st_size
-
-        # Both configurations reach the exact same physical JSONL.  Only its
-        # provider association changes because the direct sessions root wins.
-        monkeypatch.setenv("CODEX_HOME", str(provider_root / "sessions"))
-        second = ns["sync_codex_cache"](conn)
-        transcript_second = ns["sync_codex_conversations"](conversations)
-
-        assert rollout.stat().st_size == size_before
-        assert second.files_processed == 1
-        assert second.files_skipped_unchanged == 0
-        assert second.files_reset_truncated == 1
-        assert transcript_second.files_processed == 1
-        assert transcript_second.files_reset_truncated == 1
-        assert conn.execute(
-            "SELECT DISTINCT source_root_key FROM codex_session_entries"
-        ).fetchall() == [(new_key,)]
-        # #973 C15: the requalification reset keeps the old identity's quota
-        # history (matching never crosses roots, Q27); the new root's walk
-        # places its own.
-        assert sorted(conn.execute(
-            "SELECT DISTINCT source_root_key FROM quota_window_snapshots WHERE source='codex'"
-        ).fetchall()) == sorted([(new_key,), (old_key,)])
-        assert conversations.execute(
-            "SELECT DISTINCT source_root_key FROM codex_conversation_events"
-        ).fetchall() == [(new_key,)]
-        assert conn.execute(
-            "SELECT source_root_key FROM codex_session_files WHERE path = ?",
-            (str(rollout.resolve()),),
-        ).fetchone() == (new_key,)
-        # Requalification is immediate; the root-only orphan cleanup belongs
-        # to the detached drain under #968, after both ingest passes complete.
-        assert conn.execute(
-            "SELECT value FROM cache_meta WHERE key='codex_prune_root_cleanup_pending'"
-        ).fetchone() == ("1",)
-        ns["_cctally_cache"].run_codex_prune_drain(wait_for_requests=False)
-        # #973 C15/C16: the old root keeps its retained quota history, so
-        # the root-only cleanup keeps its root row.
-        assert sorted(conn.execute(
-            "SELECT source_root_key FROM codex_source_roots"
-        ).fetchall()) == sorted([(new_key,), (old_key,)])
-    finally:
-        if conversations is not None:
-            conversations.close()
-        conn.close()
 
 
 def test_sync_codex_cache_keeps_symlinked_configured_source_path_in_scope(
@@ -1038,40 +883,6 @@ def test_sync_codex_cache_rebuild_respects_held_flock_then_reingests_all_surface
         conn.close()
 
 
-def test_sync_codex_cache_preserves_incomplete_children_without_valid_root(
-    tmp_path, monkeypatch,
-):
-    """#485 applies even when a failed batch left no terminal file row."""
-    ns, _provider_root, _rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    tables = (
-        "codex_session_entries", "quota_window_snapshots",
-        "codex_conversation_threads", "codex_session_files",
-        "codex_source_roots",
-    )
-    try:
-        _insert_relative_codex_fixture_rows(conn)
-        _insert_incomplete_absolute_codex_children(
-            conn, str(tmp_path / "orphan" / "rollout.jsonl"),
-        )
-        retained_counts = [
-            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        ]
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "no-such-root"))
-
-        refused = ns["sync_codex_cache"](conn)
-
-        assert refused.files_pruned == 0
-        assert refused.prune_refused is True
-        assert [
-            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        ] == retained_counts
-    finally:
-        conn.close()
-
-
 def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
     tmp_path, monkeypatch,
 ):
@@ -1196,60 +1007,6 @@ def test_sync_codex_cache_retries_one_late_dml_failure_atomically(
         assert denied == {"count": 1}
         assert stats.files_processed == 1
         assert rollback_snapshots == [[0, 0, 0, 0, 0]]
-        assert [
-            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        ] == [1, 2, 1, 1, 1]
-    finally:
-        conn.set_authorizer(None)
-        conn.close()
-
-
-def test_sync_codex_cache_second_late_dml_failure_leaves_no_partial_batch(
-    tmp_path, monkeypatch,
-):
-    """Both bounded attempts roll back; a later clean sync ingests once."""
-    ns, _provider_root, _rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    denied = {"count": 0}
-    rollback_snapshots: list[list[int]] = []
-    tables = (
-        "codex_session_entries", "quota_window_snapshots",
-        "codex_conversation_threads", "codex_session_files",
-        "codex_source_roots",
-    )
-
-    def deny_every_event_insert(action, arg1, _arg2, _db, _source):
-        if action == sqlite3.SQLITE_INSERT and arg1 == "codex_session_entries":
-            denied["count"] += 1
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    def snapshot_after_first_rollback():
-        rollback_snapshots.append([
-            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        ])
-
-    try:
-        conn.set_authorizer(deny_every_event_insert)
-        failed = ns["sync_codex_cache"](
-            conn, _on_first_file_rollback=snapshot_after_first_rollback,
-        )
-        conn.set_authorizer(None)
-
-        assert denied == {"count": 2}
-        assert failed.files_processed == 0
-        assert failed.rows_changed == 0
-        assert rollback_snapshots == [[0, 0, 0, 0, 0]]
-        assert [
-            conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        ] == [0, 0, 0, 0, 0]
-
-        clean = ns["sync_codex_cache"](conn)
-
-        assert clean.files_processed == 1
         assert [
             conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in tables

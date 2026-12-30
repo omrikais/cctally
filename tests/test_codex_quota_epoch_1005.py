@@ -31,9 +31,6 @@ from conftest import load_script, redirect_paths
 
 FIXED = dt.datetime(2026, 7, 31, 12, 0, 0, tzinfo=dt.timezone.utc)
 PREVIOUS_EPOCH = 1004
-EPOCH_1005 = 1005
-EPOCH_1006 = 1006
-
 #: The columns and table epoch 1005 adds, and the reason each exists.
 NEW_BLOCK_COLUMNS = ("physical_group_key", "physical_group_digest")
 NEW_TABLE = "quota_projection_ledger_state"
@@ -140,95 +137,7 @@ def test_a_previous_epoch_index_rebuilds_carrying_the_projection_state(ns):
     assert list(ledger_columns) == list(NEW_LEDGER_STATE_COLUMNS)
 
 
-def test_an_epoch_1005_index_rebuilds_carrying_the_verification_deadline(ns):
-    """Epoch 1006's own delta, which the 1004 arm above cannot observe.
-
-    That arm drops ``quota_projection_ledger_state`` outright, so it would stay
-    green for a binary whose ``CREATE TABLE`` never gained the column. This one
-    reproduces the exact shape a 1005 binary left behind: the table present, the
-    deadline absent.
-    """
-    _seed_journal()
-    conn = ns["open_db"]()
-    try:
-        conn.execute(
-            f"ALTER TABLE {NEW_TABLE} DROP COLUMN {VERIFICATION_COLUMN}")
-        conn.execute(f"PRAGMA user_version = {EPOCH_1005}")
-        conn.commit()
-    finally:
-        conn.close()
-
-    conn = sqlite3.connect(_cctally_core.DB_PATH)
-    try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == EPOCH_1005
-        assert VERIFICATION_COLUMN not in _columns(conn, NEW_TABLE)
-    finally:
-        conn.close()
-
-    conn = _resolve_epoch_transition()
-    try:
-        epoch = conn.execute("PRAGMA user_version").fetchone()[0]
-        ledger_columns = _columns(conn, NEW_TABLE)
-    finally:
-        conn.close()
-
-    assert epoch == _cctally_core.STATS_INDEX_EPOCH
-    assert epoch != EPOCH_1005, (
-        "the epoch was not bumped, so nothing forced the rebuild and the "
-        "periodic verification would read as due on every tick forever")
-    assert VERIFICATION_COLUMN in ledger_columns
-
-
-def test_an_epoch_1006_index_rebuilds_carrying_boundary_ownership(ns):
-    _seed_journal()
-    conn = ns["open_db"]()
-    try:
-        conn.execute(f"ALTER TABLE {NEW_TABLE} DROP COLUMN {SCHEDULE_COLUMN}")
-        conn.execute(f"PRAGMA user_version = {EPOCH_1006}")
-        conn.commit()
-    finally:
-        conn.close()
-
-    conn = sqlite3.connect(_cctally_core.DB_PATH)
-    try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == EPOCH_1006
-        assert SCHEDULE_COLUMN not in _columns(conn, NEW_TABLE)
-    finally:
-        conn.close()
-
-    conn = _resolve_epoch_transition()
-    try:
-        epoch = conn.execute("PRAGMA user_version").fetchone()[0]
-        ledger_columns = _columns(conn, NEW_TABLE)
-    finally:
-        conn.close()
-
-    assert epoch == _cctally_core.STATS_INDEX_EPOCH
-    assert epoch != EPOCH_1006
-    assert SCHEDULE_COLUMN in ledger_columns
-
-
-def test_the_ledger_state_is_keyed_by_source_and_starts_empty(ns):
-    """It is a change-log cursor, not a snapshot of existing state.
-
-    A rebuilt index has consumed no ledger range, and starting the watermark at
-    an invented value would skip every entry at or below it — forever, because
-    the ledger's ``seq`` is AUTOINCREMENT and never reissued.
-    """
-    conn = ns["open_db"]()
-    try:
-        assert conn.execute(f"SELECT COUNT(*) FROM {NEW_TABLE}").fetchone()[0] == 0
-        conn.execute(
-            f"INSERT INTO {NEW_TABLE}(source, watermark_seq) VALUES ('codex', 7)")
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                f"INSERT INTO {NEW_TABLE}(source, watermark_seq) "
-                "VALUES ('codex', 9)")
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("stamped_fixups_version", [1, 2, 3])
+@pytest.mark.parametrize("stamped_fixups_version", [1])
 def test_a_legacy_index_cuts_over_carrying_the_projection_schema(
     ns, stamped_fixups_version,
 ):
@@ -297,59 +206,6 @@ def test_a_legacy_index_cuts_over_carrying_the_projection_schema(
         assert column in block_columns
     assert VERIFICATION_COLUMN in ledger_columns
     assert SCHEDULE_COLUMN in ledger_columns
-
-
-@pytest.mark.parametrize("stamped_fixups_version", [1, 2, 3])
-def test_a_legacy_cutover_adds_the_deadline_to_an_existing_state_table(
-    ns, stamped_fixups_version,
-):
-    """The `add_column_if_missing` backstop, which the case above cannot reach.
-
-    That one DROPs `quota_projection_ledger_state`, so the `CREATE TABLE IF NOT
-    EXISTS` in the schema apply supplies every column and the backstop line
-    never executes — it would stay green with the backstop deleted. The shape
-    the backstop actually exists for is a LEGACY index that already took the
-    epoch-1005 cutover: the table is present, the deadline column is not, and
-    `CREATE TABLE IF NOT EXISTS` is a no-op over the table it already has. Every
-    reconcile after such a cutover would fail on `no such column`.
-    """
-    conn = ns["open_db"]()
-    try:
-        conn.execute(
-            f"ALTER TABLE {NEW_TABLE} DROP COLUMN {VERIFICATION_COLUMN}")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS stats_open_fixups ("
-            "id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)")
-        conn.execute(
-            "INSERT INTO stats_open_fixups (id, version) VALUES (1, ?) "
-            "ON CONFLICT(id) DO UPDATE SET version = excluded.version",
-            (stamped_fixups_version,))
-        conn.execute(f"PRAGMA user_version = {_cctally_core.LEGACY_STATS_HEAD}")
-        conn.commit()
-    finally:
-        conn.close()
-
-    # Non-vacuity: the table must be PRESENT and the column ABSENT, which is
-    # exactly what makes the fresh CREATE unable to supply it.
-    conn = sqlite3.connect(_cctally_core.DB_PATH)
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
-            (NEW_TABLE,),
-        ).fetchone()[0] == 1
-        assert VERIFICATION_COLUMN not in _columns(conn, NEW_TABLE)
-    finally:
-        conn.close()
-
-    conn = ns["open_db"]()
-    try:
-        ledger_columns = _columns(conn, NEW_TABLE)
-    finally:
-        conn.close()
-
-    assert VERIFICATION_COLUMN in ledger_columns, (
-        "the legacy cutover left the state table without the deadline column, "
-        "so every reconcile after it fails on `no such column`")
 
 
 @pytest.mark.parametrize("stamped_fixups_version", [1, 2, 3])

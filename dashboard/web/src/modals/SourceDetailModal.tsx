@@ -16,7 +16,15 @@ import type { SharePanelId } from '../share/types';
 import { Modal } from './Modal';
 import { providerAccentClass } from '../lib/providerAccent';
 import { ProjectLabel } from '../components/ProjectLabel';
+import {
+  CostFigure, FigureNotes, ModelsTable, TokenTiles,
+} from '../components/AntigravityFigures';
+import { MilestoneTable, windowName } from '../components/AntigravityQuota';
+import { LOCAL_HISTORY, NOT_ATTRIBUTED, POOL_LABEL } from '../lib/antigravity';
 import type {
+  AntigravityBlockDetailBody,
+  AntigravityProjectDetailBody,
+  AntigravitySessionDetailBody,
   ClaudeBlockDetailBody,
   ClaudeProjectDetailBody,
   ClaudeSessionDetailBody,
@@ -161,6 +169,12 @@ function SourceDetailBodyView({ data }: { data: SourceDetailBody }) {
       return <CodexProjectDetailView d={data} />;
     case 'codex_block':
       return <CodexBlockDetailView d={data} />;
+    case 'antigravity_session':
+      return <AntigravitySessionDetailView d={data} />;
+    case 'antigravity_project':
+      return <AntigravityProjectDetailView d={data} />;
+    case 'antigravity_block':
+      return <AntigravityBlockDetailView d={data} />;
   }
 }
 
@@ -317,6 +331,166 @@ function BoundedCollection<T>({
           {expanded ? 'Show less' : `+${hidden} more`}
         </button>
       ) : null}
+    </div>
+  );
+}
+
+// #1146 — Antigravity's details. A figure some call lacks is a lower bound, one
+// no call has is a dash, and the notes under the models say which calls.
+function AntigravityChip() {
+  return <span className={`m-pill ${providerAccentClass('antigravity')}`}>Antigravity</span>;
+}
+
+function openAntigravity(resource: 'session' | 'project', key: string) {
+  dispatch({ type: 'OPEN_SOURCE_DETAIL', source: 'antigravity', resource, key });
+}
+
+function AntigravityCostTile({ d }: { d: AntigravitySessionDetailBody | AntigravityProjectDetailBody }) {
+  return (
+    <div className="m-kv kv-cost">
+      <svg className="icon" aria-hidden="true"><use href="/static/icons.svg#dollar" /></svg>
+      <div>
+        <div className="v"><CostFigure cost={d.cost_usd} antigravity={d} /></div>
+        <div className="lbl">{d.unpriced_calls > 0 && d.cost_usd != null ? 'Partial cost' : 'Total cost'}</div>
+      </div>
+    </div>
+  );
+}
+
+function AntigravityUsage({ d, note }: {
+  d: AntigravitySessionDetailBody | AntigravityProjectDetailBody; note: string;
+}) {
+  return (
+    <>
+      <h3 className="m-sec sec-tok"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#hash" /></svg>Tokens</h3>
+      <div className="ag-tiles"><TokenTiles row={d} /></div>
+      <h3 className="m-sec sec-costm"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#pie-chart" /></svg>Models</h3>
+      <ModelsTable models={d.models} />
+      <FigureNotes row={d} notes={[note]} />
+    </>
+  );
+}
+
+function AntigravitySessionDetailView({ d }: { d: AntigravitySessionDetailBody }) {
+  const display = useDisplayTz();
+  const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
+  return (
+    <div className="sd-antigravity-session modal-content" data-testid="antigravity-session-detail">
+      <div className="m-chipstrip">
+        <span className="msess-badge sd-project-label">{d.calls} {d.calls === 1 ? 'call' : 'calls'}</span>
+        <AntigravityChip />
+      </div>
+      <div className="m-hero cols-3">
+        <AntigravityCostTile d={d} />
+        <div className="m-kv kv-dur"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#clock" /></svg><div><div className="v">{d.duration_min == null ? '—' : `${Math.round(d.duration_min)} min`}</div><div className="lbl">Duration</div></div></div>
+        <div className="m-kv kv-proj"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#folder" /></svg><div><div className="v" title={d.project ?? ''}>{d.project ?? '—'}</div><div className="lbl">Project</div></div></div>
+      </div>
+      <div className="msess-ts">
+        <svg className="icon" aria-hidden="true"><use href="/static/icons.svg#calendar" /></svg>
+        <div><span className="k">started</span><span className="v">{fmt.datetimeShort(d.started_at, ctx)}</span></div>
+        <div><span className="k">last activity</span><span className="v">{fmt.datetimeShort(d.last_activity, ctx)}</span></div>
+      </div>
+      <AntigravityUsage d={d} note={LOCAL_HISTORY} />
+      {(d.project_key != null || d.parent_key != null || d.child_keys.length > 0) && (
+        <div className="ag-links">
+          {d.project_key != null && d.project != null && (
+            <button type="button" className="sd-collection-toggle" onClick={() => openAntigravity('project', d.project_key!)}>
+              Open project {d.project}
+            </button>
+          )}
+          {d.parent_key != null && (
+            <button type="button" className="sd-collection-toggle" onClick={() => openAntigravity('session', d.parent_key!)}>
+              Open the session that started this one
+            </button>
+          )}
+          {d.child_keys.map((key, index) => (
+            <button type="button" className="sd-collection-toggle" key={key} onClick={() => openAntigravity('session', key)}>
+              Open sub-session {index + 1}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AntigravityProjectDetailView({ d }: { d: AntigravityProjectDetailBody }) {
+  const display = useDisplayTz();
+  const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
+  return (
+    <div className="sd-antigravity-project modal-content" data-testid="antigravity-project-detail">
+      <div className="m-chipstrip">
+        <span className="msess-badge sd-project-label" title={d.label}><ProjectLabel label={d.label} /></span>
+        <AntigravityChip />
+      </div>
+      <div className="m-hero cols-3">
+        <AntigravityCostTile d={d} />
+        <div className="m-kv kv-dur"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#clock" /></svg><div><div className="v">{d.session_count}</div><div className="lbl">Sessions</div></div></div>
+        <div className="m-kv kv-proj"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg><div><div className="v">{d.calls.toLocaleString('en-US')}</div><div className="lbl">Calls</div></div></div>
+      </div>
+      <div className="msess-ts sd-project-ts">
+        <svg className="icon" aria-hidden="true"><use href="/static/icons.svg#calendar" /></svg>
+        <div><span className="k">first seen</span><span className="v">{fmt.datetimeShort(d.first_seen, ctx)}</span></div>
+        <div><span className="k">last activity</span><span className="v">{fmt.datetimeShort(d.last_seen, ctx)}</span></div>
+      </div>
+      <AntigravityUsage d={d} note={LOCAL_HISTORY} />
+      <h3 className="m-sec sec-src"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#clock" /></svg>Sessions</h3>
+      <BoundedCollection
+        items={d.sessions}
+        initial={6}
+        noun="sessions"
+        empty="No retained sessions are available."
+        rowTestId="antigravity-project-session-row"
+        itemKey={(session) => session.key}
+        renderItem={(session) => (
+          <>
+            <button type="button" className="sd-collection-primary ag-row-link" onClick={() => openAntigravity('session', session.key)}>
+              {fmt.datetimeShort(session.last_activity, ctx)}
+            </button>
+            <span><CostFigure cost={session.cost_usd} antigravity={session} /> · {session.calls} {session.calls === 1 ? 'call' : 'calls'}</span>
+          </>
+        )}
+      />
+      <h3 className="m-sec sec-tbl"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#calendar" /></svg>By day</h3>
+      <BoundedCollection
+        items={[...d.daily].reverse()}
+        initial={6}
+        noun="days"
+        empty="No day has a call."
+        rowTestId="antigravity-project-day-row"
+        itemKey={(day) => day.label}
+        renderItem={(day) => (
+          <>
+            <span className="sd-collection-primary">{fmt.calDate(day.label)}</span>
+            <span><CostFigure cost={day.cost_usd} antigravity={day} /> · {day.calls} {day.calls === 1 ? 'call' : 'calls'}</span>
+          </>
+        )}
+      />
+    </div>
+  );
+}
+
+function AntigravityBlockDetailView({ d }: { d: AntigravityBlockDetailBody }) {
+  const display = useDisplayTz();
+  const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
+  const latest = d.milestones[d.milestones.length - 1];
+  return (
+    <div className="sd-antigravity-block modal-content" data-testid="antigravity-block-detail">
+      <div className="m-chipstrip">
+        <span className="msess-badge sd-project-label">{POOL_LABEL[d.pool_id]} · {windowName(d.window_minutes)}</span>
+        <AntigravityChip />
+        {d.account_label != null && <span className="alert-account-chip" title={d.account_label}>{d.account_label}</span>}
+      </div>
+      <div className="msess-ts sd-block-ts">
+        <svg className="icon" aria-hidden="true"><use href="/static/icons.svg#calendar" /></svg>
+        <div><span className="k">window</span><span className="v">{fmt.datetimeShort(d.cycle.nominal_start_at, ctx)} → {fmt.datetimeShort(d.cycle.ends_at, ctx)}</span></div>
+        <div><span className="k">resets</span><span className="v">{fmt.datetimeShort(d.cycle.reset_at, ctx)}</span></div>
+      </div>
+      <p className="ag-note">Cost: {NOT_ATTRIBUTED.toLowerCase()}.</p>
+      <h3 className="m-sec sec-prog"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg>Percent milestones</h3>
+      {latest == null
+        ? <p className="sd-empty-note">No percent milestones in this window yet.</p>
+        : <MilestoneTable name={`${POOL_LABEL[d.pool_id]} · ${windowName(d.window_minutes)}`} rows={d.milestones} credits={d.credits} ctx={ctx} />}
     </div>
   );
 }

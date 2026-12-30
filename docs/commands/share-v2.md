@@ -18,7 +18,7 @@ Each share-capable dashboard panel (and its detail modal) renders a header **sha
 | Modal header `↗` | Opens the share modal layered above the panel modal. Closing share returns to the underlying modal — it does not unmount. |
 | Keyboard `Shift+S` | Opens the share modal for the currently-focused panel. (See [Keyboard](#keyboard).) |
 
-**Not share-capable:** the Alerts panel and the Cache Report panel have no share icon. Alerts is a notification stream rather than a snapshotted data view; Cache Report is the one remaining data panel with no share kernel behind it.
+**Not share-capable:** the Alerts panel and the Cache Report panel have no share icon. Alerts is a notification stream rather than a snapshotted data view; Cache Report is the one remaining data panel with no share kernel behind it. On the Antigravity tab the `$/1%` Trend panel has no share icon either, because Antigravity has no such figure.
 
 ## Share modal anatomy
 
@@ -57,7 +57,7 @@ Three archetype tiles per panel (spec §9.4):
 
 ## Template inventory
 
-27 templates total — 9 panels x 3 archetypes each.
+27 templates total — 9 panels x 3 archetypes each. Antigravity uses the templates of every panel except Trend, and its Blocks report shows quota percentages without a cost.
 
 | Panel | Recap | Visual | Detail |
 |---|---|---|---|

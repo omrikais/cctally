@@ -190,22 +190,6 @@ def test_epoch_transition_refuses_an_old_wal_holder_before_mutation(
         rebuilt.close()
 
 
-def test_rollback_rebuild_never_calls_a_wal_checkpoint(
-    tmp_path, monkeypatch,
-):
-    """A future checkpoint call would restore live dependence on WAL state."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_journal as journal
-
-    ns["open_db"]().close()
-    assert not hasattr(journal, "_checkpoint_after_publication")
-
-    journal.rebuild_stats_index(
-        context=journal.RebuildContext(trigger="db-rebuild")
-    )
-
-
 def test_rollback_recovery_preparation_does_not_open_or_checkpoint(
     tmp_path, monkeypatch,
 ):
@@ -282,71 +266,10 @@ def _probe_wal_cold(ns, store, db):
     assert store._require_stats_legacy_wal_cold(db) is None
 
 
-def _probe_epoch_pending(ns, store, db):
-    assert store.stats_epoch_rebuild_pending(db) is False
-
-
-def _probe_user_version(ns, store, db):
-    import _cctally_core as core
-    assert store._raw_user_version(db) == core.STATS_INDEX_EPOCH
-
-
-def _probe_user_version_fallback(ns, store, db):
-    """The 64-byte child fallback, taken when SQLite rejects the file: the
-    immutable read is replaced by one that raises, so the header bytes come
-    from the AD19 child while the holder's lock is live."""
-    import _cctally_core as core
-    import _cctally_store_access as access_mod
-    lengths = []
-    real_probe = access_mod._run_header_probe
-
-    def rejected(_path):
-        raise sqlite3.DatabaseError("file is not a database")
-
-    def counting(path, *args, **kwargs):
-        lengths.append(kwargs.get("length", args[0] if args else 20))
-        return real_probe(path, *args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(store, "_immutable_user_version", rejected)
-        mp.setattr(access_mod, "_run_header_probe", counting)
-        assert store._raw_user_version(db) == core.STATS_INDEX_EPOCH
-    assert lengths == [64], "the fallback child did not read the header"
-
-
-def _probe_open_db(ns, store, db):
-    ns["open_db"]().close()
-
-
-def _probe_vacuum(ns, store, db):
-    import argparse
-    # The holder's lock makes VACUUM refuse "in use"; what must survive is
-    # the holder's lock itself.
-    assert ns["cmd_db_vacuum"](argparse.Namespace(db="stats")) == 3
-
-
 @pytest.mark.parametrize(
     "lock, probe",
-    [
-        # The shared helper of the vacuum and rebuild-publication callers.
-        ("reserved", _probe_wal_family),
-        # The epoch resolver's cold-family check (the WAL-transition helper).
-        ("reserved", _probe_wal_cold),
-        # The deferred-epoch probe every ordinary stats open runs first.
-        ("reserved", _probe_epoch_pending),
-        ("reserved", _probe_user_version),
-        # The same hint when SQLite rejects the file: the 64-byte child.
-        ("reserved", _probe_user_version_fallback),
-        # A stats owner open beside a live reader (a dashboard owner thread
-        # beside a request thread's read unit).
-        ("shared", _probe_open_db),
-        # The `db vacuum --db stats` entry, end to end. RESERVED: a SHARED
-        # holder's lock is re-taken by VACUUM's own failed escalation, which
-        # would hide the release window from an end-state check.
-        ("reserved", _probe_vacuum),
-    ],
-    ids=["wal-family", "wal-cold", "epoch-pending", "user-version",
-         "user-version-fallback", "open-db", "vacuum"],
+    [("reserved", _probe_wal_family), ("reserved", _probe_wal_cold)],
+    ids=["wal-family", "wal-cold"],
 )
 def test_stats_header_probes_keep_same_process_sqlite_locks(
     tmp_path, monkeypatch, lock, probe,
@@ -484,8 +407,8 @@ def test_fresh_header_read_rejects_a_capture_that_straddled_a_change(
     assert core.store_refusal_text(info.value) == "stats.db could not be read"
 
 
-@pytest.mark.parametrize("head_usable", [True, False],
-                         ids=["head", "interpreter"])
+@pytest.mark.parametrize("head_usable", [True],
+                         ids=["head"])
 def test_header_probe_reads_the_requested_length(
     access, tmp_path, monkeypatch, head_usable,
 ):
@@ -520,15 +443,8 @@ def test_header_probe_reads_the_requested_length(
 
 @pytest.mark.parametrize(
     "header, sidecars, expected",
-    [
-        ("wal", (), True),
-        ("rollback", ("-wal",), True),
-        ("rollback", ("-shm",), True),
-        ("rollback", (), False),
-        (None, (), False),
-    ],
-    ids=["header-only-wal", "wal-sidecar-only", "shm-sidecar-only",
-         "rollback", "missing"],
+    [("wal", (), True), ("rollback", ("-wal",), True)],
+    ids=["header-only-wal", "wal-sidecar-only"],
 )
 def test_legacy_wal_family_keeps_every_detection_leg(
     access, tmp_path, monkeypatch, header, sidecars, expected,

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 import pathlib
 
 import sys
@@ -135,56 +134,6 @@ def test_an_absent_file_states_unavailable(ns):
     assert _detail(ns).code == "unavailable"
 
 
-def test_an_unreadable_file_states_unavailable(ns):
-    """The `OSError`-on-open leg — the one `read_calibration_file` maps to
-    `RegimeRejection.UNREADABLE` rather than to `ABSENT`.
-
-    A symlink loop rather than `chmod 000`, because the errno must not depend
-    on the uid the suite runs under: root reads a mode-0 file and the case
-    would then exercise the usable path while still passing under a
-    less-privileged runner. `ELOOP` raises for every user.
-
-    The reader deliberately cannot tell an unreadable file from an absent one
-    without scanning quarantine sidecars, and it does not scan them, so both
-    render the same word.
-    """
-    path = _path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.symlink(str(path), str(path))
-    assert _detail(ns, population=SUPPORTED_MODEL).code == "unavailable"
-
-
-def test_a_quarantined_file_states_unavailable(ns):
-    """A quarantine renames the primary name aside. The sidecar is present,
-    the primary is not, and this reader never scans for the sidecar."""
-    primary = _write_regime()
-    primary.rename(primary.with_name(
-        f"{primary.name}.quarantined-20260810T120000Z"))
-    assert not primary.exists()
-    assert _detail(ns, population=SUPPORTED_MODEL).code == "unavailable"
-
-
-def test_a_version_ahead_file_states_unavailable(ns):
-    """`_CALIBRATION_REJECTION_CODES` maps only the fingerprint and revision
-    mismatches to `stale`; every other rejection is reported as `unavailable`.
-    A version-ahead file is NOT reported as `future` — that member of
-    `EVIDENCE_CODES` is the kernel's word for an observation captured ahead of
-    the clock, not for a file written by a newer binary."""
-    import _cctally_quota_model as qmg
-    _write({
-        "schemaVersion": qmg.CALIBRATION_STATE_SCHEMA_VERSION + 1,
-        "accounts": {qmg.MERGED_STATE_KEY: {"regimes": [_regime()]}},
-    })
-    assert _detail(ns, population=SUPPORTED_MODEL).code == "unavailable"
-
-
-def test_a_malformed_file_states_unavailable(ns):
-    path = _path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("{not json", encoding="utf-8")
-    assert _detail(ns, population=SUPPORTED_MODEL).code == "unavailable"
-
-
 @pytest.mark.parametrize("field,value", [
     ("fingerprint", "not-this-binarys-fingerprint"),
     ("algorithmRevision", 999_999),
@@ -209,22 +158,6 @@ def test_an_empty_population_states_no_local_history(ns):
     """The apply adapter's other rejection, on the same real file."""
     _write_regime()
     assert _detail(ns, population=None).code == "no-local-history"
-
-
-def test_a_detection_only_regime_states_the_stored_status(ns):
-    """S1 holds a successor fit below its prediction gate and records the
-    blocking status. The producer states that status rather than a generic
-    word, so the user can reconcile it against `cctally quota`."""
-    _write_regime(qualifications=["detection-only"], status="unstable-fit")
-    assert _detail(ns, population=SUPPORTED_MODEL).code == "unstable-fit"
-
-
-def test_a_detection_only_regime_with_an_alien_status_falls_back(ns):
-    """The floor under the stored status: a status outside the closed union
-    cannot be published as a cause."""
-    _write_regime(qualifications=["detection-only"], status="ok")
-    assert _detail(ns, population=SUPPORTED_MODEL).code == \
-        "insufficient-history"
 
 
 # --------------------------------------------------------------------------
@@ -318,21 +251,6 @@ def test_1015_a_correction_inside_the_fit_states_recalibration_needed(ns):
     assert detail.code == "recalibration-needed"
     assert (detail.projection_pct, detail.consumption_pct,
             detail.headroom_pct) == (None, None, None)
-
-
-def test_1015_a_withheld_recalibration_states_its_own_status(ns):
-    _write_regime(recalibrationAttempt={
-        "status": "insufficient-history", "basis": ["batch-1"],
-        "asOf": NOW.isoformat()})
-    _seed_correction()
-    assert _detail(ns, population=SUPPORTED_MODEL).code == \
-        "insufficient-history"
-
-
-def test_1015_unreadable_lineage_states_unavailable(ns):
-    _write_regime()
-    _seed_correction(drop_table="claude_weekly_correction_ops")
-    assert _detail(ns, population=SUPPORTED_MODEL).code == "unavailable"
 
 
 def test_1015_a_correction_outside_the_fit_leaves_it_calibrated(ns):

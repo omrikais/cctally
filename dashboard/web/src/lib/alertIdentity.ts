@@ -6,7 +6,7 @@
 //     legacy `claude:${row.id}` — the preserved `id` itself IS stable
 //     (the projection's opaque `key` embeds the row ordinal and must NEVER be
 //     used for dedup).
-//   - Codex:  `codex:${row.key}` — the stable native-identity key.
+//   - Codex and Antigravity: `${source}:${row.key}` — the stable native key.
 // The seen-set also carries the bare legacy form (`row.id` / `row.key`) for one
 // release of continuity so an in-flight cold-start seeded under the old bare-id
 // scheme doesn't re-toast after upgrade.
@@ -19,12 +19,14 @@ import type {
   ThresholdSeverity,
 } from '../types/envelope';
 import type { SourceView } from '../store/sourceView';
+import { allComposition, type AllSourceEntry } from './allComposition';
+import { PROVIDER_LABEL } from './providers';
 import { AXIS_CHIP_LABEL, alertSeverity } from './alertAxis';
 
 export type AlertSeverity = ThresholdSeverity;
 
 // The three lists the toast pipeline reads, each with a read of its own.
-export type AlertFeed = SourceName | 'rate-changes';
+export type AlertFeed = SourceAlertRow['source'] | 'rate-changes';
 
 export interface AlertAccount {
   key: string;
@@ -50,18 +52,22 @@ export function alertAccount(
   return { key, label: fields.accountLabel ?? (key === '*' ? 'All accounts' : key) };
 }
 
+// Claude's `key` holds the row's position, so its identity is the `id`.
+function ownId(row: SourceAlertRow): string {
+  return row.source === 'claude' ? row.id : row.key;
+}
+
 export function toastAlertId(row: SourceAlertRow): string {
-  const base = row.source === 'claude' ? `claude:${row.id}` : `codex:${row.key}`;
   const account = alertAccount(row);
   return account == null
-    ? base
-    : `${row.source}:${account.key}:${row.source === 'claude' ? row.id : row.key}`;
+    ? `${row.source}:${ownId(row)}`
+    : `${row.source}:${account.key}:${ownId(row)}`;
 }
 
 // Normalized identity + the bare legacy form (continuity — see header).
 export function seedFormsForRow(row: SourceAlertRow): string[] {
-  const priorNormalized = row.source === 'claude' ? `claude:${row.id}` : `codex:${row.key}`;
-  const bare = row.source === 'claude' ? row.id : row.key;
+  const bare = ownId(row);
+  const priorNormalized = `${row.source}:${bare}`;
   const current = toastAlertId(row);
   return current === priorNormalized
     ? [priorNormalized, bare]
@@ -89,16 +95,20 @@ export interface AlertAccountFocus {
   codex: string | null;
 }
 
+// An Antigravity budget covers every account, so no focus hides its rows.
 export function filterAlertRowsForFocus(
   rows: SourceAlertRow[],
   focus: AlertAccountFocus,
 ): SourceAlertRow[] {
   if (focus.claude == null && focus.codex == null) return rows;
-  const carries: Record<SourceName, boolean> = { claude: false, codex: false };
+  const carries: Record<SourceAlertRow['source'], boolean> = {
+    claude: false, codex: false, antigravity: false,
+  };
   for (const row of rows) {
     if (alertAccount(row) != null) carries[row.source] = true;
   }
   return rows.filter((row) => {
+    if (row.source === 'antigravity') return true;
     const wanted = focus[row.source];
     if (wanted == null || !carries[row.source]) return true;
     const key = alertAccount(row)?.key;
@@ -106,15 +116,15 @@ export function filterAlertRowsForFocus(
   });
 }
 
-// The toast-pipeline input: the union of the two PROVIDER projections only
-// (`sources.claude` + `sources.codex`). The legacy top-level `alerts` array is
+// The toast-pipeline input: the union of the PROVIDER projections only
+// (`sources.claude`, `sources.codex` and `sources.antigravity`). The legacy top-level `alerts` array is
 // never consumed here, so a codex_budget row can't double-toast (§6.7 Toasts).
 export function collectToastAlertRows(env: Envelope | null): SourceAlertRow[] {
   const sources = env?.sources;
   if (sources == null) return [];
   const claude = (sources.claude?.data?.alerts?.rows ?? []) as unknown as SourceAlertRow[];
   const codex = (sources.codex?.data?.alerts?.rows ?? []) as unknown as SourceAlertRow[];
-  return [...claude, ...codex];
+  return [...claude, ...codex, ...(sources.antigravity?.data?.alerts?.rows ?? [])];
 }
 
 // The active-source projection for the Recent Alerts panel/modal: the active
@@ -122,9 +132,11 @@ export function collectToastAlertRows(env: Envelope | null): SourceAlertRow[] {
 // the server-built provider-qualified union). Returns [] when the entry has no
 // alert projection (hydrating / pre-S4).
 export function selectSourceAlertRows(view: SourceView): SourceAlertRow[] {
-  const data = view.entry?.data as { alerts?: { rows?: unknown[] } } | null | undefined;
+  const data = view.selection === 'all'
+    ? allComposition(view.entry as AllSourceEntry | null)
+    : view.entry?.data as { alerts?: { rows?: unknown[] } } | null | undefined;
   const rows = data?.alerts?.rows;
-  return Array.isArray(rows) ? (rows as SourceAlertRow[]) : [];
+  return Array.isArray(rows) ? rows as SourceAlertRow[] : [];
 }
 
 // #556 S3 §3.1/§3.3. The panel and the modal carried this ternary
@@ -169,10 +181,7 @@ function normalizeSeverity(
   return severityForThreshold(threshold);
 }
 
-export const SOURCE_LABEL: Record<SourceName, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-};
+export const SOURCE_LABEL = PROVIDER_LABEL;
 
 export interface SourceAlertDisplay {
   source: SourceName;
@@ -184,8 +193,8 @@ export interface SourceAlertDisplay {
   whenIso: string | null;
 }
 
-// One display shape for both the Claude legacy-field rows and the lean Codex
-// rows. The panel/modal render from THIS so the two providers can't drift.
+// One display shape for the Claude legacy-field rows and the lean Codex and
+// Antigravity rows. The panel/modal render from THIS so they can't drift.
 export function alertDisplay(row: SourceAlertRow): SourceAlertDisplay {
   if (row.source === 'claude') {
     return {
@@ -195,6 +204,17 @@ export function alertDisplay(row: SourceAlertRow): SourceAlertDisplay {
       severity: alertSeverity(row),
       chipClass: `chip--${row.axis}`,
       chipLabel: AXIS_CHIP_LABEL[row.axis],
+      whenIso: alertWhenIso(row),
+    };
+  }
+  if (row.source === 'antigravity') {
+    return {
+      source: 'antigravity',
+      sourceLabel: SOURCE_LABEL.antigravity,
+      threshold: row.threshold,
+      severity: severityForThreshold(row.threshold),
+      chipClass: 'chip--codex_budget',
+      chipLabel: AXIS_CHIP_LABEL.codex_budget,
       whenIso: alertWhenIso(row),
     };
   }

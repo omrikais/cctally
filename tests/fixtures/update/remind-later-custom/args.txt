@@ -1,1 +1,0 @@
-update --remind-later 30

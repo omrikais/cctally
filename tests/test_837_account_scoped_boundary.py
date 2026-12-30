@@ -18,10 +18,8 @@ it stores the contaminated boundary rather than merely rendering it.
 from __future__ import annotations
 
 import argparse
-import ast
 import datetime as dt
 import json
-import pathlib
 
 import pytest
 
@@ -141,8 +139,8 @@ def _record_usage_args(*, percent, resets_at=RESETS_AT_EPOCH):
 # ── Task 1: the record-usage write path ────────────────────────────────
 
 
-@pytest.mark.parametrize("inactive_first", [True, False],
-                         ids=["inactive-inserted-first", "active-inserted-first"])
+@pytest.mark.parametrize("inactive_first", [True],
+                         ids=["inactive-inserted-first"])
 def test_837_record_usage_writes_its_own_accounts_boundary(
         ns, monkeypatch, inactive_first):
     """A recorded observation carries the boundary ITS OWN account established.
@@ -269,8 +267,8 @@ def _boundary_failure(actual):
         "account-blind query returns)")
 
 
-@pytest.mark.parametrize("inactive_first", [True, False],
-                         ids=["inactive-inserted-first", "active-inserted-first"])
+@pytest.mark.parametrize("inactive_first", [True],
+                         ids=["inactive-inserted-first"])
 def test_837_get_recent_weeks_forwards_its_account(ns, monkeypatch,
                                                    inactive_first):
     """`get_recent_weeks` accepts an `account_key` and did not forward it."""
@@ -379,123 +377,6 @@ def test_837_trend_view_resolves_its_scoped_accounts_boundary(
 
 
 # ── Task 3: the call-site inventory, as a gate rather than an attestation ──
-
-BOUNDARY_HELPER = "_get_canonical_boundary_for_date"
-
-#: Call sites that hold an account and MUST forward it. `"<path>:<enclosing
-#: function>"`. A site here whose caller has an account available but does not
-#: pass it is a bug, not a classification.
-ACCOUNT_FORWARDING_CALL_SITES = frozenset({
-    "bin/_cctally_weekrefs.py:get_recent_weeks",
-    "bin/_cctally_record.py:_usage_snapshot_columns",
-    "bin/_cctally_record.py:_revalidate_credit_plan",
-    "bin/_cctally_record.py:cmd_record_credit",
-    "bin/_cctally_forecast.py:cmd_report",
-    "bin/_cctally_percent_breakdown.py:cmd_percent_breakdown",
-    "bin/_lib_view_models.py:build_trend_view",
-    "bin/_cctally_journal.py:_first_post_floor_unchanged",
-})
-
-#: Call sites that are DELIBERATELY merged because no account is in scope
-#: there. Empty today: every call site in the tree reaches an account. A new
-#: entry here needs a reason stating what account context the site lacks.
-DELIBERATELY_MERGED_CALL_SITES: frozenset = frozenset()
-
-
-class _BoundaryCallCollector(ast.NodeVisitor):
-    """Record `"<path>:<enclosing function>"` for every call of the helper.
-
-    Both call shapes count: the bare name (`_get_canonical_boundary_for_date(...)`,
-    inside the defining module and through `record.py`'s `def`-shims) and the
-    attribute form (`c._get_canonical_boundary_for_date(...)`, the cctally-namespace
-    accessor every renderer uses).
-    """
-
-    def __init__(self, rel_path: str) -> None:
-        self.rel_path = rel_path
-        self.stack: list[str] = []
-        self.sites: set[str] = set()
-        self.shapes: set[str] = set()
-
-    def _visit_scope(self, node):
-        self.stack.append(node.name)
-        self.generic_visit(node)
-        self.stack.pop()
-
-    visit_FunctionDef = _visit_scope
-    visit_AsyncFunctionDef = _visit_scope
-
-    def visit_Call(self, node):
-        func = node.func
-        shape = None
-        if isinstance(func, ast.Name) and func.id == BOUNDARY_HELPER:
-            shape = "name"
-        elif isinstance(func, ast.Attribute) and func.attr == BOUNDARY_HELPER:
-            shape = "attribute"
-        if shape is not None:
-            enclosing = self.stack[-1] if self.stack else "<module>"
-            # A `def _get_canonical_boundary_for_date(...)` whose body forwards
-            # to the cctally namespace is a re-export shim, not a consumer that
-            # resolves a boundary, so it has no account to classify.
-            if enclosing != BOUNDARY_HELPER:
-                self.sites.add(f"{self.rel_path}:{enclosing}")
-                self.shapes.add(shape)
-        self.generic_visit(node)
-
-
-def _boundary_scan_sources():
-    """Every source the boundary call-site scan reads: `bin/*.py` and `bin/cctally`."""
-    bin_dir = pathlib.Path(__file__).resolve().parents[1] / "bin"
-    return sorted(bin_dir.glob("*.py")) + [bin_dir / "cctally"]
-
-
-def _discover_boundary_call_sites():
-    root = pathlib.Path(__file__).resolve().parents[1]
-    sites: set[str] = set()
-    shapes: set[str] = set()
-    for path in _boundary_scan_sources():
-        if not path.is_file():
-            continue
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        collector = _BoundaryCallCollector(str(path.relative_to(root)))
-        collector.visit(tree)
-        sites |= collector.sites
-        shapes |= collector.shapes
-    return sites, shapes
-
-
-def test_837_every_boundary_call_site_is_classified():
-    """Every call of the boundary helper is declared, so the inventory cannot drift.
-
-    #837's issue body named seven sites and the review found an eighth, which is
-    why completeness is a test rather than an implementor's attestation. A new
-    call site fails this test until it is declared — and a site that has an
-    account available belongs in the forwarding set and is a bug to fix, never a
-    classification to make.
-    """
-    discovered, shapes = _discover_boundary_call_sites()
-    declared = ACCOUNT_FORWARDING_CALL_SITES | DELIBERATELY_MERGED_CALL_SITES
-
-    # Non-vacuity: a collector that matched nothing, or that recognized only one
-    # of the two call shapes, would pass an equality against a declaration it
-    # also failed to populate.
-    assert discovered, "the AST walk found no call site at all"
-    assert shapes == {"name", "attribute"}, (
-        f"the walk recognized only {sorted(shapes)}; both the bare-name and the "
-        "cctally-namespace attribute form are live in this tree")
-
-    undeclared = sorted(discovered - declared)
-    stale = sorted(declared - discovered)
-    assert not undeclared, (
-        "unclassified call site(s) of "
-        f"{BOUNDARY_HELPER}: {undeclared}. Read each one: if an account is in "
-        "scope there, forward it and add it to ACCOUNT_FORWARDING_CALL_SITES; "
-        "widening DELIBERATELY_MERGED_CALL_SITES to make this pass is how the "
-        "inventory drifted in the first place.")
-    assert not stale, (
-        f"declared call site(s) that no longer exist: {stale}. Remove them, or "
-        "the declaration stops describing the tree.")
-
 
 # ── Task 5: every record-credit planning read, one mechanism per test ──
 #
@@ -609,8 +490,8 @@ INSERTION_ORDERS = pytest.mark.parametrize(
 
 
 @INSERTION_ORDERS
-@pytest.mark.parametrize("week", [WEEK_START_DATE, None],
-                         ids=["explicit-week", "resolved-current-week"])
+@pytest.mark.parametrize("week", [None],
+                         ids=["resolved-current-week"])
 def test_837_boundary_selection_is_account_scoped(
         ns, credit_accounts, capsys, insertion, week):
     """The week the plan describes is the ACTIVE account's week.

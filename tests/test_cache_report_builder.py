@@ -22,7 +22,7 @@ import _lib_cache_report as crk  # noqa: E402
 # kwargs (QUAL-7); tests pass these trivial lambdas inline.
 # ---------------------------------------------------------------------------
 
-def _trivial_cost(model, usage, mode, cost_usd):
+def _trivial_cost(model, usage, mode, cost_usd, *, request_at):
     return cost_usd if cost_usd is not None else 0.0
 
 
@@ -67,6 +67,7 @@ def test_cache_hit_percent_pure_read():
 def test_cache_dollars_zero_when_no_tokens():
     saved, wasted, net = crk._compute_entry_cache_dollars(
         "claude-sonnet-4-6", 0, 0, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     assert (saved, wasted, net) == (0.0, 0.0, 0.0)
 
@@ -74,6 +75,7 @@ def test_cache_dollars_zero_when_no_tokens():
 def test_cache_dollars_unknown_model_returns_zeros():
     saved, wasted, net = crk._compute_entry_cache_dollars(
         "unknown-model-x", 1000, 1000, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     assert (saved, wasted, net) == (0.0, 0.0, 0.0)
 
@@ -82,6 +84,7 @@ def test_cache_dollars_saved_when_cache_read():
     # Pure cache_read: saved = read * (base - read_rate), wasted = 0.
     saved, wasted, net = crk._compute_entry_cache_dollars(
         "claude-sonnet-4-6", 0, 1000, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     # base=3e-6, read_rate=0.3e-6 → saved = 1000 * 2.7e-6 = 0.0027
     assert wasted == 0.0
@@ -93,6 +96,7 @@ def test_cache_dollars_wasted_when_cache_creation():
     # Pure cache_creation: wasted = creation * (create_rate - base).
     saved, wasted, net = crk._compute_entry_cache_dollars(
         "claude-sonnet-4-6", 1000, 0, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     # base=3e-6, create=3.75e-6 → wasted = 1000 * 0.75e-6 = 0.00075
     assert saved == 0.0
@@ -105,12 +109,15 @@ def test_cache_dollars_resolves_anthropic_prefix_alias():
     bare model entry in the pricing dict (mirrors _lib_pricing behavior)."""
     saved_a, _, _ = crk._compute_entry_cache_dollars(
         "anthropic/claude-sonnet-4-6", 0, 1000, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     saved_b, _, _ = crk._compute_entry_cache_dollars(
         "anthropic.claude-sonnet-4-6", 0, 1000, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     saved_c, _, _ = crk._compute_entry_cache_dollars(
         "claude-sonnet-4-6", 0, 1000, input_tokens=0, pricing=_PRICING_SONNET,
+        request_at=None,
     )
     assert saved_a == saved_b == saved_c
 
@@ -697,10 +704,11 @@ def _make_flat_entry(
     """Minimal _JoinedClaudeEntry-shaped object for breakdown aggregation.
 
     ``_aggregate_cache_breakdown`` reads ``model``, ``input_tokens``,
-    ``cache_creation_tokens``, ``cache_read_tokens``, and whatever the
-    caller's ``key_fn`` pulls (``project_path`` for by-project).
+    ``cache_creation_tokens``, ``cache_read_tokens``, ``timestamp``, and
+    whatever the caller's ``key_fn`` pulls (``project_path`` for by-project).
     """
     return SimpleNamespace(
+        timestamp=dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc),
         model=model,
         input_tokens=input_tokens,
         cache_creation_tokens=cache_creation,
@@ -911,6 +919,7 @@ def test_aggregate_by_day_project_two_level_matches_direct_stable_sum():
         _s, _w, net = crk._compute_entry_cache_dollars(
             e.model, e.cache_creation_tokens, e.cache_read_tokens,
             input_tokens=e.input_tokens, pricing=pricing,
+            request_at=None,
         )
         day = e.timestamp.astimezone(tz).strftime("%Y-%m-%d")
         by_day_proj[(day, e.project_path)].append(net)
@@ -943,6 +952,7 @@ def test_aggregate_by_day_project_within_day_partial_uses_stable_sum():
         crk._compute_entry_cache_dollars(
             e.model, e.cache_creation_tokens, e.cache_read_tokens,
             input_tokens=e.input_tokens, pricing=_PRICING_SONNET,
+            request_at=None,
         )[2]
         for e in entries
         if e.project_path == "/a"

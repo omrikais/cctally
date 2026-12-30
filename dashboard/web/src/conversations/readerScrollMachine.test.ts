@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   classifyWindowGrowth,
   applyOpenChange,
@@ -9,7 +9,7 @@ import {
   createOpenLifecycle,
   runJumpPipeline,
   resolveExhaustion,
-  createFollowController,
+  createFollowController, OPEN_QUIET_MS,
   type PillTrackers,
   type PillGrowthInput,
   type GateTimerDeps,
@@ -726,60 +726,105 @@ describe('resolveExhaustion', () => {
   });
 });
 
-// #281 S5 B1 — the follow-suspension controller (#285 open-position). The reader
-// passes literal `followOutput={false}` while suspended so react-virtuoso's
-// raw-truthy resize-autoscroll-to-LAST watcher is DISABLED and a 'top' landing
-// (single-page open) actually sticks. Suspension is ON for a 'top' landing (until
-// settle) and for an anchor/restore open (until the jump-landing settle); a
-// multi-page 'bottom' tail open stays live from the start so live-tail sticks.
-
+// #281 S5 B1 / #1194 — the follow-suspension controller. The reader passes literal
+// `followOutput={false}` while suspended, so react-virtuoso can neither follow an
+// append nor arm its autoscroll-to-LAST size watcher. A single-page 'top' landing
+// and an anchor / restore open hold until the opening layout is quiet, a jump
+// lands, or the reader scrolls; a multi-page 'bottom' open is live from the start.
 describe('createFollowController', () => {
-  it('(a) a top landing suspends follow until settle; a tail open is live from the start', () => {
-    const f = createFollowController();
-    expect(f.followMode()).toBe('live');
+  // Injected clock: `advance` runs the quiet timer, `settled` is the reader's
+  // "nothing is still placing the opening" answer.
+  function make() {
+    vi.useFakeTimers();
+    const env = { settled: true, released: 0 };
+    const f = createFollowController({
+      setTimeout: (fn, ms) => setTimeout(fn, ms) as unknown as number,
+      clearTimeout: (id) => clearTimeout(id),
+      openingSettled: () => env.settled,
+      onQuietRelease: () => { env.released += 1; },
+    });
+    return { f, env, advance: (ms: number) => vi.advanceTimersByTime(ms) };
+  }
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('(a) a top landing holds follow until the opening layout has been quiet', () => {
+    const { f, env, advance } = make();
     f.openChanged('tail');
-    expect(f.followMode()).toBe('live');   // a tail open keeps stick live until we learn top-vs-bottom
+    expect(f.followMode()).toBe('live');
     f.landed('top');
     expect(f.followMode()).toBe('suspended');
-    f.settle();
+    // #1194 — react-virtuoso's first at-bottom report and its measurements arrive
+    // while the page is still loading. Each one restarts the wait; none ends it.
+    advance(OPEN_QUIET_MS - 1);
+    f.layoutMoved();
+    advance(OPEN_QUIET_MS - 1);
+    expect(f.followMode()).toBe('suspended');
+    advance(1);
     expect(f.followMode()).toBe('live');
+    expect(env.released).toBe(1);
   });
 
   it('(b) a bottom landing stays live throughout (multi-page tail stick intact)', () => {
-    const f = createFollowController();
+    const { f, env, advance } = make();
     f.openChanged('tail');
     f.landed('bottom');
     expect(f.followMode()).toBe('live');
-    f.settle();
+    f.layoutMoved();
+    advance(OPEN_QUIET_MS * 2);
     expect(f.followMode()).toBe('live');
+    expect(env.released).toBe(0);
   });
 
   it('(c) an anchor / restore open is suspended until the (jump-landing) settle', () => {
-    const anchor = createFollowController();
-    anchor.openChanged('anchor');
-    expect(anchor.followMode()).toBe('suspended');
-    anchor.settle();                       // landedBookkeeping-driven
-    expect(anchor.followMode()).toBe('live');
-
-    const restore = createFollowController();
-    restore.openChanged('restore');
-    expect(restore.followMode()).toBe('suspended');
+    for (const kind of ['anchor', 'restore'] as const) {
+      const { f } = make();
+      f.openChanged(kind);
+      expect(f.followMode()).toBe('suspended');
+      f.settle();                          // landedBookkeeping-driven
+      expect(f.followMode()).toBe('live');
+    }
   });
 
   it('(d) a legacy (null) open is live', () => {
-    const f = createFollowController();
+    const { f } = make();
     f.openChanged(null);
     expect(f.followMode()).toBe('live');
   });
 
-  it('(e) a fresh open RESETS a prior suspension (openChanged is the per-open reset)', () => {
-    const f = createFollowController();
-    f.openChanged('anchor');
-    expect(f.followMode()).toBe('suspended');
-    f.openChanged('tail');                 // the next open
-    expect(f.followMode()).toBe('live');
-    // a top landing in the reused controller suspends again
+  it('(e) a fresh open RESETS a prior suspension and its pending release', () => {
+    const { f, env, advance } = make();
+    f.openChanged('tail');
     f.landed('top');
+    f.openChanged('anchor');               // the next open, before the first settled
+    advance(OPEN_QUIET_MS * 2);
     expect(f.followMode()).toBe('suspended');
+    expect(env.released).toBe(0);
+    f.openChanged('tail');
+    expect(f.followMode()).toBe('live');
+  });
+
+  it('(f) an unmeasured list or a running jump keeps the hold until the next movement', () => {
+    const { f, env, advance } = make();
+    f.openChanged('restore');
+    env.settled = false;
+    f.layoutMoved();
+    advance(OPEN_QUIET_MS * 5);
+    expect(f.followMode()).toBe('suspended');
+    f.userScrolled();                      // input cannot release an unmeasured list either
+    expect(f.followMode()).toBe('suspended');
+    env.settled = true;
+    f.layoutMoved();
+    advance(OPEN_QUIET_MS);
+    expect(f.followMode()).toBe('live');
+  });
+
+  it('(g) the reader scrolling ends the hold at once', () => {
+    const { f, env, advance } = make();
+    f.openChanged('tail');
+    f.landed('top');
+    f.userScrolled();
+    expect(f.followMode()).toBe('live');
+    advance(OPEN_QUIET_MS * 2);
+    expect(env.released).toBe(0);          // the pending timer went with it
   });
 });

@@ -85,6 +85,7 @@ def _compute_pricing_mismatch_stats(entries):
         stats.entries_with_both += 1
         calculated = _calculate_entry_cost(
             entry.model, entry.usage, mode="calculate",
+            request_at=entry.timestamp,
         )
         original = float(entry.cost_usd)
         difference = abs(original - calculated)

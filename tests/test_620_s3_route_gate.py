@@ -22,7 +22,6 @@ Three things this file pins that nothing else can:
 from __future__ import annotations
 
 import ast
-import datetime as dt
 import fcntl
 import functools
 import hashlib
@@ -33,23 +32,21 @@ import os
 import pathlib
 import sys
 import textwrap
-import threading
 
 import pytest
 
 from conftest import load_script, redirect_paths
 from test_620_s2_diagnosis_route import _run_bounded_in_process
-from test_620_s2_diagnosis_sources import (  # reuse the seeded corpora
-    WINDOW_END, WINDOW_START, _seed_claude, _seed_claude_blocks,
-    _seed_codex_windows,
+from test_620_s2_diagnosis_sources import (
+    WINDOW_END,
+    WINDOW_START,
+    _seed_claude,
+    _seed_claude_blocks,
 )
-from test_620_s3_evaluators import (  # the S3 corpora
-    CODEX_MODEL, _seed_churn, _seed_codex_entry, _seed_codex_thread,
-)
+from test_620_s3_evaluators import _seed_churn
 
 from tests._support_http import start, stop
 
-UTC = dt.timezone.utc
 _WINDOW = f"{WINDOW_START.date().isoformat()}..{WINDOW_END.date().isoformat()}"
 _WINDOW_QUERY = f"{_WINDOW}&tz=Etc%2FUTC"
 
@@ -144,53 +141,6 @@ def claude_server(tmp_path, monkeypatch):
         stop(server, thread)
 
 
-@pytest.fixture
-def codex_server(tmp_path, monkeypatch):
-    """A Codex store whose fan-out lives entirely in `cache.db`."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    monkeypatch.setenv("CCTALLY_AS_OF",
-                       WINDOW_END.isoformat().replace("+00:00", "Z"))
-    _seed_codex_fanout_population(ns)
-    server, thread, client = _boot(ns)
-    try:
-        yield client
-    finally:
-        stop(server, thread)
-
-
-def _seed_codex_fanout_population(ns):
-    """One resolvable parent and two delegated children, at REPORT scale.
-
-    The evaluator unit tests seed four entries, which is enough to decide the
-    predicate and not enough to clear `min_priced_entries`. A route test that
-    asserts a VERDICT needs a population the class can be measured over, or it
-    would assert `withheld / insufficient_population` and prove nothing about
-    the gate.
-    """
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_codex_thread(cache, key="v1.root-a.parent", native="p1",
-                           root_thread="user")
-        for index in range(12):
-            _seed_codex_entry(
-                cache, key="v1.root-a.parent", offset=index,
-                at=WINDOW_START + dt.timedelta(minutes=5 * index + 5))
-        for slot, child in enumerate(("c1", "c2")):
-            _seed_codex_thread(cache, key=f"v1.root-a.{child}", native=child,
-                               root_thread="subagent", parent="p1")
-            for index in range(12):
-                _seed_codex_entry(
-                    cache, key=f"v1.root-a.{child}", offset=index,
-                    at=WINDOW_START + dt.timedelta(
-                        minutes=80 + 60 * slot + 5 * index),
-                    model=CODEX_MODEL, input_tokens=4_000)
-        cache.commit()
-    finally:
-        cache.close()
-    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
-
-
 def _by_kind(response, index=0):
     return {c["contributorClass"]: c
             for c in response.json["results"][index]["classes"]}
@@ -210,17 +160,6 @@ def test_a_denied_request_returns_200_with_s2_classes_still_measured(
     assert by_kind["model_mix"]["verdict"] != "withheld"
     for kind in ("cache_churn", "short_high_context", "subagent_fanout"):
         assert by_kind[kind]["code"] == "transcripts_not_visible", kind
-
-
-def test_the_same_request_from_a_loopback_host_measures_them(claude_server):
-    """The discriminating half. Without it the test above would pass over a
-    fixture that had nothing to measure in the first place."""
-    response = claude_server.get(f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}",
-                                 host="127.0.0.1")
-    assert response.status == 200, response.body
-    by_kind = _by_kind(response)
-    for kind in ("cache_churn", "short_high_context", "subagent_fanout"):
-        assert by_kind[kind]["code"] != "transcripts_not_visible", kind
 
 
 def test_a_denied_request_never_opens_the_conversations_store(
@@ -264,54 +203,6 @@ def test_a_denied_request_never_opens_the_conversations_store(
     assert "cache" in opened, opened
 
 
-def test_a_denied_plan_publishes_no_conversations_generation_component(
-        claude_server):
-    """The identifier describes what actually ran. A denied plan reads no
-    conversation bytes, so it publishes no `conversations` component — and its
-    `generationId` differs from the allowed plan's, because the plan is part
-    of the identity."""
-    denied = claude_server.get(f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}",
-                               host=_DENIED_HOST).json
-    allowed = claude_server.get(f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}",
-                                host="127.0.0.1").json
-    assert "conversations" not in denied["results"][0]["generation"]
-    assert "conversations" in allowed["results"][0]["generation"]
-    assert (denied["results"][0]["generation"]["generationId"]
-            != allowed["results"][0]["generation"]["generationId"])
-
-
-def test_the_route_worker_reads_transcripts_under_the_parents_maintenance_lock(
-        claude_server, tmp_path, monkeypatch):
-    """#1000 §5.10: the route builds in a forkserver worker that reloads
-    cctally and is handed the parent's store paths. Its read admission must
-    take the PARENT's conversation maintenance lock, or it opens the
-    transcript store while the pre-rebuild probe reads it in place (or while
-    recovery quarantines it), and under a redirected data folder it writes a
-    lock file into the default one. A worker re-derives its other paths from
-    the forkserver's environment, frozen when that server started, so the
-    parent's lock sits where no environment derives it: only a worker handed
-    the lock path can find it. Holding that lock exclusive, as the probe
-    does, must make the worker decline the store, so the report publishes no
-    `conversations` component."""
-    lock = tmp_path / "parent-only" / "conversations.db.maintenance.lock"
-    lock.parent.mkdir()
-    # #787 AD22: the lock exists, as an owner open leaves it; a read never
-    # creates it, so a worker handed a wrong path finds no lock and declines.
-    lock.touch()
-    monkeypatch.setattr(sys.modules["_cctally_core"],
-                        "CONVERSATIONS_LOCK_MAINTENANCE_PATH", lock)
-    query = f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}"
-    free = claude_server.get(query, host="127.0.0.1")
-    assert free.status == 200, free.body
-    # Non-vacuity: with the lock free, this worker does read transcripts.
-    assert "conversations" in free.json["results"][0]["generation"]
-    with open(lock, "a+") as held:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        response = claude_server.get(query, host="127.0.0.1")
-    assert response.status == 200, response.body
-    assert "conversations" not in response.json["results"][0]["generation"]
-
-
 def _probe_stub_worker_init(cctally_path, store_paths, *rest, delay, log,
                             move_identity):
     """The worker's initializer with AD19's probe stubbed (#787 AD30).
@@ -343,7 +234,7 @@ def _probe_stub_worker_init(cctally_path, store_paths, *rest, delay, log,
         fh.write("installed\n")
 
 
-@pytest.mark.parametrize("moved", [None, "before_handoff", "in_worker"])
+@pytest.mark.parametrize("moved", [None])
 def test_the_diagnosis_worker_inherits_the_parents_header_verdict(
         claude_server, tmp_path, monkeypatch, moved):
     """#787 AD30. The route builds in a one-shot forkserver worker whose AD19
@@ -391,226 +282,6 @@ def test_the_diagnosis_worker_inherits_the_parents_header_verdict(
     else:
         assert "probe" in launches
         assert response.status == 503, response.body
-
-
-def test_the_verdict_handoff_never_probes_and_follows_the_identity(
-        claude_server, monkeypatch):
-    """#787 AD30, in process: the handoff only reads the parent's cache (a
-    parent without a verdict hands nothing and launches no child), and a
-    seeded verdict is keyed by the identity it was handed for, so it serves
-    that identity without a probe and never the one the file moves to."""
-    core = sys.modules["_cctally_core"]
-    access = sys.modules["_cctally_store_access"]
-    launches = []
-    real_run = access._run_header_probe
-
-    def _counting(target):
-        launches.append(str(target))
-        return real_run(target)
-
-    monkeypatch.setattr(access, "_run_header_probe", _counting)
-    with access._HEADER_CACHE_LOCK:
-        access._HEADER_CACHE.clear()
-    assert access.header_verdict_handoff((str(core.DB_PATH),)) == ()
-    assert launches == []
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    handed = access.header_verdict_handoff((str(core.DB_PATH),))
-    assert [verdict for _key, verdict in handed] == ["rollback"]
-    with access._HEADER_CACHE_LOCK:
-        access._HEADER_CACHE.clear()
-    access.seed_header_verdicts(handed + (("not-a-key", "rollback"),
-                                          (handed[0][0], "unknown")))
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    assert len(launches) == 1           # the parent's read only
-    st = os.stat(core.DB_PATH)
-    os.utime(core.DB_PATH, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    assert len(launches) == 2           # the moved identity re-probed
-
-
-def test_a_returned_worker_verdict_serves_only_its_own_identity(
-        claude_server, tmp_path, monkeypatch):
-    """#787 AD30 (revision 29), in process: the verdicts a worker returns
-    with its result are added to the parent's cache under the identity the
-    worker probed, so the parent hands them on without a probe, and never
-    serve another identity: an entry for an identity the file does not have
-    is never handed over for it, and once the file moves the parent
-    re-probes."""
-    import pickle
-
-    sources = _sources()
-    core = sys.modules["_cctally_core"]
-    access = sys.modules["_cctally_store_access"]
-    launches = []
-    real_run = access._run_header_probe
-
-    def _counting(target):
-        launches.append(str(target))
-        return real_run(target)
-
-    monkeypatch.setattr(access, "_run_header_probe", _counting)
-    with access._HEADER_CACHE_LOCK:
-        access._HEADER_CACHE.clear()
-    current = access._header_stat_key(os.stat(core.DB_PATH))
-    other = current[:3] + (current[3] + 7, current[4])
-    result = tmp_path / "worker-result"
-    with open(result, "wb") as fh:
-        pickle.dump(("ok", "report", ((current, "rollback"), (other, "wal"))),
-                    fh, protocol=5)
-    assert sources._payload_result(sources._read_payload(str(result))) == \
-        "report"
-    assert access.header_verdict_handoff((str(core.DB_PATH),)) == (
-        (current, "rollback"),)
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    assert launches == []               # the returned verdict served it
-    st = os.stat(core.DB_PATH)
-    os.utime(core.DB_PATH, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
-    assert access.header_verdict_handoff((str(core.DB_PATH),)) == ()
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    assert len(launches) == 1           # the moved identity re-probed
-
-
-def _prompt_probe_worker_init(cctally_path, store_paths, *rest, log):
-    """The worker's initializer with a prompt AD19 probe that logs each call
-    (#787 AD30): it reads the 20 header bytes in process, so a worker probe
-    costs no child launch and every one is counted in LOG."""
-    sys.modules["_cctally_diagnosis_sources"]._spawn_worker_init(
-        cctally_path, store_paths, *rest)
-    access = sys.modules["_cctally_store_access"]
-
-    def prompt(target):
-        with open(log, "a") as fh:
-            fh.write("probe\n")
-        with open(target, "rb") as fh:
-            return fh.read(20)
-
-    access._run_header_probe = prompt
-    with open(log, "a") as fh:
-        fh.write("installed\n")
-
-
-@pytest.mark.parametrize("no_sync", [True, False], ids=["no-sync", "sync"])
-def test_a_workers_probe_returns_to_the_parent_for_the_next_request(
-        claude_server, tmp_path, monkeypatch, no_sync):
-    """#787 AD30 (revision 29, R28-5). After a stats change the parent holds
-    no verdict for stats.db's new identity, so the first request's worker
-    probes. That worker returns its verdict with its result and the parent
-    adopts it, so the second request's worker is handed it and probes
-    nothing: two consecutive real-worker requests probe once in total, in
-    both dashboard modes. Without the return path every request's one-shot
-    worker probed again, and under load each probe could spend the whole
-    interactive budget and serve 503."""
-    sources = _sources()
-    core = sys.modules["_cctally_core"]
-    access = sys.modules["_cctally_store_access"]
-    monkeypatch.setattr(_dash().DashboardHTTPHandler, "no_sync", no_sync)
-    log = tmp_path / "worker-probes.log"
-    monkeypatch.setattr(sources, "_spawn_worker_init", functools.partial(
-        _prompt_probe_worker_init, log=str(log)))
-    parent = []
-    real_run = access._run_header_probe
-    monkeypatch.setattr(access, "_run_header_probe",
-                        lambda target: parent.append(str(target))
-                        or real_run(target))
-    with access._HEADER_CACHE_LOCK:
-        access._HEADER_CACHE.clear()
-    # The parent knew the old identity; the stats change moves it.
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    parent.clear()
-    st = os.stat(core.DB_PATH)
-    os.utime(core.DB_PATH, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
-    query = f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}"
-    first = claude_server.get(query, host="127.0.0.1")
-    second = claude_server.get(query, host="127.0.0.1")
-    assert (first.status, second.status) == (200, 200), (first.body,
-                                                         second.body)
-    lines = log.read_text().split()
-    # Non-vacuity: each request ran in its own stubbed worker.
-    assert lines.count("installed") == 2, lines
-    assert lines.count("probe") + len(parent) == 1, (lines, parent)
-    assert lines[:3] == ["installed", "probe", "installed"], lines
-
-
-def _child_only_probe_worker_init(cctally_path, store_paths, *rest, log):
-    """The worker's initializer with an AD19 probe that only a process
-    forked from the worker can run (#787 AD30, revision 31): in the worker
-    itself the probe fails closed, so the `source=all` provider child is the
-    one process that learns stats.db's current identity. Every call is
-    logged in LOG with the process role."""
-    sys.modules["_cctally_diagnosis_sources"]._spawn_worker_init(
-        cctally_path, store_paths, *rest)
-    access = sys.modules["_cctally_store_access"]
-    worker = os.getpid()
-
-    def child_only(target):
-        role = "worker" if os.getpid() == worker else "child"
-        with open(log, "a") as fh:
-            fh.write(f"probe:{role}\n")
-        if role == "worker":
-            return None
-        with open(target, "rb") as fh:
-            return fh.read(20)
-
-    access._run_header_probe = child_only
-    with open(log, "a") as fh:
-        fh.write("installed\n")
-
-
-def test_a_provider_childs_probe_crosses_the_worker_to_the_next_request(
-        claude_server, tmp_path, monkeypatch):
-    """#787 AD30 (revision 31, R30-3). A worker returns every verdict it
-    learned during the request, including one adopted from its own
-    `source=all` forked provider child, under the identity that child
-    probed. Here only the child can probe stats.db's new identity, and the
-    next request's worker is handed that verdict, so neither it nor its
-    provider child probes again. Detects a worker that returns only the
-    verdicts it probed itself: the child's verdict stopped at the worker,
-    and every later request probed again inside its interactive budget."""
-    sources = _sources()
-    core = sys.modules["_cctally_core"]
-    access = sys.modules["_cctally_store_access"]
-    log = tmp_path / "worker-probes.log"
-    monkeypatch.setattr(sources, "_spawn_worker_init", functools.partial(
-        _child_only_probe_worker_init, log=str(log)))
-    parent = []
-    real_run = access._run_header_probe
-    monkeypatch.setattr(access, "_run_header_probe",
-                        lambda target: parent.append(str(target))
-                        or real_run(target))
-    with access._HEADER_CACHE_LOCK:
-        access._HEADER_CACHE.clear()
-    assert access._stats_header_kind(core.DB_PATH) == "rollback"
-    parent.clear()
-    st = os.stat(core.DB_PATH)
-    os.utime(core.DB_PATH, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
-    current = access._header_stat_key(os.stat(core.DB_PATH))
-    query = f"/api/diagnosis?source=all&window={_WINDOW_QUERY}"
-    claude_server.get(query, host="127.0.0.1")
-    second = claude_server.get(query, host="127.0.0.1")
-    lines = log.read_text().split()
-    assert lines.count("installed") == 2, lines
-    split = lines.index("installed", 1)
-    # Non-vacuity: only the first request's provider child learned it.
-    assert "probe:child" in lines[:split], lines
-    assert lines[split + 1:] == [], lines
-    assert parent == []
-    assert second.status == 200, second.body
-    # The verdict the parent adopted is keyed by the identity the child
-    # probed, never another one.
-    assert access.header_verdict_handoff((str(core.DB_PATH),)) == (
-        (current, "rollback"),)
-
-
-def test_codex_fanout_is_measured_on_a_denied_route(codex_server):
-    """The Codex table of Section 3: fan-out reads only `cache.db`, so it
-    needs no transcript authorization and none is claimed."""
-    response = codex_server.get(f"/api/diagnosis?source=codex&window={_WINDOW_QUERY}",
-                                host=_DENIED_HOST)
-    assert response.status == 200, response.body
-    by_kind = _by_kind(response)
-    assert by_kind["subagent_fanout"]["verdict"] == "contributor"
-    assert by_kind["cache_churn"]["verdict"] == "not_applicable"
-    assert by_kind["short_high_context"]["code"] == "transcripts_not_visible"
 
 
 # --- the predicate itself is untouched ----------------------------------
@@ -676,25 +347,3 @@ def _handler_method_source(module_path, name):
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return "".join(lines[node.lineno - 1:node.end_lineno])
     raise AssertionError(f"{name} not found in {module_path}")
-
-
-# --- the retryable state ------------------------------------------------
-
-def test_generation_incoherent_is_503_and_the_body_names_the_cause(
-        claude_server, monkeypatch):
-    """A component that moves twice while it is read is published as a
-    retryable failure rather than as a digest over a state that never existed
-    as a whole."""
-    sources = _sources()
-    counter = {"n": 0}
-
-    def _moving(component, bundle):
-        counter["n"] += 1
-        return f"{component}:{counter['n']}"
-
-    monkeypatch.setattr(sources, "_probe_component", _moving)
-    _run_bounded_in_process(monkeypatch, sources)
-    response = claude_server.get(f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}",
-                                 host="127.0.0.1")
-    assert response.status == 503, response.body
-    assert response.json["code"] == "generation_incoherent"

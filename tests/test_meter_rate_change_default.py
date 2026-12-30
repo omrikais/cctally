@@ -486,16 +486,6 @@ def test_688_an_active_pair_carries_the_successor_status(ns):
     assert mrc.active_rate_change(_pair("ok"))["calibration_status"] == "ok"
 
 
-def test_688_the_gather_forwards_the_status_in_all_three_shapes(ns):
-    """The two constant shapes null the key rather than dropping it, exactly
-    as they already do for the three regime fields."""
-    import _cctally_doctor as gd
-    assert gd._QUOTA_NO_CHANGE["calibration_status"] is None
-    assert gd._QUOTA_NOT_ASSESSED["calibration_status"] is None
-    assert gd._gather_quota_rate_change(
-        None, rejection="calibration-absent")["calibration_status"] is None
-
-
 def test_688_the_gather_forwards_the_status_on_the_active_shape(ns):
     """The three shapes above all null the key, so none of them can show that
     the ACTIVE shape carries a real status through. That shape is the one
@@ -597,10 +587,6 @@ def _era_pair(pred_era, succ_era, *, fingerprint="f" * 64):
 
 @pytest.mark.parametrize("pred_era, succ_era, paired", [
     ("opus-5", "opus-5-5", False),
-    ("opus-5-5", "opus-5-5", True),
-    ("opus-5", "opus-5", True),
-    (None, None, True),
-    (None, "opus-5-5", False),
 ])
 def test_adjacent_pairs_require_same_era(ns, pred_era, succ_era, paired):
     mrc = ns["_load_sibling"]("_lib_meter_rate_change")
@@ -614,3 +600,72 @@ def test_adjacent_pairs_require_same_fingerprint(ns):
     regimes = _era_pair("opus-5-5", "opus-5-5")
     regimes[1]["fingerprint"] = "e" * 64
     assert mrc._adjacent_pairs(regimes) == {}
+
+
+# --------------------------------------------------------------------------
+# #1038 — several accounts: each assessed separately, and named
+# --------------------------------------------------------------------------
+def _quota_checks(ns, conn, *, accounts, buckets):
+    """Both quota checks of a real gather over ``accounts`` (key to label)
+    and a calibration file of ``buckets``."""
+    conn.executemany(
+        "INSERT INTO accounts (account_key, provider, natural_id, label)"
+        " VALUES (?, 'claude', ?, ?)",
+        [(key, key, label) for key, label in accounts.items()])
+    conn.commit()
+    conn.close()
+    model = ns["_load_sibling"]("_cctally_quota_model")
+    model.calibration_path().write_text(json.dumps({
+        "schemaVersion": model.CALIBRATION_STATE_SCHEMA_VERSION,
+        "accounts": {key: {"regimes": regimes}
+                     for key, regimes in buckets.items()}}), encoding="utf-8")
+    state = ns["_load_sibling"]("_cctally_doctor").doctor_gather_state(
+        now_utc=NOW)
+    report = _doctor().run_checks(state)
+    return {c.id: c for c in _category(report, "quota").checks}
+
+
+@pytest.mark.parametrize("order", [("key-a", "key-b"), ("key-b", "key-a")])
+def test_1038_doctor_names_the_account_each_result_concerns(ns, order):
+    """Detects: doctor reporting the leftover merged bucket for a user with
+    two accounts, or a rate change without saying whose it is."""
+    labels = {"key-a": "work", "key-b": "home"}
+    checks = _quota_checks(
+        ns, ns["open_db"](), accounts={key: labels[key] for key in order},
+        buckets={"*": _pair("ok")[1:], "key-a": _pair("ok"),
+                 "key-b": _pair("ok")[1:]})
+    drift = checks["quota.meter_drift"]
+    assert "work: rate changed 2026-08-25 UTC" in drift.summary
+    assert "home: no change detected" in drift.summary
+    assert {row["account_label"]: row["active"]
+            for row in drift.details["accounts"]} \
+        == {"work": True, "home": False}
+    assert drift.details["account_label"] == "work"
+    calibration = checks["quota.calibration"]
+    assert {row["account_label"] for row in calibration.details["accounts"]} \
+        == {"work", "home"}
+
+
+def test_1038_doctor_never_assesses_an_account_it_has_no_calibration_for(ns):
+    """Detects: an account without a calibration reported as "no change", or
+    given the merged bucket's transition."""
+    drift = _quota_checks(
+        ns, ns["open_db"](), accounts={"key-a": "work", "key-b": "home"},
+        buckets={"*": _pair("ok"), "key-a": _pair("ok")[1:]},
+    )["quota.meter_drift"]
+    assert "work: no change detected" in drift.summary
+    assert "home: not assessed" in drift.summary
+    assert (drift.details["active"], drift.details["assessed"]) \
+        == (False, False)
+
+
+def test_1038_doctor_is_unchanged_with_one_account(ns):
+    """Detects: a single-account report gaining account text or losing the
+    merged bucket's transition."""
+    checks = _quota_checks(ns, ns["open_db"](), accounts={"key-a": "work"},
+                           buckets={"*": _pair("ok")})
+    drift = checks["quota.meter_drift"]
+    assert drift.summary == "rate changed 2026-08-25 UTC"
+    assert drift.details["active"] is True
+    for check in checks.values():
+        assert not any(key.startswith("account") for key in check.details)

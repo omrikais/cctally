@@ -102,6 +102,10 @@ describe('<RecentAlertsPanel />', () => {
   });
 
   it('renders the shared compact empty gauge when alerts: [] (#265 A)', () => {
+    dispatch({
+      type: 'INGEST_SNAPSHOT_ALERTS', alerts: [], isFirstTick: true,
+      alertsSettings: { ...DEFAULT_ALERTS_SETTINGS, enabled: true },
+    });
     const { container } = render(<RecentAlertsPanel />);
     const gauge = container.querySelector('.ra-gauge.ra-gauge--compact');
     expect(gauge).not.toBeNull();

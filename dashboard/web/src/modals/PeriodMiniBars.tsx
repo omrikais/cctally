@@ -29,7 +29,7 @@ import { stepPeriod } from './periodNav';
 export interface PeriodNavRow {
   key: string;
   label: string;
-  cost: number;
+  cost: number | null;
   isCurrent: boolean;
   isEmpty: boolean;
 }
@@ -43,7 +43,7 @@ interface Props {
   /** Drives axis-label formatting + the "· today"/"· now" suffix copy. */
   unit: 'day' | 'week' | 'month';
   /** Provider-native or neutral noun for accessible navigator copy. */
-  displayUnit?: 'cycle' | 'provider period';
+  displayUnit?: 'cycle' | 'week' | 'provider period';
 }
 
 function axisLabel(row: PeriodNavRow, unit: Props['unit']): string {
@@ -59,7 +59,7 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
   // Render order: oldest-left → newest-right. Envelope is newest-first, so
   // copy + reverse rather than mutating the prop.
   const ordered = [...rows].reverse();
-  const maxCost = ordered.reduce((m, r) => Math.max(m, r.cost), 0);
+  const maxCost = ordered.reduce((m, r) => Math.max(m, r.cost ?? 0), 0);
 
   const selectedRow = rows.find((r) => r.key === selectedKey) ?? null;
   const selectedLabel = selectedRow ? axisLabel(selectedRow, unit) : null;
@@ -106,9 +106,9 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
         {ordered.map((r) => {
           const isSelected = r.key === selectedKey;
           // 4% floor so empty bars are still visible as a track.
-          const heightPct = r.isEmpty
+          const heightPct = r.isEmpty || r.cost == null
             ? 4
-            : maxCost > 0 ? (r.cost / maxCost) * 100 : 0;
+            : maxCost > 0 ? ((r.cost ?? 0) / maxCost) * 100 : 0;
           const cls = [
             'bar',
             r.isEmpty ? 'zero' : '',
@@ -123,8 +123,9 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
               style={{ height: `${heightPct}%` }}
               disabled={r.isEmpty}
               aria-pressed={isSelected}
-              aria-label={`${r.label} cost ${r.cost > 0 ? fmt.usd2(r.cost) : 'no usage'}`}
-              title={r.cost > 0 ? `${r.label} · ${fmt.usd2(r.cost)}` : `${r.label} · —`}
+              aria-label={`${r.label} cost ${r.cost != null && r.cost > 0 ? fmt.usd2(r.cost)
+                : r.isEmpty ? 'no usage' : 'not known'}`}
+              title={r.cost != null && r.cost > 0 ? `${r.label} · ${fmt.usd2(r.cost)}` : `${r.label} · —`}
               onClick={() => { if (!r.isEmpty) onSelect(r.key); }}
             />
           );

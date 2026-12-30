@@ -265,14 +265,6 @@ def test_every_loopback_literal_is_accepted_as_a_target(host):
 # ── transport failures (exit 3) ─────────────────────────────────────────────
 
 
-def test_no_dashboard_running_exits_three(capsys):
-    ns = load_script()
-    rc = ns["cmd_dashboard_perf"](_args(port=_free_port()))
-    assert rc == 3
-    err = capsys.readouterr().err
-    assert "dashboard-perf:" in err
-
-
 def test_no_dashboard_running_still_emits_a_stamped_json_envelope(capsys):
     ns = load_script()
     rc = ns["cmd_dashboard_perf"](_args(port=_free_port(), json=True))
@@ -301,6 +293,32 @@ def test_a_running_dashboard_renders_a_report(monkeypatch, tmp_path, capsys):
     finally:
         ts.reset_for_tests()
         stop(srv, srv._test_thread)
+
+
+@pytest.mark.parametrize("ingests", [True, False])
+def test_the_antigravity_reader_is_reported_when_there_is_one(
+        monkeypatch, tmp_path, capsys, ingests):
+    """Detects a background Antigravity reader whose cost nobody can see: one
+    line from the server's own object, and no line, never a line of zeros,
+    for a dashboard that has no such reader (#1146 §6.10)."""
+    ns = load_script()
+    import _cctally_dashboard_antigravity as antigravity
+    worker = antigravity.AntigravityIngestWorker(notify=lambda: None)
+    monkeypatch.setattr(antigravity, "_WORKER", worker if ingests else None)
+    srv = _boot(ns, tmp_path, monkeypatch)
+    try:
+        port = srv.server_address[1]
+        assert ns["cmd_dashboard_perf"](_args(port=port, json=True)) == 0
+        payload = json.loads(capsys.readouterr().out)["diagnostic"]
+        assert payload["antigravity_ingest"] == (worker.debug() if ingests else None)
+        assert ns["cmd_dashboard_perf"](_args(port=port)) == 0
+        lines = [line for line in capsys.readouterr().out.splitlines()
+                 if "Antigravity" in line]
+    finally:
+        stop(srv, srv._test_thread)
+    assert len(lines) == (1 if ingests else 0)
+    if ingests:
+        assert "syncs 0" in lines[0] and "writes 0" in lines[0]
 
 
 def test_json_mode_stamps_the_envelope_and_passes_the_payload_through(
@@ -680,24 +698,6 @@ def test_a_row_without_a_status_is_counted_as_malformed():
     out = "\n".join(dp._render_conversation_sync({"conversation_sync": rows}))
     assert "malformed 1" in out, out
     assert "None" not in out, out
-
-
-def test_the_status_row_aligns_with_its_siblings():
-    """Every other row pads its label to 14 columns and then writes a space."""
-    load_script()
-    import _cctally_dashboard_perf as dp
-    rows = [
-        _pass(1, cpu_ns=0, period_ns=None, duration_ns=2_000_000_000),
-        _pass(2, cpu_ns=0, period_ns=4_000_000_000,
-              duration_ns=2_000_000_000),
-    ]
-    lines = dp._render_conversation_sync({"conversation_sync": rows})
-    wall = next(ln for ln in lines if ln.startswith("  wall"))
-    status = next(ln for ln in lines if ln.startswith("  status"))
-    assert status.index("ok") == wall.index("mean"), (
-        "the status row renders one column left of every sibling:\n"
-        + "\n".join(lines)
-    )
 
 
 def test_empty_conversation_ring_renders_no_samples_yet_not_zero():

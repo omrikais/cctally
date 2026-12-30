@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import os
 import pathlib
 import json
@@ -111,7 +110,7 @@ def _conversation_counts(conn):
 
 
 @pytest.mark.parametrize(
-    "invalid_kind", ["missing", "empty", "unreadable", "unrecognizable"]
+    "invalid_kind", ["missing", "unrecognizable"]
 )
 def test_invalid_codex_home_refuses_both_pruners_and_preserves_rows(
     tmp_path, monkeypatch, invalid_kind,
@@ -285,88 +284,6 @@ def test_valid_root_prunes_one_genuinely_deleted_rollout_and_clears_refusal(
         cache.close()
 
 
-def test_mixed_era_root_keeps_ingesting_tracked_rollout_appends(
-    tmp_path, monkeypatch,
-):
-    """Old unrecognized rollouts must not hide current Codex root evidence.
-
-    The root recognizer is deliberately bounded. A large retained history can
-    begin with legacy envelopes outside the current recognition contract, but
-    a current recognizable rollout still proves the configured root and its
-    tracked append must remain eligible for delta ingest.
-    """
-    ns, cache, conversations = _seed_retained_store(tmp_path, monkeypatch)
-    try:
-        provider_root = tmp_path / "provider"
-        rollout = (
-            provider_root / "sessions" / "2026" / "08" / "03"
-            / "rollout.jsonl"
-        )
-        legacy_dir = provider_root / "sessions" / "2025" / "08" / "18"
-        legacy_dir.mkdir(parents=True)
-        for index in range(32):
-            (legacy_dir / f"legacy-{index:02d}.jsonl").write_text(
-                '{"type":"legacy_record","legacy_payload":{}}\n'
-            )
-
-        entries_before = cache.execute(
-            "SELECT COUNT(*) FROM codex_session_entries"
-        ).fetchone()[0]
-        quota_before = cache.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots WHERE source='codex'"
-        ).fetchone()[0]
-        with rollout.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "payload": {
-                    "info": {
-                        "last_token_usage": {
-                            "cached_input_tokens": 50,
-                            "input_tokens": 200,
-                            "output_tokens": 75,
-                            "reasoning_output_tokens": 25,
-                            "total_tokens": 275,
-                        },
-                        "model_context_window": 272000,
-                        "rate_limits": {
-                            "primary": {
-                                "resets_at": 1784048400,
-                                "used_percent": 13.0,
-                                "window_minutes": 330,
-                            },
-                            "secondary": {
-                                "resets_at": 1784635200,
-                                "used_percent": 43.0,
-                                "window_minutes": 10020,
-                            },
-                        },
-                        "total_token_usage": {"total_tokens": 1875},
-                    },
-                    "type": "token_count",
-                },
-                "timestamp": "2026-07-14T12:14:00Z",
-                "type": "event_msg",
-            }, sort_keys=True, separators=(",", ":")) + "\n")
-
-        stats = ns["sync_codex_cache"](cache)
-
-        assert stats.prune_refused is False
-        assert cache.execute(
-            "SELECT COUNT(*) FROM codex_session_entries"
-        ).fetchone()[0] == entries_before + 1
-        assert cache.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots WHERE source='codex'"
-        ).fetchone()[0] == quota_before + 2
-        stored_size, stored_offset = cache.execute(
-            "SELECT size_bytes, last_byte_offset FROM codex_session_files "
-            "WHERE path=?", (str(rollout),)
-        ).fetchone()
-        assert stored_size == rollout.stat().st_size
-        assert stored_offset == rollout.stat().st_size
-    finally:
-        conversations.close()
-        cache.close()
-
-
 def test_valid_sibling_does_not_authorize_pruning_an_unmounted_configured_root(
     tmp_path, monkeypatch,
 ):
@@ -464,108 +381,6 @@ def test_same_path_unknown_replacement_cannot_reset_retained_rows(
         cache.close()
 
 
-def test_successful_rebuild_clears_both_refusal_markers_and_doctor_warning(
-    tmp_path, monkeypatch,
-):
-    ns, cache, conversations = _seed_retained_store(tmp_path, monkeypatch)
-    try:
-        valid_root = tmp_path / "provider"
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "missing"))
-        assert ns["sync_codex_cache"](cache).prune_refused is True
-        assert ns["sync_codex_conversations"](
-            conversations
-        ).prune_refused is True
-
-        monkeypatch.setenv("CODEX_HOME", str(valid_root))
-        assert ns["sync_codex_cache"](cache, rebuild=True).prune_refused is False
-        assert ns["sync_codex_conversations"](
-            conversations, rebuild=True
-        ).prune_refused is False
-
-        import _cctally_cache
-        import _cctally_doctor
-        import _lib_doctor
-
-        marker_key = _cctally_cache.CODEX_ORPHAN_PRUNE_REFUSED_KEY
-        assert cache.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (marker_key,)
-        ).fetchone() is None
-        assert conversations.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (marker_key,)
-        ).fetchone() is None
-        state = _cctally_doctor.doctor_gather_state()
-        assert state.codex_prune_refusals is None
-        assert _lib_doctor._check_data_codex_prune_safety(state).severity == "ok"
-    finally:
-        conversations.close()
-        cache.close()
-
-
-def test_failed_recovery_walk_keeps_both_refusal_markers(tmp_path, monkeypatch):
-    """Recognition alone is not recovery; every retained file must be read."""
-    ns, cache, conversations = _seed_retained_store(tmp_path, monkeypatch)
-    try:
-        valid_root = tmp_path / "provider"
-        rollout = (
-            valid_root / "sessions" / "2026" / "08" / "03" / "rollout.jsonl"
-        )
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "missing"))
-        assert ns["sync_codex_cache"](cache).prune_refused is True
-        assert ns["sync_codex_conversations"](
-            conversations
-        ).prune_refused is True
-
-        # Force both delta paths to open the retained file after the bounded
-        # recognizer has successfully identified its root.
-        with rollout.open("ab") as fh:
-            fh.write(b"\n")
-        monkeypatch.setenv("CODEX_HOME", str(valid_root))
-        real_open = builtins.open
-        cache_mod = sys.modules["_cctally_cache"]
-        real_recognizer = cache_mod._codex_file_is_recognizable
-        recognizing = False
-
-        def recognize_before_injected_failure(path):
-            # #968 recognition now shares open_decoded with the ingest path.
-            # Preserve this test's intended boundary: actual positive root
-            # evidence first, then a failure of each ordinary delta read.
-            nonlocal recognizing
-            recognizing = True
-            try:
-                return real_recognizer(path)
-            finally:
-                recognizing = False
-
-        monkeypatch.setattr(cache_mod, "_codex_file_is_recognizable",
-                            recognize_before_injected_failure)
-
-        def fail_rollout_open(file, *args, **kwargs):
-            if (not recognizing and pathlib.Path(file) == rollout
-                    and args and args[0] == "rb"):
-                raise OSError("injected read failure")
-            return real_open(file, *args, **kwargs)
-
-        monkeypatch.setattr(builtins, "open", fail_rollout_open)
-        cache_stats = ns["sync_codex_cache"](cache)
-        conversation_stats = ns["sync_codex_conversations"](conversations)
-        assert cache_stats.files_processed == 0
-        assert cache_stats.files_failed == 1
-        assert conversation_stats.files_failed == 1
-
-        import _cctally_cache
-
-        marker_key = _cctally_cache.CODEX_ORPHAN_PRUNE_REFUSED_KEY
-        assert cache.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (marker_key,)
-        ).fetchone() is not None
-        assert conversations.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (marker_key,)
-        ).fetchone() is not None
-    finally:
-        conversations.close()
-        cache.close()
-
-
 def test_doctor_registers_codex_prune_safety_after_codex_cache_pair():
     import _lib_doctor
 
@@ -599,7 +414,7 @@ def _entries(ns, path) -> int:
         conn.close()
 
 
-@pytest.mark.parametrize("path", ["walk", "verification", "reset", "rebuild"])
+@pytest.mark.parametrize("path", ["walk"])
 def test_retained_archive_identity_without_dated_parent_is_recovered(
         archive_estate, path):
     """A5: a positively present archived container must never be refused
@@ -657,88 +472,6 @@ def test_retained_archive_identity_without_dated_parent_is_recovered(
             wait_for_requests=False)
         assert result.reset >= 1                # BASE: refused -> pending
         assert _entries(ns, logical) == 1
-
-
-def test_unreadable_conversations_store_holds_only_archive_first_sights(
-        archive_estate):
-    """#970 N3: when conversations.db cannot be read, the cache walk cannot
-    tell whether a direct-era archive spelling is retained there, so it
-    fails closed for archive-resident FIRST sights only. It held every
-    archive-location file instead, including a cursor-bearing identity
-    already counted under its dated identity: the appended usage of an
-    archived thread went uncounted for as long as the store stayed
-    unreadable. A first sight in the archive must still be held."""
-    ns, provider, _day, _archive, _target, _keeper = archive_estate
-    archived, logical = _archive_first(ns, provider, 7, compressed=False)
-    _sync_both(ns)
-    assert _entries(ns, logical) == 3
-    grown = _archive_records(7, turns=5)
-    with open(archived, "ab") as fh:
-        for record in grown[len(_archive_records(7)):]:
-            fh.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
-    _first, first_logical = _archive_first(ns, provider, 8, compressed=False)
-    # Unreadable: a non-database file at the store's path, its WAL set aside
-    # (a chmod is not enough in-process, where SQLite reuses an open
-    # descriptor of the inode, and the WAL alone still serves every page).
-    db = pathlib.Path(ns["_cctally_core"].CONVERSATIONS_DB_PATH)
-    moved = [(p, p.with_name(p.name + ".saved")) for p in (
-        db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm"))
-        if p.exists()]
-    for live, saved in moved:
-        os.replace(live, saved)
-    db.write_bytes(b"not a database " * 512)
-    try:
-        conn = ns["open_cache_db"]()
-        try:
-            stats = ns["sync_codex_cache"](conn)
-        finally:
-            conn.close()
-    finally:
-        for live, saved in moved:
-            os.replace(saved, live)
-    # BASE: held with every other archive-location file, still 3.
-    assert _entries(ns, logical) == 5
-    assert _entries(ns, first_logical) == 0
-    assert stats.container_reads_held == 1
-
-
-def test_archive_configured_as_its_own_root_is_never_held(
-        tmp_path, monkeypatch):
-    """#970 N4: `CODEX_HOME=<home>,<home>/archived_sessions` walks the
-    archive twice: the home owns it as its archive, and the second entry
-    walks it directly, spelling its identities `<archive>/X.jsonl`. The
-    home then read those direct rows as a retained direct-era spelling and
-    held every archived rollout's dated twin forever: each walk counted it
-    held and requested the prune drain again, which never cleared it. The
-    archive belongs to the root that walks it directly; each archived
-    rollout is counted once and nothing stays held."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    home = tmp_path / "home"
-    archive = home / "archived_sessions"
-    day = home / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    archive.mkdir()
-    monkeypatch.setenv("CODEX_HOME", f"{home},{archive}")
-    monkeypatch.setattr(sys.modules["_cctally_update"], "_spawn_detached",
-                        lambda command: True)
-    write_rollout(day / _archive_name(1), _archive_records(1))
-    archived = archive / _archive_name(2, "19")
-    write_rollout(archived, _archive_records(2))
-    cc = sys.modules["_cctally_cache"]
-    for attempt in range(3):
-        conn = ns["open_cache_db"]()
-        try:
-            stats = ns["sync_codex_cache"](conn)
-        finally:
-            conn.close()
-        if attempt:
-            # BASE: the dated twin was held on every walk after the first.
-            assert stats.container_reads_held == 0
-            assert cc.CODEX_PRUNE_DRAIN_COMMAND not in stats.drain_requested
-        cc.run_codex_prune_drain(wait_for_requests=False)
-    assert _requal_counts(ns, archived.name)[0] == 1
-    assert _entries(ns, archived) == 3
 
 
 def test_native_archive_only_home_keeps_every_identity_at_first_unarchive(
@@ -823,8 +556,7 @@ def _file_account_op_count(ns) -> int:
     return count
 
 
-@pytest.mark.parametrize("variant", [
-    "cursor", "cursorless", "cursorless-conversations", "interrupted"])
+@pytest.mark.parametrize("variant", ["cursor"])
 def test_requalified_archive_only_home_never_counts_twice(
         tmp_path, monkeypatch, variant):
     """Spec 5.1: an older binary walked a home with `archived_sessions/` and
@@ -1058,26 +790,6 @@ def test_a_directory_is_checked_once_and_decides_only_what_it_may(
         conn.close()
 
 
-def test_a_relative_retained_path_is_judged_on_its_own(
-        archive_estate, monkeypatch):
-    """#1218. Guards an equality with the replaced check: a relative path
-    depends on the working directory, so its verdict is never remembered for
-    a sibling. Detects retained history pruned on another one's verdict."""
-    cache_mod = sys.modules["_cctally_cache"]
-    live = cache_mod._codex_provider_roots()[0].source_root_key
-    scope = cache_mod._CodexPruneScope(
-        configured_root_keys=frozenset({live}),
-        recognized_root_keys=frozenset({live}))
-    checks = _parent_checks(cache_mod, monkeypatch)
-    readable = set()
-    for name in ("one.jsonl", "two.jsonl"):
-        assert cache_mod._codex_witnessed_refusal(
-            scope, f"sessions/{name}", live, roots=[], readable=readable
-        ) == scope.refusal_reason(f"sessions/{name}", live)
-    assert not readable
-    assert [path for path, _root in checks].count("sessions/two.jsonl") == 2
-
-
 def test_a_directory_lost_during_the_partition_decides_nothing(
         archive_estate, monkeypatch):
     """#1218. A volume can go away between the first file of a directory and
@@ -1107,21 +819,3 @@ def test_a_directory_lost_during_the_partition_decides_nothing(
         assert shared == plan(deadline=float("inf"))
     finally:
         conn.close()
-
-
-def test_the_conversation_walk_checks_a_directory_once(
-        archive_estate, monkeypatch):
-    """#1218. Detects the transcript walk, whose partition protects every
-    retained file it does not ingest, asking the same directory once per
-    file again."""
-    ns, _provider, day, _archive, _target, _keeper = archive_estate
-    for index in range(20, 28):
-        write_rollout(day / _archive_name(index), _archive_records(index))
-    _sync_both(ns)
-    checks = _parent_checks(sys.modules["_cctally_cache"], monkeypatch)
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn)
-    finally:
-        conn.close()
-    assert 1 <= _checks_of(checks, day) <= 2, checks

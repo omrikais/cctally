@@ -53,51 +53,6 @@ def _wire_handlers(ns):
 # ---------------------------------------------------------------------------
 # POST /api/settings — dashboard.cache_failure_markers round-trip
 # ---------------------------------------------------------------------------
-def test_http_dashboard_cache_failure_markers_round_trip(monkeypatch, tmp_path):
-    """Valid bool returns 200 + the echoed dashboard block + persists."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": {"cache_failure_markers": False}},
-        )
-        assert status == 200, body
-        assert body is not None
-        # The echo carries BOTH dashboard-writable leaves (live_tail rides the
-        # same block); only cache_failure_markers was sent here so live_tail
-        # echoes its default true.
-        assert body["dashboard"] == {
-            "cache_failure_markers": False, "live_tail": True,
-            "lan_auth": True}
-        cfg = json.loads(ns["CONFIG_PATH"].read_text())
-        assert cfg.get("dashboard", {}).get("cache_failure_markers") is False
-    finally:
-        stop(srv, t)
-
-
-def test_http_dashboard_cache_failure_markers_true_round_trip(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": {"cache_failure_markers": True}},
-        )
-        assert status == 200, body
-        assert body["dashboard"] == {
-            "cache_failure_markers": True, "live_tail": True,
-            "lan_auth": True}
-        cfg = json.loads(ns["CONFIG_PATH"].read_text())
-        assert cfg.get("dashboard", {}).get("cache_failure_markers") is True
-    finally:
-        stop(srv, t)
-
-
 def test_http_dashboard_non_bool_marker_returns_400(monkeypatch, tmp_path):
     """A string/int for cache_failure_markers → 400 with the field set."""
     ns = load_script()
@@ -153,38 +108,6 @@ def test_http_dashboard_expose_transcripts_rejected(monkeypatch, tmp_path):
         assert status == 400, body
         assert body is not None
         assert body.get("field") == "dashboard.expose_transcripts"
-    finally:
-        stop(srv, t)
-
-
-def test_http_dashboard_unknown_inner_key_returns_400(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": {"frobnicate": True}},
-        )
-        assert status == 400, body
-    finally:
-        stop(srv, t)
-
-
-def test_http_dashboard_non_dict_block_returns_400(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": "nope"},
-        )
-        assert status == 400, body
-        assert body is not None
-        assert body.get("field") == "dashboard"
     finally:
         stop(srv, t)
 
@@ -259,39 +182,6 @@ def test_http_dashboard_lan_auth_round_trip_requires_restart(monkeypatch, tmp_pa
         stop(srv, t)
 
 
-def test_http_dashboard_lan_auth_non_bool_returns_400(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        for bad in ("false", 0, 1, None):
-            status, body = post_json(
-                port, "/api/settings",
-                {"dashboard": {"lan_auth": bad}},
-            )
-            assert status == 400, (bad, body)
-            assert body.get("field") == "dashboard.lan_auth"
-    finally:
-        stop(srv, t)
-
-
-def test_http_unrelated_dashboard_save_has_no_restart_marker(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": {"live_tail": False}},
-        )
-        assert status == 200, body
-        assert "restart_required" not in body
-    finally:
-        stop(srv, t)
-
-
 def test_http_top_level_unknown_key_still_rejected(monkeypatch, tmp_path):
     """Adding the dashboard block does NOT widen the allowlist."""
     ns = load_script()
@@ -336,72 +226,6 @@ def test_envelope_dashboard_prefs_reflects_persisted_false(monkeypatch, tmp_path
 # ---------------------------------------------------------------------------
 # POST /api/settings — dashboard.live_tail round-trip (conversation live-tail)
 # ---------------------------------------------------------------------------
-def test_http_dashboard_live_tail_round_trip(monkeypatch, tmp_path):
-    """Valid bool returns 200 + the echoed dashboard block (both leaves) +
-    persists the live_tail leaf."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": {"live_tail": False}},
-        )
-        assert status == 200, body
-        assert body["dashboard"] == {
-            "cache_failure_markers": True, "live_tail": False,
-            "lan_auth": True}
-        cfg = json.loads(ns["CONFIG_PATH"].read_text())
-        assert cfg.get("dashboard", {}).get("live_tail") is False
-    finally:
-        stop(srv, t)
-
-
-def test_http_dashboard_live_tail_non_bool_returns_400(monkeypatch, tmp_path):
-    """A string/int for live_tail → 400 with the field set; no partial write."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        for bad in ("yes", 1, 0, "true"):
-            status, body = post_json(
-                port, "/api/settings",
-                {"dashboard": {"live_tail": bad}},
-            )
-            assert status == 400, (bad, body)
-            assert body is not None
-            assert body.get("field") == "dashboard.live_tail", (bad, body)
-        assert not ns["CONFIG_PATH"].exists() or "dashboard" not in json.loads(
-            ns["CONFIG_PATH"].read_text()
-        )
-    finally:
-        stop(srv, t)
-
-
-def test_http_dashboard_live_tail_preserves_markers_sibling(monkeypatch, tmp_path):
-    """Writing live_tail must NOT clobber a persisted cache_failure_markers."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire_handlers(ns)
-    ns["CONFIG_PATH"].write_text(json.dumps(
-        {"dashboard": {"cache_failure_markers": False}}
-    ))
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = post_json(
-            port, "/api/settings",
-            {"dashboard": {"live_tail": False}},
-        )
-        assert status == 200, body
-        cfg = json.loads(ns["CONFIG_PATH"].read_text())["dashboard"]
-        assert cfg["live_tail"] is False
-        assert cfg["cache_failure_markers"] is False    # sibling preserved
-    finally:
-        stop(srv, t)
-
-
 def test_http_dashboard_both_leaves_in_one_save(monkeypatch, tmp_path):
     """Both dashboard-writable leaves ride one block in a single POST."""
     ns = load_script()

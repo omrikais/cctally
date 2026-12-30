@@ -3149,9 +3149,16 @@ def _codex_outline_memoized(
             producer = False
     if not producer:
         flight.event.wait()
-        if flight.error is not None:
-            raise flight.error
-        return flight.result
+        try:
+            if flight.error is not None:
+                raise flight.error
+            return flight.result
+        finally:
+            # The raised error's traceback holds this frame. A frame that
+            # still held the flight would close a cycle, which the dashboard
+            # may never free (#1104), and everything the build had read
+            # would stay with it.
+            del flight
     try:
         body = _outline_envelope(
             conn, conversation_key, effective_speed=effective_speed,
@@ -3161,6 +3168,7 @@ def _codex_outline_memoized(
             flight.error = exc
             _CODEX_OUTLINE_INFLIGHT.pop(key, None)
             flight.event.set()
+        del flight      # as the waiter above
         raise
     entry_bytes = retained_size_bytes(
         (key, body), stop_after=_CODEX_OUTLINE_MEMO_MAX_BYTES)

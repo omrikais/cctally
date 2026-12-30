@@ -1,8 +1,8 @@
-"""The Linux matrix lane must not collapse the solo pytest phase (#529 S5 §2.4).
+"""The Linux lane must not collapse the solo pytest phase (#529 S5 §2.4).
 
 `CCTALLY_TEST_JOBS` is the backward-compatible combined budget: setting it to
 2 caps the outer shell pool AND the later, otherwise-solo pytest phase, so all
-three roles resolve to 2 across a three-version Python matrix. The lane wants a
+three roles resolve to 2. The lane wants a
 narrow outer pool only. `test-pr` in ci.yml already carries the corrected form
 on the same hosted runner class, and this lane must match it.
 

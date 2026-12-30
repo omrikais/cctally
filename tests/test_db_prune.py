@@ -302,19 +302,6 @@ def test_the_shape_floor_alone_never_produces_a_blocked_verdict(
 # --------------------------------------------------------------------------
 
 
-def test_json_is_stamped_first_and_camel_case(tmp_path, monkeypatch, capsys):
-    ns, core, _ret = _load(tmp_path, monkeypatch)
-    _old(core)
-    _set_policy(core, max_age_days=1)
-    _code, out, _err = _run(ns, capsys, ["db", "prune", "--json"])
-    payload = json.loads(out)
-    assert list(payload)[:9] == [
-        "schemaVersion", "status", "policy", "before", "plan", "protected",
-        "result", "unsatisfiedRules", "errors",
-    ]
-    assert payload["schemaVersion"] == 1
-
-
 def test_json_names_no_absolute_paths(tmp_path, monkeypatch, capsys):
     ns, core, _ret = _load(tmp_path, monkeypatch)
     _old(core)

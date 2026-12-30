@@ -1,6 +1,8 @@
 {
   "alerts": [],
   "alerts_settings": {
+    "antigravity_budget_alerts_enabled": false,
+    "antigravity_budget_configured": false,
     "budget_enabled": false,
     "budget_thresholds": [
       90,
@@ -1450,9 +1452,10 @@
   "source_order": [
     "claude",
     "codex",
+    "antigravity",
     "all"
   ],
-  "source_schema_version": 14,
+  "source_schema_version": 15,
   "sources": {
     "all": {
       "availability": "ok",
@@ -1538,6 +1541,339 @@
       "last_success_at": "2026-04-22T12:00:00Z",
       "metadata_health": null,
       "warnings": []
+    },
+    "antigravity": {
+      "availability": "empty",
+      "capabilities": {
+        "alerts": {
+          "semantics": "budget-only",
+          "status": "supported"
+        },
+        "blocks": {
+          "semantics": "integration_not_installed",
+          "status": "unavailable"
+        },
+        "budget": {
+          "semantics": "calendar-period",
+          "status": "supported"
+        },
+        "conversations": {
+          "semantics": "not-supported-yet",
+          "status": "deferred"
+        },
+        "daily": {
+          "semantics": "calendar-day",
+          "status": "supported"
+        },
+        "diagnosis": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        },
+        "forecast": {
+          "semantics": "integration_not_installed",
+          "status": "unavailable"
+        },
+        "forensics": {
+          "semantics": "cache-read-share",
+          "status": "supported"
+        },
+        "hero": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        },
+        "monthly": {
+          "semantics": "calendar-month",
+          "status": "supported"
+        },
+        "projects": {
+          "semantics": "git-root",
+          "status": "supported"
+        },
+        "quota": {
+          "semantics": "integration_not_installed",
+          "status": "unavailable"
+        },
+        "sessions": {
+          "semantics": "conversations",
+          "status": "supported"
+        },
+        "trend": {
+          "semantics": "spend-not-attributed-to-quota",
+          "status": "unavailable"
+        },
+        "weekly": {
+          "semantics": "calendar-week",
+          "status": "supported"
+        }
+      },
+      "data": {
+        "alerts": {
+          "actual_thresholds": [],
+          "projected_thresholds": [],
+          "rows": []
+        },
+        "budget": {
+          "not_configured": true,
+          "status": null,
+          "status_unavailable": false
+        },
+        "cache_report": {
+          "not_applicable": [
+            "cacheHitPercent",
+            "cacheWritePremiumUsd",
+            "netCacheUsd",
+            "cacheEfficiency",
+            "cachePredicates",
+            "cachedInputPercent",
+            "cachedInputTokens"
+          ],
+          "rows": [],
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": null,
+            "calls": 0,
+            "cost_usd": null,
+            "input_tokens": null,
+            "measures": {
+              "cache_creation_tokens": null,
+              "cache_read_percent": null,
+              "cache_read_savings_priced_calls": 0,
+              "cache_read_savings_unpriced_calls": 0,
+              "cache_read_savings_usd": null,
+              "cache_read_tokens": 0,
+              "input_tokens": 0,
+              "verified_calls": 0
+            },
+            "output_tokens": null,
+            "priced_calls": 0,
+            "thinking_tokens": null,
+            "total_tokens": 0,
+            "unpriced_calls": 0,
+            "unverified_calls": 0,
+            "visible_output_tokens": null
+          }
+        },
+        "coverage": {
+          "complete": true,
+          "cost_complete": true,
+          "last_sync_utc": null,
+          "ledger_loss": {
+            "before_date": null,
+            "lost_calls": 0,
+            "state": "none"
+          },
+          "lineage_warnings": [],
+          "lower_bound": true,
+          "notes": [],
+          "observations": {},
+          "price_basis": "api-equivalent-list-price",
+          "pricing_snapshot_date": "__PRICING_DATE__",
+          "reasons": [],
+          "retained_without_source": 0,
+          "state": "absent",
+          "stores": {
+            "changed_during_sync": 0,
+            "discovered": 0,
+            "not_reached": 0,
+            "read": 0,
+            "skipped_unchanged": 0,
+            "unreadable": {},
+            "unstable": 0,
+            "unsupported": {}
+          },
+          "total_tokens_complete": true,
+          "undated_observations": {},
+          "unfinished_other_roots": 0,
+          "unresolved_calls": 0,
+          "warnings": [
+            "antigravity_store_absent"
+          ]
+        },
+        "hero": {
+          "cache_creation_tokens": null,
+          "cache_read_tokens": null,
+          "calls": 0,
+          "cost_usd": null,
+          "coverage": {
+            "complete": true,
+            "cost_complete": true,
+            "last_sync_utc": null,
+            "ledger_loss": {
+              "before_date": null,
+              "lost_calls": 0,
+              "state": "none"
+            },
+            "lineage_warnings": [],
+            "lower_bound": true,
+            "notes": [],
+            "observations": {},
+            "price_basis": "api-equivalent-list-price",
+            "pricing_snapshot_date": "__PRICING_DATE__",
+            "reasons": [],
+            "retained_without_source": 0,
+            "state": "absent",
+            "stores": {
+              "changed_during_sync": 0,
+              "discovered": 0,
+              "not_reached": 0,
+              "read": 0,
+              "skipped_unchanged": 0,
+              "unreadable": {},
+              "unstable": 0,
+              "unsupported": {}
+            },
+            "total_tokens_complete": true,
+            "undated_observations": {},
+            "unfinished_other_roots": 0,
+            "unresolved_calls": 0,
+            "warnings": [
+              "antigravity_store_absent"
+            ]
+          },
+          "input_tokens": null,
+          "models": [],
+          "output_tokens": null,
+          "period": {
+            "end_at": "2026-04-27T00:00:00Z",
+            "kind": "calendar_week",
+            "label": "Antigravity calendar week",
+            "start_at": "2026-04-20T00:00:00Z"
+          },
+          "priced_calls": 0,
+          "thinking_tokens": null,
+          "total_tokens": 0,
+          "unpriced_calls": 0,
+          "unverified_calls": 0,
+          "visible_output_tokens": null
+        },
+        "periods": {
+          "daily": {
+            "rows": [],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": null,
+              "calls": 0,
+              "cost_usd": null,
+              "input_tokens": null,
+              "models": [],
+              "output_tokens": null,
+              "priced_calls": 0,
+              "thinking_tokens": null,
+              "total_tokens": 0,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": null
+            }
+          },
+          "monthly": {
+            "rows": [],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": null,
+              "calls": 0,
+              "cost_usd": null,
+              "input_tokens": null,
+              "models": [],
+              "output_tokens": null,
+              "priced_calls": 0,
+              "thinking_tokens": null,
+              "total_tokens": 0,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": null
+            }
+          },
+          "weekly": {
+            "rows": [],
+            "totals": {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": null,
+              "calls": 0,
+              "cost_usd": null,
+              "input_tokens": null,
+              "models": [],
+              "output_tokens": null,
+              "priced_calls": 0,
+              "thinking_tokens": null,
+              "total_tokens": 0,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "visible_output_tokens": null
+            }
+          }
+        },
+        "projects": {
+          "rows": [],
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": null,
+            "calls": 0,
+            "cost_usd": null,
+            "input_tokens": null,
+            "models": [],
+            "output_tokens": null,
+            "priced_calls": 0,
+            "thinking_tokens": null,
+            "total_tokens": 0,
+            "unpriced_calls": 0,
+            "unverified_calls": 0,
+            "visible_output_tokens": null
+          }
+        },
+        "quota": {
+          "blocks": {
+            "rows": [],
+            "total": 0,
+            "withheld": []
+          },
+          "forecasts": [],
+          "installation_state": "integration_not_installed",
+          "last_reading_at": null,
+          "message": "Quota isn't recorded yet. Run `cctally setup --antigravity` for the agy status line, or `cctally setup --antigravity-hooks` for the App and IDE.",
+          "milestones": [],
+          "sets": []
+        },
+        "sessions": {
+          "rows": [],
+          "total_sessions": 0,
+          "totals": {
+            "cache_creation_tokens": null,
+            "cache_read_tokens": null,
+            "calls": 0,
+            "cost_usd": null,
+            "input_tokens": null,
+            "models": [],
+            "output_tokens": null,
+            "priced_calls": 0,
+            "thinking_tokens": null,
+            "total_tokens": 0,
+            "unpriced_calls": 0,
+            "unverified_calls": 0,
+            "visible_output_tokens": null
+          }
+        }
+      },
+      "data_version": "__VER__",
+      "domain_freshness": {
+        "hero": "fresh",
+        "quota": "fresh",
+        "sessions": "fresh"
+      },
+      "freshness": "fresh",
+      "last_success_at": "2026-04-22T12:00:00Z",
+      "metadata_health": null,
+      "sync": {
+        "finished_id": 0,
+        "status": null,
+        "warnings": []
+      },
+      "warnings": [
+        {
+          "code": "antigravity_store_absent",
+          "domain": "accounting",
+          "message": "No Antigravity data was found on this Mac."
+        }
+      ]
     },
     "claude": {
       "availability": "ok",

@@ -347,6 +347,9 @@ ALLOWED_CONFIG_KEYS = (
     "budget.codex.projected_enabled",
     "budget.codex.accounts",
     "telemetry.enabled",
+    # #1185: fetched model prices. Omitted from a bulk `config get` while it
+    # is not set.
+    "pricing.auto_update",
     "conversation.retention_days",
     "storage.artifact_retention",
     "codex.hook.ingest_budget_seconds",
@@ -392,6 +395,15 @@ def _ag_budget_refusal(key: str) -> "str | None":
     return None
 
 
+#: Top-level opt-outs that only the CLI writes, one leaf in a block each.
+_OPT_OUT_KEYS = ("telemetry.enabled", "pricing.auto_update")
+
+
+def _pricing_update_set(config: dict) -> bool:
+    block = config.get("pricing") if isinstance(config, dict) else None
+    return isinstance(block, dict) and block.get("auto_update") is not None
+
+
 def _ag_budget_configured(config: dict) -> bool:
     budget = config.get("budget") if isinstance(config, dict) else None
     return isinstance(budget, dict) and budget.get("antigravity") is not None
@@ -428,6 +440,52 @@ def _parse_ag_budget_value(key: str, raw_value: str) -> object:
     return value
 
 
+def apply_antigravity_budget(config: dict, key: str, raw_value: "str | None") -> "dict | None":
+    """Set (``raw_value`` given) or unset one Antigravity budget key in
+    ``config``, a raw config the caller loaded and will save under its own
+    ``config_writer_lock``. Returns the resulting block, ``None`` when there
+    is none. Raises ``_BudgetConfigError`` and leaves ``config`` untouched."""
+    import _cctally_core
+    budget = config.get("budget")
+    if budget is not None and not isinstance(budget, dict):
+        raise _BudgetConfigError("budget must be an object", field="budget")
+    block = dict(budget or {})
+    existing = block.get("antigravity")
+    if existing is not None and not isinstance(existing, dict):
+        raise _BudgetConfigError(
+            f"budget.antigravity must be an object or null, got "
+            f"{type(existing).__name__}", field="budget.antigravity")
+    if raw_value is None:
+        if key == _AG_BUDGET_BLOCK or key.endswith(".amount_usd") or existing is None:
+            prospective = None
+        else:
+            prospective = dict(_cctally_core._validate_antigravity_budget_block(
+                existing))
+            prospective.pop(key.removeprefix(_AG_BUDGET_LEAF_PREFIX), None)
+    elif key == _AG_BUDGET_BLOCK:
+        prospective = _parse_ag_budget_value(key, raw_value)
+    else:
+        leaf = key.removeprefix(_AG_BUDGET_LEAF_PREFIX)
+        if existing is None and leaf != "amount_usd":
+            raise _BudgetConfigError(
+                "budget.antigravity.amount_usd must be configured before "
+                f"setting budget.antigravity.{leaf}",
+                field=f"budget.antigravity.{leaf}")
+        prospective = dict(_cctally_core._validate_antigravity_budget_block(
+            existing) or {}) if existing is not None else {}
+        prospective[leaf] = _parse_ag_budget_value(key, raw_value)
+    validated = _cctally_core._validate_antigravity_budget_block(prospective)
+    if validated is None:
+        block.pop("antigravity", None)
+    else:
+        block["antigravity"] = dict(validated)
+    if block:
+        config["budget"] = block
+    else:
+        config.pop("budget", None)
+    return validated
+
+
 def _ag_budget_write(key: str, raw_value: "str | None") -> "dict | None":
     """Set (``raw_value`` given) or unset one Antigravity budget key under
     ``config_writer_lock``; a set latches, in the same hold, every threshold
@@ -437,45 +495,10 @@ def _ag_budget_write(key: str, raw_value: "str | None") -> "dict | None":
     import _cctally_milestones
     with config_writer_lock():
         config = _load_config_unlocked()
-        budget = config.get("budget")
-        if budget is not None and not isinstance(budget, dict):
-            raise _BudgetConfigError("budget must be an object", field="budget")
-        block = dict(budget or {})
-        existing = block.get("antigravity")
-        if existing is not None and not isinstance(existing, dict):
-            raise _BudgetConfigError(
-                f"budget.antigravity must be an object or null, got "
-                f"{type(existing).__name__}", field="budget.antigravity")
-        if raw_value is None:
-            if existing is None:
-                return None
-            if key == _AG_BUDGET_BLOCK or key.endswith(".amount_usd"):
-                prospective = None
-            else:
-                prospective = dict(_cctally_core._validate_antigravity_budget_block(
-                    existing))
-                prospective.pop(key.removeprefix(_AG_BUDGET_LEAF_PREFIX), None)
-        elif key == _AG_BUDGET_BLOCK:
-            prospective = _parse_ag_budget_value(key, raw_value)
-        else:
-            leaf = key.removeprefix(_AG_BUDGET_LEAF_PREFIX)
-            if existing is None and leaf != "amount_usd":
-                raise _BudgetConfigError(
-                    "budget.antigravity.amount_usd must be configured before "
-                    f"setting budget.antigravity.{leaf}",
-                    field=f"budget.antigravity.{leaf}")
-            prospective = dict(_cctally_core._validate_antigravity_budget_block(
-                existing) or {}) if existing is not None else {}
-            prospective[leaf] = _parse_ag_budget_value(key, raw_value)
-        validated = _cctally_core._validate_antigravity_budget_block(prospective)
-        if validated is None:
-            block.pop("antigravity", None)
-        else:
-            block["antigravity"] = dict(validated)
-        if block:
-            config["budget"] = block
-        else:
-            config.pop("budget", None)
+        nothing_set = not _ag_budget_configured(config)
+        validated = apply_antigravity_budget(config, key, raw_value)
+        if raw_value is None and nothing_set:
+            return None
         save_config(config)
         if validated is not None:
             _cctally_milestones._latch_antigravity_on_set(
@@ -1368,15 +1391,16 @@ def _config_known_value(config: dict, key: str) -> "object":
         # A persisted string is therefore a hand edit, not an explicit opt-out;
         # accept only the JSON boolean false at this security boundary.
         return True
-    if key == "telemetry.enabled":
-        # Boolean opt-OUT (anonymous install-count telemetry, spec 2026-07-07).
-        # Default TRUE — absence is ON. A hand-edited junk value surfaces the
-        # True default. Mirrors dashboard.live_tail exactly, under a top-level
-        # `telemetry` block instead of `dashboard`.
-        block = config.get("telemetry") if isinstance(config, dict) else None
+    if key in _OPT_OUT_KEYS:
+        # Boolean opt-OUT: anonymous install-count telemetry (spec 2026-07-07)
+        # and fetched model prices (#1185). Default TRUE — absence is ON. A
+        # hand-edited junk value surfaces the True default. Mirrors
+        # dashboard.live_tail exactly, under the key's own top-level block.
+        block_name, leaf = key.split(".")
+        block = config.get(block_name) if isinstance(config, dict) else None
         if not isinstance(block, dict):
             block = {}
-        stored = block.get("enabled")
+        stored = block.get(leaf)
         if stored is None:
             return True
         if isinstance(stored, bool):
@@ -1517,6 +1541,8 @@ def _cmd_config_get(args: argparse.Namespace, config: dict) -> int:
         for k in ALLOWED_CONFIG_KEYS:
             if _is_ag_budget_key(k) and not ag_configured:
                 continue  # §6.11: unconfigured Antigravity keys never appear
+            if k == "pricing.auto_update" and not _pricing_update_set(config):
+                continue  # #1185: shown only once the user has set it
             pairs.append((k, _coerce(k, _config_known_value(config, k))))
     else:
         pairs.append((key, _coerce(key, _config_known_value(config, key))))
@@ -2060,39 +2086,41 @@ def _cmd_config_set(args: argparse.Namespace) -> int:
         else:
             print(f"dashboard.lan_auth={'true' if canonical else 'false'}")
         return 0
-    if key == "telemetry.enabled":
-        # Anonymous install-count telemetry opt-out (spec 2026-07-07). Mirror
+    if key in _OPT_OUT_KEYS:
+        # Anonymous install-count telemetry (spec 2026-07-07) and fetched
+        # model prices (#1185). Mirror
         # dashboard.live_tail exactly: validate the bool first, then
         # read-modify-write under config_writer_lock with _load_config_unlocked
         # (load_config under the lock self-deadlocks). Preserves any sibling
-        # telemetry.* keys. Re-message the shared normalizer's ValueError with
+        # keys of the block. Re-message the shared normalizer's ValueError with
         # the actual key name.
+        block_name, leaf = key.split(".")
         try:
             canonical = c._normalize_alerts_enabled_value(raw)
         except ValueError:
             print(
-                f"cctally: invalid boolean value for telemetry.enabled: "
+                f"cctally: invalid boolean value for {key}: "
                 f"{raw!r} (expected true|false|yes|no|1|0|on|off)",
                 file=sys.stderr,
             )
             return 2
         with config_writer_lock():
             config = _load_config_unlocked()
-            existing = config.get("telemetry")
+            existing = config.get(block_name)
             if existing is not None and not isinstance(existing, dict):
                 print(
-                    "cctally: telemetry config error: telemetry must be an object",
+                    f"cctally: {block_name} config error: {block_name} must be an object",
                     file=sys.stderr,
                 )
                 return 2
             block = dict(existing or {})
-            block["enabled"] = canonical
-            config["telemetry"] = block
+            block[leaf] = canonical
+            config[block_name] = block
             save_config(config)
         if getattr(args, "emit_json", False):
-            print(json.dumps({"telemetry": {"enabled": canonical}}, indent=2))
+            print(json.dumps({block_name: {leaf: canonical}}, indent=2))
         else:
-            print(f"telemetry.enabled={'true' if canonical else 'false'}")
+            print(f"{key}={'true' if canonical else 'false'}")
         return 0
     if key in (
         "statusline.visual_burn_rate",
@@ -2726,17 +2754,18 @@ def _cmd_config_unset(args: argparse.Namespace) -> int:
                     config.pop("dashboard", None)
                 save_config(config)
         return 0
-    if key == "telemetry.enabled":
-        # Mirror the dashboard.live_tail unset branch: drop only the enabled
-        # leaf; if the telemetry block ends up empty, drop the parent too.
+    if key in _OPT_OUT_KEYS:
+        # Mirror the dashboard.live_tail unset branch: drop only the key's own
+        # leaf; if its block ends up empty, drop the parent too.
         # Unsetting restores the True (opt-out) default at read time.
+        block_name, leaf = key.split(".")
         with config_writer_lock():
             config = _load_config_unlocked()
-            block = config.get("telemetry")
-            if isinstance(block, dict) and "enabled" in block:
-                del block["enabled"]
+            block = config.get(block_name)
+            if isinstance(block, dict) and leaf in block:
+                del block[leaf]
                 if not block:
-                    config.pop("telemetry", None)
+                    config.pop(block_name, None)
                 save_config(config)
             # idempotent: silent on missing key
         return 0

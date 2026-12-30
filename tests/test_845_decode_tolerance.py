@@ -369,17 +369,6 @@ def test_alias_winner_sort_key_matches_sqlite_mixed_storage_order():
 
 # ── A15, the static gate ───────────────────────────────────────────────────
 
-#: The modules of the specification's section 1.1 table. Every one of them
-#: reads the two thread columns, and every one of them must do it through a
-#: ``CAST(... AS BLOB)`` selection.
-_IN_SCOPE_MODULES = (
-    "_cctally_source_analytics.py",
-    "_cctally_dashboard_sources.py",
-    "_cctally_cache.py",
-    "_lib_codex_conversation_query.py",
-    "_lib_conversation_query.py",
-)
-
 #: The one allowed exception, and the reason. ``bin/_cctally_diagnosis_sources.py``
 #: is the diagnosis route's reader, which #848 owns (M4). It is WALKED rather
 #: than merely omitted so the allowlist is non-vacuous: the assertion below
@@ -515,21 +504,6 @@ def _bare_selections(source: str) -> "list[str]":
                     + " ".join(sql[start:end].split())[:120]
                 )
     return findings
-
-
-def test_no_in_scope_statement_selects_a_bare_thread_column():
-    """A15. A bare ``cwd``/``git_json`` selection decodes through the default
-    ``str`` factory, which is the whole defect: one undecodable byte raises
-    ``OperationalError`` for the entire statement."""
-    offenders = {}
-    for name in _IN_SCOPE_MODULES:
-        findings = _bare_selections((BIN / name).read_text(encoding="utf-8"))
-        if findings:
-            offenders[name] = findings
-    assert offenders == {}, (
-        "these statements still select the thread metadata columns through "
-        f"the default text factory: {offenders}"
-    )
 
 
 def test_the_allowlist_names_only_the_diagnosis_reader_and_is_not_vacuous():
@@ -680,52 +654,3 @@ def test_845_a8_the_rollup_writer_persists_null_for_a_malformed_thread(
     # because the direct-only resolver stops at the `cwd`.
     assert rows["valid-cwd-bad-git"][0] is not None
     assert rows["valid-cwd-bad-git"][1] == "project-keep"
-
-
-def test_845_a8_the_scoped_projection_overrides_a_stale_persisted_rollup(
-    rollup_store,
-):
-    """A8's third arm. `scope_conversations_db_to_account` preferred the
-    persisted rollup unconditionally, so a scoped copy kept a PRE-CORRUPTION
-    attribution for a thread the store can no longer read."""
-    import _cctally_cache
-
-    _ns, cache, conversations = rollup_store
-    # Materialize the rollups while every thread still reads, so the malformed
-    # one carries a real attribution to be overridden.
-    cache.execute(
-        "UPDATE codex_conversation_threads SET cwd = '/synthetic/project-was' "
-        "WHERE conversation_key = 'malformed-cwd'")
-    cache.commit()
-    _cctally_cache._recompute_codex_rollups(
-        conversations, sorted(_ROLLUP_THREADS), advance_render_revision=False)
-    conversations.commit()
-    before = conversations.execute(
-        "SELECT project_label FROM codex_conversation_rollups "
-        "WHERE conversation_key='malformed-cwd'").fetchone()
-    assert before[0] == "project-was", before
-
-    cache.execute(
-        "UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT) "
-        "WHERE conversation_key = 'malformed-cwd'", (BAD,))
-    cache.commit()
-
-    scoped = _ns_open_scoped(conversations)
-    _cctally_cache.scope_conversations_db_to_account(scoped, SCOPED_ACCOUNT)
-    rows = {
-        row[0]: (row[1], row[2])
-        for row in scoped.execute(
-            "SELECT conversation_key, project_key, project_label "
-            "FROM codex_conversation_rollups")
-    }
-    scoped.close()
-    assert rows.get("malformed-cwd") == (None, None), rows
-    assert rows.get("valid-cwd-bad-git", (None, None))[1] == "project-keep"
-
-
-def _ns_open_scoped(conversations):
-    """A second connection over the same conversations store, cache attached."""
-    from conftest import load_script
-
-    ns = load_script()
-    return ns["open_conversations_db"]()

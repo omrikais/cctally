@@ -126,7 +126,15 @@ describe('openPanelByPosition — source-bound non-Claude interactions', () => {
 
     expect(getState().openModal).toBe('block');
     expect(getState().openBlockStartAt).toBe('2026-04-24T18:00:00Z');
+    // #1168 — the All listing can be older than the Claude panel, so the row
+    // says which listing it came from.
+    expect(getState().openBlockKey).toBe('opaque:server-issued-block-key');
     expect(getState().openSourceDetail).toBeNull();
+
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'claude' });
+    openPanelByPosition(8);
+    expect(getState().openBlockStartAt).toBe(env.blocks!.rows[0].start_at);
+    expect(getState().openBlockKey).toBeNull();
   });
 
   it('Claude: gating does not apply — position 1 still opens the most recent session', () => {

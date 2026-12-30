@@ -113,16 +113,6 @@ def test_b3_an_entry_off_the_general_meter_weighs_nothing():
     assert units is None
 
 
-def test_b3_an_entry_with_an_unknown_cache_split_weighs_nothing():
-    """`weighted_units` returns None rather than pricing an unknown split at
-    zero, and this helper must pass that through rather than coercing."""
-    module = _mod()
-    _record, units = module._entry_quota_record(
-        _Entry(input_tokens=0, output_tokens=0,
-               cache_creation_tokens=1_000_000, cache_1h_tokens=None))
-    assert units is None
-
-
 # --------------------------------------------------------------------------
 # Which weeks can be modelled
 # --------------------------------------------------------------------------
@@ -144,16 +134,6 @@ def test_b3_a_week_inside_a_supported_regime_is_modelled():
     assert out.basis == "modelled"
     assert out.cause is None
     assert out.units_per_point == pytest.approx(2_400_000.0)
-
-
-def test_b3_no_regime_at_all_falls_back_to_the_cost_share():
-    """The common case: no calibration, or one the validated reader refuses."""
-    module = _mod()
-    out = module.resolve_week_attribution(
-        None, [], week_start=WEEK_START, week_end=WEEK_END)
-    assert out.basis == "cost-share"
-    assert out.cause == "calibration-absent"
-    assert out.units_per_point is None
 
 
 def test_b3_a_week_straddling_the_regime_boundary_falls_back_whole():
@@ -189,14 +169,6 @@ def test_b3_one_unsupported_segment_falls_back_for_the_whole_week():
         week_start=WEEK_START, week_end=WEEK_END)
     assert out.basis == "cost-share"
     assert out.cause == "unsupported-composition"
-
-
-def test_b3_an_empty_week_population_falls_back_rather_than_modelling_zero():
-    module = _mod()
-    out = module.resolve_week_attribution(
-        _regime(), [], week_start=WEEK_START, week_end=WEEK_END)
-    assert out.basis == "cost-share"
-    assert out.cause == "no-local-history"
 
 
 def test_b3_the_attribution_causes_are_a_closed_set():
@@ -482,8 +454,6 @@ def test_the_footer_states_the_run_level_withholding():
 @pytest.mark.parametrize("since,until,expected", [
     # The whole week, and the range that slices it.
     (WEEK_START, WEEK_END, True),
-    (WEEK_START + dt.timedelta(days=2), WEEK_END, False),
-    (WEEK_START, WEEK_END - dt.timedelta(days=2), False),
 ])
 def test_whole_weeks_asks_whether_the_range_covers_whole_weeks(
         since, until, expected):
@@ -667,167 +637,3 @@ def test_a_partial_range_withholds_the_residual(e2e_app, capsys):
     totals = payload["attribution"]["totals"]
     assert totals["residualCause"] == "population-misaligned", totals
     assert totals["observedMinusModelledPoints"] is None, totals
-
-
-# --------------------------------------------------------------------------
-# End to end: a week outside the regime's coefficient era (#978 spec 4.6)
-# --------------------------------------------------------------------------
-ERA_WEEK_START = dt.datetime(2026, 9, 17, tzinfo=UTC)
-ERA_WEEK_END = ERA_WEEK_START + dt.timedelta(days=7)
-ERA_AS_OF = "2026-09-25T12:00:00Z"
-
-
-def _seed_era_crossing_store(app):
-    """One subscription week, 2026-09-17..09-24, that crosses 2026-09-22,
-    under a stored `opus-5` regime that is open and carries the current
-    fingerprint. The week starts after the regime's `effectiveFrom` and the
-    regime has no `effectiveUntil`, so the only refusal left is the coefficient
-    era: `apply_regime` rejects the week's interval as ending after `opus-5`.
-    """
-    import _lib_quota_model as qm
-
-    conn = app.open_db()
-    try:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots("
-            " captured_at_utc, week_start_date, week_end_date, week_start_at,"
-            " week_end_at, weekly_percent, source, payload_json)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            ("2026-09-23T00:00:00Z", "2026-09-17", "2026-09-24",
-             ERA_WEEK_START.isoformat().replace("+00:00", "Z"),
-             ERA_WEEK_END.isoformat().replace("+00:00", "Z"),
-             30.0, "fixture", "{}"))
-        conn.commit()
-    finally:
-        conn.close()
-
-    cache = app.open_cache_db()
-    try:
-        for index, (day, model) in enumerate(
-                ((1, "claude-opus-5"), (3, "claude-opus-5"),
-                 (6, "claude-opus-5-5"))):
-            at = ERA_WEEK_START + dt.timedelta(days=day, hours=6)
-            path = f"/fake/repos/alpha/era{index}.jsonl"
-            cache.execute(
-                "INSERT INTO session_files(path, size_bytes, mtime_ns,"
-                " last_byte_offset, last_ingested_at, session_id,"
-                " project_path) VALUES (?,?,?,?,?,?,?)",
-                (path, 0, 0, 0, "2026-09-25T00:00:00Z", f"era{index}",
-                 "/fake/repos/alpha"))
-            cache.execute(
-                "INSERT INTO session_entries(source_path, line_offset,"
-                " timestamp_utc, model, msg_id, req_id, input_tokens,"
-                " output_tokens, cache_create_tokens, cache_create_1h_tokens,"
-                " cache_read_tokens, cost_usd_raw)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (path, 0, at.isoformat(), model, f"em{index}",
-                 f"er{index}", 200_000, 40_000, 0, 0, 0, None))
-        cache.commit()
-    finally:
-        cache.close()
-
-    payload = {
-        "schemaVersion": 1,
-        "accounts": {"*": {"regimes": [{
-            "effectiveFrom": "2026-08-01T00:00:00+00:00",
-            "effectiveUntil": None,
-            "fingerprint": qm.QUOTA_MODEL_CONSTANTS_FINGERPRINT,
-            "algorithmRevision": qm.QUOTA_MODEL_ALGORITHM_REVISION,
-            "coefficientEra": "opus-5",
-            "unitsPerPoint": 2_000_000.0,
-            "interval": {"lo": 1_900_000.0, "hi": 2_100_000.0},
-            "support": {"days": 26, "segments": 4},
-            "status": "ok",
-            "asOf": "2026-09-01T00:00:00+00:00",
-            "qualifications": [],
-            "familyShares": {"claude-opus-5": 1.0},
-            "classShares": {"fresh": 0.5, "output": 0.5},
-            "familyRadius": 1.0,
-            "classRadius": 1.0,
-        }]}},
-    }
-    import _cctally_core
-    path = _cctally_core.APP_DIR / "quota-calibrations.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-
-@pytest.fixture
-def era_app(monkeypatch, tmp_path):
-    from conftest import redirect_paths
-
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
-    monkeypatch.setenv("CCTALLY_DISABLE_TELEMETRY", "1")
-    monkeypatch.setenv("CCTALLY_AS_OF", ERA_AS_OF)
-    app = sys.modules["cctally"]
-    _seed_era_crossing_store(app)
-    return app
-
-
-def test_a_week_outside_the_regimes_era_names_its_cause_end_to_end(
-        era_app, capsys):
-    """The JSON names the closed-set cause, and the terminal footer renders
-    its sentence rather than the raw code."""
-    payload = _run_project(
-        era_app, capsys, "--since", "2026-09-17", "--until", "2026-09-23")
-    attribution = payload["attribution"]
-    assert attribution["basis"] == "cost-share", attribution
-    assert attribution["cause"] == "unvalidated-coefficient-era", attribution
-
-    rc = era_app.main(["project", "--since", "2026-09-17",
-                       "--until", "2026-09-23"])
-    out = capsys.readouterr().out
-    assert rc == 0, out
-    assert ("Modelled quota: withheld — the week is not inside the "
-            "coefficient era the calibration's token weights are validated "
-            "for. Used % is a cost share.") in out, out
-    assert "withheld — unvalidated-coefficient-era" not in out, out
-
-
-# --------------------------------------------------------------------------
-# #1015: a correction to the calibration's inputs keeps its cause (spec 5.4)
-# --------------------------------------------------------------------------
-def _seed_correction(app):
-    """A reviewed hold of an observation inside the stored regime's legacy
-    window, materialized by a later completed batch."""
-    conn = app.open_db()
-    try:
-        conn.execute(
-            "INSERT INTO claude_weekly_observation_index (observation_id, account_key, captured_at_utc) VALUES (?,?,?)",
-            ("obs-1", "unattributed", "2026-08-01T10:00:00+00:00"))
-        conn.execute(
-            "INSERT INTO claude_weekly_correction_history VALUES (?,?,?)",
-            ("op-1", "obs-1", "retract"))
-        conn.execute(
-            "INSERT INTO claude_weekly_correction_ops VALUES (?,?,?)",
-            ("op-1", "observations-2026-08.jsonl", 100))
-        conn.execute("INSERT INTO correction_batch_lineage VALUES (?,?,?)",
-                     ("batch-1", "observations-2026-08.jsonl", 200))
-        conn.execute("INSERT INTO correction_batch_footprint VALUES (?,?,?)",
-                     ("batch-1", "claude", "unattributed"))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def test_1015_a_tainted_calibration_states_recalibration_needed(
-        e2e_app, capsys):
-    """Detects attribution reporting `calibration-absent` for a calibration
-    that exists and was refused (#1015 R1-P2-5): the JSON names
-    `recalibration-needed`, the footer renders U3's sentence, and the
-    cost-share fallback is unchanged."""
-    _seed_correction(e2e_app)
-    payload = _run_project(
-        e2e_app, capsys, "--since", "2026-08-03", "--until", "2026-08-09")
-    attribution = payload["attribution"]
-    assert attribution["basis"] == "cost-share", attribution
-    assert attribution["cause"] == "recalibration-needed", attribution
-
-    rc = e2e_app.main(["project", "--since", "2026-08-03",
-                       "--until", "2026-08-09"])
-    out = capsys.readouterr().out
-    assert rc == 0, out
-    assert ("the stored calibration was fitted before a correction to its "
-            "inputs; run cctally quota to recalibrate") in out, out

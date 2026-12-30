@@ -9,10 +9,54 @@ import {
   syncFreshness,
   type SyncBucket,
 } from '../lib/syncFreshness';
-import { syncActivityOrIdle } from '../lib/syncActivity';
+import { syncActivityOrIdle, type AntigravitySyncOutcome } from '../lib/syncActivity';
+import { useAntigravitySync } from '../hooks/useAntigravitySync';
 
 function bucketClass(bucket: SyncBucket | ''): string {
   return bucket ? ` sync-chip--${bucket}` : '';
+}
+
+const ANTIGRAVITY_RESULT: Record<AntigravitySyncOutcome, { text: string; cls: string }> = {
+  ok: { text: '✓ updated', cls: 'sync-success' },
+  incomplete: { text: 'some data could not be read', cls: 'sync-busy-notice' },
+  failed: { text: '⚠ could not read the data', cls: 'sync-error' },
+  skipped: { text: 'reading is off (--no-sync)', cls: 'sync-busy-notice' },
+};
+
+// #1146 — what the control says for the open tab. The Antigravity tab reads
+// another store than the other two, so its own check takes the chip over while
+// it runs. What the check came to is a note below the chip: the header has no
+// room for that line, and either side can end first under All.
+export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
+  const active = useSyncExternalStore(subscribeStore, () => getState().activeSource);
+  const busy = useSyncExternalStore(subscribeStore, () => getState().syncBusy);
+  const { waiting, result, lastReading } = useAntigravitySync();
+  if (active === 'antigravity' && (waiting || busy)) {
+    return (
+      <span className="sync-chip mute syncing" id={id} aria-busy="true" aria-live="polite">
+        Reading…
+      </span>
+    );
+  }
+  const outcome = result == null ? null : ANTIGRAVITY_RESULT[result];
+  let note: string | null = null;
+  if (active === 'antigravity' && outcome != null) note = `${outcome.text} · ${lastReading}`;
+  if (active === 'all' && waiting) note = 'Antigravity: reading…';
+  else if (active === 'all' && outcome != null) note = `Antigravity: ${outcome.text}`;
+  return (
+    <>
+      <ProviderSyncChip id={id} />
+      {note == null ? null : (
+        <span
+          className={`sync-chip mute sync-chip--note ${waiting ? 'syncing' : outcome?.cls ?? ''}`}
+          aria-busy={waiting || undefined}
+          aria-live="polite"
+        >
+          {note}
+        </span>
+      )}
+    </>
+  );
 }
 
 // Mirrors dashboard/static/render.js#updateSyncChip + its 1-second tick.
@@ -23,7 +67,7 @@ function bucketClass(bucket: SyncBucket | ''): string {
 // the chip up at the expiry boundary so the post-floor state paints
 // immediately instead of lagging up to 1 s behind the next tick.
 
-export function SyncChip({ id = 'sync-chip' }: { id?: string } = {}) {
+function ProviderSyncChip({ id }: { id: string }) {
   const env = useSnapshot();
   const { disconnected, state: connection } = useConnectionStatus();
   const snapshotObservedAtMs = useSyncExternalStore(

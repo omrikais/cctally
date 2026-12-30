@@ -1361,8 +1361,27 @@ def _antigravity_period_spend(cache_conn, start, upper, *, sync=None, discovery=
     return totals.cost_usd, coverage
 
 
+def antigravity_latched_thresholds(conn, period_start, period) -> "tuple[int, ...]":
+    """The thresholds the period's rows already hold, delivered or
+    suppressed; none without a stats connection or a readable table."""
+    if conn is None:
+        return ()
+    try:
+        return tuple(sorted(int(r[0]) for r in conn.execute(
+            "SELECT threshold FROM budget_milestones WHERE vendor = 'antigravity' "
+            "AND account_key = '*' AND period_start_at = ? AND period = ?",
+            (period_start.isoformat(timespec="seconds"), period))))
+    except sqlite3.Error:
+        return ()
+
+
+#: The zone of a caller that shows nothing and so has no ``--tz``: the
+#: configured ``display.tz``. An explicit ``None`` is this machine's own zone.
+CONFIGURED_TZ = object()
+
+
 def antigravity_budget_status(conn, cache_conn, cfg, *, now, sync=None, discovery=None,
-                              tz=None) -> AntigravityBudgetStatus:
+                              tz=CONFIGURED_TZ) -> AntigravityBudgetStatus:
     """Build the status from S1's priced subtotal over the configured
     calendar period (never re-priced).
 
@@ -1378,6 +1397,9 @@ def antigravity_budget_status(conn, cache_conn, cfg, *, now, sync=None, discover
         raise ValueError("no Antigravity budget is configured")
     amount = float(block["amount_usd"])
     period = block["period"]
+    if tz is CONFIGURED_TZ:
+        import argparse
+        tz = _cctally().resolve_display_tz(argparse.Namespace(tz=None), cfg)
     start, end = _resolve_codex_budget_period_window(period, now, cfg, tz)
     upper = min(now, end) - dt.timedelta(microseconds=1)
     bound, coverage = _antigravity_period_spend(
@@ -1395,15 +1417,7 @@ def antigravity_budget_status(conn, cache_conn, cfg, *, now, sync=None, discover
             or "unpriced calls"
         state = "partial" if bound is not None else "unproven"
     thresholds = tuple(int(t) for t in block["alert_thresholds"])
-    latched: "tuple[int, ...]" = ()
-    if conn is not None:
-        try:
-            latched = tuple(sorted(int(r[0]) for r in conn.execute(
-                "SELECT threshold FROM budget_milestones WHERE vendor = 'antigravity' "
-                "AND account_key = '*' AND period_start_at = ? AND period = ?",
-                (start.isoformat(timespec="seconds"), period))))
-        except sqlite3.Error:
-            latched = ()
+    latched = antigravity_latched_thresholds(conn, start, period)
     return AntigravityBudgetStatus(
         amount=amount, period=period, period_start=start, period_end=end,
         priced_lower_bound=bound, coverage=state, coverage_reason=reason,
@@ -1413,7 +1427,7 @@ def antigravity_budget_status(conn, cache_conn, cfg, *, now, sync=None, discover
 
 
 def read_antigravity_budget_status(cfg, *, now, budget_s=None, lock_wait_s=None,
-                                   tz=None, stats_conn=None):
+                                   tz=CONFIGURED_TZ, stats_conn=None):
     """Open the cache, sync the Antigravity stores (bounded), and build the
     status in one read snapshot. Returns ``(status, sync)``."""
     import _cctally_antigravity_ingest as ingest
@@ -1514,21 +1528,30 @@ def _latch_antigravity_on_set(config, *, now) -> int:
         try:
             status, _sync = read_antigravity_budget_status(
                 config, now=now, stats_conn=stats, budget_s=SET_SYNC_BUDGET_S)
-            frontier = jr._read_cursor(stats)
+            appended = append_antigravity_latches(
+                status, status.latched, frontier=jr._read_cursor(stats), now=now)
         finally:
             stats.close()
-        pending = [t for t in status.proven_thresholds() if t not in status.latched]
-        if not pending:
-            return 0
-        crossed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        records = [_antigravity_budget_event(status, t, crossed_at=crossed, alerted=False)
-                   for t in pending]
-        end = jr.append_records_if_clear(
-            records, frontier=frontier, conflict=is_antigravity_budget_event)
-        return len(records) if end is not None else 0
+        return appended or 0
     except Exception as exc:  # noqa: BLE001 — a latch never fails the write
         eprint(f"[antigravity-budget] reconcile on set failed: {exc}")
         return 0
+
+
+def append_antigravity_latches(status, latched, *, frontier, now) -> "int | None":
+    """Journal, as suppressed, every threshold ``status`` proves that is not
+    in ``latched``: the number appended, or None when a budget event newer
+    than ``frontier`` (or a frontier too old to check) stopped it."""
+    import _cctally_journal as jr
+    pending = [t for t in status.proven_thresholds() if t not in latched]
+    if not pending:
+        return 0
+    crossed = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    records = [_antigravity_budget_event(status, t, crossed_at=crossed, alerted=False)
+               for t in pending]
+    end = jr.append_records_if_clear(
+        records, frontier=frontier, conflict=is_antigravity_budget_event)
+    return len(records) if end is not None else None
 
 
 def budget_set_antigravity(amount, *, period=None, thresholds=None, now=None) -> dict:

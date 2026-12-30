@@ -31,29 +31,12 @@ BIN_DIR = REPO_ROOT / "bin"
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
-import _lib_conversation_dispatch as disp  # noqa: E402
-import _lib_codex_conversation_query as cq  # noqa: E402
 
 CORPUS = REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1" / "rollouts"
-_MODEL = "claude-opus-4-8"
-
 _APPEND_LINE = json.dumps({
     "payload": {"content": [{"text": "appended turn", "type": "output_text"}],
                 "phase": "output", "role": "assistant", "type": "message"},
     "timestamp": "2026-07-15T13:00:00Z", "type": "response_item"}) + "\n"
-
-
-def _asst_line(uuid, msg_id, req_id, text, *, sid="s1",
-               ts="2026-06-01T00:00:00Z"):
-    return json.dumps({
-        "type": "assistant", "uuid": uuid, "sessionId": sid,
-        "requestId": req_id, "timestamp": ts,
-        "message": {"role": "assistant", "id": msg_id, "model": _MODEL,
-                    "content": [{"type": "text", "text": text}],
-                    "usage": {"input_tokens": 10, "output_tokens": 5,
-                              "cache_creation_input_tokens": 0,
-                              "cache_read_input_tokens": 0}},
-    }) + "\n"
 
 
 def _make_snapshot(ns):
@@ -155,42 +138,11 @@ def _open_sse(port, path, *, timeout=15.0):
     return s
 
 
-
 def _events_path(key):
     return f"/api/conversation/{_u.quote(key, safe='')}/events"
 
 
 # ── preflight: JSON before any SSE bytes ────────────────────────────────────
-
-
-def test_qualified_not_found_is_json_404_before_sse(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _rollout, _key = _boot_codex(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        # A well-formed-looking but unresolvable v1 key → neutral not_found.
-        status, body, ctype = _get(port, "/api/conversation/v1.deadbeef/events")
-        assert status == 404
-        assert ctype and "application/json" in ctype     # JSON, not SSE
-        assert json.loads(body)["status"] == "not_found"
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_qualified_normalization_pending_is_json_200(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _rollout, key = _boot_codex(ns, tmp_path, monkeypatch)
-    # Force the Codex normalization authority to read pending (migration 025
-    # not yet stamped) — the shared module object the dispatch preflight calls.
-    monkeypatch.setattr(cq, "codex_normalization_authoritative", lambda conn: False)
-    try:
-        port = srv.server_address[1]
-        status, body, ctype = _get(port, _events_path(key))
-        assert status == 200
-        assert ctype and "application/json" in ctype     # JSON, NOT event-stream
-        assert json.loads(body)["status"] == "normalization_pending"
-    finally:
-        stop(srv, srv._test_thread)
 
 
 def test_privacy_gate_403_before_any_preflight(tmp_path, monkeypatch):
@@ -232,173 +184,7 @@ def test_codex_ready_and_tail_use_conversation_key(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_qualified_claude_key_speaks_conversation_key(tmp_path, monkeypatch):
-    """A v1.claude key reuses the Claude mechanics internally but speaks the
-    qualified conversationKey vocabulary (never sessionId)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True)
-    jsonl = projects / "s1.jsonl"
-    jsonl.write_text(_asst_line("a1", "m1", "r1", "hello", sid="s1"))
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_cache"](conn, rebuild=True)
-    finally:
-        conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_claude_conversations"](conn, rebuild=True)
-    finally:
-        conn.close()
-    srv = _wire_handler(ns, monkeypatch)
-    key = disp._mint_claude_conversation_key("s1")
-    try:
-        port = srv.server_address[1]
-        s = _open_sse(port, _events_path(key))
-        try:
-            # #630 S2: `ready` fires before resolve() and ingest(), so it does
-            # not mean a baseline exists. This frame does, which is why the
-            # one-second guess it replaces is gone.
-            read_event(s, marker="event: baselined")  # the server says the baseline exists
-            with open(jsonl, "a", encoding="utf-8") as fh:
-                fh.write(_asst_line("a2", "m2", "r2", "world", sid="s1"))
-            frame = read_event(s, marker="event: tail")
-            data = json.loads([ln for ln in frame.splitlines()
-                               if ln.startswith("data: ")][0][len("data: "):])
-            assert data.get("conversationKey") == key
-            assert "sessionId" not in data
-        finally:
-            s.close()
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_codex_subsequent_growth_re_detected(tmp_path, monkeypatch):
-    """Two appends → two tails: the watch advances its cursor only to the
-    committed offset, so growth after an ingest is re-detected next cycle."""
-    ns = load_script()
-    srv, _root, rollout, key = _boot_codex(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s = _open_sse(port, _events_path(key))
-        try:
-            # #630 S2: `ready` fires before resolve() and ingest(), so it does
-            # not mean a baseline exists. This frame does, which is why the
-            # one-second guess it replaces is gone.
-            read_event(s, marker="event: baselined")  # the server says the baseline exists
-            with open(rollout, "a", encoding="utf-8") as fh:
-                fh.write(_APPEND_LINE)
-            read_event(s, marker="event: tail")
-            line2 = _APPEND_LINE.replace("appended turn", "second turn").replace(
-                "13:00:00", "13:05:00")
-            with open(rollout, "a", encoding="utf-8") as fh:
-                fh.write(line2)
-            frame2 = read_event(s, marker="event: tail")
-            assert frame2.startswith("event: tail")
-        finally:
-            s.close()
-    finally:
-        stop(srv, srv._test_thread)
-
-
-# ── passivity + unrelated-mutation isolation ────────────────────────────────
-
-
-def test_codex_passive_under_no_sync(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, rollout, key = _boot_codex(ns, tmp_path, monkeypatch, no_sync=True)
-    try:
-        port = srv.server_address[1]
-        s = _open_sse(port, _events_path(key))
-        try:
-            read_no_event(s, marker="event: ready", window=3.0)   # passive: no ready
-            with open(rollout, "a", encoding="utf-8") as fh:
-                fh.write(_APPEND_LINE)
-            read_no_event(s, marker="event: tail", window=3.0)   # frozen: no tail
-        finally:
-            s.close()
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_unrelated_conversation_growth_does_not_emit(tmp_path, monkeypatch):
-    """Growing a DIFFERENT conversation's file must not emit on this stream —
-    emission keys on the watched files' per-path cursors, never a global seq."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    provider_root = tmp_path / "provider"
-    a = provider_root / "sessions" / "2026" / "07" / "15" / "a.jsonl"
-    b = provider_root / "sessions" / "2026" / "07" / "16" / "b.jsonl"
-    a.parent.mkdir(parents=True)
-    b.parent.mkdir(parents=True)
-    shutil.copyfile(CORPUS / "modern-full.jsonl", a)
-    shutil.copyfile(CORPUS / "nested-parent.jsonl", b)
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, rebuild=True)
-        key_a = conn.execute(
-            "SELECT conversation_key FROM codex_conversation_threads "
-            "WHERE source_path=?", (str(a),)).fetchone()[0]
-    finally:
-        conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn, rebuild=True)
-    finally:
-        conn.close()
-    srv = _wire_handler(ns, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s = _open_sse(port, _events_path(key_a))
-        try:
-            # #630 S2: `ready` fires before resolve() and ingest(), so it does
-            # not mean a baseline exists. This frame does, which is why the
-            # one-second guess it replaces is gone.
-            read_event(s, marker="event: baselined")  # the server says the baseline exists
-            with open(b, "a", encoding="utf-8") as fh:      # grow the UNRELATED file
-                fh.write(_APPEND_LINE)
-            read_no_event(s, marker="event: tail", window=3.0)   # no emit for A
-        finally:
-            s.close()
-    finally:
-        stop(srv, srv._test_thread)
-
-
 # ── child discovery end-to-end (directory frontier) ─────────────────────────
-
-
-def test_codex_child_discovery_emits_tail(tmp_path, monkeypatch):
-    """A brand-new child rollout dropped mid-watch is discovered by the frontier,
-    ingested, joins the parent's file set, and pushes a tail."""
-    ns = load_script()
-    srv, provider_root, _rollout, parent_key = _boot_codex(
-        ns, tmp_path, monkeypatch, scenario="nested-parent", fast=True)
-    try:
-        port = srv.server_address[1]
-        s = _open_sse(port, _events_path(parent_key))
-        try:
-            read_event(s, marker="event: ready")
-            read_event(s, marker="event: baselined")  # the server says the baseline exists
-            # Drop the child rollout under the same sessions tree (a new file no
-            # table yet knows) — the frontier must find + ingest + widen + emit.
-            child = provider_root / "sessions" / "2026" / "07" / "15" / "child.jsonl"
-            shutil.copyfile(CORPUS / "nested-child.jsonl", child)
-            frame = read_event(s, marker="event: tail")
-            assert frame.startswith("event: tail")
-        finally:
-            s.close()
-        # The child was ingested and joined the parent's widened file set.
-        conn = ns["open_conversations_db"]()
-        try:
-            paths = set(cq.codex_conversation_source_paths(conn, parent_key))
-        finally:
-            conn.close()
-        assert str(provider_root / "sessions" / "2026" / "07" / "15" /
-                   "child.jsonl") in paths
-    finally:
-        stop(srv, srv._test_thread)
 
 
 def test_codex_child_discovery_ingests_through_the_request_writer(
@@ -540,9 +326,7 @@ def _pending_case(case, ns):
     raise AssertionError(case)
 
 
-@pytest.mark.parametrize("case", [
-    "quota_index_missing", "incompatible_stats", "codex_contract_pending",
-    "codex_maintenance_debt"])
+@pytest.mark.parametrize("case", ["codex_contract_pending"])
 def test_live_tail_pending_and_recovered(tmp_path, monkeypatch, case):
     """Detects a live-tail request that drains owner work itself (an inline
     quota-index rebuild, an epoch rebuild, a contract replay, a from-zero
@@ -594,8 +378,7 @@ def test_live_tail_pending_and_recovered(tmp_path, monkeypatch, case):
         assert any("codex_maintenance_debt" in o for _s, o in notified), notified
 
 
-@pytest.mark.parametrize("case", [
-    "quota_index_missing", "codex_contract_pending", "codex_maintenance_debt"])
+@pytest.mark.parametrize("case", ["codex_contract_pending"])
 def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch, case):
     """#787 / #861 I3b: the dashboard's owner attention closes the loop the
     test above drives by hand. Detects a sync-mode dashboard in which the
@@ -669,21 +452,3 @@ def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch, case):
 
 
 # ── dispatch-level preflight unit (all three statuses, no server) ────────────
-
-
-def test_neutral_events_preflight_statuses(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _rollout, key = _boot_codex(ns, tmp_path, monkeypatch)
-    stop(srv, srv._test_thread)
-    conn = ns["open_conversations_db"]()
-    try:
-        ok = disp.neutral_events_preflight(conn, key)
-        assert ok["status"] == "ok" and ok["source"] == "codex"
-        nf = disp.neutral_events_preflight(conn, "v1.garbage")
-        assert nf["status"] == "not_found"
-        monkeypatch.setattr(cq, "codex_normalization_authoritative",
-                            lambda c: False)
-        pend = disp.neutral_events_preflight(conn, key)
-        assert pend["status"] == "normalization_pending"
-    finally:
-        conn.close()

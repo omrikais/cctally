@@ -208,5 +208,12 @@ def retained_size_bytes(
                 return True
         return False
 
-    exceeded = walk(value, root=True)
+    try:
+        exceeded = walk(value, root=True)
+    finally:
+        # `walk` names itself, so its closure is a cycle that holds the visit
+        # index and whatever `borrowed` collected. The dashboard freezes what
+        # a full collection leaves (#1104), and one that ran during this walk
+        # would keep them for the life of the process.
+        del walk
     return sentinel if exceeded and sentinel is not None else total

@@ -12,7 +12,7 @@
 # provisioned by this repository's test wrapper and by `npm ci` in every CI lane
 # that runs the bundle, so failing loudly is safe here.
 #
-# Five legs:
+# Six legs:
 #   1. hooks-lint — `npm run lint`, so react-hooks/rules-of-hooks covers both
 #      the application and Playwright sources in the authoritative local bundle
 #      rather than only the separate CI build job.
@@ -23,10 +23,13 @@
 #      the authoritative suite stayed green. Demonstrated on 2026-08-03 by #463
 #      S2, which merged a test whose `cost_usd` access did not type-check against
 #      the `meta` arm of the ConversationItem union; every harness passed and only
-#      CI would have caught it. Kept separate from `npm run build` on purpose:
-#      this harness must not emit a bundle into dashboard/static/, because the
-#      committed bundle is a reviewed artifact and a test run must never rewrite
-#      it. The compiler is invoked directly for the same reason.
+#      CI would have caught it.
+#   1c. frontend-dashboard — builds the dashboard into a scratch directory and
+#      compares it with the committed dashboard/static/, so a source change
+#      whose bundle was not rebuilt fails here (#1249). It never writes to
+#      dashboard/static/, because the committed bundle is a reviewed artifact.
+#      macOS only: the bundle is built on macOS and Vite's native bindings
+#      give other bytes on Linux, where the leg says it was skipped.
 #   2. frontend-estate — `npx vitest run` with NO file arguments, so coverage is
 #      defined by the vitest configuration's own globs rather than by a curated
 #      list that drifts.
@@ -40,10 +43,10 @@
 #      failed (#463 S2 §6.4). Regeneration writes to a scratch dir rather than in
 #      place, because regenerating over the committed file would overwrite the
 #      evidence instead of reporting the drift.
-#   4. codex-reader-golden — re-runs src/conversations/readerGolden.test.ts with
-#      CCTALLY_READER_GOLDEN_OUT_DIR set. That test adapts each committed wire
-#      fixture through adaptQualifiedDetail and writes the serialized neutral
-#      models into that directory; this harness diffs them against the committed
+#   4. codex-reader-golden — leg 2 runs with CCTALLY_READER_GOLDEN_OUT_DIR
+#      set, so src/conversations/readerGolden.test.ts adapts each committed
+#      wire fixture through adaptQualifiedDetail and writes the serialized
+#      neutral models into that directory; this harness diffs them against the committed
 #      goldens via the
 #      _lib-golden-diff.sh chokepoint (#106/#107 — never an inline
 #      `diff -u <(…)`). The test itself owns no golden logic, which is why it can
@@ -58,9 +61,8 @@
 # golden also serializes the `deriveOutline` / `buildOutlineTargets` PROJECTION,
 # which is the chrome's input model and NOT a component render.
 #
-# Parallelism: serial. Both test legs invoke vitest, which runs its own worker pool;
-# a second concurrent vitest would oversubscribe the shared xargs -P pool that
-# bin/cctally-test-all fans the harnesses out through.
+# Parallelism: one vitest run, whose own worker pool is capped below, beside
+# four short legs.
 
 set -uo pipefail
 # #940 C11: drop one trailing slash (the macOS default TMPDIR carries one), so
@@ -111,47 +113,27 @@ if [[ ! -x "$WEB_DIR/node_modules/.bin/tsc" ]]; then
     exit 1
 fi
 
+# The lint, type-check and wire-fixture legs are single processes. They run
+# beside the estate run, so the harness takes as long as its longest leg.
 lint_log="$GOLDEN_DIFF_TMPDIR/lint.log"
-if (cd "$WEB_DIR" && npm run lint) >"$lint_log" 2>&1; then
-    pass_count=$((pass_count + 1))
-    echo "ok hooks-lint"
-else
-    fail_count=$((fail_count + 1))
-    echo "FAIL hooks-lint: npm run lint failed"
-    tail -80 "$lint_log"
-fi
+(cd "$WEB_DIR" && npm run lint) >"$lint_log" 2>&1 &
+lint_pid=$!
 
 # The CI-parity leg. `npm run typecheck` is exactly the middle step of CI's
 # `npm run build`; it checks the application config and the dedicated e2e
 # config without emitting a bundle, so Playwright specs cannot remain outside
 # the authoritative gate.
 typecheck_log="$GOLDEN_DIFF_TMPDIR/typecheck.log"
-if (cd "$WEB_DIR" && npm run typecheck) >"$typecheck_log" 2>&1; then
-    pass_count=$((pass_count + 1))
-    echo "ok frontend-check"
-else
-    fail_count=$((fail_count + 1))
-    echo "FAIL frontend-check: npm run failed"
-    echo "  'npm run typecheck' reported type errors. CI runs the same compiler through 'npm run build' — fix these or CI fails."
-    tail -80 "$typecheck_log"
-fi
+(cd "$WEB_DIR" && npm run typecheck) >"$typecheck_log" 2>&1 &
+typecheck_pid=$!
 
-# --maxWorkers caps vitest's own worker pool at the INNER budget
-# bin/cctally-test-all exports as CCTALLY_TEST_JOBS (:151-153) for exactly this
-# purpose: every harness runs inside a shared `xargs -P` pool, and an uncapped
-# vitest would spawn one worker per core on top of it. dashboard/web's vite
-# config sets no poolOptions, and this repository has a recorded history of
-# shared-runner oversubscription producing nondeterministic OSError cascades in
-# the bundle.
-estate_log="$GOLDEN_DIFF_TMPDIR/estate.log"
-if (cd "$WEB_DIR" && npx vitest run \
-        --maxWorkers="${CCTALLY_TEST_JOBS:-2}") >"$estate_log" 2>&1; then
-    pass_count=$((pass_count + 1))
-    echo "ok frontend-estate"
-else
-    fail_count=$((fail_count + 1))
-    echo "FAIL frontend-estate: test run failed"
-    tail -80 "$estate_log"
+# The committed bundle against a fresh build of the sources.
+bundle_dir="$GOLDEN_DIFF_TMPDIR/static"
+bundle_log="$GOLDEN_DIFF_TMPDIR/bundle.log"
+bundle_pid=""
+if [[ "$(uname -s)" == Darwin ]]; then
+    (cd "$WEB_DIR" && npx vite build --outDir "$bundle_dir" --emptyOutDir) >"$bundle_log" 2>&1 &
+    bundle_pid=$!
 fi
 
 # The SERVER side of the two-sided pin. Regenerate the wire fixtures into a
@@ -162,9 +144,71 @@ fi
 wire_dir="$GOLDEN_DIFF_TMPDIR/wire"
 wire_log="$GOLDEN_DIFF_TMPDIR/wire.log"
 mkdir -p "$wire_dir"
+python3 "$REPO_ROOT/bin/build-codex-reader-fixtures.py" --out-dir "$wire_dir" \
+    >"$wire_log" 2>&1 &
+wire_pid=$!
 
-if python3 "$REPO_ROOT/bin/build-codex-reader-fixtures.py" --out-dir "$wire_dir" \
-        >"$wire_log" 2>&1; then
+# --maxWorkers caps vitest's own worker pool at the INNER budget
+# bin/cctally-test-all exports as CCTALLY_TEST_JOBS for exactly this
+# purpose: every harness runs inside a shared pool, and an uncapped vitest
+# would spawn one worker per core on top of it. This is the longest harness, so
+# it takes one worker more than its share. dashboard/web's vite
+# config sets no poolOptions, and this repository has a recorded history of
+# shared-runner oversubscription producing nondeterministic OSError cascades in
+# the bundle.
+#
+# The run also writes the adapted reader models that the golden leg below
+# compares: src/conversations/readerGolden.test.ts is an ordinary member of
+# the estate, so one vitest run serves both legs.
+estate_log="$GOLDEN_DIFF_TMPDIR/estate.log"
+adapted_dir="$GOLDEN_DIFF_TMPDIR/adapted"
+mkdir -p "$adapted_dir"
+if (cd "$WEB_DIR" && CCTALLY_READER_GOLDEN_OUT_DIR="$adapted_dir" npx vitest run \
+        --maxWorkers="$(( ${CCTALLY_TEST_JOBS:-2} + 1 ))") >"$estate_log" 2>&1; then
+    pass_count=$((pass_count + 1))
+    echo "ok frontend-estate"
+else
+    fail_count=$((fail_count + 1))
+    echo "FAIL frontend-estate: test run failed"
+    tail -80 "$estate_log"
+fi
+
+if wait "$lint_pid"; then
+    pass_count=$((pass_count + 1))
+    echo "ok hooks-lint"
+else
+    fail_count=$((fail_count + 1))
+    echo "FAIL hooks-lint: npm run lint failed"
+    tail -80 "$lint_log"
+fi
+
+if wait "$typecheck_pid"; then
+    pass_count=$((pass_count + 1))
+    echo "ok frontend-check"
+else
+    fail_count=$((fail_count + 1))
+    echo "FAIL frontend-check: npm run failed"
+    echo "  'npm run typecheck' reported type errors. CI runs the same compiler through 'npm run build' — fix these or CI fails."
+    tail -80 "$typecheck_log"
+fi
+
+if [[ -z "$bundle_pid" ]]; then
+    echo "SKIP frontend-dashboard: the committed bundle is compared on macOS only, because a build on this system gives other bytes"
+elif ! wait "$bundle_pid"; then
+    fail_count=$((fail_count + 1))
+    echo "FAIL frontend-dashboard: run failed"
+    tail -60 "$bundle_log"
+elif bundle_diff=$(diff -rq "$REPO_ROOT/dashboard/static" "$bundle_dir" 2>&1); then
+    pass_count=$((pass_count + 1))
+    echo "ok frontend-dashboard"
+else
+    fail_count=$((fail_count + 1))
+    echo "FAIL frontend-dashboard: content mismatch"
+    echo "  dashboard/static/ is not what the sources build. Run 'npm run build' in dashboard/web/ and commit the result."
+    printf '%s\n' "$bundle_diff" | head -40
+fi
+
+if wait "$wire_pid"; then
     for wire_name in wire-detail.json wire-detail-segmented.json \
                      wire-detail-tool-legibility.json \
                      wire-outline-modern-full.json \
@@ -204,45 +248,33 @@ fi
 # holds — a dict-shaped patch event, a mixed exec program, the five
 # function_call families, every output preamble grammar, two shell sessions and
 # the external-agent marker.
-adapted_dir="$GOLDEN_DIFF_TMPDIR/adapted"
-golden_log="$GOLDEN_DIFF_TMPDIR/golden.log"
-mkdir -p "$adapted_dir"
-
-if (cd "$WEB_DIR" && CCTALLY_READER_GOLDEN_OUT_DIR="$adapted_dir" \
-        npx vitest run --maxWorkers="${CCTALLY_TEST_JOBS:-2}" \
-        src/conversations/readerGolden.test.ts) >"$golden_log" 2>&1; then
-    for pair in "codex-reader-golden:adapted.json:golden-adapted.json" \
-                "codex-reader-golden-segmented:adapted-segmented.json:golden-adapted-segmented.json" \
-                "codex-reader-golden-tool-legibility:adapted-tool-legibility.json:golden-adapted-tool-legibility.json" \
-                "codex-outline-golden:adapted-outline-modern-full.json:golden-adapted-outline-modern-full.json" \
-                "codex-outline-golden-segmented:adapted-outline-segmented-turn.json:golden-adapted-outline-segmented-turn.json" \
-                "codex-outline-golden-tool-legibility:adapted-outline-tool-legibility.json:golden-adapted-outline-tool-legibility.json"; do
-        name="${pair%%:*}"
-        rest="${pair#*:}"
-        produced="$adapted_dir/${rest%%:*}"
-        golden_file="$REPO_ROOT/tests/fixtures/codex-reader/${rest#*:}"
-        if [[ ! -f "$produced" ]]; then
-            fail_count=$((fail_count + 1))
-            echo "FAIL $name: golden test output missing"
-            echo "  CCTALLY_READER_GOLDEN_OUT_DIR was not honoured — check the test's env plumbing."
-            tail -60 "$golden_log"
-        elif [[ ! -f "$golden_file" ]]; then
-            mkdir -p "$(dirname "$golden_file")"
-            cp "$produced" "$golden_file"
-            echo "MISSING GOLDEN $name: initial golden present, rerun to check"
-            fail_count=$((fail_count + 1))
-        elif _golden_diff_files "$name" "$golden_file" "$produced"; then
-            pass_count=$((pass_count + 1))
-            echo "ok $name"
-        else
-            fail_count=$((fail_count + 1))
-        fi
-    done
-else
-    fail_count=$((fail_count + 1))
-    echo "FAIL codex-reader-golden: golden test run failed"
-    tail -60 "$golden_log"
-fi
+for pair in "codex-reader-golden:adapted.json:golden-adapted.json" \
+            "codex-reader-golden-segmented:adapted-segmented.json:golden-adapted-segmented.json" \
+            "codex-reader-golden-tool-legibility:adapted-tool-legibility.json:golden-adapted-tool-legibility.json" \
+            "codex-outline-golden:adapted-outline-modern-full.json:golden-adapted-outline-modern-full.json" \
+            "codex-outline-golden-segmented:adapted-outline-segmented-turn.json:golden-adapted-outline-segmented-turn.json" \
+            "codex-outline-golden-tool-legibility:adapted-outline-tool-legibility.json:golden-adapted-outline-tool-legibility.json"; do
+    name="${pair%%:*}"
+    rest="${pair#*:}"
+    produced="$adapted_dir/${rest%%:*}"
+    golden_file="$REPO_ROOT/tests/fixtures/codex-reader/${rest#*:}"
+    if [[ ! -f "$produced" ]]; then
+        fail_count=$((fail_count + 1))
+        echo "FAIL $name: golden test output missing"
+        echo "  CCTALLY_READER_GOLDEN_OUT_DIR was not honoured — check the test's env plumbing."
+        tail -60 "$estate_log"
+    elif [[ ! -f "$golden_file" ]]; then
+        mkdir -p "$(dirname "$golden_file")"
+        cp "$produced" "$golden_file"
+        echo "MISSING GOLDEN $name: initial golden present, rerun to check"
+        fail_count=$((fail_count + 1))
+    elif _golden_diff_files "$name" "$golden_file" "$produced"; then
+        pass_count=$((pass_count + 1))
+        echo "ok $name"
+    else
+        fail_count=$((fail_count + 1))
+    fi
+done
 
 echo "----"
 echo "passed: $pass_count   failed: $fail_count"

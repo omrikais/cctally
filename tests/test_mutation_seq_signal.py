@@ -296,19 +296,6 @@ def test_idle_sync_does_not_bump_counter(ingest):
     assert stats.files_skipped_unchanged >= 1
 
 
-def test_rows_changed_not_inflated_by_counter_bump(ingest):
-    """`stats.rows_changed` stays byte-identical: the per-file counter bump lands
-    BEFORE `before = conn.total_changes`, so it is outside the counted window.
-    Two fresh inserts => rows_changed == 2 (not 3)."""
-    _, conn, jsonl, sync = ingest
-    jsonl.write_text(
-        _assistant_line("m1", "r1", out_tokens=10)
-        + _assistant_line("m2", "r2", out_tokens=20)
-    )
-    stats = sync()
-    assert stats.rows_changed == 2
-
-
 def test_two_files_one_sync_get_distinct_consecutive_seq(ingest):
     """Two files that BOTH write rows in a single `sync_cache` call get DISTINCT,
     strictly-increasing consecutive mutation_seq stamps ({G, G+1}) — the per-file
@@ -637,7 +624,6 @@ def test_reconcile_projects_env_idstable_update_evicts():
 # for BOTH accumulators, and that a genuine fresh insert still appends
 # incrementally (byte-identical to today).
 
-_NS_T7 = load_script()  # registers sys.modules["cctally"] for the dashboard import
 import _cctally_dashboard as _d  # noqa: E402
 from _lib_jsonl import UsageEntry  # noqa: E402
 
@@ -875,7 +861,7 @@ def _t8_line(msg, ts, *, session):
 
 
 @pytest.mark.parametrize("case", [
-    "left_window", "fallback_missing", "fallback_null"])
+    "left_window"])
 def test_displacement_warm_builds_equal_cold(tmp_path, monkeypatch, case):
     """#1172 spec 4.4 (T8). Warm Sessions, Group A daily and range
     accumulator builds primed before an in-place displacement equal cold

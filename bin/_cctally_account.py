@@ -56,7 +56,9 @@ _ACCOUNT_COLUMNS = (
 
 def load_accounts(conn, provider: "str | None" = None) -> "list[dict]":
     """Every registry row (optionally one provider), deterministically ordered
-    by ``(provider, first_seen_utc, account_key)`` so renders are stable."""
+    by ``(provider, first_seen_utc, account_key)`` so renders are stable.
+    Ordered here, a missing date first as SQLite has it: the dashboard reads
+    this on every build and may build no sorter there (#901)."""
     sql = (
         "SELECT account_key, provider, natural_id, email, label, plan_type, "
         "label_source, first_seen_utc, last_seen_utc FROM accounts"
@@ -65,11 +67,13 @@ def load_accounts(conn, provider: "str | None" = None) -> "list[dict]":
     if provider is not None:
         sql += " WHERE provider = ?"
         params = (provider,)
-    sql += " ORDER BY provider, first_seen_utc, account_key"
-    return [
+    rows = [
         {col: row[i] for i, col in enumerate(_ACCOUNT_COLUMNS)}
         for row in conn.execute(sql, params).fetchall()
     ]
+    return sorted(rows, key=lambda row: (
+        row["provider"], row["first_seen_utc"] is not None,
+        row["first_seen_utc"] or "", row["account_key"]))
 
 
 def real_account_count(conn, provider: str) -> int:
@@ -86,6 +90,23 @@ def provider_is_decorated(conn, provider: str) -> bool:
     """R8 gate: does this provider render account decoration? True iff it holds
     more than one REAL account (a lone ``unattributed`` bucket never triggers)."""
     return real_account_count(conn, provider) > 1
+
+
+def merged_data_may_be_anothers(conn, provider: str, displayed) -> bool:
+    """True when data merged over the whole provider may belong to a real
+    account other than ``displayed`` (#1038): the provider holds several, or
+    its only one is not the real account ``displayed``, which signed in a
+    moment ago and has recorded nothing yet. An unknown or unattributed
+    ``displayed`` does not contradict a lone account."""
+    count, only = conn.execute(
+        "SELECT COUNT(*), MAX(account_key) FROM accounts"
+        " WHERE provider = ? AND account_key != ?",
+        (provider, _lib_accounts.UNATTRIBUTED),
+    ).fetchone()
+    if count != 1:
+        return count > 1
+    return bool(displayed) and displayed not in (
+        _lib_accounts.UNATTRIBUTED, _lib_accounts.VENDOR_WIDE, only)
 
 
 def account_label(conn, account_key: str) -> str:

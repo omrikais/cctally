@@ -112,7 +112,7 @@ def _isolate_assembly_env():
     CODEX_HOME and HOME via os.environ directly (so a freshly-loaded cctally
     targets the scratch dirs) and leaves them set. Snapshot + restore them so a
     build in a Task-3 test can't leak an override into a sibling test on the
-    same pytest-xdist worker (mirrors tests/test_bench.py::_isolate_bench_env).
+    same pytest-xdist worker.
 
     #583 S1 widened this from two keys to the generator's own
     PINNED_ENV_KEYS, which is READ rather than restated so the two fixtures
@@ -144,7 +144,7 @@ def _isolate_assembly_env():
 
 
 def _load_build_bench():
-    """Path-load the hyphenated generator fresh (like tests/test_bench.py)."""
+    """Path-load the hyphenated generator fresh."""
     spec = importlib.util.spec_from_file_location(
         "build_bench_fixtures", BIN / "build-bench-fixtures.py")
     mod = importlib.util.module_from_spec(spec)

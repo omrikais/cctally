@@ -1,3 +1,5 @@
+import { fmt } from './fmt';
+import { PROVIDER_LABEL } from './providers';
 import type { PeriodRow, SourceName } from '../types/envelope';
 
 // #556 S2 §5.2 — what a combined period footer may truthfully say.
@@ -14,25 +16,53 @@ import type { PeriodRow, SourceName } from '../types/envelope';
 // on screen.
 
 export interface ProviderLeg {
-  source: 'claude' | 'codex';
-  label: 'Claude' | 'Codex';
-  // Null when the provider's read failed and left no rows: the footer then has
-  // no figure for it, and a zero would state one (#1179).
+  source: SourceName;
+  label: string;
+  // Null when the provider's read failed and left no rows, or when none of its
+  // calls has a price: the footer then has no figure for it, and a zero would
+  // state one (#1179).
   cost: number | null;
+  /** The cost leaves something out. */
+  partial: boolean;
+  count: number;
+  /** Never read, so its count is not a zero either. */
+  unread: boolean;
+}
+
+/** The leg's figure as the footers print it. */
+export function legCost(leg: ProviderLeg): string {
+  if (leg.unread) return 'not read';
+  if (leg.cost == null) return leg.count > 0 ? 'no known cost' : 'unavailable';
+  return `${leg.partial ? '≥' : ''}${fmt.usd2(leg.cost)}`;
+}
+
+type CostedRow = Pick<PeriodRow, 'cost_usd' | 'antigravity'>;
+
+/** Some of what this row covers is not in its cost. */
+export function costIsPartial(row: CostedRow): boolean {
+  return row.cost_usd == null || (row.antigravity?.unpriced_calls ?? 0) > 0;
+}
+
+/** The rows' cost, or null when not one of them has any. No rows cost nothing. */
+export function knownCost(rows: readonly CostedRow[]): number | null {
+  if (rows.length > 0 && rows.every((row) => row.cost_usd == null)) return null;
+  return rows.reduce((sum, row) => sum + (row.cost_usd ?? 0), 0);
 }
 
 export function providerLegs(
   rows: PeriodRow[],
+  sources: readonly SourceName[],
   failed: readonly SourceName[] = [],
+  unread: readonly SourceName[] = [],
 ): ProviderLeg[] {
-  return (['claude', 'codex'] as const).map((source) => {
+  return sources.map((source) => {
     const own = rows.filter((row) => row.source === source);
+    const missing = failed.includes(source) || unread.includes(source);
+    const cost = own.length === 0 && missing ? null : knownCost(own);
     return {
-      source,
-      label: source === 'claude' ? 'Claude' as const : 'Codex' as const,
-      cost: own.length === 0 && failed.includes(source)
-        ? null
-        : own.reduce((sum, row) => sum + row.cost_usd, 0),
+      source, label: PROVIDER_LABEL[source], cost,
+      partial: cost == null || own.some(costIsPartial), count: own.length,
+      unread: own.length === 0 && unread.includes(source),
     };
   });
 }

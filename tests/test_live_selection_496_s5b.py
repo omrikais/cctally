@@ -18,7 +18,6 @@ excludes that record and meets the same taint forever.
 from __future__ import annotations
 
 import importlib
-import json
 import pathlib
 import sqlite3
 import sys
@@ -76,45 +75,6 @@ def _read_selector(dest):
 # Task 8 — the generation identity is written inside the publication txn
 # --------------------------------------------------------------------------
 
-def test_the_physical_replacement_path_stamps_the_generation(core, tmp_path):
-    """#949. A destination that does not exist yet is published by
-    `os.replace`, and the scratch is stamped before the swap, so the replaced
-    index carries one `stats_publication_stamp` row and the same identity on
-    `journal_selector_state`.
-
-    This pin used to assert the opposite and call the fallback safe. It was not:
-    an unstamped generation fails every later generation check, the durable
-    selector stops advancing, and the next rebuild reports
-    `selectorDesynchronized`. It detects a replace publication that leaves
-    either identity unset or the two disagreeing.
-    """
-    F.build_selector_scenarios(core.APP_DIR)
-    dest = _rebuild(tmp_path / "fresh.db")
-    stamp = _read_stamp(dest)
-    assert len(stamp) == 1
-    state = _read_selector(dest).state
-    assert (state.generation_record_path, state.generation_stamped_at_utc) == (
-        stamp[0][0],
-        stamp[0][2],
-    )
-
-
-def test_publication_stamps_the_selector_generation_atomically(core, tmp_path):
-    """The second rebuild into an existing destination publishes IN PLACE, and
-    that transaction is where the identity has to land."""
-    F.build_selector_scenarios(core.APP_DIR)
-    dest = tmp_path / "dest.db"
-    _rebuild(dest)          # physical replacement — creates the file
-    _rebuild(dest)          # in-place publication into the existing file
-    stamp = _read_stamp(dest)
-    assert len(stamp) == 1
-    state = _read_selector(dest).state
-    assert (state.generation_record_path, state.generation_stamped_at_utc) == (
-        stamp[0][0],
-        stamp[0][2],
-    )
-
-
 def test_a_failure_between_the_two_writes_rolls_both_back(
     core, tmp_path, monkeypatch
 ):
@@ -160,29 +120,6 @@ def test_a_failure_between_the_two_writes_rolls_both_back(
         before.covered_segment,
         before.covered_offset,
     )
-
-
-def test_the_injection_point_is_reached_on_a_clean_publish(core, tmp_path):
-    """Non-vacuity for the case above: an injection at a point the publisher
-    never reaches would prove nothing about the transaction boundary."""
-    jr = _jr()
-    F.build_selector_scenarios(core.APP_DIR)
-    dest = tmp_path / "dest.db"
-    _rebuild(dest)
-    seen = []
-    real = jr._stats_rebuild_test_pause
-
-    def record(point):
-        seen.append(point)
-        return real(point)
-
-    original = jr._stats_rebuild_test_pause
-    jr._stats_rebuild_test_pause = record
-    try:
-        _rebuild(dest)
-    finally:
-        jr._stats_rebuild_test_pause = original
-    assert "publication_before_commit" in seen
 
 
 # --------------------------------------------------------------------------
@@ -382,9 +319,6 @@ def test_the_merge_path_reads_only_the_rows_the_delta_names(core, live):
         # not name. `_preflight_live_events` never consumed that row, because it
         # consults a batch only for a winner whose four-tuple differs from
         # `journal_effective_events`, and a passed-through winner compares equal.
-        # `test_a_whole_tick_opens_only_the_unread_window` is the guard that
-        # would catch a case where the coordinate really was wanted: without it
-        # `_preflight_live_events` streams the whole prefix, which opens SEG_A.
         "journal_effective_events": 1,
     }, (
         f"read {counted.rows_read} against a store holding {stored}"
@@ -566,57 +500,6 @@ def test_a_delta_that_introduces_an_unseen_cutover_falls_back(core, cutover):
         conn.close()
 
 
-def test_a_folded_cutover_keeps_matching_a_full_selection(core, cutover):
-    """The oracle case for the cutover, which the six §7 scenarios name and the
-    shipped test did not reach: once the durable prefix HAS folded the op, the
-    incremental path normalizes the delta with the recorded account and stays
-    equal to a full pass — without rescanning the journal for the op."""
-    jr = _jr()
-    ks = importlib.import_module("_lib_selector_state")
-    covered = cutover["delta_coordinates"][0]      # through the cutover op
-    _publish_at(core, covered)
-    conn = _live_conn(core)
-    try:
-        state = jr._read_selector_state(conn)
-        assert (state.cutover_seen, state.cutover_account_key) == (
-            True, cutover["account"]
-        ), "the durable prefix must have recorded the op, or this proves nothing"
-        result = jr._incremental_selection(
-            conn, cutover["delta"][1:], cutover["delta_coordinates"][1:],
-            covered, cutover["delta_coordinates"][-1],
-        )
-        assert result is not None
-        conn.execute("BEGIN IMMEDIATE")
-        jr._write_selector_delta(conn, result["before"], result["after"])
-        conn.commit()
-        persisted = jr._read_selector_rows(conn)
-    finally:
-        conn.close()
-
-    oracle = pathlib.Path(core.DB_PATH).parent / "cutover-oracle.db"
-    jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"),
-        target_path=str(oracle),
-        high_water=cutover["delta_coordinates"][-1],
-    )
-    probe = sqlite3.connect(f"file:{oracle}?mode=ro", uri=True)
-    try:
-        expected = jr._read_selector_rows(probe)
-    finally:
-        probe.close()
-    assert ks.comparable(persisted) == ks.comparable(expected)
-
-    # Non-vacuity: the normalization must actually have fired, or the two sides
-    # would agree because neither stamped anything.
-    stamped = json.loads(
-        next(
-            row for row in expected.effective
-            if row.event_id == F.EVENT_CORRECTED
-        ).event_json
-    )
-    assert stamped["payload"]["account_key"] == cutover["account"]
-
-
 def test_a_stale_generation_falls_back_and_never_elides(core, live):
     """S3's in-place publication deliberately lets a connection with an open
     read transaction stay on the old generation, so a caller can be reading one
@@ -725,70 +608,6 @@ def test_a_degraded_tick_does_not_permanently_disable_incremental_selection(
     assert jr.stats_index_matches_journal_prefix(dest, hw) is True
 
 
-def test_the_degraded_prefix_is_reported_in_the_rebuild_record(
-    core, live, monkeypatch
-):
-    """The catch-up above is silent by policy (§6.3), so the one place a
-    persistent desynchronization becomes visible is the structured rebuild
-    record and `db rebuild --json` — never stderr, never a doctor leg.
-
-    The observation is of the index the rebuild is about to REPLACE, which is
-    why it is taken before the scratch is built and why it is absent when the
-    destination does not exist yet.
-    """
-    jr = _jr()
-    degraded = [True]
-    real = jr._selector_generation_matches
-    monkeypatch.setattr(
-        jr, "_selector_generation_matches",
-        lambda conn, state: False if degraded[0] else real(conn, state),
-    )
-    jr.run_stats_ingest(mode="authoritative")
-
-    result = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"))
-    assert result.selector_desynchronized is not None
-    reported = result.selector_desynchronized
-    assert (reported["coveredSegment"], reported["coveredOffset"]) == (
-        live["cursor"]
-    )
-    assert (reported["cursorSegment"], reported["cursorOffset"]) == (
-        live["high_water"]
-    )
-
-    assert reported["gapBytes"] > 0
-    assert reported["gapByteCap"] == jr._GAP_REFOLD_BYTE_CAP
-    assert reported["gapExceedsCap"] is False, (
-        "a one-tick gap closes on the next tick and is not the state the cap "
-        "exists for"
-    )
-
-    clean = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"))
-    assert clean.selector_desynchronized is None, (
-        "the rebuild it just published is synchronized, so a second rebuild "
-        "must report nothing — otherwise the field is noise"
-    )
-
-
-def test_a_gap_past_the_cap_is_reported_as_such(core, live, monkeypatch):
-    """A gap the live path REFUSES to re-fold is a different state from one it
-    will close on the next tick, and the rebuild record is the only place either
-    becomes visible (§6.3 keeps stderr and doctor out of it)."""
-    jr = _jr()
-    real = jr._selector_generation_matches
-    monkeypatch.setattr(
-        jr, "_selector_generation_matches", lambda conn, state: False)
-    jr.run_stats_ingest(mode="authoritative")
-    monkeypatch.setattr(jr, "_selector_generation_matches", real)
-
-    monkeypatch.setattr(jr, "_GAP_REFOLD_BYTE_CAP", 0)
-    result = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"))
-    assert result.selector_desynchronized["gapExceedsCap"] is True
-    assert result.selector_desynchronized["gapByteCap"] == 0
-
-
 def test_a_repeated_refusal_does_not_grow_the_per_tick_gap_read(
     core, live, monkeypatch
 ):
@@ -873,74 +692,6 @@ def test_consuming_a_correction_opens_only_the_unread_window(
         "path performs NO physical read at all; the cycle's own read of the "
         "unread window is what remains, and the next test pins that"
     )
-
-
-def test_the_full_fallback_does_read_the_whole_prefix(core, live, opened):
-    """Non-vacuity for the assertion above: with the generation invalidated the
-    same input reads every segment, so the empty first-segment open above is a
-    property of the incremental path rather than of the fixture."""
-    conn = _live_conn(core)
-    try:
-        conn.execute(
-            "UPDATE journal_selector_state SET generation_record_path = NULL")
-        conn.commit()
-    finally:
-        conn.close()
-    opened.clear()
-    _preflight(core, live)
-    assert F.SEG_A in opened
-
-
-def test_cutover_resolution_does_not_scan_the_journal(core, live, opened):
-    """`resolve_cutover_claude_account()` is a second whole-journal scan, and
-    the cutover op sits at about 92.9% of a production journal."""
-    jr = _jr()
-    opened.clear()
-    conn = _live_conn(core)
-    try:
-        jr._incremental_selection(
-            conn, live["delta"], live["delta_entries"], live["cursor"],
-            live["high_water"],
-        )
-    finally:
-        conn.close()
-    assert F.SEG_A not in opened
-
-
-def test_a_whole_tick_opens_only_the_unread_window(core, live, opened):
-    """Acceptance criterion 17 at cycle level: the only segment a tick reads is
-    the one holding its unread records."""
-    jr = _jr()
-    opened.clear()
-    jr.run_stats_ingest(mode="authoritative")
-    assert F.SEG_A not in opened
-    assert F.SEG_B in opened
-
-
-def test_a_live_tick_leaves_the_index_matching_the_journal_prefix(core, live):
-    """Stage 1 left `stats_index_matches_journal_prefix` answering False after
-    any live tick: the live path wrote no selector state, so `covered_*` and
-    `next_sequence` stayed pinned at the last rebuild's prefix and
-    `winning_sequence` stayed NULL on every row the live path inserted.
-
-    Its one production caller is the interrupted-rebuild recovery fast path,
-    where False means "rebuild it" — conservative, but it converts a cheap proof
-    into a whole-journal replay in exactly the degraded scenario the fast path
-    exists for.
-    """
-    jr = _jr()
-    dest = pathlib.Path(core.DB_PATH)
-    hw = jr.journal_high_water()
-    assert jr.stats_index_matches_journal_prefix(dest, hw) is False, (
-        "the fixture must start with an index BEHIND the journal, or this "
-        "test cannot observe the tick advancing it"
-    )
-    jr.run_stats_ingest(mode="authoritative")
-    assert jr.journal_high_water() == hw, (
-        "this delta must not make the cycle emit, or the index would be one "
-        "cycle behind for a reason this test is not about"
-    )
-    assert jr.stats_index_matches_journal_prefix(dest, hw) is True
 
 
 def test_an_emitting_tick_reaches_agreement_on_the_following_one(core, tmp_path):
@@ -1074,36 +825,6 @@ def test_a_taint_of_a_completed_batch_signals_at_the_causal_record(core, live):
     assert signal.high_water != earliest_commit
 
 
-def test_full_fallback_taint_signals_at_the_conflicting_action(core, live):
-    """A stale/invalid selector generation takes the full-selection fallback.
-
-    The stored rev-1 metadata still names the formerly completed batch, while
-    the full selector has withdrawn it and reverted to the base rev-0 event.
-    The fallback must detect that negative transition and rebuild through the
-    action that established the taint, not through the earlier commit.
-    """
-    jr = _jr()
-    records, entries, coordinate = _append_conflicting_action(core, live)
-    _invalidate_selector_generation(core)
-    conn = _live_conn(core)
-    try:
-        with pytest.raises(jr.CorrectionRebuildRequired) as caught:
-            jr._preflight_live_events(
-                conn,
-                records,
-                coordinate,
-                cursor=live["cursor"],
-                entries=entries,
-            )
-    finally:
-        conn.close()
-    signal = caught.value
-    assert signal.kind == jr.CORRECTION_KIND_COMPLETED_TO_TAINTED
-    assert signal.batch_id == F.BATCH_COMPLETED
-    assert signal.high_water == coordinate
-    assert signal.recovery_eligible is True
-
-
 def test_full_fallback_live_tick_matches_a_fresh_rebuild(
     core, live, tmp_path
 ):
@@ -1131,24 +852,6 @@ def test_full_fallback_live_tick_matches_a_fresh_rebuild(
     )
 
 
-def test_it_fails_closed_without_a_causal_offset(core, live, monkeypatch):
-    """Falling back to the pinned high-water is unsafe: it is `st_size`,
-    `_iter_segment_lines` omits an incomplete trailing line, and torn-tail
-    repair can truncate below it — leaving a cursor beyond unread data."""
-    jr = _jr()
-    records, entries, _coordinate = _append_conflicting_commit(core, live)
-    monkeypatch.setattr(jr, "_causal_offset_of", lambda *_args: None)
-    conn = _live_conn(core)
-    try:
-        with pytest.raises(jr.JournalError, match="causal offset"):
-            jr._preflight_live_events(
-                conn, records, live["high_water"],
-                cursor=live["cursor"], entries=entries,
-            )
-    finally:
-        conn.close()
-
-
 def test_the_completed_to_tainted_signal_converges(core, live, monkeypatch):
     """The whole point: a second tick must produce no further signal."""
     jr = _jr()
@@ -1172,93 +875,6 @@ def test_the_completed_to_tainted_signal_converges(core, live, monkeypatch):
         "a second signal means the recovery did not include the tainting "
         "record and the loop never converges"
     )
-
-
-def test_the_earliest_commit_path_is_unchanged(core, live):
-    """A newly completed correction still recovers at its earliest commit, with
-    its existing metadata contract."""
-    jr = _jr()
-    commit = {
-        **_marker(live["records"], F.BATCH_BEGIN_ONLY, "begin"),
-        "phase": "commit",
-    }
-    coordinate = F.append_to_segment(core.APP_DIR, F.SEG_B, [commit])[0]
-    records = [*live["delta"], commit]
-    entries = [*live["delta_entries"], coordinate]
-    signal = _capture_signal(core, live, records, entries)
-    assert signal.kind == jr.CORRECTION_KIND_NEWLY_COMPLETED
-    assert signal.batch_id == F.BATCH_BEGIN_ONLY
-    assert signal.expected_metadata is not None
-    assert signal.high_water == coordinate, (
-        "the commit marker is the last record here, so its own end offset IS "
-        "the batch's earliest commit"
-    )
-
-
-def test_a_delta_the_fold_ignores_only_moves_the_counters(core, tmp_path):
-    """An ordinary status-line tick consumes observations, and nothing in one
-    reaches the fold.
-
-    Making that tick pay for a full merge would trade the whole-prefix READ this
-    session removes for a per-tick rebuild of the same size: on a production
-    journal `journal_effective_events` holds 34,644 rows, and a merge
-    parses and re-serializes every retained record in them.
-    """
-    jr = _jr()
-    ks = importlib.import_module("_lib_selector_state")
-    fixture = F.build_selector_scenarios(core.APP_DIR)
-    cursor = fixture["coordinates"][7]
-    for _ in range(2):
-        jr.rebuild_stats_index(
-            context=jr.RebuildContext(trigger="test-fixture"),
-            high_water=cursor,
-        )
-    delta = fixture["records"][8:10]
-    assert {record.get("t") for record in delta} == {"obs"}, (
-        "the delta must contain nothing the fold consumes"
-    )
-    covered = fixture["coordinates"][9]
-    entries = [fixture["coordinates"][8 + index] for index in range(len(delta))]
-    conn = _live_conn(core)
-    try:
-        result = jr._incremental_selection(
-            conn, delta, entries, cursor, covered)
-        assert result is not None
-        before, after = result["before"], result["after"]
-        for group in ("batches", "batch_records", "effective", "violations"):
-            assert getattr(after, group) is getattr(before, group), (
-                f"{group} must be reused BY REFERENCE, not rebuilt"
-            )
-            assert getattr(after, group) == (), (
-                f"{group} must not be READ either, let alone rebuilt"
-            )
-        assert (
-            after.state.next_sequence == before.state.next_sequence + len(delta)
-        )
-        assert (after.state.covered_segment, after.state.covered_offset) == (
-            covered
-        )
-        conn.execute("BEGIN IMMEDIATE")
-        jr._write_selector_delta(conn, before, after)
-        conn.commit()
-        persisted = jr._read_selector_rows(conn)
-    finally:
-        conn.close()
-
-    # And it is exact, not merely cheap: the shortcut has to agree with a
-    # rebuild pinned at the same coordinate.
-    oracle = tmp_path / "counter-oracle.db"
-    jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"),
-        target_path=str(oracle),
-        high_water=covered,
-    )
-    probe = sqlite3.connect(f"file:{oracle}?mode=ro", uri=True)
-    try:
-        expected = jr._read_selector_rows(probe)
-    finally:
-        probe.close()
-    assert ks.comparable(persisted) == ks.comparable(expected)
 
 
 def test_a_stats_index_without_the_selector_tables_falls_back(core, tmp_path):

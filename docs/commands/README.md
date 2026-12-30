@@ -9,6 +9,7 @@ One page per subcommand. Pages follow a consistent shape:
 | Command | Page |
 | --- | --- |
 | `setup` | [setup.md](setup.md) — install cctally into Claude Code (hooks + symlinks) |
+| `data-dir` | [data-dir.md](data-dir.md) — show where the data is, or move it to another folder or disk |
 | `hook-tick` | [hook-tick.md](hook-tick.md) — internal per-fire runtime (invoked by hooks) |
 | `record-usage` | [record-usage.md](record-usage.md) |
 | `refresh-usage` | [refresh-usage.md](refresh-usage.md) — manual OAuth usage-API refresh |

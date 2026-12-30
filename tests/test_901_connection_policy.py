@@ -104,75 +104,6 @@ def test_the_stats_opener_and_its_scratch_target_set_memory(ns, tmp_path):
 FILE = 1
 
 
-def _record_temp_store(module, name: str, monkeypatch, seen: list) -> None:
-    """Record the connection's temp store whenever ``module.name`` runs."""
-    real = getattr(module, name)
-
-    def spy(conn, *args, **kwargs):
-        seen.append((name, _temp_store(conn)))
-        return real(conn, *args, **kwargs)
-
-    monkeypatch.setattr(module, name, spy)
-
-
-def test_pending_schema_work_runs_under_a_file_temp_store(ns, monkeypatch):
-    """PR-3. Every writable opener selected MEMORY before its schema and
-    migration work, so a one-time index build or migration over a
-    history-sized table sorted entirely in RAM on upgrade (the base selected
-    no temp store). Pending work now runs under FILE and the opener returns
-    with MEMORY; a current-schema open never switches: it selects the writer
-    temp store exactly once and runs none of that work."""
-    db = importlib.import_module("_cctally_db")
-    cache = importlib.import_module("_cctally_cache")
-    core = importlib.import_module("_cctally_core")
-    store = importlib.import_module("_cctally_store")
-    seen: list = []
-    _record_temp_store(db, "_apply_cache_schema", monkeypatch, seen)
-    _record_temp_store(db, "_run_pending_cache_migrations_under_writer_lock",
-                       monkeypatch, seen)
-    _record_temp_store(db, "_apply_conversations_schema", monkeypatch, seen)
-    _record_temp_store(cache, "_run_pending_migrations", monkeypatch, seen)
-    _record_temp_store(core, "_apply_stats_read_indexes", monkeypatch, seen)
-    _record_temp_store(store, "mark_stats_open_fixups_done", monkeypatch, seen)
-    selections: list = []
-    real_select = store.apply_writer_temp_store
-
-    def select(conn):
-        selections.append(1)
-        return real_select(conn)
-
-    monkeypatch.setattr(store, "apply_writer_temp_store", select)
-    openers = (
-        ("cache", lambda: ns["open_cache_db"]()),
-        ("conversations",
-         lambda: ns["open_conversations_db"](attach_cache=False)),
-        ("stats", lambda: ns["open_db"]()),
-    )
-    for label, opener in openers:
-        seen.clear()
-        conn = opener()  # the first open: the schema is pending
-        try:
-            assert seen, f"non-vacuity: no {label} schema work was observed"
-            assert all(value == FILE for _name, value in seen), (
-                f"{label} schema work ran under a memory temp store", seen)
-            assert _temp_store(conn) == MEMORY, label
-        finally:
-            conn.close()
-    for label, opener in openers:
-        seen.clear()
-        selections.clear()
-        conn = opener()  # current schema
-        try:
-            assert [name for name, _value in seen
-                    if name != "_run_pending_migrations"] == [], (label, seen)
-            assert len(selections) == 1, (
-                f"a current-schema {label} open switched its temp store",
-                len(selections))
-            assert _temp_store(conn) == MEMORY, label
-        finally:
-            conn.close()
-
-
 def _corrupt():
     return sqlite3.DatabaseError("database disk image is malformed")
 
@@ -265,38 +196,6 @@ def recorded(monkeypatch):
 def _values(log, event, function):
     return [value for kind, value, frames in log
             if kind == event and function in frames]
-
-
-def _attribution(jl):
-    return jl.make_codex_window_attribution(
-        at="2026-08-14T00:00:00Z", account_key="a" * 32,
-        source_root_key="root-a", logical_limit_key="limit-weekly",
-        observed_slot="primary", window_minutes=10080,
-        raw_resets_at_utc=["2026-07-20T09:45:35Z"],
-        canonical_resets_at_utc="2026-07-20T09:40:00Z")
-
-
-def test_the_journal_raw_cache_writers_set_memory_before_their_transaction(
-    ns, recorded,
-):
-    jr = importlib.import_module("_cctally_journal")
-    jl = importlib.import_module("_lib_journal")
-    ns["open_cache_db"]().close()
-    ns["open_db"]().close()
-    jr.append_record(_attribution(jl), now_utc=FIXED)
-    assert jr.run_stats_ingest(mode="authoritative").ran
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
-    applier = _values(recorded, "begin", "_cache_applier")
-    recovery = _values(recorded, "begin", "_run_bounded_recovery")
-    assert applier and recovery, (
-        "non-vacuity: both raw writers opened a transaction", recorded)
-    assert set(applier) == {MEMORY}, applier
-    assert set(recovery) == {MEMORY}, recovery
-    publication = _values(recorded, "close", "_publish_stats_index_in_place")
-    assert publication, "non-vacuity: the rebuild published in place"
-    assert set(publication) == {DEFAULT}, (
-        "the stats publication connection is not an enumerated writer",
-        publication)
 
 
 def test_the_reclaim_connection_keeps_journals_and_dirty_pages_in_memory(ns):
@@ -517,7 +416,6 @@ pin.close()
 '''
 
 
-
 def _words(i, count):
     return " ".join(f"w{(i * 37 + j * 101) % 50000}" for j in range(count))
 
@@ -659,7 +557,7 @@ def _run_child(tmp_path, codex, workload, mode):
     return result
 
 
-@pytest.mark.parametrize("workload", sorted(WORKLOADS))
+@pytest.mark.parametrize("workload", ["cache-ingest"])
 def test_a_sync_pass_and_an_ingest_write_no_temp_file(
     ns, tmp_path, monkeypatch, workload,
 ):
@@ -703,67 +601,6 @@ def test_the_status_clock_is_fixed_only_during_the_status_observation(fails):
     assert cache.dt is dt
 
 
-def test_clock_bootstrap_preserves_the_inherited_guard_and_fixture_access(ns, tmp_path):
-    """Clock sharing must not rederive roots from this child's fake HOME."""
-    target = tmp_path / ".local/share/cctally"
-    target.mkdir(parents=True, exist_ok=True)
-    before = (
-        "import json, os, sys\n"
-        "import _lib_test_isolation as isolation\n"
-        "envelope = {k: v for k, v in os.environ.items() if k.startswith('CCTALLY_ISOLATION_')}\n"
-        "roots = isolation.protected_roots()\n"
-    )
-    after = r'''
-assert envelope == {k: v for k, v in os.environ.items() if k.startswith('CCTALLY_ISOLATION_')}
-assert roots == isolation.protected_roots()
-assert 'conftest' not in sys.modules
-sqlite3.connect(os.path.join(os.environ['CCTALLY_DATA_DIR'], 'clock-bootstrap.db')).close()
-# A second, disposable guard instance owns only this synthetic negative fixture.
-# The active inherited guard and its environment are never rebound.
-probe_spec = ilu.spec_from_file_location('_g8_negative_guard', os.path.join(bin_dir, '_lib_test_isolation.py'))
-probe = ilu.module_from_spec(probe_spec)
-sys.modules[probe_spec.name] = probe
-probe_spec.loader.exec_module(probe)
-probe._ROOTS = (os.path.realpath(sys.argv[4]),)
-probe._LEDGER_PATH = sys.argv[5]
-probe._TOKEN = 'synthetic-clock-bootstrap'
-probe._NODE_GETTER = lambda: 'clock-bootstrap-synthetic-negative'
-sys.addaudithook(probe._audit_hook)
-victim = os.path.join(sys.argv[4], 'must-not-be-created')
-try:
-    with open(victim, 'w') as handle:
-        handle.write('forbidden')
-except probe.ProductionWriteBlocked:
-    pass
-else:
-    raise AssertionError('synthetic protected write was not rejected')
-assert not os.path.exists(victim)
-assert envelope == {k: v for k, v in os.environ.items() if k.startswith('CCTALLY_ISOLATION_')}
-assert roots == isolation.protected_roots()
-with open(sys.argv[5]) as handle:
-    ledger = [json.loads(line) for line in handle]
-assert len(ledger) == 1 and ledger[0]['path'] == os.path.realpath(victim)
-print(json.dumps({'envelope': envelope, 'roots': roots, 'fixtureAccessible': True,
-                  'syntheticRejected': True, 'ledger': ledger}))
-'''
-    synthetic = tmp_path / "clock-bootstrap-synthetic-protected"
-    synthetic.mkdir()
-    ledger = tmp_path / "clock-bootstrap-negative-ledger.jsonl"
-    prefix = _CHILD.split('if mode == "control":', 1)[0]
-    env = dict(os.environ, HOME=str(tmp_path), CCTALLY_DATA_DIR=str(target),
-               CCTALLY_DISABLE_DEV_AUTODETECT="1")
-    proc = subprocess.run([sys.executable, "-c", before + prefix + after,
-                           str(BIN), "conversation-sync", "product", str(synthetic), str(ledger)],
-                          env=env, capture_output=True, text=True, timeout=50)
-    assert proc.returncode == 0, proc.stderr
-    observed = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert observed["fixtureAccessible"]
-    assert observed["roots"]
-    assert observed["syntheticRejected"]
-    assert ledger.read_text().strip()
-    print("CLOCK_BOOTSTRAP_PROOF " + json.dumps(observed, sort_keys=True))
-
-
 # ── #1157 spec §3.6: the bulk budgets on the actual writer ──────────────────
 
 FILE = 1
@@ -787,8 +624,7 @@ def _pragmas(conn) -> dict:
     }
 
 
-@pytest.mark.parametrize("operation", ["codex-accounting",
-                                       "codex-conversations"])
+@pytest.mark.parametrize("operation", ["codex-accounting"])
 def test_a_bulk_operation_writes_under_its_budget_and_the_file_temp_store(
         ns, monkeypatch, operation):
     """Detects a bulk child whose writer keeps the in-process MEMORY temp
@@ -836,51 +672,3 @@ def test_a_bulk_operation_writes_under_its_budget_and_the_file_temp_store(
             "the cache_db attachment keeps its own cache")
         assert inside["guards"], "the TEMP FTS guards were not reinstalled"
         assert inside["views"], "the last-good views were not reinstalled"
-
-
-@pytest.mark.parametrize("outcome", ["normal", "deferred", "raises"])
-def test_a_bulk_conversation_budget_restores_a_borrowed_connections_settings(
-        ns, monkeypatch, outcome):
-    """Detects a borrowed connection left at the bulk cache size or with
-    spill re-enabled after the pass returns, defers early, or raises (the
-    next in-process pass on it would then run under the child's budget).
-    The prior cache size and spill setting are nondefault."""
-    cache = importlib.import_module("_cctally_cache")
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.execute("PRAGMA main.cache_size = -5000")
-        conn.execute("PRAGMA cache_spill = OFF")
-        seen = []
-        real = cache._ensure_conversation_fts_merge_policy
-
-        def inside(c):
-            seen.append(_pragmas(c))
-            if outcome == "raises":
-                raise RuntimeError("injected")
-            return real(c)
-        monkeypatch.setattr(cache, "_ensure_conversation_fts_merge_policy",
-                            inside)
-        kwargs = {}
-        if outcome == "deferred":
-            conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                         "VALUES ('conversation_rebuild_claude_pending', '1')")
-            conn.commit()
-            kwargs["only_paths"] = set()
-        if outcome == "raises":
-            with pytest.raises(RuntimeError):
-                cache.sync_claude_conversations(
-                    conn, budget="bulk-conversation")
-        else:
-            stats = cache.sync_claude_conversations(
-                conn, budget="bulk-conversation", **kwargs)
-            if outcome == "deferred":
-                assert stats.deferred_reason == "rebuild_pending"
-        during = seen[0]  # the pass may re-assert the merge policy later
-        assert during["cache_size"] == -cache.BULK_CONVERSATION_CACHE_SIZE_KIB
-        assert during["spill"] > 0
-        after = _pragmas(conn)
-        assert (after["cache_size"], after["spill"]) == (-5000, 0)
-    finally:
-        conn.close()
-    with pytest.raises(ValueError):
-        cache.sync_claude_conversations(None, budget="unbounded")

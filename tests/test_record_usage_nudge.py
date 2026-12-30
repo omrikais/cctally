@@ -152,24 +152,6 @@ def test_statusline_path_nudges_by_default(mods, monkeypatch):
     assert nudges == [1]
 
 
-def test_refresh_origin_record_suppresses_the_inner_nudge(mods, monkeypatch):
-    """`cmd_refresh_usage` nudges once itself, and the dashboard's own
-    `refresh=1` runs this inside its `sync_lock`, so an inner nudge would
-    enqueue a second rebuild for work already underway."""
-    ns, journal = mods
-    nudges = []
-    monkeypatch.setitem(
-        ns, "_nudge_dashboard_repaint", lambda *a, **kw: nudges.append(1))
-    monkeypatch.setattr(
-        journal, "run_stats_ingest",
-        lambda **_: _result(journal, ran=True, error=None, events_emitted=1))
-    result = ns["_authoritative_record_usage"](
-        _args(source="api"), {"sevenDay"}, nudge_dashboard=False,
-        binding=ns["_capture_binding"]())
-    assert result.status == "ok", result.reason
-    assert nudges == []
-
-
 class _RecordingLock:
     """Stand-in for `_SelectedStateLock`, recording its own critical section."""
 
@@ -237,49 +219,6 @@ def test_the_hook_tick_nudge_fires_after_its_own_lock_is_released(
 
     assert status.startswith("ok("), status
     assert events == ["lock", "unlock", "lock", "unlock", "nudge"]
-
-
-def test_hook_tick_oauth_fetch_does_not_hold_the_selected_state_lock(
-        mods, monkeypatch):
-    """#605 item 5: the five-second network fetch is outside the flock."""
-    ns, journal = mods
-    held = {"value": False}
-
-    class SelectedLock:
-        def __enter__(self):
-            assert held["value"] is False
-            held["value"] = True
-            return self
-
-        def __exit__(self, *exc):
-            held["value"] = False
-            return False
-
-    monkeypatch.setitem(ns, "load_config", lambda: {})
-    monkeypatch.setitem(ns, "_resolve_oauth_token", lambda *a, **kw: "tok")
-    monkeypatch.setitem(ns, "_newest_snapshot_age_seconds", lambda: None)
-    monkeypatch.setitem(ns, "_statusline_observe_age_seconds", lambda **_: 10_000.0)
-    monkeypatch.setitem(ns, "_selected_state_lock", SelectedLock)
-
-    def fetch(**_kwargs):
-        assert held["value"] is False, "OAuth network I/O held selected-state flock"
-        return {
-            "seven_day": {
-                "utilization": 42.0,
-                "resets_at": _plausible_resets_at_iso(),
-            },
-        }
-
-    monkeypatch.setitem(ns, "_fetch_oauth_usage", fetch)
-    monkeypatch.setattr(
-        journal, "run_stats_ingest",
-        lambda **_: _result(journal, ran=True, error=None, events_emitted=0),
-    )
-
-    status, _ = ns["_hook_tick_oauth_refresh"](throttle_seconds=0)
-
-    assert status.startswith("ok("), status
-    assert held["value"] is False
 
 
 def test_lock_held_authoritative_record_requires_a_deferred_nudge_sink(

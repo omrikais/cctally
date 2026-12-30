@@ -11,7 +11,7 @@ There are no flat `antigravity-*` aliases. Reach the provider through this subgr
 ```
 cctally antigravity <command> [flags]
 
-<command> ∈ { daily, monthly, weekly, session, project, diff, range-cost, cache-report, quota }
+<command> ∈ { daily, monthly, weekly, session, project, diff, range-cost, cache-report, quota, percent-breakdown }
 ```
 
 ## Subcommands
@@ -27,6 +27,7 @@ cctally antigravity <command> [flags]
 | `cctally antigravity range-cost` | an absolute time range | `cctally range-cost --source antigravity` ([range-cost.md](range-cost.md)) |
 | `cctally antigravity cache-report` | date or session | `cctally cache-report --source antigravity` ([cache-report.md](cache-report.md)) |
 | `cctally antigravity quota …` | quota bucket and reset cycle | cctally-only ([antigravity-quota.md](antigravity-quota.md)) |
+| `cctally antigravity percent-breakdown` | integer-percent crossings of one cycle | cctally-only ([antigravity-percent-breakdown.md](antigravity-percent-breakdown.md)) |
 
 The analytics leaves share the flat command's parser and handler with the source pinned, so they do not accept a `--source` flag. The `quota` leaves read the quota the `agy` CLI reports to its status line once [`cctally setup --antigravity`](setup.md#antigravity-status-line---antigravity) is installed; `report --source antigravity` and `budget --vendor antigravity` are the [report](report.md#antigravity) and [budget](budget.md#antigravity-budget) counterparts.
 
@@ -140,3 +141,4 @@ cctally antigravity cache-report --by-session
 - [`cache-sync`](cache-sync.md) for `--source antigravity`
 - [`pricing-check`](pricing-check.md) for the Antigravity pricing leg
 - [`antigravity quota`](antigravity-quota.md) and [`setup --antigravity`](setup.md#antigravity-status-line---antigravity) for quota
+- [`antigravity percent-breakdown`](antigravity-percent-breakdown.md) and [`setup --antigravity-hooks`](setup.md#antigravity-appide-quota-hooks---antigravity-hooks) for per-percent cost milestones across CLI, App and IDE

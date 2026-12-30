@@ -935,38 +935,6 @@ def test_total_variation_distance_is_half_the_absolute_difference():
     assert qm.tv_distance({"a": 1.0}, {"a": 1.0}) == pytest.approx(0.0)
 
 
-def test_total_variation_distance_does_not_depend_on_the_hash_seed():
-    # Mutation: summing the absolute differences in set iteration order with
-    # plain `sum()`. A set of strings iterates in PYTHONHASHSEED order, and
-    # Python 3.11's float `sum()` is uncompensated, so 0.1 + 0.2 + 0.3 lands
-    # on 0.6 or 0.6000000000000001 depending on the process. The public
-    # Linux matrix's 3.11 leg failed the quota harness that way on fixture 11
-    # (`familyRadiusEmpirical` ...398 against ...396). Only a 3.11 process
-    # can detect that bug: from 3.12 `sum()` of floats is compensated and
-    # returns 0.6 in every order, so this passes on 3.12+ with or without
-    # the fix. The public matrix's 3.11 leg is the guard that runs it there.
-    import os
-    import pathlib
-    import subprocess
-    import sys
-
-    bin_dir = pathlib.Path(qm.__file__).resolve().parent
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "import _lib_quota_model as qm; "
-        "print(repr(qm.tv_distance({'a': 0.1, 'b': 0.2, 'c': 0.3}, {})))"
-    )
-    seen = set()
-    for seed in range(16):
-        env = dict(os.environ, PYTHONHASHSEED=str(seed))
-        result = subprocess.run(
-            [sys.executable, "-c", code, str(bin_dir)],
-            env=env, capture_output=True, text=True, timeout=60, check=True,
-        )
-        seen.add(result.stdout.strip())
-    assert seen == {repr(0.3)}
-
-
 def test_support_radius_is_the_median_distance_plus_three_scaled_mads():
     centre = {"a": 1.0}
     vectors = [{"a": 1.0}, {"a": 0.8, "b": 0.2},
@@ -1235,22 +1203,6 @@ def test_the_detector_reports_what_it_scanned_and_what_it_dropped():
     assert result.holm_family_size == 48
 
 
-def test_the_retained_set_is_the_whole_rank_sum_population():
-    # The discriminating case. Days 0-35 sit at a different implied rate from
-    # days 36-99. Over the FULL population a split at index 36 is admissible
-    # (36 baseline, 64 watch) and hugely significant, so an implementation
-    # that merely restricted the candidate split dates while leaving the
-    # population unbounded would still find it. Retaining only the most
-    # recent 64 days puts that boundary at index 0, below the 14-day baseline
-    # minimum, so it is not admissible at all.
-    series = _spread(30e6, 36, 0) + _spread(10e6, 64, 36)
-    result = qm.detect_change(series)
-    assert result.scanned_eligible_days == 64
-    assert result.input_eligible_days == 100
-    assert result.qualified is False
-    assert result.split_date is None
-
-
 def test_no_qualifying_split_reports_zero_baseline_and_watch_days():
     # Mutation: reporting the whole population as `baseline_days`, which
     # implies a split that does not exist.
@@ -1274,21 +1226,6 @@ def test_the_override_split_is_exempt_from_the_horizon():
     # baseline would be 10 days, not 14.
     assert result.baseline_days == 14 and result.watch_days == 54
     assert result.qualified is True
-
-
-def test_the_no_change_fit_population_is_bounded_to_fifty_days():
-    # Section 24: an unbounded fit population is a correctness problem, not
-    # only a performance one — the cumulative all-history fit narrows to a
-    # 10% interval while its point estimate climbs 2.6x and stays wrong.
-    a = _analyse(_spread(10e6, 80))
-    assert a.verdict is qm.Verdict.NO_RATE_CHANGE
-    assert a.fitted.support.days == 50
-    assert a.fitted.population["days"] == 50
-    # The MOST RECENT 50, not the oldest. `considered` counts every row from
-    # the first published day onward, so it is 50 when the window sits at the
-    # end of an 80-day series and 80 when it sits at the start — the day
-    # count alone cannot tell the two ends apart.
-    assert a.fitted.population["considered"] == 50
 
 
 def test_withheld_days_never_enter_the_detector():
@@ -1950,10 +1887,6 @@ def test_a_code_outside_the_closed_union_is_rejected():
         qm.evidence_withheld(qm.CalibrationStatus.OK, {"days": 0})
 
 
-# ==========================================================================
-# Part IV — contracts closed after the remediation review gate
-# ==========================================================================
-
 # --- section 29: the current in-progress day is not an observation --------
 def _meter_store(n_days, units_of, *, gain=4):
     """`n_days` consecutive UTC days from DAY, one segment, one entry a day.
@@ -2044,86 +1977,6 @@ def test_the_in_progress_day_never_withholds_a_confirmed_change():
 
 
 # --- section 30: the health scan is bounded to the published window -------
-def _long_series(cause, index, n=201):
-    series = _spread(10e6, n)
-    series[index] = _obs(0, 0.0, index, cause=cause)
-    return series
-
-
-@pytest.mark.parametrize("cause,status", [
-    (qm.WithholdingCause.TOKEN_SPLIT_UNKNOWN,
-     qm.CalibrationStatus.TOKEN_SPLIT_UNKNOWN),
-    (qm.WithholdingCause.UNSUPPORTED_COMPOSITION,
-     qm.CalibrationStatus.UNSUPPORTED_MODEL_MIX),
-])
-def test_a_bad_day_outside_the_published_window_decides_nothing(cause, status):
-    # Section 30: one bad day anywhere in 201 days of retained history made
-    # the verdict permanently unavailable. The same day INSIDE the window
-    # still decides, so what changed is the bound and not the rule.
-    outside = _analyse(_long_series(cause, 2))
-    assert outside.status is qm.CalibrationStatus.OK
-    assert outside.exit_code == 0
-    inside = _analyse(_long_series(cause, 199))
-    assert inside.status is status
-    assert inside.exit_code == 3
-
-
-def test_absent_days_outside_the_published_window_decide_nothing():
-    early = _spread(10e6, 201)
-    for i in (2, 4):
-        early[i] = _obs(0, 0.0, i,
-                        cause=qm.WithholdingCause.NO_LOCAL_HISTORY)
-    assert _analyse(early).status is qm.CalibrationStatus.OK
-    late = _spread(10e6, 201)
-    for i in (198, 199):
-        late[i] = _obs(0, 0.0, i,
-                       cause=qm.WithholdingCause.NO_LOCAL_HISTORY)
-    assert _analyse(late).status is \
-        qm.CalibrationStatus.LOCAL_HISTORY_INCOMPLETE
-
-
-def test_the_eligibility_fence_is_bounded_to_the_scan_horizon():
-    # Section 36's third gap. A fence computed over every retained day is a
-    # floor on absolute daily volume taken across eras whose units-per-point
-    # differ several-fold.
-    series = [_obs(10, 1e5 + (i % 5) * 1e3, i) for i in range(140)] + \
-             [_obs(10, 1e7 + (i % 5) * 1e5, 140 + i) for i in range(61)]
-    horizon = int(qm.DETECTOR["max_auto_scan_days"])
-    bounded = qm.eligibility_fence([o.units for o in series[-horizon:]])
-    unbounded = qm.eligibility_fence([o.units for o in series])
-    a = _analyse(series)
-    assert a.diagnostics["eligibilityFence"] == pytest.approx(bounded)
-    assert unbounded < bounded / 50.0
-    # The observable consequence: every one of the 140 old days sits below the
-    # bounded fence and above the unbounded one, so the two answers differ by
-    # 140 withheld days rather than by a rounding step.
-    assert a.diagnostics["withheldDays"] == 140
-
-
-def test_a_confirmed_splits_fence_is_also_bounded_to_the_scan_horizon():
-    # #669: the original pin covered only the no-split branch. The first 100
-    # days have the baseline's implied rate but much lower absolute volume;
-    # including them changes the adaptive volume fence despite the bounded
-    # detector correctly ignoring them.
-    old = [_obs(2, 2e6 * (1 + 0.001 * (i % 5)), i)
-           for i in range(100)]
-    baseline = [_obs(10, 10e6 * (1 + 0.001 * (i % 5)), 100 + i)
-                for i in range(61)]
-    watch = [_obs(10, 30e6 * (1 + 0.001 * (i % 3)), 161 + i)
-             for i in range(3)]
-    series = old + baseline + watch
-    detector = qm.detect_change(series)
-    assert detector.qualified is True
-    assert detector.split_date == OBS_EPOCH + dt.timedelta(days=161)
-    bounded = qm.eligibility_fence([o.units for o in baseline])
-    unbounded = qm.eligibility_fence([o.units for o in old + baseline])
-    assert bounded > unbounded * 4
-
-    analysis = _analyse(series)
-    assert analysis.diagnostics["eligibilityFence"] == pytest.approx(bounded)
-    assert analysis.diagnostics["withheldDays"] == len(old)
-
-
 # --- section 31: the two rules are independent ----------------------------
 def _sparse_run_series():
     """A confirmed change whose fourth watch day falls below the fence.

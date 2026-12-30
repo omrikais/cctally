@@ -64,13 +64,14 @@ key, and it has three states rather than two:
 | `budget.codex.projected_enabled` | Boolean controlling the Codex projected-budget alert. | `false` | Yes | See [Codex budget leaf writes](#codex-budget-leaf-writes). |
 | `budget.codex.accounts` | JSON object of `{account ref: usd}`; each value a finite number greater than zero. | `{}` | No | Per-account Codex budgets. Refs are resolved to immutable account keys at write time. See [`account.md`](account.md). |
 | `telemetry.enabled` | Boolean. Opt-out for the anonymous install-count telemetry; absence is treated as ON. | `true` | No | Also disabled by `CCTALLY_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, and dev checkouts. `cctally telemetry off`/`on` is a thin wrapper over this key. See [`telemetry.md`](telemetry.md) and the [privacy page](../telemetry.md). |
+| `pricing.auto_update` | Boolean. Opt-out for fetched model prices; absence is treated as ON. | `true` | No | Also turned off by `CCTALLY_DISABLE_PRICING_UPDATES=1`, and in dev checkouts. `config get` without a key lists it only when it is set. See [Model price updates](#model-price-updates). |
 | `conversation.retention_days` | Positive integer, or `off` / `0` to keep transcripts forever. | `90` | No | How many days of conversation transcripts are retained in `cache.db`. Cost and usage history is never affected, and transcripts are re-derivable from the JSONL. A malformed persisted value resolves to the default. See [`cache-sync.md`](cache-sync.md#--prune-conversations) and [`db.md`](db.md#db-vacuum). |
 | `storage.artifact_retention` | JSON object bounding the on-disk evidence corruption recovery retains. Fields: `max_age_days`, `max_count_per_family`, `max_total_mib`, `min_free_mib` — each a positive integer or `null` to disable that rule — and `max_shape_examples`, a positive integer that is **never** nullable. Omitted fields inherit their default. At least one of `max_age_days`, `max_count_per_family` and `max_total_mib` must stay enabled. | `{"max_age_days": 30, "max_count_per_family": 20, "max_total_mib": 4096, "min_free_mib": 10240, "max_shape_examples": 8}` | No | A destructive-retention policy, managed through `cctally config` and `cctally db prune`, and never browser-writable. A malformed persisted block turns automatic reclamation OFF, FAILs `doctor`'s `db.retained_artifacts` leg, and makes `cctally db prune` exit 2 without deleting anything — cctally never falls back to a policy you did not write. Unclassified, active or referenced evidence is never deleted under any policy. See [`db.md`](db.md#db-prune). |
 | `codex.hook.ingest_budget_seconds` | Positive number, strictly below 20 (Codex kills a hook at 30 seconds). A value at or above the cap is rejected (exit 2) rather than clamped. | `5` | No | The wall-clock ceiling on the native Codex hook's rollout-ingest leg: the hook stops at the deadline, records where it stopped, and resumes there next tick. Applies to the hook path ONLY — `cctally cache-sync --source codex` always runs to completion. A malformed persisted value resolves to the default. Surfaced by `doctor`'s `data.codex_ingest_backlog` leg. |
 | `budget.antigravity` | Whole Antigravity budget object, or `null` for no Antigravity budget. `accounts` and `projected_enabled` are refused (exit 2): Antigravity budgets are vendor-wide. | `null` | No | Prefer `cctally budget set <amount> --vendor antigravity` or the leaf keys below. See [Antigravity budget](budget.md#antigravity-budget). |
 | `budget.antigravity.amount_usd` | Finite decimal strictly greater than zero. | `null` | No | Writing it creates a missing Antigravity block with every default below; unsetting it removes the whole block. See [Antigravity budget](budget.md#antigravity-budget). |
 | `budget.antigravity.period` | `calendar-week` or `calendar-month`; Antigravity has no subscription week. | `calendar-month` | No | See [Antigravity budget](budget.md#antigravity-budget). |
-| `budget.antigravity.alerts_enabled` | Boolean (`true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`). | `true` | No | Alerts fire only while [`setup --antigravity`](setup.md#antigravity-status-line---antigravity) is installed. See [Antigravity budget](budget.md#antigravity-budget). |
+| `budget.antigravity.alerts_enabled` | Boolean (`true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`). | `true` | Yes | The dashboard switch is available once an amount is set. Alerts fire only while [`setup --antigravity`](setup.md#antigravity-status-line---antigravity) is installed. See [Antigravity budget](budget.md#antigravity-budget). |
 | `budget.antigravity.alert_thresholds` | Comma-separated base-10 integers in `[1,100]`; sorted and deduplicated, empty string means `[]`. | `90,100` | No | See [Antigravity budget](budget.md#antigravity-budget). |
 
 `cache_report.anomaly_threshold_pp` is deliberately **not** in this table. The
@@ -206,6 +207,29 @@ config never fails a later read):
 
 An invalid value exits 2 with `cctally: alerts config error: …` and
 leaves the stored config untouched.
+
+## Model price updates
+
+Every cctally version has complete model prices built in. An installed copy also downloads newer prices, so that a new model has a cost and a changed price takes effect without an upgrade. This is on by default.
+
+Turn it off in one of two ways:
+
+```bash
+cctally config set pricing.auto_update false   # saved
+export CCTALLY_DISABLE_PRICING_UPDATES=1       # for the processes that get this variable
+```
+
+- **What is downloaded.** One public file, `https://raw.githubusercontent.com/omrikais/cctally-pricing/main/v1/pack.json`. It holds the prices of all Claude, Codex and Antigravity models with their dates, and nothing that cctally runs. cctally checks the complete file and ignores one that is damaged, older than its own prices or made for a newer version.
+- **When.** At most once every 6 hours, in the background, after a command or while the dashboard is open. A failed download changes nothing: cctally keeps the last good prices and tries again after 6 hours.
+- **What is sent.** Nothing about you, your usage, your version or your installation. The request is a plain download with the name `cctally-pricing-update`. Like every web server, GitHub sees the address it comes from.
+- **What uses the new prices.** Every command that starts after the download. An open dashboard restarts itself, and a notice on the page says that new prices are in use. When the version that you install has newer prices built in, those are used.
+- **What stays.** Closed 5-hour blocks, percent milestones and recorded alerts keep the amount that was recorded at the time.
+
+`cctally doctor` shows the date of the prices in use, where they came from and how the last download went.
+
+After you turn updates off, cctally uses the prices built into its version again, and an open dashboard restarts to use them. The environment variable is read when a process starts, so restart the dashboard yourself after you set it. The built-in prices can be older than the ones that were used for the stored conversation costs. In that case cctally does not overwrite the stored costs, and the conversation list computes each cost when it is shown, with the built-in prices. This also happens after you install an earlier version. It ends when you turn updates on again or install a version with prices at least as new.
+
+In a git checkout of cctally, updates are always off.
 
 ## How `display.tz` interacts with subcommands
 

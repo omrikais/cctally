@@ -1,6 +1,8 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { _resetForTests, dispatch, getState } from './store';
+import { _resetForTests, dispatch, getState, updateSnapshot } from './store';
 import { SOURCE_STORAGE_KEY } from './sourcePrefs';
+import type { Envelope } from '../types/envelope';
 
 beforeEach(() => {
   localStorage.clear();
@@ -53,5 +55,53 @@ describe('store activeSource — SET_ACTIVE_SOURCE', () => {
     // A no-op action must not touch activeSource.
     dispatch({ type: 'CLOSE_MODAL' });
     expect(getState().activeSource).toBe('codex');
+  });
+});
+
+// #1146 §6.10 — someone who uses only Codex or Antigravity must not land on an
+// empty Claude tab, and nobody's own choice may be replaced.
+describe('store activeSource — first visit', () => {
+  let frames = 0;
+  const frame = (over: Record<string, unknown>): void => {
+    frames += 1;
+    updateSnapshot({
+      generated_at: `2026-08-16T00:00:00.${String(frames).padStart(3, '0')}Z`,
+      sources: {}, ...over,
+    } as unknown as Envelope);
+  };
+  const pending = { default_source: 'claude', default_source_pending: true };
+
+  it('waits while the server is undecided, then adopts its default once without saving it', () => {
+    frame({ ...pending, hydrating: true });
+    frame(pending);
+    expect(getState().activeSource).toBe('claude');
+    frame({ default_source: 'antigravity' });
+    expect(getState().activeSource).toBe('antigravity');
+    expect(localStorage.getItem(SOURCE_STORAGE_KEY)).toBeNull();
+    // A later frame with another answer does not move the page again.
+    frame({ default_source: 'codex' });
+    expect(getState().activeSource).toBe('antigravity');
+  });
+
+  it.each(['claude', 'codex', 'antigravity', 'all'] as const)(
+    'a saved %s wins over the default', (saved) => {
+      localStorage.setItem(SOURCE_STORAGE_KEY, saved);
+      _resetForTests();
+      frame({ default_source: saved === 'codex' ? 'antigravity' : 'codex' });
+      expect(getState().activeSource).toBe(saved);
+    });
+
+  it.each(['claude', 'codex', 'all'] as const)(
+    'choosing %s while the page still loads is saved and ends the adoption', (choice) => {
+      frame({ ...pending, hydrating: true });
+      dispatch({ type: 'SET_ACTIVE_SOURCE', source: choice });
+      expect(localStorage.getItem(SOURCE_STORAGE_KEY)).toBe(choice);
+      frame({ default_source: 'antigravity' });
+      expect(getState().activeSource).toBe(choice);
+    });
+
+  it.each(['all', 'unheard-of', undefined])('ignores %s as a default', (value) => {
+    frame({ default_source: value });
+    expect(getState().activeSource).toBe('claude');
   });
 });

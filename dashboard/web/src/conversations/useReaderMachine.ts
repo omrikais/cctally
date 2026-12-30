@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
   createPagingGates, createOpenLifecycle, createFollowController,
   type PagingGates, type OpenLifecycle, type FollowController, type FollowMode,
@@ -22,6 +22,8 @@ import {
 export interface FollowSurface {
   openChanged(intentKind: 'anchor' | 'restore' | 'tail' | null): void;
   landed(target: 'top' | 'bottom'): void;
+  layoutMoved(): void;
+  userScrolled(): void;
   settle(): void;
 }
 
@@ -41,7 +43,12 @@ export interface ReaderMachine {
   follow: FollowSurface;
 }
 
-export function useReaderMachine(sessionId: string): ReaderMachine {
+/** `openingSettledRef` answers the follow controller's `openingSettled()` from the
+ *  reader's DOM and store state (read live, so it may be assigned after this hook). */
+export function useReaderMachine(
+  sessionId: string,
+  openingSettledRef: MutableRefObject<() => boolean>,
+): ReaderMachine {
   const gatesRef = useRef<PagingGates | null>(null);
   if (gatesRef.current == null) {
     gatesRef.current = createPagingGates({
@@ -58,15 +65,20 @@ export function useReaderMachine(sessionId: string): ReaderMachine {
   const lifecycle = lifecycleRef.current;
 
   // #281 S5 B1 — the follow-suspension controller (pure) + its React-state mirror.
-  // The controller holds the truth; `followMode` state is set ONLY when a
+  // The controller holds the truth; the state only triggers a render, and is set ONLY when a
   // transition actually changes the mode (the `prev === next ? prev : next`
   // guard), so threading `followMode`/`follow` never churns a memoized context.
+  const [, setFollowMode] = useState<FollowMode>('live');
   const followRef = useRef<FollowController | null>(null);
   if (followRef.current == null) {
-    followRef.current = createFollowController();
+    followRef.current = createFollowController({
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: (id) => window.clearTimeout(id),
+      openingSettled: () => openingSettledRef.current(),
+      onQuietRelease: () => setFollowMode('live'),
+    });
   }
   const followController = followRef.current;
-  const [followMode, setFollowMode] = useState<FollowMode>('live');
   const syncFollow = useCallback(() => {
     const next = followController.followMode();
     setFollowMode((prev) => (prev === next ? prev : next));
@@ -74,6 +86,8 @@ export function useReaderMachine(sessionId: string): ReaderMachine {
   const follow = useMemo<FollowSurface>(() => ({
     openChanged: (intentKind) => { followController.openChanged(intentKind); syncFollow(); },
     landed: (target) => { followController.landed(target); syncFollow(); },
+    layoutMoved: () => followController.layoutMoved(),   // never changes the mode itself
+    userScrolled: () => { followController.userScrolled(); syncFollow(); },
     settle: () => { followController.settle(); syncFollow(); },
   }), [followController, syncFollow]);
 
@@ -95,10 +109,12 @@ export function useReaderMachine(sessionId: string): ReaderMachine {
   }
   const generation = generationRef.current;
 
-  // Cancel the fallback timer on unmount (was the reader's dedicated
-  // arm-fallback-timer cleanup effect). dispose() only cancels the timer — it
+  // Cancel the fallback timer and the follow controller's quiet wait on unmount
+  // (was the reader's dedicated cleanup effect). dispose() only cancels a timer — it
   // never resets arming / run-token / latch state, so a StrictMode
   // setup→cleanup→setup rehearsal neither duplicates nor loses work.
-  useEffect(() => () => gates.dispose(), [gates]);
-  return { gates, lifecycle, generation, followMode, follow };
+  useEffect(() => () => { gates.dispose(); followController.dispose(); }, [gates, followController]);
+  // Read the mode from the controller, not from the mirror: a store dispatch in the
+  // same effect pass renders synchronously, before the mirror's own update (#1194).
+  return { gates, lifecycle, generation, followMode: followController.followMode(), follow };
 }

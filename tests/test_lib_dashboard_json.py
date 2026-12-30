@@ -22,7 +22,7 @@ def _peak_in_fresh_interpreter(setup: str, measured: str):
 
     tracemalloc traces every thread of its process. An xdist worker carries
     threads earlier tests left running, and their allocations land in the same
-    peak: #1180's broad run recorded 939,744 bytes for a body whose own peak is
+    peak: #1180's nightly run recorded 939,744 bytes for a body whose own peak is
     270,732, and an unrelated allocating thread alone lifts it to 730,000 and
     more. A fresh interpreter runs only the measured thread, so the peak is the
     encoder's own.

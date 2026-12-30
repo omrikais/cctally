@@ -242,12 +242,11 @@ def test_829_the_source_schema_version_moved_for_the_meaning_change():
     does meet a new server. `docs/cli-contract.md` calls a changed meaning
     breaking, and a partial that used to mean one thing now distinguishes two.
     """
-    assert lds.SOURCE_SCHEMA_VERSION == 14
+    assert lds.SOURCE_SCHEMA_VERSION == 15
 
 
 def _state_construction_sources():
-    """The files `_state_constructions` scans (#1025: the quick gate's
-    coverage check reads this list to keep the scan selected)."""
+    """The files `_state_constructions` scans."""
     return sorted(BIN.glob("*.py"))
 
 

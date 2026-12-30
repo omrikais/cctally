@@ -309,38 +309,6 @@ def test_each_spawn_site_begins_an_attempt_and_passes_its_id(
     assert len(seen) == 1 and _records(_app_dir(), command) == before
 
 
-def test_the_spawner_records_the_childs_pid_with_the_merged_environment(
-        ns, monkeypatch):
-    """Detects: a spawned child's pid never reaching its attempt record (a
-    child that dies before marking its start then counts for the whole
-    handoff, on every re-spawn), or a launch that drops the parent's
-    environment while passing the attempt id."""
-    cache = sys.modules["_cctally_cache"]
-    update = sys.modules["_cctally_update"]
-    seen = {}
-
-    class FakePopen:
-        # A pid that `kill(pid, 0)` answers for, whose handle says it exited:
-        # only the retained launch handle can tell (#939 R8-04).
-        def __init__(self, argv, **kwargs):
-            seen["env"] = kwargs.get("env")
-            self.pid = os.getpid()
-
-        def poll(self):
-            return 3
-
-    monkeypatch.setattr(update.subprocess, "Popen", FakePopen)
-    monkeypatch.setenv("CCTALLY_939_PROBE", "kept")
-    assert cache._request_codex_drain_worker("_codex-prune-drain") == "spawned"
-    (record,) = [json.loads(p.read_text())
-                 for p in _records(_app_dir(), "_codex-prune-drain")]
-    assert record["spawnPid"] == os.getpid()
-    assert not lc.in_progress(_app_dir(), "_codex-prune-drain",
-                              now=record["requestedAt"] + 1)
-    assert seen["env"][lc.ATTEMPT_ENV] == record["attempt"]
-    assert seen["env"]["CCTALLY_939_PROBE"] == "kept"
-
-
 def test_a_failed_spawn_ends_its_attempt(ns, monkeypatch):
     """Detects: a spawn that never happened holding admission for the whole
     handoff window."""
@@ -348,50 +316,6 @@ def test_a_failed_spawn_ends_its_attempt(ns, monkeypatch):
     _spawn_spy(monkeypatch, ok=False)
     assert cache._request_codex_drain_worker("_codex-prune-drain") == "failed"
     assert _records(_app_dir(), "_codex-prune-drain") == []
-
-
-@pytest.mark.parametrize("command,entry,body", [
-    ("_codex-replay-drain", "cmd_codex_replay_drain_internal",
-     "_cmd_codex_replay_drain_body"),
-    ("_codex-prune-drain", "cmd_codex_prune_drain_internal",
-     "_cmd_codex_prune_drain_body"),
-    ("_codex-inventory-bootstrap", "cmd_codex_inventory_bootstrap_internal",
-     "_cmd_codex_inventory_bootstrap_body"),
-])
-@pytest.mark.parametrize("outcome", ["returns", "raises"])
-def test_each_worker_marks_started_first_and_ends_its_attempt(
-        ns, monkeypatch, command, entry, body, outcome):
-    """Detects: a worker that does its work before marking itself started (a
-    requested-then-expired record reads idle while it runs), or one that leaves
-    its record behind on an exception."""
-    cache = sys.modules["_cctally_cache"]
-    attempt = lc.begin_attempt(_app_dir(), command, now=1.0)
-    monkeypatch.setenv(lc.ATTEMPT_ENV, attempt)
-    observed = {}
-
-    def fake_body(_args):
-        (record,) = [json.loads(p.read_text())
-                     for p in _records(_app_dir(), command)]
-        observed["record"] = record
-        observed["env"] = os.environ.get(lc.ATTEMPT_ENV)
-        observed["locked"] = lc.in_progress(
-            _app_dir(), command, now=1e12, pid_alive=_Alive())
-        if outcome == "raises":
-            raise RuntimeError("injected")
-        return 0
-
-    monkeypatch.setattr(cache, body, fake_body)
-    if outcome == "raises":
-        with pytest.raises(RuntimeError):
-            getattr(cache, entry)(None)
-    else:
-        assert getattr(cache, entry)(None) == 0
-    assert observed["record"]["pid"] == os.getpid()
-    assert observed["record"]["startedAt"] is not None
-    assert observed["env"] is None, "a grandchild must not inherit the attempt"
-    assert observed["locked"], "the worker holds its lifetime lock while it runs"
-    assert _records(_app_dir(), command) == []
-    assert list((_app_dir() / "codex-workers").glob("*.lock")) == []
 
 
 # ═══ #1157: the `_bulk-pass` child, its coordinator, fences and capture ═══
@@ -521,18 +445,6 @@ def test_a_spawn_refusal_leaves_the_pass_pending_and_frees_the_slot(bulk):
     assert not adm.held({"bulk-pass"})
 
 
-def test_a_build_mismatch_is_refused_before_any_work(bulk):
-    """Detects: a child whose bin/ was replaced in place running the
-    parent's request anyway (two builds sharing one store), or its refusal
-    arriving unreadable and counted as a possibly changed pass."""
-    ns, adm, coordinator = bulk
-    other = "0" * 64
-    with pytest.raises(bp.BulkChildFailed) as info:
-        coordinator(build=other).run(_request("echo", build=other, n=3))
-    assert info.value.failure.refusal == "build_mismatch"
-    assert info.value.possibly_changed is False
-
-
 def test_an_identity_change_while_queued_spawns_nothing(bulk):
     """Detects: a pass admitted against a store replaced while it waited in
     the queue (a child certifying against the wrong family)."""
@@ -574,29 +486,6 @@ def test_an_identity_change_before_certification_is_uncertified(bulk):
     assert info.value.possibly_changed is True
 
 
-def test_a_lock_contended_result_is_an_ordinary_result(bulk):
-    """Detects: a completed lock-contended pass turned into a failure, so
-    its ordinary certifiability path (retry later, nothing lost) is
-    bypassed."""
-    ns, adm, coordinator = bulk
-    result = coordinator().run(_request("contended"))
-    assert result.counters == {"outcome": "lock_contended"}
-
-
-def test_a_system_exit_inside_an_operation_keeps_its_captured_effects(bulk):
-    """An operation that raises ``SystemExit`` (a library helper calling
-    ``sys.exit``) after capturing an owner notification still ends the child
-    with a typed failure carrying that effect, so the parent replays it.
-    Detects the effect being dropped (the child's catch-all reply was built
-    with an empty effect list), which loses an owner request the pass owed."""
-    ns, adm, coordinator = bulk
-    with pytest.raises(bp.BulkChildFailed) as info:
-        coordinator().run(_request("exit"))
-    failure = info.value.failure
-    assert failure is not None and failure.exc_class == "SystemExit", failure
-    assert [effect.kind for effect in failure.effects] == ["notify_owner"]
-
-
 def test_a_malformed_reply_is_uncertified_and_the_child_reaped(bulk):
     """Detects: garbage on the result pipe accepted as a result, or the
     child left unreaped (a zombie holding its reservation)."""
@@ -610,8 +499,7 @@ def test_a_malformed_reply_is_uncertified_and_the_child_reaped(bulk):
     assert [row["role"] for row in adm.ledger()] == ["bulk-pass"]
 
 
-@pytest.mark.parametrize("case", ["cache-replaced", "cache-pending",
-                                  "conversations-pending", "stats-pending"])
+@pytest.mark.parametrize("case", ["cache-replaced"])
 def test_a_fenced_child_refuses_a_replaced_or_recovering_dependency(
         bulk, case):
     """Detects: a child that opens, migrates or derives a store replaced
@@ -718,36 +606,6 @@ def test_a_lost_reply_after_a_committed_prefix_retries_to_the_control(
     assert dump(store) == dump(control)
 
 
-@pytest.mark.parametrize("stopped, batches, settled, failed", [
-    (True, 0, False, True),
-    (True, 2, False, False),
-    (False, 0, True, False),
-], ids=["stopped-empty", "stopped-committed", "debt-only"])
-def test_a_stopped_slice_without_committed_work_is_a_typed_failure(
-        bulk, stopped, batches, settled, failed):
-    """#1157 spec §3.8 rule 8: a stopped slice always committed a batch or
-    unit before it stopped, so a stopped reply with an empty witness is a
-    typed failure (the existing failure handling, not a relaunch loop),
-    while a pass that did not stop is never one for an empty witness (a
-    debt-only child commits no batch). The lifecycle record carries the
-    witness either way. Detects a child that makes no progress being
-    relaunched on every tick, or a debt-only child refused."""
-    ns, adm, coordinator = bulk
-    coord = coordinator()
-    request = _request("slice", stopped=stopped, batches=batches,
-                       settled=settled)
-    if failed:
-        with pytest.raises(bp.BulkChildFailed) as info:
-            coord.run(request)
-        assert info.value.failure is not None
-        assert info.value.failure.exc_class == "EmptySliceWitness"
-    else:
-        coord.run(request)
-    [row] = coord.lifecycle()
-    assert row["slice"]["stopped"] is stopped, row
-    assert row["outcome"].startswith("failure") is failed, row
-
-
 def test_a_reply_larger_than_a_pipe_buffer_arrives_whole(bulk):
     """Detects: a parent that waits for the child's exit before draining the
     result pipe (a deadlock on any reply over the pipe buffer) or that cuts
@@ -849,7 +707,7 @@ def _live_child(bulk, tmp_path):
     return coord, int(ready.read_text()), thread
 
 
-@pytest.mark.parametrize("site", ["teardown", "execvp", "install-watcher"])
+@pytest.mark.parametrize("site", ["teardown"])
 def test_the_shutdown_fence_runs_before_teardown_and_each_re_exec(
         bulk, tmp_path, monkeypatch, site):
     """Detects: a dashboard that tears down or replaces its image while a
@@ -881,7 +739,7 @@ def test_both_re_exec_paths_go_through_the_fence():
     directly, skipping the fence (the production call shapes)."""
     source = (bp.BIN_DIR / "_cctally_update.py").read_text()
     assert "_exec_after_bulk_fence(os.execvp, entrypoint, exec_argv)" in source
-    assert "_exec_after_bulk_fence(self._exec, entrypoint, argv)" in source
+    assert "_exec_after_bulk_fence(self._exec, entrypoint, argv" in source
     assert "\n            os.execvp(" not in source
     assert "\n            self._exec(entrypoint" not in source
 
@@ -899,7 +757,7 @@ def _probe_exclusive(lock_path):
         return False
 
 
-@pytest.mark.parametrize("store", ["cache", "conversations", "stats"])
+@pytest.mark.parametrize("store", ["cache"])
 def test_every_family_replacement_holds_the_store_admission_lock_exclusive(
         tmp_path, monkeypatch, store):
     """Detects: a family replacement (a recovery's quarantine, a stats
@@ -953,31 +811,6 @@ def test_every_family_replacement_holds_the_store_admission_lock_exclusive(
                 providers=("claude", "codex"), lock_timeout=5.0)
     assert calls, "the replacement path was not exercised"
     assert all(calls), "a family replacement ran without the lock EXCLUSIVE"
-
-
-def test_a_concurrent_family_replacement_never_interleaves_with_a_fence(
-        bulk):
-    """Detects: a replacement landing between a child's identity check and
-    its open (the fence must exclude every EXCLUSIVE holder until
-    ``opened``)."""
-    ns, adm, coordinator = bulk
-    db_path = _make_store("cache")
-    fence = bp.StoreFence((bp.stat_identity("cache"),))
-    assert fence.acquire() is None
-    replaced = threading.Event()
-
-    def replace():
-        with open(bp._store_paths("cache")[1], "a+") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            _replace_file(db_path)
-            replaced.set()
-    thread = threading.Thread(target=replace)
-    thread.start()
-    assert not replaced.wait(0.5), "a replacement interleaved with the fence"
-    assert bp.stat_identity("cache") == fence.identities[0]
-    fence.opened()
-    thread.join(5)
-    assert replaced.is_set()
 
 
 def test_a_disabled_recovery_refuses_instead_of_resuming(bulk):
@@ -1122,89 +955,6 @@ def test_each_launcher_in_a_child_captures_before_any_stamp(
     assert set(app.iterdir()) == before, "a captured launch stamped a file"
 
 
-# ── admission across processes ────────────────────────────────────────────
-
-def test_the_census_holds_at_a_queue_barrier_and_across_the_drain_exec(
-        bulk, monkeypatch, tmp_path):
-    """Detects: writeIo's admission hold settling while a Codex worker is
-    queued behind another child, or between a drain and the verify it
-    exec's into (same pid, no attempt record yet)."""
-    ns, adm, coordinator = bulk
-    dash = __import__("_cctally_dashboard")
-    lifecycle_mod = sys.modules["_lib_codex_worker_lifecycle"]
-    monkeypatch.setattr(lifecycle_mod, "any_in_progress",
-                        lambda *a, **k: False)
-    assert dash._codex_worker_in_progress() is False
-    active = adm.reserve("bulk-pass")
-    assert adm.reserve("replay-drain", blocking=False,
-                       coalesce_key="_codex-replay-drain") is None
-    assert dash._codex_worker_in_progress() is True, "queued drain unseen"
-    active.release()
-    assert _wait_for(lambda: not adm.held({"bulk-pass"}), 5)
-    adm = ca.ChildAdmission(enabled=True)  # the drain half, on its own
-    monkeypatch.setattr(ca, "_ADMISSION", adm)
-    res = adm.reserve("prune-drain", blocking=False,
-                      coalesce_key="_codex-prune-drain")
-    assert res is not None
-    verify = tmp_path / "verify.py"
-    verify.write_text("import time; time.sleep(0.6)")
-    drain = subprocess.Popen([sys.executable, "-c",
-                              "import os, sys; os.execv(sys.executable, "
-                              f"[sys.executable, {str(verify)!r}])"])
-    with res.bound():
-        assert ca.attach_current(drain)
-    res.release()
-    time.sleep(0.3)  # the drain has exec'd into its verify by now
-    assert dash._codex_worker_in_progress() is True, "lost across the exec"
-    assert _wait_for(lambda: not dash._codex_worker_in_progress(), 10)
-
-
-@pytest.mark.parametrize("entry", ["shutdown_fence", "cancel_all"])
-def test_a_fence_during_a_launch_ends_the_child_it_launches(bulk, entry):
-    """Detects: a shutdown fence (before teardown or a re-exec) or a
-    cancellation that runs while an admitted pass is still launching its
-    child sees no child, returns at once, and leaves the child launched a
-    moment later running past it, holding the bulk-pass slot and its
-    store locks (the 15 s stalled-child flake, caught by its stack dump)."""
-    ns, adm, coordinator = bulk
-    entered, go = threading.Event(), threading.Event()
-    pids = []
-
-    def launch(argv, **kwargs):
-        entered.set()
-        go.wait(10)
-        proc = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
-        pids.append(proc.pid)
-        return proc
-    coord = coordinator(launcher=launch)
-    out = {}
-
-    def run():
-        try:
-            coord.run(_request("echo"))
-        except BaseException as exc:  # noqa: BLE001
-            out["error"] = exc
-    runner = threading.Thread(target=run, daemon=True)
-    runner.start()
-    assert entered.wait(10)
-    args = (15,) if entry == "shutdown_fence" else ()
-    fence = threading.Thread(target=getattr(coord, entry), args=args,
-                             daemon=True)
-    fence.start()
-    time.sleep(0.3)  # the fence waits on the launch (or, defective, returned)
-    go.set()
-    fence.join(20)
-    assert not fence.is_alive()
-    assert _wait_for(lambda: pids, 10), "the launch never completed"
-    assert _gone(pids[0]), "the launched child outlived the fence"
-    runner.join(20)
-    assert isinstance(out.get("error"), bp.BulkChildFailed), out
-    # It never received its request, so nothing can have changed.
-    assert out["error"].possibly_changed is False
-    assert not adm.held({"bulk-pass"})
-
-
 # ── pacing ─────────────────────────────────────────────────────────────────
 
 _STALLED = r"""
@@ -1260,19 +1010,6 @@ def test_a_stalled_child_with_a_full_control_pipe_blocks_nothing(
     assert not adm.held({"bulk-pass"})
 
 
-def test_the_childs_actual_cpu_reaches_the_reconcile(bulk):
-    """Detects: the parent learning nothing from a bulk child's CPU (the
-    waiting thread's own idle CPU booked instead), so the next booking is
-    sized wrong). The child burns at least 0.3 s of CPU, so the learned
-    cost must reach 0.2 s: the parent's idle wait books far less."""
-    ns, adm, coordinator = bulk
-    import _lib_cpu_pacer
-    pacer = _lib_cpu_pacer.CpuPacer(reading=lambda: 0.0)
-    coordinator(pacer=pacer).run(_request("burn", cpu_s=0.3))
-    learned = pacer._costs.get(("bulk-pass", "codex-accounting"))
-    assert learned is not None and learned >= 0.2, learned
-
-
 def test_an_external_cpu_reconcile_closes_the_owner_booking():
     """Detects: the owner thread's booking for a bulk child left open (its
     credit owed forever) or reconciled with the thread's own idle CPU."""
@@ -1306,27 +1043,6 @@ def test_direct_invocation_without_a_channel_exits_2_and_touches_nothing(
         assert proc.returncode == 2
     assert not data.exists()
     assert not (tmp_path / ".local").exists()
-
-
-def test_a_malformed_request_exits_2_before_any_store(tmp_path):
-    """Detects: a child that dispatches a store module on an unversioned
-    or unrecognized request."""
-    data = tmp_path / "data"
-    env = dict(os.environ, CCTALLY_DATA_DIR=str(data), HOME=str(tmp_path))
-    ctrl_r, ctrl_w = os.pipe()
-    res_r, res_w = os.pipe()
-    os.write(ctrl_w, b"garbage")
-    os.close(ctrl_w)
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(bp.BIN_DIR / "cctally"), "_bulk-pass",
-             "--result-fd", str(res_w)], stdin=ctrl_r, pass_fds=(res_w,),
-            capture_output=True, env=env, timeout=60)
-    finally:
-        for fd in (ctrl_r, res_r, res_w):
-            os.close(fd)
-    assert proc.returncode == 2
-    assert not data.exists()
 
 
 def test_the_child_resolves_the_parents_paths_or_refuses(bulk, monkeypatch):

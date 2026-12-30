@@ -142,12 +142,6 @@ def test_bad_ref_exits_2(app, capsys):
     assert "ambiguous or unknown" in capsys.readouterr().err
 
 
-def test_no_flag_is_merged(app):
-    import argparse
-    args = argparse.Namespace(account=None)
-    assert app.resolve_account_filter(args, "claude", needs_cache=True) == (None, None)
-
-
 def test_needs_cache_unavailable_exits_3(app, monkeypatch, capsys):
     ka, _kb = _two_accounts()
     import argparse

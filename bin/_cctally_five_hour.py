@@ -43,6 +43,7 @@ import json
 import sqlite3
 import sys
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import _cctally_five_hour_close as _five_hour_close
 import _lib_five_hour_close
@@ -1278,6 +1279,127 @@ def _load_five_hour_milestones(
     return out
 
 
+@dataclass(frozen=True)
+class RetiredFiveHourCrossing:
+    """A weekly crossing whose five-hour reading a later credit retired (#961).
+
+    ``effective_percent`` is the five-hour percentage at the crossing when it
+    is proven, else None."""
+    effective_percent: "float | None"
+
+
+def retired_five_hour_crossings(
+    conn: sqlite3.Connection, milestone_rows,
+) -> "dict[int, RetiredFiveHourCrossing]":
+    """The ``percent_milestones`` rows whose stored
+    `five_hour_percent_at_crossing` came from a reading that an active
+    five-hour credit retired, keyed by milestone id (#961).
+
+    The evidence is exact: the milestone's own effective event names its
+    originating reading by journal id, and an active credit's suppression list
+    names that id. Never resolve the reading through `usage_snapshot_id`,
+    which a rebuild renumbers, and never infer a retirement from a NULL
+    column or a missing row. Read the rows and call this in one read unit: a
+    rederive can replace a milestone's reference under the same journal id."""
+    candidates = [r for r in milestone_rows
+                  if r["five_hour_percent_at_crossing"] is not None]
+    if not candidates:
+        return {}
+    import _cctally_journal
+
+    try:
+        # The credits' own primary-key range; `fhcb:` ids sort after `fhc;`.
+        found = conn.execute(
+            "SELECT event_json FROM journal_effective_events "
+            "WHERE event_id >= 'fhc:' AND event_id < 'fhc;' "
+            "  AND status = 'active'").fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return {}
+        raise
+    credits = [event for event in (_effective_event(r[0]) for r in found)
+               if event is not None and event["payload"].get("suppression")]
+    if not credits:
+        return {}
+    out: "dict[int, RetiredFiveHourCrossing]" = {}
+    for row in candidates:
+        own = conn.execute(
+            "SELECT event_json FROM journal_effective_events "
+            "WHERE event_id = ? AND status = 'active'",
+            (row["journal_id"],)).fetchone()
+        event = None if own is None else _effective_event(own[0])
+        if event is None:
+            continue
+        reading = event["payload"].get("usage_snapshot_ref")
+        naming = [credit for credit in credits
+                  if _cctally_journal._suppression_retires(
+                      conn, reading, "five_hour", suppressors=[credit])]
+        if naming:
+            proven = (_proven_effective_percent(conn, row, reading, credit)
+                      for credit in naming)
+            out[int(row["id"])] = RetiredFiveHourCrossing(
+                next((p for p in proven if p is not None), None))
+    return out
+
+
+def _effective_event(event_json) -> "dict | None":
+    """A decoded effective event with a payload object, else None."""
+    import _lib_journal
+
+    if event_json is None:
+        return None
+    event = _lib_journal.decode_line(event_json.encode("utf-8"))
+    return event if event and isinstance(event.get("payload"), dict) else None
+
+
+def _proven_effective_percent(conn, row, reading, credit) -> "float | None":
+    """The credit's own low, when the crossing was recorded from the credit's
+    arming observation at that observation's capture second (#961 D1).
+
+    A low is never carried forward to a later crossing: between arming and
+    confirmation another source can report genuine growth."""
+    import _cctally_record
+
+    payload = credit["payload"]
+    if payload.get("account_key") != row["account_key"]:
+        return None
+    try:
+        companion = conn.execute(
+            "SELECT boundary_at_utc, arming_observation_id, credit_revision "
+            "FROM five_hour_credit_boundaries "
+            "WHERE account_key = ? AND five_hour_window_key = ? "
+            "  AND effective_reset_at_utc = ?",
+            (payload["account_key"], payload.get("five_hour_window_key"),
+             payload.get("effective_reset_at_utc"))).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return None
+        raise
+    if companion is None:
+        return None
+    boundary_at, arming_observation, revision = tuple(companion)
+    if (reading != f"sa:{arming_observation}"
+            or revision != _cctally_record._five_hour_credit_revision(
+                (payload["detected_at_utc"], payload["prior_percent"],
+                 payload["post_percent"], payload["effective_reset_at_utc"]))):
+        return None
+    crossed, boundary = (
+        int(parse_iso_datetime(at, "retired_crossing.instant").timestamp())
+        for at in (row["captured_at_utc"], boundary_at))
+    return float(payload["post_percent"]) if crossed == boundary else None
+
+
+def retired_crossing_wire(
+    retired: bool, effective: "float | None",
+) -> dict:
+    """The two keys a retired crossing adds to the live envelope's and the
+    past-week detail's milestone rows; every other row keeps its bytes."""
+    if not retired:
+        return {}
+    return {"five_hour_pct_at_cross_retired": True,
+            "effective_five_hour_pct_at_cross": effective}
+
+
 def _parse_date_filter(value: str, flag_name: str) -> str:
     """Parse ``YYYY-MM-DD`` or ``YYYYMMDD`` into an ISO date for SQL ``WHERE`` clauses.
 
@@ -2008,7 +2130,8 @@ def project_open_block_end(
     the block's account, without requests a nearby closed block holds. When
     the cache cannot answer for one account the block keeps its last totals:
     they are provisional, and the close recomputes them. ``accounting=False``
-    is that close: it sets the end columns only and reads no entries."""
+    is that close: it sets the end columns only and reads no entries. A block
+    that newer prices already priced is refreshed the same way (#1185)."""
     import _cctally_cache
 
     _c = _cctally()
@@ -2034,7 +2157,9 @@ def project_open_block_end(
         last_observed, "five_hour_blocks.last_observed_at_utc",
     )
     totals = None
-    if accounting:
+    if accounting and not is_block_protected(
+            getattr(journal_ctx, "pricing_answer", "not-newer"),
+            current["pricing_provenance_json"]):
         windows = list(ownership)
         if not any(w.key == window_key for w in windows):
             windows.append(_c.OwnedWindow(
@@ -2188,6 +2313,135 @@ def store_open_block_accounting(
                 """,
                 [tuple(row.values()) for row in project_rows],
             )
+
+
+# -- blocks that newer prices already priced (#1185 spec 4.5) ----------------
+
+
+class ProtectedBlock(NamedTuple):
+    """What a process with newer prices stored on one open block."""
+
+    account_key: str
+    window_key: int
+    #: The account's windows that overlap it, its own included.
+    windows: tuple
+    pricing_provenance_json: str
+    #: As `_compute_block_totals` answers.
+    totals: dict
+
+
+class NewerPrices(NamedTuple):
+    """The answer one rebuild got (`_cctally_pricing_pack.current_answer`)
+    and the blocks of the replaced index that it therefore keeps."""
+
+    answer: str = "not-newer"
+    blocks: "tuple[ProtectedBlock, ...]" = ()
+
+
+def is_block_protected(
+    answer: str, pricing_provenance_json: "str | None",
+) -> bool:
+    """Whether this process must leave an open block's totals, provenance and
+    children alone: a new process of this installation would use newer prices
+    than this one, or may (``answer``), and later prices than this process's
+    own are on the block. Without the first, the block is this process's to
+    write, which is how a deliberate downgrade keeps working."""
+    if answer == "not-newer" or not pricing_provenance_json:
+        return False
+    try:
+        stored = json.loads(pricing_provenance_json)["pricingDate"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    import _lib_pricing
+    return isinstance(stored, str) and (
+        stored > _lib_pricing.current_pricing_snapshot().snapshot_date)
+
+
+def _overlapping_windows(conn, account_key: str, window_key: int) -> tuple:
+    return tuple(tuple(row) for row in conn.execute(
+        """
+        SELECT o.five_hour_window_key, unixepoch(o.block_start_at),
+               unixepoch(o.five_hour_resets_at)
+          FROM five_hour_blocks AS b
+          JOIN five_hour_blocks AS o ON o.account_key = b.account_key
+           AND unixepoch(o.five_hour_resets_at) > unixepoch(b.block_start_at)
+           AND unixepoch(o.block_start_at) < unixepoch(b.five_hour_resets_at)
+         WHERE b.account_key = ? AND b.five_hour_window_key = ?
+         ORDER BY o.five_hour_window_key
+        """, (account_key, window_key)))
+
+
+_CHILD_TOTALS = ("input_tokens", "output_tokens", "cache_create_tokens",
+                 "cache_read_tokens", "cost_usd", "entry_count")
+
+
+def read_protected_blocks(
+    conn: sqlite3.Connection, answer: str,
+) -> "tuple[ProtectedBlock, ...]":
+    """The open blocks of ``conn``'s index that `is_block_protected` names,
+    with everything `restore_protected_blocks` needs. Read only."""
+    if answer == "not-newer":
+        return ()
+
+    def children(table, label, block_id):
+        return {row[0]: dict(zip(_CHILD_TOTALS, row[1:])) for row in conn.execute(
+            f"SELECT {label}, {', '.join(_CHILD_TOTALS)} FROM {table} "
+            "WHERE block_id = ?", (block_id,))}
+
+    return tuple(
+        ProtectedBlock(
+            account_key=account_key, window_key=window_key,
+            windows=_overlapping_windows(conn, account_key, window_key),
+            pricing_provenance_json=provenance,
+            totals={
+                **dict(zip(_CHILD_TOTALS, totals)),
+                "by_model": children(
+                    "five_hour_block_models", "model", block_id),
+                "by_project": children(
+                    "five_hour_block_projects", "project_path", block_id)})
+        for block_id, account_key, window_key, provenance, *totals in
+        conn.execute(
+            "SELECT id, account_key, five_hour_window_key, "
+            "       pricing_provenance_json, total_input_tokens, "
+            "       total_output_tokens, total_cache_create_tokens, "
+            "       total_cache_read_tokens, total_cost_usd "
+            "  FROM five_hour_blocks WHERE is_closed = 0").fetchall()
+        if is_block_protected(answer, provenance))
+
+
+def restore_protected_blocks(conn: sqlite3.Connection, blocks) -> int:
+    """Put ``blocks``' values on the open blocks a rebuild recreated, in one
+    transaction of its own, and return how many. It raises when that fails:
+    the projection before it is best effort, and a rebuild must not publish
+    an index that lost a newer price.
+
+    A block whose overlapping windows are no longer the same keeps what the
+    projection gave it. A request may now belong to another window, and the
+    old totals would count it twice."""
+    if not blocks:
+        return 0
+    restored = 0
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for block in blocks:
+            row = conn.execute(
+                "SELECT id FROM five_hour_blocks "
+                " WHERE account_key = ? AND five_hour_window_key = ? "
+                "   AND is_closed = 0",
+                (block.account_key, block.window_key)).fetchone()
+            if row is None or block.windows != _overlapping_windows(
+                    conn, block.account_key, block.window_key):
+                continue
+            store_open_block_accounting(
+                conn, block_id=int(row[0]), window_key=block.window_key,
+                account_key=block.account_key, totals=block.totals,
+                pricing_provenance_json=block.pricing_provenance_json)
+            restored += 1
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return restored
 
 
 def _open_block_child_rows(block_id, window_key, account_key, label,

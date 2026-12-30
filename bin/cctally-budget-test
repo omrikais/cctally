@@ -39,8 +39,7 @@ export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR"
 # Regenerate seeded fixture DBs (+ config.json + input.env) into the scratch
 # dir so goldens always check against reproducible state without dirtying the
 # tree.
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
-build_fixtures_cached "$REPO_ROOT/bin/build-budget-fixtures.py" "$SCRATCH_DIR" || {
+python3 "$REPO_ROOT/bin/build-budget-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: build-budget-fixtures.py crashed (exit $?)" >&2
     exit 1
 }
@@ -73,9 +72,9 @@ GOLDEN_DIFF_TMPDIR="$SCRATCH_DIR"
 # Use the binary's own `--version` (module-loaded path) rather than importing
 # _lib_changelog directly — that helper reaches for sys.modules["cctally"] via
 # the accessor pattern, which a bare `import _lib_changelog` never populates.
-# `cctally --version` prints "cctally X.Y.Z"; both it and the share footer's
+# `cctally --version` prints "cctally X.Y.Z" on its first line; both it and the share footer's
 # _share_resolve_version() source the same CHANGELOG header.
-LIVE_VERSION=$("$HARNESS_BIN" --version 2>/dev/null | awk '{print $2}')
+LIVE_VERSION=$("$HARNESS_BIN" --version 2>/dev/null | awk 'NR == 1 {print $2}')
 
 run_format_mode () {
     local label="$1" flags="$2" golden_suffix="$3"

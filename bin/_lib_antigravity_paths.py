@@ -128,6 +128,7 @@ def writer_refused(data_dir: "pathlib.Path | str", env: Mapping[str, str],
 STATE_DIRNAME = "antigravity-quota"
 SETUP_DIRNAME = "antigravity-setup"
 MANIFEST = "manifest.json"
+HOOKS_MANIFEST = "hooks-manifest.json"
 CONFIG = "config.json"
 
 SPOOL = "spool"
@@ -139,6 +140,8 @@ QUOTA_LEASE = "quota.lease"
 BUDGET_LEASE = "budget.lease"
 SPAWN_LOCK = "spawn.lock"
 PUBLISH_LOCK = "publish.lock"
+HOOK_USAGE_LOCK = "hook-usage.lock"
+HOOK_USAGE_STAMP = "hook-usage.stamp"
 REJECTED_LOG = "rejected.log"
 TIMING_FLAG = "timing.enabled"
 TIMING_LOG = "timing.log"
@@ -150,6 +153,10 @@ ENV_PROCESS_LOG = "CCTALLY_ACCEPTANCE_PROCESS_LOG"
 
 #: ``state.lock`` is held for at most 50 ms (spec §6.4).
 STATE_LOCK_WAIT_S = 0.050
+#: Default minimum interval between hook-triggered ``agy usage --json`` calls.
+DEFAULT_HOOK_THROTTLE_S = 60.0
+#: Optional override for the hook usage throttle interval (seconds).
+ENV_HOOK_THROTTLE_S = "CCTALLY_ANTIGRAVITY_HOOK_THROTTLE_S"
 #: ``rejected.log`` keeps at most this many lines, oldest dropped (§6.3).
 REJECTED_MAX_LINES = 200
 #: Bound on any private JSON file this module reads.
@@ -158,6 +165,7 @@ _READ_LIMIT = 1 << 20
 #: The hidden worker command and the environment key that names the inherited
 #: ``spawn.lock`` descriptor in the spawned worker (spec §6.4 step 3).
 WORKER_COMMAND = "_antigravity-quota-worker"
+USAGE_CAPTURE_COMMAND = "_antigravity-usage-capture"
 ENV_SPAWN_TOKEN_FD = "CCTALLY_ANTIGRAVITY_SPAWN_TOKEN_FD"
 
 
@@ -171,6 +179,10 @@ def state_dir(data_dir: "pathlib.Path | str") -> pathlib.Path:
 
 def manifest_path(data_dir: "pathlib.Path | str") -> pathlib.Path:
     return pathlib.Path(os.fspath(data_dir)) / SETUP_DIRNAME / MANIFEST
+
+
+def hooks_manifest_path(data_dir: "pathlib.Path | str") -> pathlib.Path:
+    return pathlib.Path(os.fspath(data_dir)) / SETUP_DIRNAME / HOOKS_MANIFEST
 
 
 def state_write_dirs(data_dir: "pathlib.Path | str") -> "tuple[pathlib.Path, ...]":
@@ -514,3 +526,81 @@ def request_worker(data_dir: "pathlib.Path | str", registration_id: str, *,
         return "error"
     finally:
         os.close(token)
+
+
+# ── hook-triggered `agy usage --json` throttle and spawn ──────────────────
+
+def hook_throttle_seconds(env: "Mapping[str, str] | None" = None) -> float:
+    """Minimum seconds between hook-triggered ``agy usage --json`` captures."""
+    source = os.environ if env is None else env
+    raw = source.get(ENV_HOOK_THROTTLE_S)
+    if raw is not None and raw.strip():
+        try:
+            value = float(raw)
+            if value >= 0:
+                return value
+        except ValueError:
+            pass
+    return DEFAULT_HOOK_THROTTLE_S
+
+
+def hook_throttle_due(data_dir: "pathlib.Path | str", *,
+                      now_wall: "float | None" = None,
+                      throttle_s: "float | None" = None) -> bool:
+    """True when no recent hook usage capture ran within ``throttle_s``."""
+    now = time.time() if now_wall is None else float(now_wall)
+    interval = hook_throttle_seconds() if throttle_s is None else float(throttle_s)
+    if interval <= 0:
+        return True
+    stamp = state_dir(data_dir) / HOOK_USAGE_STAMP
+    try:
+        raw = stamp.read_text(encoding="ascii").strip()
+        last = float(raw)
+    except (OSError, ValueError):
+        return True
+    # Treat a far-future clock jump (> interval ahead) as expired rather than
+    # suppressing captures indefinitely.
+    if last > now + interval:
+        return True
+    return (now - last) >= interval
+
+
+def touch_hook_throttle(data_dir: "pathlib.Path | str", *,
+                        now_wall: "float | None" = None) -> None:
+    """Record the start time of a hook usage capture atomically."""
+    now = time.time() if now_wall is None else float(now_wall)
+    base = ensure_state_dir(data_dir)
+    atomic_write_bytes(base / HOOK_USAGE_STAMP, ("%.3f\n" % now).encode("ascii"))
+
+
+def spawn_usage_capture(data_dir: "pathlib.Path | str", *,
+                        interpreter: str, cctally_path: str,
+                        registration_id: "str | None" = None) -> bool:
+    """Spawn ``'<interpreter>' '<cctally>' _antigravity-usage-capture`` detached.
+
+    Returns True when a capture process was spawned, False when the lock is
+    already held or spawning failed. Never raises."""
+    import subprocess
+
+    if not interpreter or not cctally_path:
+        return False
+    base = state_dir(data_dir)
+    try:
+        if lock_held(base / HOOK_USAGE_LOCK):
+            return False
+    except OSError:
+        return False
+    env = dict(os.environ)
+    env["CCTALLY_DATA_DIR"] = os.fspath(data_dir)
+    argv = [interpreter, cctally_path, USAGE_CAPTURE_COMMAND]
+    if registration_id:
+        argv += ["--registration", registration_id]
+    try:
+        _SPAWNED[:] = [proc for proc in _SPAWNED if proc.poll() is None]
+        _SPAWNED.append(subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+            start_new_session=True, env=env))
+        return True
+    except Exception:
+        return False

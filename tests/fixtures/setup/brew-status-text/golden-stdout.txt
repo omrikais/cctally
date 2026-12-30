@@ -17,4 +17,4 @@ Legacy
   status-line snippet  not detected                     ✓
   bespoke hooks        not detected                     ✓
 Data
-  /FAKE/.local/share/cctally/    0 B
+  /FAKE/.local/share/cctally/    0 B  (default)

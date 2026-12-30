@@ -680,6 +680,12 @@ Creates a consistent, standalone SQLite backup. Without `--output`, the
 destination is a timestamped sibling (`stats.db.bak-*` or `cache.db.bak-*`). An
 existing destination is never overwritten.
 
+The destination's filesystem must support hard links, which cctally uses to publish the finished backup without overwriting a file that appeared there meanwhile. APFS, HFS+ and ext4 support them; exFAT and FAT do not. On a filesystem without them, the command refuses before it copies anything and creates no backup. Only the destination matters: when your data folder is on an exFAT drive, point `--output` at a supported one.
+
+```bash
+cctally db backup --db cache --output ~/cache-backup.sqlite
+```
+
 This command uses SQLite's online backup API. It captures committed WAL content
 into one verified database file while normal readers and writers may continue;
 the result needs no `-wal` or `-shm` sidecar. This is the supported backup path.
@@ -691,8 +697,8 @@ command is designed to prevent. Stop cctally before restoring a backup.
 
 ### Exit codes
 
-`0` verified backup created (or source absent); `2` destination exists or its
-parent is absent; `3` SQLite backup/integrity or filesystem failure. If stats.db
+`0` verified backup created (or source absent); `2` destination exists, its
+parent is absent or its filesystem has no hard links; `3` SQLite backup/integrity or filesystem failure. If stats.db
 is already malformed, the error points to `cctally db repair --db stats --yes`.
 
 ## `cctally db checkpoint [--db {cache,conversations,stats}] [--json]`

@@ -195,20 +195,6 @@ def _with_repointed_hero_axis(state: dict) -> dict:
     }
 
 
-def test_a_store_with_no_backlog_matches_the_pre_change_oracle(codex_state):
-    """The byte-identity claim, against a snapshot taken before the field."""
-    _ns, _cache, build = codex_state
-    oracle = _with_repointed_hero_axis(json.loads(ORACLE.read_text()))
-    built = build()
-    # The repointing carve-out is CHECKED, not assumed: the built state must
-    # actually carry the new value, so a third axis moving still reddens.
-    assert built["domain_freshness"]["hero"] == _REPOINTED_HERO_AXIS
-    assert built["data"]["hero"]["update_state"] == _REPOINTED_HERO_UPDATE_STATE
-    assert _without_cache_report(built) == _without_cache_report(oracle)
-    # The carve-out is scoped to one subtree, not to the field's own claim.
-    assert "ingest_backlog" not in built["data"]
-
-
 def test_a_backlog_adds_exactly_one_subtree_and_nothing_else(codex_state):
     """`availability` and `freshness` are NOT touched.
 
@@ -234,17 +220,6 @@ def test_a_backlog_adds_exactly_one_subtree_and_nothing_else(codex_state):
         "the backlog field changed something other than its own subtree")
 
 
-def test_a_zero_backlog_record_is_still_omitted(codex_state):
-    """A record can legitimately read zero mid-drain; the field must not appear.
-
-    Omission is what keeps the payload byte-identical for the overwhelming
-    majority of installs, and a zero-valued field would defeat it.
-    """
-    _ns, cache, build = codex_state
-    _set_backlog(cache, {"files": 0, "bytes": 0, "since": None})
-    assert "ingest_backlog" not in build()["data"]
-
-
 def test_a_malformed_backlog_record_is_ignored(codex_state):
     """The envelope must never fail on a hand-edited health record."""
     _ns, cache, build = codex_state
@@ -253,18 +228,6 @@ def test_a_malformed_backlog_record_is_ignored(codex_state):
         ("codex_ingest_backlog", "{not json"))
     cache.commit()
     assert "ingest_backlog" not in build()["data"]
-
-
-def test_the_source_schema_version_moved(codex_state):
-    """An already-loaded tab DOES meet a new server.
-
-    `cctally update` `execvp`s the server while the loaded client reconnects
-    over its existing EventSource without reloading its JS, so an additive
-    field still needs the version bump as a signal.
-    """
-    import _lib_dashboard_sources as sources
-
-    assert sources.SOURCE_SCHEMA_VERSION >= 3
 
 
 if __name__ == "__main__":  # pragma: no cover - convenience

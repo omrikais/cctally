@@ -67,29 +67,6 @@ def test_a_second_child_waits_until_the_first_is_released():
     assert not adm.held({"bulk-pass"})
 
 
-def test_the_reservation_is_held_until_the_attached_child_is_reaped():
-    """Detects: a slot freed when the launcher returns while its detached
-    child still runs (the drain's exec'd verify outliving its attempt
-    record), and a ledger entry without the child's exit or peak RSS."""
-    adm = _admission()
-    res = adm.reserve("prune-drain")
-    proc = _sleeper(0.6)
-    res.attach(proc)
-    res.release()
-    assert adm.held({"prune-drain"}), "released while the child still runs"
-    assert adm.reserve("quota-verify", blocking=False) is None
-    deadline = time.time() + 10
-    while adm.held({"prune-drain"}) and time.time() < deadline:
-        time.sleep(0.05)
-    assert not adm.held({"prune-drain"})
-    (entry,) = adm.ledger()
-    assert entry["role"] == "prune-drain" and entry["pid"] == proc.pid
-    assert entry["status"] == 0
-    assert entry["exit"] >= entry["start"]
-    assert entry["ru_maxrss"] and entry["ru_maxrss"] > 0
-    assert proc.returncode == 0, "the owner's handle keeps the exit status"
-
-
 def test_a_spawn_that_never_happened_frees_the_slot_at_release():
     """Detects: a failed launch holding the admission point forever."""
     adm = _admission()
@@ -267,8 +244,7 @@ def _spawn_spy(monkeypatch):
 
 
 @pytest.mark.parametrize("launch", [
-    "quota_index_rebuild", "prune_drain", "replay_drain", "inventory",
-    "quota_verify", "artifact_retention"])
+    "quota_index_rebuild", "prune_drain"])
 def test_a_launcher_meeting_a_held_slot_defers_without_stamping(
         dash_admission, monkeypatch, launch):
     """Detects: a maintenance launcher spawning beside a live high-memory

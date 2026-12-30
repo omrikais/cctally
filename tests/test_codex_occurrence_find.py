@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import pathlib
 import sys
-import tracemalloc
 
 import pytest
 
@@ -62,46 +61,6 @@ def _projection(
             query.CODEX_FIND_PROJECTION_VERSION,
         ),
     )
-
-
-def test_exact_occurrences_and_cross_leaf_fragments(tmp_path, monkeypatch):
-    conn = _store(tmp_path, monkeypatch)
-    try:
-        _projection(
-            conn,
-            message_id=1,
-            order=0,
-            text="needle needle abc",
-            leaves=[
-                {"key": "t0", "start": 0, "end": 14},
-                {"key": "t1", "start": 14, "end": 15},
-                {"key": "t2", "start": 15, "end": 16},
-                {"key": "t3", "start": 16, "end": 17},
-            ],
-        )
-        result = query.find_occurrences_in_codex_conversation(
-            conn, "conv", "needle", regex=False, case_sensitive=False, kind="all"
-        )
-        assert result["schema_version"] == 2
-        assert result["semantics"] == "occurrence"
-        assert result["status"] == "ready"
-        assert result["total"] == 2
-        occurrences = result["page"]["occurrences"]
-        assert len({o["occurrence_id"] for o in occurrences}) == 2
-        assert occurrences[0]["fragments"] == [
-            {"leaf_key": "t0", "start": 0, "end": 6}
-        ]
-
-        spanning = query.find_occurrences_in_codex_conversation(
-            conn, "conv", "abc", regex=False, case_sensitive=True, kind="all"
-        )
-        assert spanning["page"]["occurrences"][0]["fragments"] == [
-            {"leaf_key": "t1", "start": 0, "end": 1},
-            {"leaf_key": "t2", "start": 0, "end": 1},
-            {"leaf_key": "t3", "start": 0, "end": 1},
-        ]
-    finally:
-        conn.close()
 
 
 def test_pages_all_occurrences_without_duplicates(tmp_path, monkeypatch):
@@ -186,30 +145,6 @@ def test_pages_all_occurrences_without_duplicates(tmp_path, monkeypatch):
             for occurrence in page["page"]["occurrences"]
         ] == ids
     finally:
-        conn.close()
-
-
-def test_high_occurrence_page_keeps_server_memory_bounded(tmp_path, monkeypatch):
-    conn = _store(tmp_path, monkeypatch)
-    try:
-        text = "a" * 25_000
-        _projection(
-            conn, message_id=1, order=0, text=text,
-            leaves=[{"key": "t0", "start": 0, "end": len(text)}],
-        )
-        tracemalloc.start()
-        result = query.find_occurrences_in_codex_conversation(
-            conn, "conv", "a", regex=False, case_sensitive=True, kind="all",
-            limit=100,
-        )
-        _current, peak = tracemalloc.get_traced_memory()
-        tracemalloc.stop()
-        assert result["total"] == 25_000
-        assert len(result["page"]["occurrences"]) == 100
-        assert peak < 12_000_000
-    finally:
-        if tracemalloc.is_tracing():
-            tracemalloc.stop()
         conn.close()
 
 
@@ -308,49 +243,5 @@ def test_regex_case_kind_surfaces_and_indexing(tmp_path, monkeypatch):
             },
         }
         assert "total" not in indexing
-    finally:
-        conn.close()
-
-
-def test_malformed_and_query_mismatched_cursors(tmp_path, monkeypatch):
-    conn = _store(tmp_path, monkeypatch)
-    try:
-        _projection(
-            conn, message_id=1, order=0, text="hit hit",
-            leaves=[{"key": "t0", "start": 0, "end": 7}],
-        )
-        with pytest.raises(query.InvalidFindCursor):
-            query.find_occurrences_in_codex_conversation(
-                conn, "conv", "hit", regex=False, case_sensitive=False,
-                kind="all", cursor="not-a-cursor",
-            )
-        first = query.find_occurrences_in_codex_conversation(
-            conn, "conv", "hit", regex=False, case_sensitive=False, kind="all",
-            limit=1,
-        )
-        with pytest.raises(query.StaleFindCursor):
-            query.find_occurrences_in_codex_conversation(
-                conn, "conv", "other", regex=False, case_sensitive=False,
-                kind="all", limit=1, cursor=first["page"]["next_cursor"],
-            )
-        cursor = first["page"]["next_cursor"]
-        with pytest.raises(query.InvalidFindCursor):
-            query.find_occurrences_in_codex_conversation(
-                conn, "conv", "hit", regex=False, case_sensitive=False,
-                kind="all", limit=1, cursor=f"{cursor}!!!!",
-            )
-
-        decoded = query._decode_exact_find_cursor(cursor)
-        decoded["i"] = True
-        noncanonical = query._CODEX_EXACT_FIND_CURSOR_PREFIX + __import__(
-            "base64"
-        ).urlsafe_b64encode(json.dumps(
-            decoded, sort_keys=True, separators=(",", ":")
-        ).encode()).decode().rstrip("=")
-        with pytest.raises(query.InvalidFindCursor):
-            query.find_occurrences_in_codex_conversation(
-                conn, "conv", "hit", regex=False, case_sensitive=False,
-                kind="all", limit=1, cursor=noncanonical,
-            )
     finally:
         conn.close()

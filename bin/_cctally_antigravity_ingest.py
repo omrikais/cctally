@@ -13,7 +13,10 @@ This module owns:
 * the attempt ledger's order-independent reduction (``reduce_attempt``);
 * reads (``get_antigravity_entries``) and the §6.0 admission rule
   (``selection_receipt``, ``admission``);
-* the ledger witness (``witness_state`` and the writer protocol).
+* the ledger witness (``witness_state`` and the writer protocol);
+* what the dashboard needs of the store (#1146 S3): whether it is settled
+  (``settled_read``), the inventory fingerprint its worker compares, and the
+  collection of derived history (``collect_derived_history``).
 
 The parent never opens a producer file: inventory uses ``lstat`` and
 ``scandir`` only, and every byte of a producer store is read by the child.
@@ -64,10 +67,12 @@ import hashlib
 import json
 import os
 import pathlib
+import sqlite3
 import stat
+import subprocess
 import time
 import uuid
-from typing import Mapping
+from typing import Callable, Mapping, Sequence
 
 import _lib_antigravity_snapshot as snap
 import _lib_antigravity_wire as wire
@@ -121,7 +126,16 @@ META_WALK_SEQ = "antigravity_walk_seq"
 META_POPULATION_SEQ = "antigravity_population_seq"
 META_LEDGER_EPOCH = "antigravity_ledger_epoch"
 META_WITNESS_SEQ = "antigravity_witness_seq"
+META_RETENTION_CURSOR = "antigravity_retention_cursor"
 _INCARNATION_KEY = "cache_incarnation_id"
+
+#: One collection transaction's candidate rows, and a pass's wall clock
+#: (#1146 S3 §6.3); a transaction keeps ``BATCH_TARGET_S``.
+COLLECT_ROWS = 512
+COLLECT_BUDGET_S = 0.250
+COLLECT_BUSY_TIMEOUT_MS = 100
+#: The wall clock of one ``prune_feed_if_due``.
+PRUNE_BUDGET_S = 0.250
 
 #: Outcomes that leave a unit's walk incomplete (§6.7 walk completeness).
 TRANSIENT_OUTCOMES = frozenset((
@@ -148,6 +162,16 @@ _CHILD_ARGV_OVERRIDE: "list[str] | None" = None
 _PHASE_HOOK = None
 #: In-process lock-event sink; see the module docstring.
 LOCK_EVENT_HOOK = None
+
+#: The lock sets this process has taken, for diagnostics. Changed only while
+#: one is held, so no two threads change it at once.
+_LOCK_SETS_TAKEN = 0
+
+
+def lock_sets_taken() -> int:
+    """How often this process entered an Antigravity write section."""
+    return _LOCK_SETS_TAKEN
+
 #: The test suite's real-profile guard (``tests/conftest.py``): when set, a
 #: discovery reaching this directory (or inside it) raises before any root is
 #: read. Unset in production.
@@ -165,6 +189,11 @@ class AntigravityOverlap(RuntimeError):
 
 class AntigravityLockContended(RuntimeError):
     """The ordered lock set of one write transaction was not acquired."""
+
+
+class _Stopped(AntigravityLockContended):
+    """The caller's ``should_stop`` came true before a write transaction: the
+    walk ends exactly as a contended one, so it settles nothing."""
 
 
 class _WitnessPrepareFailed(RuntimeError):
@@ -324,6 +353,8 @@ def antigravity_locks(phase: str, *, timeout: "float | None" = None,
         record("release")
     if budget is not None:
         budget.spend(time.monotonic() - started)
+    global _LOCK_SETS_TAKEN
+    _LOCK_SETS_TAKEN += 1
     try:
         yield
     finally:
@@ -509,7 +540,11 @@ def selection_digest(discovery: Discovery) -> str:
 def antigravity_overlap(app_dir, discovery: Discovery) -> bool:
     """True when the realpath of ``app_dir`` (which need not exist) equals or
     lies inside the realpath of any discovered root. Creates nothing."""
-    app = os.path.realpath(os.fspath(app_dir))
+    return _overlaps_root(os.path.realpath(os.fspath(app_dir)), discovery)
+
+
+def _overlaps_root(app: str, discovery: Discovery) -> bool:
+    """Compare the resolved data directory with the discovered real paths."""
     for root in discovery.roots:
         base = root.root_path.rstrip(os.sep) or os.sep
         if app == base or app.startswith(base + os.sep):
@@ -525,7 +560,9 @@ def invocation_includes_antigravity(args) -> bool:
     antigravity`` or the default ``all``, ``report`` with ``--source
     antigravity`` or ``all`` (#1145 S2), a mutating ``setup
     --antigravity``, every ``budget --vendor antigravity`` form, or a
-    ``config set``/``unset`` of the Antigravity budget (#1145 S2 §6.1)."""
+    ``config set``/``unset`` of the Antigravity budget (#1145 S2 §6.1), and
+    the dashboard, whose worker reads every provider and which writes its
+    stores under ``--no-sync`` too (#1146 S3)."""
     import _cctally_parser
     command = getattr(args, "command", None)
     source = getattr(args, "source", None)
@@ -540,6 +577,8 @@ def invocation_includes_antigravity(args) -> bool:
             return True
         return source == "all" and "antigravity" in getattr(
             _cctally_parser, "ANALYTICS_SOURCES", ())
+    if command == "dashboard":
+        return True
     if command == "cache-sync":
         # I4 adds `--source antigravity`; the default `all` parses today.
         return source in ("antigravity", "all")
@@ -551,7 +590,8 @@ def invocation_includes_antigravity(args) -> bool:
     if command == "setup":
         # #1145 S2 §6.1: the mutating Antigravity setup modes (the
         # `--status` and `--dry-run` previews write nothing).
-        return bool(getattr(args, "antigravity", False)) and not (
+        return (bool(getattr(args, "antigravity", False))
+                or bool(getattr(args, "antigravity_hooks", False))) and not (
             getattr(args, "status", False) or getattr(args, "dry_run", False))
     if command == "budget":
         return getattr(args, "vendor", None) == "antigravity"
@@ -717,6 +757,158 @@ def admission(conn, selection: Selection, *,
 def _chunks(values, size: int = 400):
     for start in range(0, len(values), size):
         yield values[start:start + size]
+
+
+# ── settled stores (#1146 S3 §6.2) ────────────────────────────────────────
+
+@dataclasses.dataclass(frozen=True)
+class SettledRead:
+    """Whether the selection's stored figures are the result of finished
+    walks, decided in the reader's own transaction.
+
+    ``state`` is ``settled``; ``absent`` (proven: every selected root is
+    absent now, nothing was ever retained and no ledger loss is known);
+    ``refill`` (the base tables are being refilled); ``unsettled`` (retained
+    evidence no finish vouched for) or ``never_read`` (nothing retained)."""
+
+    state: str
+    roots: "tuple[tuple[str, int, int], ...]"   # (root, its walk, greatest source number)
+    unfinished_other_roots: int
+    complete: bool
+    finished_utc: "str | None"
+
+    @property
+    def ok(self) -> bool:
+        return self.state in ("settled", "absent")
+
+    def at_or_after(self, walk_seq: "int | None") -> bool:
+        """Whether this result includes everything walk ``walk_seq`` read.
+        ``None`` asks only for a finished result."""
+        if not self.ok:
+            return False
+        if walk_seq is None or self.state == "absent":
+            return True
+        return all(walk >= walk_seq for _root, walk, _source in self.roots)
+
+
+@dataclasses.dataclass(frozen=True)
+class _RootStanding:
+    walk_seq: int                   # 0 without a row
+    source_seq: int                 # greatest install or probe number under it
+    walk_state: "str | None"
+    reasons: "tuple[str, ...]"
+    incarnation: "str | None"
+    finished_utc: "str | None"
+
+    @property
+    def finished(self) -> bool:
+        """The root's last walk vouches for everything under it."""
+        return self.source_seq <= self.walk_seq and "abandoned" not in self.reasons
+
+
+def _root_standings(conn, root_paths) -> "dict[str, _RootStanding]":
+    walks: dict = {}
+    sources: "dict[str, int]" = {}
+    for chunk in _chunks(list(root_paths)):
+        marks = ",".join("?" * len(chunk))
+        for row in conn.execute(
+                "SELECT r.root_path, r.last_walk_seq, w.state, w.incomplete_reason,"
+                " w.cache_incarnation, w.finished_utc FROM antigravity_roots r"
+                " LEFT JOIN antigravity_walks w ON w.walk_seq = r.last_walk_seq"
+                " WHERE r.root_path IN (" + marks + ")", chunk):
+            walks[row[0]] = tuple(row[1:])
+        # The probe number counts too: a probe's outcome changes coverage
+        # and stamps nothing else.
+        for path, installed, probed in conn.execute(
+                "SELECT root_path, MAX(last_walk_seq), MAX(last_probe_walk_seq)"
+                " FROM antigravity_sources WHERE root_path IN (" + marks + ")"
+                " GROUP BY root_path", chunk):
+            sources[path] = max(int(installed or 0), int(probed or 0))
+    standings = {}
+    for path in root_paths:
+        walk_seq, state, reason, incarnation, finished = walks.get(path, (None,) * 5)
+        standings[path] = _RootStanding(
+            int(walk_seq or 0), sources.get(path, 0), state,
+            tuple((reason or "").split(",")), incarnation, finished)
+    return standings
+
+
+def _retains(conn, selection: Selection) -> bool:
+    """Whether the selection has any stored call or source."""
+    for table, column, values in (
+            ("antigravity_sources", "root_path", selection.root_paths),
+            ("antigravity_attempts", "lineage_root_key", selection.lineage_keys)):
+        for chunk in _chunks(list(values)):
+            if conn.execute("SELECT 1 FROM " + table + " WHERE " + column + " IN ("
+                            + ",".join("?" * len(chunk)) + ") LIMIT 1", chunk).fetchone():
+                return True
+    return False
+
+
+def _unfinished_other_roots(conn, selection: Selection) -> int:
+    """The calls of the selection's lineages with evidence from a root
+    outside it that no finish vouched for and whose directory still exists.
+    No walk of this selection can finish such a root, so it only qualifies
+    the result."""
+    selected = set(selection.root_paths)
+    others: "set[str]" = set()
+    for chunk in _chunks(list(selection.lineage_keys)):
+        others.update(row[0] for row in conn.execute(
+            "SELECT DISTINCT s.root_path FROM antigravity_sources s"
+            " JOIN antigravity_profiles p ON p.profile_id = s.profile_id"
+            " WHERE p.lineage_root_key IN (" + ",".join("?" * len(chunk)) + ")", chunk)
+            if row[0] is not None and row[0] not in selected)
+    if not others:
+        return 0
+    unfinished = [path for path, standing in _root_standings(conn, sorted(others)).items()
+                  if not standing.finished and _is_dir(path)]
+    calls: "set[int]" = set()
+    for root_path in unfinished:
+        for chunk in _chunks(list(selection.lineage_keys)):
+            calls.update(row[0] for row in conn.execute(
+                "SELECT DISTINCT a.id FROM antigravity_sources s"
+                " JOIN antigravity_observations o ON o.source_id = s.source_id"
+                " JOIN antigravity_attempts a ON a.id = o.attempt_id"
+                " WHERE s.root_path = ? AND a.lineage_root_key IN ("
+                + ",".join("?" * len(chunk)) + ")", (root_path, *chunk)))
+    return len(calls)
+
+
+def _refilling(conn) -> bool:
+    """Whether the provider's base tables are being refilled. The read
+    models' own arming (``owner``) refills nothing."""
+    import _cctally_db
+    readiness = _cctally_db.accounting_provider_readiness(conn, PROVIDER)
+    return (readiness is not None and readiness[0] == "rebuilding"
+            and readiness[2] in _cctally_db.REBUILD_ORIGINS)
+
+
+def settled_read(conn, selection: Selection, discovery: Discovery) -> SettledRead:
+    """Decide the settled rule in ``conn``'s current snapshot, for the
+    ``selection`` resolved from ``discovery`` in the same transaction.
+    Writes nothing. The caller has checked that 059 is admitted."""
+    import _cctally_core
+    retained = _retains(conn, selection)
+    if not retained and roots_absent_now(discovery) and witness_state(
+            conn, _cctally_core.APP_DIR).state in ("none", "recovered"):
+        return SettledRead("absent", (), 0, True, None)
+    standings = _root_standings(conn, selection.root_paths)
+    roots = tuple((path, s.walk_seq, s.source_seq) for path, s in standings.items())
+    incarnation = _incarnation(conn)
+    if _refilling(conn):
+        state = "refill"
+    elif standings and all(s.walk_state is not None and s.incarnation == incarnation
+                           and s.finished for s in standings.values()):
+        state = "settled"
+    else:
+        state = "unsettled" if retained else "never_read"
+    if state != "settled":
+        return SettledRead(state, roots, 0, False, None)
+    finished = [s.finished_utc for s in standings.values() if s.finished_utc]
+    return SettledRead(
+        state, roots, _unfinished_other_roots(conn, selection),
+        all(s.walk_state == "complete" for s in standings.values()),
+        min(finished) if finished else None)
 
 
 # ── the attempt reduction (§6.5) ──────────────────────────────────────────
@@ -1220,6 +1412,41 @@ def _id_counter():
         yield f"u{index}"
 
 
+def _stat_part(path: str) -> "list | None":
+    """What tells one version of a producer file from the next, from
+    ``lstat`` alone; ``None`` for a file that is not there."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return None if exc.errno == errno.ENOENT else [exc.errno]
+    return [stat.S_ISREG(st.st_mode), st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns, st.st_ctime_ns]
+
+
+def inventory_fingerprint(discovery: Discovery, *, incarnation: str) -> str:
+    """One digest of everything that makes a walk of ``discovery`` read
+    something else (#1146 S3 §6.2), over the inventory a sync takes. Opens
+    no producer file and writes nothing. A shared-memory file contributes
+    its presence and identity only: every reader touches its times, and a
+    commit published through it alone is the header probe's to notice."""
+    parts: list = ["antigravity-inventory-v1", incarnation, wire.DECODER_REVISION,
+                   discovery.mode, discovery.profile_paths, discovery.present_profiles]
+    counter = _id_counter()
+    for root in discovery.roots:
+        inventory = _inventory_root(root, counter)
+        units = []
+        for unit in inventory.units:
+            files = [_stat_part(unit.path)]
+            if unit.kind == snap.KIND_DB:
+                shm = _stat_part(unit.path + "-shm")
+                files += [_stat_part(unit.path + "-wal"), shm and shm[:3]]
+            units.append([unit.kind, unit.path, files])
+        parts.append([root.root_path, root.lexical_paths, root.role, root.named,
+                      root.profile_paths, inventory.exists, inventory.outcome, units])
+    text = json.dumps(parts, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 # ── the sync ──────────────────────────────────────────────────────────────
 
 @dataclasses.dataclass(frozen=True)
@@ -1228,7 +1455,16 @@ class AntigravitySyncResult:
     ``stores_read`` counts stores copied and decoded this run, ``unchanged``
     the stores affirmed unchanged without a copy, ``new_calls`` the attempts
     newly counted. ``outcomes`` counts each unit's final outcome and
-    ``root_outcomes`` each root's."""
+    ``root_outcomes`` each root's.
+
+    #1146 S3: ``contended`` says a write transaction was not taken (a busy
+    lock, or a caller that stopped the walk), so the store is not settled by
+    this walk. ``mirror_pending`` says a mirror this walk skipped has no
+    database left, so another walk has something to read.
+    ``ambiguous_tails`` names the stores whose next commit may be published
+    without any file changing, and ``tail_endpoints`` the endpoint this walk
+    read in each (``_lib_antigravity_snapshot.endpoint_token``), which a
+    later ``probe_endpoints`` is compared with."""
 
     walk_seq: int
     state: str
@@ -1240,6 +1476,10 @@ class AntigravitySyncResult:
     incomplete_reason: "str | None" = None
     stores_discovered: int = 0
     root_outcomes: "dict[str, int]" = dataclasses.field(default_factory=dict)
+    contended: bool = False
+    mirror_pending: bool = False
+    ambiguous_tails: "tuple[str, ...]" = ()
+    tail_endpoints: "dict[str, str]" = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -1264,6 +1504,15 @@ class _Walk:
     new_calls: int = 0
     reasons: "list[str]" = dataclasses.field(default_factory=list)
     lock_budget: "LockWaitBudget | None" = None   # a read-path sync's wait
+    should_stop: "Callable[[], bool] | None" = None
+    db_natives: "set[str]" = dataclasses.field(default_factory=set)
+    skipped_mirrors: "list[Unit]" = dataclasses.field(default_factory=list)
+    mirror_pending: bool = False
+    imaged: "set[int]" = dataclasses.field(default_factory=set)  # sources given an image
+
+    def check_stop(self) -> None:
+        if self.should_stop is not None and self.should_stop():
+            raise _Stopped("stopped")
 
 
 def _feed_head(conn) -> "int | None":
@@ -1286,14 +1535,21 @@ def _rebuild_token(conn) -> "str | None":
 def sync_antigravity_cache(conn, *, rebuild: bool = False,
                            budget_s: float = DEFAULT_BUDGET_S,
                            discovery: "Discovery | None" = None,
-                           lock_wait_s: "float | None" = None
+                           lock_wait_s: "float | None" = None,
+                           should_stop: "Callable[[], bool] | None" = None,
+                           on_child: "Callable[[subprocess.Popen], None] | None" = None
                            ) -> AntigravitySyncResult:
     """Run one Antigravity accounting walk (§6.7): plan, inventory, snapshot
     child, bind, install batches and finish. ``rebuild`` re-snapshots every
     selected unit whatever its fingerprint and deletes nothing.
     ``lock_wait_s`` (a read path's ``READ_PATH_LOCK_WAIT_S``) bounds the
     walk's total lock wait over all its write transactions; ``None`` gives
-    each transaction ``LOCK_TIMEOUT_S`` (the explicit ``cache-sync``). Raises
+    each transaction ``LOCK_TIMEOUT_S`` (the explicit ``cache-sync``).
+    ``should_stop`` is asked before the child and before each write
+    transaction, and ends the walk as a contended one; ``on_child`` gets the
+    snapshot child as it starts, so a stopping caller can kill it. After its
+    finish and its witness records the walk collects derived history
+    (``collect_derived_history``), unless it was stopped or contended. Raises
     ``AntigravityUnavailable`` when 059 is not admitted and
     ``AntigravityOverlap`` when the data directory lies inside a root."""
     import _cctally_core
@@ -1305,8 +1561,10 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
             "Antigravity accounting is unavailable until migration"
             " 059_antigravity_accounting is applied")
     discovery = discovery or default_discovery()
-    app_dir = os.fspath(_cctally_core.APP_DIR)
-    if antigravity_overlap(app_dir, discovery):
+    # The configured directory may be a symlink. Use its existing target for
+    # the whole walk, keeping the no-symlink checks below it intact.
+    app_dir = os.path.realpath(_cctally_core.APP_DIR, strict=True)
+    if _overlaps_root(app_dir, discovery):
         raise AntigravityOverlap(OVERLAP_MESSAGE)
     snap.sweep_scratch(app_dir)
     _lib_wal_checkpoint.arm(conn)
@@ -1316,6 +1574,8 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
     # 1. Plan: walk_seq before inventory.
     _phase("plan")
     try:
+        if should_stop is not None and should_stop():
+            raise _Stopped("plan")
         with antigravity_write_transaction(conn, "plan", budget=lock_budget) as txn:
             walk_seq = _meta_int(conn, META_WALK_SEQ) + 1
             _set_meta(conn, META_WALK_SEQ, str(walk_seq))
@@ -1329,13 +1589,14 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
                  incarnation, token, _utc_now()))
     except AntigravityLockContended:
         return AntigravitySyncResult(walk_seq=0, state="incomplete",
-                                     incomplete_reason="contended")
+                                     incomplete_reason="contended",
+                                     contended=True)
 
     # 2. Inventory, outside any lock.
     counter = _id_counter()
     inventories = [_inventory_root(root, counter) for root in discovery.roots]
     walk = _Walk(conn, walk_seq, incarnation, token, discovery, app_dir, inventories,
-                 lock_budget=lock_budget)
+                 lock_budget=lock_budget, should_stop=should_stop)
     for inventory in inventories:
         walk.owners[inventory.root.root_path] = _root_owner(conn, inventory.root)
     units = [u for inv in inventories for u in inv.units]
@@ -1343,13 +1604,20 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
         walk.inventoried_paths.add(unit.path)
 
     # 3. Snapshot child.
-    child_units, results = _run_snapshot(walk, units, rebuild=rebuild,
-                                         budget_s=budget_s)
+    results: "dict[str, snap.UnitResult]" = {}
+    try:
+        walk.check_stop()
+        results = _run_snapshot(walk, units, rebuild=rebuild, budget_s=budget_s,
+                                on_child=on_child)
+    except _Stopped:
+        walk.contended = True
 
     # 4. Bind.
     _phase("bind")
     try:
-        _bind_profiles(walk, results)
+        if not walk.contended:
+            walk.check_stop()
+            _bind_profiles(walk, results)
     except AntigravityLockContended:
         walk.contended = True
 
@@ -1358,6 +1626,7 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
     pending = [u for u in units]
     while pending and not walk.contended:
         try:
+            walk.check_stop()
             pending = _install_batch(walk, pending, results)
         except AntigravityLockContended:
             walk.contended = True
@@ -1368,16 +1637,25 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
     _phase("finish")
     receipt = False
     state = "incomplete"
+    stopped = False
     try:
+        walk.check_stop()
         state, receipt = _finish(walk)
-    except AntigravityLockContended:
+    except AntigravityLockContended as exc:
+        stopped = isinstance(exc, _Stopped)
         walk.contended = True
         walk.reasons.append("contended")
-    _prune_feed(conn)
+    if not stopped:
+        _prune_feed(conn)
+        if not walk.contended:
+            collect_derived_history(conn, fresh=sorted(walk.imaged))
     _lib_wal_checkpoint.at_boundary(conn)
     counts: "dict[str, int]" = {}
     for outcome in walk.outcomes.values():
         counts[outcome] = counts.get(outcome, 0) + 1
+    tails = {u.path: snap.endpoint_token(r.fingerprint["endpoint"])
+             for u in units for r in (results.get(u.unit_id),)
+             if r is not None and r.tail == snap.TAIL_AMBIGUOUS and r.fingerprint}
     root_counts: "dict[str, int]" = {}
     for inventory in inventories:
         root_counts[inventory.outcome] = root_counts.get(inventory.outcome, 0) + 1
@@ -1388,7 +1666,9 @@ def sync_antigravity_cache(conn, *, rebuild: bool = False,
         new_calls=walk.new_calls, outcomes=counts, receipt_written=receipt,
         incomplete_reason=None if state == "complete" else ",".join(
             dict.fromkeys(walk.reasons)) or None,
-        stores_discovered=len(units), root_outcomes=root_counts)
+        stores_discovered=len(units), root_outcomes=root_counts,
+        contended=walk.contended, mirror_pending=walk.mirror_pending,
+        ambiguous_tails=tuple(sorted(tails)), tail_endpoints=tails)
 
 
 def _prune_feed(conn) -> None:
@@ -1422,13 +1702,14 @@ def _source_row(conn, path: str):
         " FROM antigravity_sources WHERE canonical_path = ?", (path,)).fetchone()
 
 
-def _run_snapshot(walk: _Walk, units, *, rebuild: bool, budget_s: float):
+def _run_snapshot(walk: _Walk, units, *, rebuild: bool, budget_s: float,
+                  on_child=None):
     """Run the child over the DB and mirror units. Mirror units are skipped
     for a native conversation with a DB in this walk's inventory or a present
-    DB source in the owner's lineage (§6.5). Returns the requested units and
-    the per-unit results (legacy ``.pb`` units are classified here)."""
+    DB source in the owner's lineage (§6.5). Returns the per-unit results
+    (legacy ``.pb`` units are classified here)."""
     conn = walk.conn
-    db_natives = {u.native_conversation_id for u in units if u.kind == snap.KIND_DB}
+    walk.db_natives = {u.native_conversation_id for u in units if u.kind == snap.KIND_DB}
     results: "dict[str, snap.UnitResult]" = {}
     request_units = []
     for unit in units:
@@ -1438,8 +1719,8 @@ def _run_snapshot(walk: _Walk, units, *, rebuild: bool, budget_s: float):
             continue
         row = _source_row(conn, unit.path)
         if unit.kind == snap.KIND_MIRROR:
-            if unit.native_conversation_id in db_natives or _lineage_has_db(
-                    conn, walk.owners.get(unit.root_path), unit.native_conversation_id):
+            if _mirror_shadowed(walk, unit):
+                walk.skipped_mirrors.append(unit)
                 results[unit.unit_id] = snap.UnitResult(unit.unit_id, unit.kind, "skipped")
                 continue
         entry = {"id": unit.unit_id, "kind": unit.kind, "path": unit.path}
@@ -1459,11 +1740,20 @@ def _run_snapshot(walk: _Walk, units, *, rebuild: bool, budget_s: float):
         scratch = snap.make_scratch(walk.app_dir)
         try:
             child = snap.run_child({"scratch": scratch, "units": request_units},
-                                   timeout_s=budget_s, argv=_CHILD_ARGV_OVERRIDE)
+                                   timeout_s=budget_s, argv=_CHILD_ARGV_OVERRIDE,
+                                   on_start=on_child)
         finally:
             snap.remove_scratch(scratch)
         results.update(child.units)
-    return request_units, results
+    return results
+
+
+def _mirror_shadowed(walk: _Walk, unit: Unit) -> bool:
+    """Whether a mirror counts for nothing because its conversation has a
+    database: one this walk inventoried (undecodable or not), or a present
+    one in the owner's lineage (§6.5)."""
+    return unit.native_conversation_id in walk.db_natives or _lineage_has_db(
+        walk.conn, walk.owners.get(unit.root_path), unit.native_conversation_id)
 
 
 def _active_profile(conn, profile_path):
@@ -1778,6 +2068,18 @@ def _scope_superseded(walk: _Walk, source_row) -> bool:
     return bool(root and root[0] and int(root[0]) > walk.walk_seq)
 
 
+def _stamp_superseded(walk: _Walk, source_id: int) -> None:
+    """Number the source above every finished walk (#1146 S3 §6.2): this
+    superseded walk just changed what a reader counts or certifies, and its
+    own number is below the root's, so nothing else would show that no
+    finish vouches for it. The next walk's number is higher still. ``pop``
+    is left alone: the certification rule is S1's."""
+    seq = _meta_int(walk.conn, META_WALK_SEQ) + 1
+    _set_meta(walk.conn, META_WALK_SEQ, str(seq))
+    walk.conn.execute("UPDATE antigravity_sources SET last_walk_seq = ?"
+                      " WHERE source_id = ?", (seq, source_id))
+
+
 def _set_probe(walk: _Walk, txn: WriteTxn, source_row, outcome: str) -> None:
     if source_row is None or walk.superseded:
         return
@@ -1801,6 +2103,7 @@ def _install_unit(walk: _Walk, txn: WriteTxn, unit: Unit, result, newly) -> str:
             walk.reasons.append("unowned_root")
         return wire.STORE_NOT_REACHED
     kind = snap.KIND_MIRROR if unit.kind == snap.KIND_MIRROR else snap.KIND_DB
+    first_sight = _source_row(conn, unit.path) is None
     source = _ensure_source(walk, txn, unit, kind)
     if source is None:
         return wire.STORE_NOT_REACHED
@@ -1809,8 +2112,12 @@ def _install_unit(walk: _Walk, txn: WriteTxn, unit: Unit, result, newly) -> str:
     outcome = result.outcome if result is not None else wire.STORE_NOT_REACHED
     has_image = (result is not None and result.child_outcome == snap.OUTCOME_ADMITTED
                  and outcome in (snap.OUTCOME_ADMITTED, wire.STORE_CHANGED_DURING_SYNC))
+    changed = False
     if has_image:
-        _install_image(walk, txn, unit, source, result, newly)
+        changed = _install_image(walk, txn, unit, source, result, newly)
+    if walk.superseded and (first_sight or changed):
+        _stamp_superseded(walk, int(source[0]))
+    if has_image:
         _set_probe(walk, txn, _source_row(conn, unit.path), outcome)
         return outcome
     if outcome == snap.OUTCOME_UNCHANGED:
@@ -1840,9 +2147,12 @@ def _role_for(walk: _Walk, unit: Unit) -> str:
 
 
 def _install_image(walk: _Walk, txn: WriteTxn, unit: Unit, source, result,
-                   newly) -> None:
+                   newly) -> bool:
+    """Install one image; returns whether an attempt or a conversation row
+    was created or changed for readers (what a superseded walk must show)."""
     conn = walk.conn
     source_id = int(source[0])
+    walk.imaged.add(source_id)
     role = _role_for(walk, unit)
     image_seq = int(conn.execute(
         "SELECT COALESCE(MAX(image_seq), 0) + 1 FROM antigravity_images"
@@ -1920,16 +2230,21 @@ def _install_image(walk: _Walk, txn: WriteTxn, unit: Unit, source, result,
              source_id))
     lineage = walk.lineage_of[walk.owners[unit.root_path]]
     native = unit.native_conversation_id
+    changed = False
     for response_id, observation_ids in sorted(by_key.items()):
         if _attempt_settled(conn, lineage, native, response_id, observation_ids,
                             attached, role=role, image_seq=image_seq):
             continue
-        if _recompute_attempt(walk, txn, lineage, native, response_id, observation_ids):
+        effect = _recompute_attempt(walk, txn, lineage, native, response_id,
+                                    observation_ids)
+        changed = changed or effect is not None
+        if effect == "created":
             newly.setdefault(root_digest(unit.root_path), []).append(
                 attempt_digest(native, response_id))
-    _upsert_conversation(walk, txn, lineage, native, member_ids,
-                         result.meta if unit.kind == snap.KIND_DB else None,
-                         superseded=walk.superseded)
+    created = _upsert_conversation(walk, txn, lineage, native, member_ids,
+                                   result.meta if unit.kind == snap.KIND_DB else None,
+                                   superseded=walk.superseded)
+    return changed or created
 
 
 def _attempt_settled(conn, lineage: str, native: str, response_id: str,
@@ -1991,9 +2306,11 @@ def _observation_rows(conn, where: str, params) -> "list[ObservationRow]":
 
 
 def _recompute_attempt(walk: _Walk, txn: WriteTxn, lineage: str, native: str,
-                       response_id: str, new_ids) -> bool:
-    """Recompute one attempt from every retained observation; returns True
-    when the attempt row is new (a newly counted call)."""
+                       response_id: str, new_ids) -> "str | None":
+    """Recompute one attempt from every retained observation; returns
+    ``created`` when the attempt row is new (a newly counted call),
+    ``changed`` when an existing row's accepted fields changed, else
+    ``None``."""
     conn = walk.conn
     row = conn.execute(
         "SELECT id, timestamp_utc, time_state, timestamp_provenance, model, model_enum,"
@@ -2025,11 +2342,12 @@ def _recompute_attempt(walk: _Walk, txn: WriteTxn, lineage: str, native: str,
             " 'unattributed', ?)",
             (lineage, native, response_id, *values, _utc_now()))
         attempt_id = int(cursor.lastrowid)
-        created = True
+        effect = "created"
     else:
         attempt_id = int(row[0])
-        created = False
+        effect = None
         if tuple(row[1:]) != values:
+            effect = "changed"
             conn.execute(
                 "UPDATE antigravity_attempts SET timestamp_utc = ?, time_state = ?,"
                 " timestamp_provenance = ?, model = ?, model_enum = ?,"
@@ -2041,7 +2359,7 @@ def _recompute_attempt(walk: _Walk, txn: WriteTxn, lineage: str, native: str,
     conn.execute(
         "UPDATE antigravity_observations SET attempt_id = ? WHERE id IN (" + marks + ")"
         " AND attempt_id IS NULL", [attempt_id, *new_ids])
-    return created
+    return effect
 
 
 def _meta_tie(member_ids, conn, meta) -> tuple:
@@ -2060,33 +2378,36 @@ def _meta_tie(member_ids, conn, meta) -> tuple:
 
 
 def _upsert_conversation(walk: _Walk, txn: WriteTxn, lineage: str, native: str,
-                         member_ids, meta, *, superseded: bool) -> None:
+                         member_ids, meta, *, superseded: bool) -> bool:
+    """Create or update the conversation row; returns whether it is new."""
     conn = walk.conn
     key = canonical_identity_from_root_key(PROVIDER, "conversation", lineage, native, None)
     row = conn.execute(
         "SELECT workspace_folder, git_root, branch, parent_native_id,"
         " evidence_observation_id FROM antigravity_conversations"
         " WHERE conversation_key = ?", (key,)).fetchone()
-    if row is None:
+    created = row is None
+    if created:
         conn.execute(
             "INSERT INTO antigravity_conversations (conversation_key, lineage_root_key,"
             " native_conversation_id, pop, first_seen_utc) VALUES (?, ?, ?, ?, ?)",
             (key, lineage, native, txn.pop(), _utc_now()))
         row = (None, None, None, None, None)
     if meta is None or superseded:
-        return
+        return created
     tie, evidence_id = _meta_tie(member_ids, conn, meta)
     previous = walk.conversation_tie.get(key)
     if previous is not None and previous <= tie:
-        return
+        return created
     walk.conversation_tie[key] = tie
     fields = (meta.workspace_folder, meta.git_root, meta.branch, meta.parent_native_id)
     if tuple(row[:4]) == fields and row[4] == evidence_id:
-        return
+        return created
     conn.execute(
         "UPDATE antigravity_conversations SET workspace_folder = ?, git_root = ?,"
         " branch = ?, parent_native_id = ?, evidence_observation_id = ?, pop = ?"
         " WHERE conversation_key = ?", (*fields, evidence_id, txn.pop(), key))
+    return created
 
 
 # ── finish (§6.7 phase 5) ─────────────────────────────────────────────────
@@ -2111,6 +2432,9 @@ def _finish(walk: _Walk) -> "tuple[str, bool]":
         if not walk.superseded and not walk.abandoned:
             _finish_roots(walk, txn, now)
             _finish_absence(walk, txn)
+            # The whole question again, whichever walk published an absence.
+            walk.mirror_pending = any(not _mirror_shadowed(walk, unit)
+                                      for unit in walk.skipped_mirrors)
             _finish_profiles(walk, txn, now)
             _finish_parent_edges(walk, txn)
         state, reason = _walk_state(walk)
@@ -2266,6 +2590,305 @@ def _finish_parent_edges(walk: _Walk, txn: WriteTxn) -> None:
                     "UPDATE antigravity_conversations SET parent_conversation_key = ?,"
                     " parent_edge = ?, pop = ? WHERE conversation_key = ?",
                     (new_key, new_edge, txn.pop(), key))
+
+
+# ── derived-history collection (#1146 S3 §6.3) ────────────────────────────
+
+@dataclasses.dataclass(frozen=True)
+class CollectionResult:
+    """The rows one pass deleted, and why it did nothing or stopped early
+    (``None`` for a pass that ran to its bound): ``busy`` (another writer),
+    ``refill``, ``incarnation``, ``unadmitted`` or ``error``."""
+
+    members: int = 0
+    images: int = 0
+    walks: int = 0
+    skipped: "str | None" = None
+    elapsed_s: float = 0.0
+
+
+class _CollectionSkipped(Exception):
+    pass
+
+
+#: The delete statements, each with its keep rule re-decided in the write
+#: transaction. A membership goes only while a newer one of the same
+#: observation (named by the plan) exists; an image only once nothing
+#: refers to it.
+_DELETE_MEMBER = (
+    "DELETE FROM antigravity_image_members WHERE source_id = :source"
+    " AND image_seq = :seq AND observation_id = :obs AND image_seq IS NOT"
+    " (SELECT current_image_seq FROM antigravity_sources WHERE source_id = :source)"
+    " AND EXISTS (SELECT 1 FROM antigravity_image_members n WHERE n.source_id = :source"
+    "  AND n.image_seq = :newer AND n.observation_id = :obs) AND :newer > image_seq")
+_DELETE_IMAGE = (
+    "DELETE FROM antigravity_images WHERE source_id = :source AND image_seq = :seq"
+    " AND image_seq IS NOT"
+    " (SELECT current_image_seq FROM antigravity_sources WHERE source_id = :source)"
+    " AND image_seq < (SELECT MAX(image_seq) FROM antigravity_images WHERE source_id = :source)"
+    " AND NOT EXISTS (SELECT 1 FROM antigravity_image_members m"
+    "  WHERE m.source_id = :source AND m.image_seq = :seq)")
+#: The same image rule for the plan, so a pass with nothing to delete takes
+#: no lock.
+_REDUNDANT_IMAGE = (
+    "i.image_seq IS NOT"
+    " (SELECT current_image_seq FROM antigravity_sources s WHERE s.source_id = i.source_id)"
+    " AND i.image_seq < (SELECT MAX(image_seq) FROM antigravity_images x"
+    "  WHERE x.source_id = i.source_id)"
+    " AND NOT EXISTS (SELECT 1 FROM antigravity_image_members m"
+    "  WHERE m.source_id = i.source_id AND m.image_seq = i.image_seq)")
+_COLLECTED = ("members", "images", "walks")
+
+
+def _kept_walks(conn) -> "set[int]":
+    """The finished walks some reader still names: every root's last walk,
+    the greatest complete one per digest and incarnation (the receipt), and
+    the newest finish per digest. Running walks are kept by state."""
+    keep = {int(row[0]) for row in conn.execute(
+        "SELECT last_walk_seq FROM antigravity_roots WHERE last_walk_seq IS NOT NULL")}
+    keep.update(int(row[0]) for row in conn.execute(
+        "SELECT MAX(walk_seq) FROM antigravity_walks WHERE state = 'complete'"
+        " GROUP BY selection_digest, cache_incarnation"))
+    for digest, finished in conn.execute(
+            "SELECT selection_digest, MAX(finished_utc) FROM antigravity_walks"
+            " GROUP BY selection_digest").fetchall():
+        if finished is not None:
+            keep.add(int(conn.execute(
+                "SELECT MAX(walk_seq) FROM antigravity_walks WHERE selection_digest = ?"
+                " AND finished_utc = ?", (digest, finished)).fetchone()[0]))
+    return keep
+
+
+class _Collector:
+    """One bounded pass over ``conn`` (outside any transaction)."""
+
+    def __init__(self, conn, budget_s: float):
+        self.conn = conn
+        self.deadline = time.monotonic() + budget_s
+        self.incarnation = _incarnation(conn)
+        self.deleted = dict.fromkeys(_COLLECTED, 0)
+
+    def newer_membership(self, source, seq, obs, current) -> "int | None":
+        """An ``image_seq`` above ``seq`` that also holds ``obs``: the
+        current image when it does (one key lookup), else the greatest."""
+        if current is not None and current > seq and self.conn.execute(
+                "SELECT 1 FROM antigravity_image_members WHERE source_id = ?"
+                " AND image_seq = ? AND observation_id = ?",
+                (source, current, obs)).fetchone():
+            return int(current)
+        newest = self.conn.execute(
+            "SELECT MAX(image_seq) FROM antigravity_image_members"
+            " WHERE observation_id = ?", (obs,)).fetchone()[0]
+        return int(newest) if newest is not None and newest > seq else None
+
+    def plan_members(self, keys) -> "tuple[list, int]":
+        """``(delete parameters, keys looked at)``; at least one key, then as
+        many as the pass's time allows."""
+        plan, seen = [], 0
+        current: dict = {}
+        for source, seq, obs in keys:
+            if seen and time.monotonic() >= self.deadline:
+                break
+            seen += 1
+            if source not in current:
+                row = self.conn.execute(
+                    "SELECT current_image_seq FROM antigravity_sources"
+                    " WHERE source_id = ?", (source,)).fetchone()
+                current[source] = None if row is None else row[0]
+            if seq == current[source]:
+                continue
+            newer = self.newer_membership(source, seq, obs, current[source])
+            if newer is not None:
+                plan.append({"source": source, "seq": seq, "obs": obs, "newer": newer})
+        return plan, seen
+
+    def apply(self, *, members=(), images=(), walks=(), cursor=None) -> int:
+        """Delete the planned rows that still may go, in one transaction, and
+        store ``cursor`` (a one-tuple). Returns the rows deleted."""
+        if not (members or images or walks or cursor):
+            return 0
+        counts = dict.fromkeys(_COLLECTED, 0)
+        with antigravity_write_transaction(self.conn, "collect", timeout=0.0) as txn:
+            conn = txn.conn
+            if _incarnation(conn) != self.incarnation:
+                raise _CollectionSkipped("incarnation")
+            if _refilling(conn):
+                raise _CollectionSkipped("refill")
+            for relation, statement, rows in (
+                    ("members", _DELETE_MEMBER, members), ("images", _DELETE_IMAGE, images)):
+                for row in rows:
+                    counts[relation] += conn.execute(statement, row).rowcount
+            if walks:
+                keep = _kept_walks(conn)
+                counts["walks"] = conn.executemany(
+                    "DELETE FROM antigravity_walks WHERE walk_seq = ?"
+                    " AND state IN ('complete', 'incomplete', 'superseded')",
+                    [(w,) for w in walks if w not in keep]).rowcount
+            if cursor:
+                _set_meta(conn, META_RETENTION_CURSOR, cursor[0])
+        for relation, count in counts.items():
+            self.deleted[relation] += max(count, 0)
+        return sum(max(count, 0) for count in counts.values())
+
+    # The rows a sync just made redundant: what its new images replaced.
+    def fresh(self, source: int) -> None:
+        conn = self.conn
+        row = conn.execute("SELECT current_image_seq FROM antigravity_sources"
+                           " WHERE source_id = ?", (source,)).fetchone()
+        if row is None or row[0] is None:
+            return
+        seq, obs = int(row[0]), 0
+        while time.monotonic() < self.deadline:
+            # Newest first: the replaced image is the one just below.
+            keys = conn.execute(
+                "SELECT source_id, image_seq, observation_id FROM antigravity_image_members"
+                " WHERE source_id = ? AND (image_seq, observation_id) < (?, ?)"
+                " ORDER BY image_seq DESC, observation_id DESC LIMIT ?",
+                (source, seq, obs, COLLECT_ROWS)).fetchall()
+            plan, seen = self.plan_members(keys)
+            self.apply(members=plan)
+            if seen < COLLECT_ROWS or not plan:
+                break
+            _source, seq, obs = keys[seen - 1]
+        images = conn.execute(
+            "SELECT i.image_seq FROM antigravity_images i WHERE i.source_id = ?"
+            " AND " + _REDUNDANT_IMAGE + " ORDER BY i.image_seq DESC LIMIT ?",
+            (source, COLLECT_ROWS)).fetchall()
+        self.apply(images=[{"source": source, "seq": r[0]} for r in images])
+
+    def fresh_walks(self) -> None:
+        keep = _kept_walks(self.conn)
+        self.apply(walks=[row[0] for row in self.conn.execute(
+            "SELECT walk_seq FROM antigravity_walks WHERE state <> 'running'"
+            " ORDER BY walk_seq DESC LIMIT ?", (COLLECT_ROWS,)) if row[0] not in keep])
+
+    def backlog(self) -> None:
+        """One batch of at most ``COLLECT_ROWS`` candidates from the stored
+        cursor on: memberships, then images, then walks, then round again."""
+        conn = self.conn
+        stored = _meta(conn, META_RETENTION_CURSOR)
+        try:
+            at = json.loads(stored) if stored else {}
+            relation, after = at["in"], [int(x) for x in at["after"]]
+            if at["incarnation"] != self.incarnation or relation not in _COLLECTED \
+                    or len(after) != 3:
+                raise ValueError(relation)
+        except (ValueError, KeyError, TypeError):
+            relation, after = "members", [0, 0, 0]
+        work: dict = {name: [] for name in _COLLECTED}
+        room = COLLECT_ROWS
+        for index in range(_COLLECTED.index(relation), len(_COLLECTED)):
+            relation = _COLLECTED[index]
+            if relation == "members":
+                keys = conn.execute(
+                    "SELECT source_id, image_seq, observation_id"
+                    " FROM antigravity_image_members"
+                    " WHERE (source_id, image_seq, observation_id) > (?, ?, ?)"
+                    " ORDER BY source_id, image_seq, observation_id LIMIT ?",
+                    (*after, room)).fetchall()
+                work[relation], seen = self.plan_members(keys)
+            elif relation == "images":
+                keys = conn.execute(
+                    "SELECT i.source_id, i.image_seq, 0, " + _REDUNDANT_IMAGE
+                    + " FROM antigravity_images i WHERE (i.source_id, i.image_seq) > (?, ?)"
+                    " ORDER BY i.source_id, i.image_seq LIMIT ?",
+                    (*after[:2], room)).fetchall()
+                seen = len(keys)
+                work[relation] = [{"source": k[0], "seq": k[1]} for k in keys if k[3]]
+            else:
+                keys = conn.execute(
+                    "SELECT walk_seq, 0, 0 FROM antigravity_walks WHERE walk_seq > ?"
+                    " ORDER BY walk_seq LIMIT ?", (after[0], room)).fetchall()
+                seen = len(keys)
+                work[relation] = [k[0] for k in keys]
+            if seen == room or seen < len(keys):
+                after = list(keys[seen - 1][:3])
+                break
+            room -= seen
+            after = [0, 0, 0]
+        else:
+            relation = "members"
+        cursor = json.dumps({"incarnation": self.incarnation, "in": relation,
+                             "after": after}, sort_keys=True)
+        if work["walks"]:
+            keep = _kept_walks(conn)
+            work["walks"] = [w for w in work["walks"] if w not in keep]
+        self.apply(**work, cursor=(cursor,) if cursor != stored else None)
+
+
+def collect_derived_history(conn, *, budget_s: float = COLLECT_BUDGET_S,
+                            fresh: "Sequence[int]" = ()) -> CollectionResult:
+    """Delete image, membership and walk rows no reader can see any more
+    (#1146 S3 §6.3): first those of ``fresh`` (the sources a sync just gave
+    a new image), then one backlog batch from the stored cursor. Every
+    observation keeps its newest membership, so its role, and every source
+    its current and greatest image. Observations, attempts, conversations,
+    sources, roots, profiles and counters are never touched.
+
+    Never waits behind another writer (no lock wait, a 100 ms SQLite busy
+    timeout) and never raises for a store it cannot write: a skipped pass is
+    tried again after the next sync."""
+    import _cctally_db
+    started = time.monotonic()
+    pass_ = None
+    skipped = None
+    timeout = None
+    try:
+        if conn.in_transaction:
+            raise _CollectionSkipped("busy")
+        if not _cctally_db.accounting_admits_antigravity(conn):
+            raise _CollectionSkipped("unadmitted")
+        timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        conn.execute(f"PRAGMA busy_timeout = {COLLECT_BUSY_TIMEOUT_MS}")
+        # The backlog batch keeps its share of the pass.
+        pass_ = _Collector(conn, max(budget_s - BATCH_TARGET_S, 0.0) if fresh else budget_s)
+        if fresh:
+            for source in fresh:
+                pass_.fresh(int(source))
+            pass_.fresh_walks()
+            pass_.deadline = started + budget_s
+        pass_.backlog()
+    except AntigravityLockContended:
+        skipped = "busy"
+    except _CollectionSkipped as exc:
+        skipped = str(exc)
+    except sqlite3.OperationalError as exc:
+        text = str(exc).lower()
+        skipped = "busy" if "locked" in text or "busy" in text else "error"
+    except sqlite3.Error:
+        skipped = "error"
+    finally:
+        if timeout is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {timeout}")
+            except sqlite3.Error:
+                pass
+    deleted = pass_.deleted if pass_ is not None else {}
+    return CollectionResult(**deleted, skipped=skipped,
+                            elapsed_s=time.monotonic() - started)
+
+
+def prune_feed_if_due(conn) -> str:
+    """Prune this provider's accounting feed when a prune is due and no sync
+    will do it (#1146 S3 §6.3): ``pruned``, ``not_due`` or ``busy`` (another
+    writer holds a lock, or the prune found no room to work)."""
+    import _cctally_read_model_owner as owner
+    if not owner._prune_due(conn, PROVIDER, time.time()):
+        return "not_due"
+    try:
+        with antigravity_locks("prune", timeout=0.0):
+            deadline = time.monotonic() + PRUNE_BUDGET_S
+            budget = owner.TxBudget()
+            deleted = 0
+            while time.monotonic() < deadline:
+                count = owner.prune_feed(conn, PROVIDER, budget=budget)
+                deleted += count
+                if count < budget.max_rows:
+                    break
+    except AntigravityLockContended:
+        return "busy"
+    return "pruned" if deleted or not owner._prune_due(
+        conn, PROVIDER, time.time()) else "busy"
 
 
 # ── reads (§6.7, §6.10) ───────────────────────────────────────────────────

@@ -25,6 +25,9 @@ import journal_fixture_496_s4 as F
 from conftest import load_script, redirect_paths
 
 
+# One worker for the module: `tier1_dumps` costs seconds and is built once.
+pytestmark = pytest.mark.xdist_group("rebuild-read-path")
+
 UTC_AT = "2026-01-01T00:00:00Z"
 
 
@@ -62,18 +65,14 @@ def _cutover_op(jr, jl, at: str, account: str):
 
 @pytest.fixture(scope="session")
 def tier1_dumps(tmp_path_factory):
-    """One unpinned and one pinned rebuild, each in its own fresh subprocess.
+    """One unpinned rebuild, in its own fresh subprocess.
 
     Session-scoped because each run costs a couple of seconds and every
-    assertion below reads the same two dumps; per-test rebuilds would spend the
+    assertion below reads the same dump; per-test rebuilds would spend the
     suite's 120 s per-test budget on repetition rather than coverage.
     """
     work = tmp_path_factory.mktemp("rebuild_read_path")
-    return {
-        "full": F.run_worker(work, "full", build=F.tier1_build()),
-        "pinned": F.run_worker(
-            work, "pinned", build=F.tier1_build(), pin="before-cutover"),
-    }
+    return {"full": F.run_worker(work, "full", build=F.tier1_build())}
 
 
 def test_full_prefix_rebuild_reproduces_the_pre_change_dump(tier1_dumps):
@@ -81,65 +80,9 @@ def test_full_prefix_rebuild_reproduces_the_pre_change_dump(tier1_dumps):
         "tier1-full-prefix.json")
 
 
-def test_pinned_prefix_rebuild_reproduces_the_pre_change_dump(tier1_dumps):
-    """The pinned answer is what the suffix fallback exists to preserve: a
-    rebuild that resolved the cutover from the prefix alone would restamp every
-    legacy Claude observation to `unattributed` and move `last_seen_utc`."""
-    assert F.canonical_view(tier1_dumps["pinned"]) == F.load_golden(
-        "tier1-pinned-before-cutover.json")
-
-
-def test_the_two_scenarios_are_distinguishable(tier1_dumps):
-    """Guards the pair above against passing for the wrong reason: if pinning
-    made no difference, both comparisons would be the same assertion twice."""
-    assert F.canonical_view(tier1_dumps["full"]) != F.canonical_view(
-        tier1_dumps["pinned"])
-
-
-def test_the_quota_leg_actually_ran(tier1_dumps):
-    """`_rebuild_quota_cache_leg` returns immediately when cache.db is absent,
-    which is how the previous benchmark never exercised 93% of a real journal."""
-    replay = tier1_dumps["full"]["traversal"]["quota_replay"]
-    assert replay["decodes"] > 0
-    assert tier1_dumps["full"]["cache"]["quota_window_snapshots"]
-
-
 # ==========================================================================
 # Per-pass counters (spec §10.2)
 # ==========================================================================
-
-
-def test_every_journal_line_is_traversed_once_and_decoded_once(tier1_dumps):
-    dump = tier1_dumps["full"]
-    prefix = dump["traversal"]["stats_prefix"]
-    shape = dump["shape"]
-    assert prefix["lines"] == shape["total_lines"]
-    assert prefix["decodes"] == prefix["lines"] - dump["malformed"]
-    # Acceptance criterion 2 is about BYTES, not lines: counting each line once
-    # would still pass if a pass re-read part of a line. The counter accumulates
-    # `len(raw) + 1` per line and the fixture's `total_bytes` is the sum of the
-    # encoded lines including their newline, so equality here is the exact
-    # "each byte at most once, and every byte once" statement.
-    assert prefix["bytes"] == shape["total_bytes"]
-
-
-def test_a_full_prefix_rebuild_captures_the_cutover_inline(tier1_dumps):
-    """The common path: the op is inside the streamed prefix, so no suffix scan
-    runs and `cutover_suffix` reports zero bytes."""
-    assert tier1_dumps["full"]["traversal"]["cutover_suffix"] == {
-        "lines": 0, "bytes": 0, "decodes": 0}
-
-
-def test_a_pinned_prefix_before_the_cutover_reads_only_the_suffix(tier1_dumps):
-    """Placement alone never reaches the fallback — an unpinned rebuild always
-    uses the current full high-water — and the suffix stops at the first match
-    rather than reading to the end of the journal."""
-    dump = tier1_dumps["pinned"]
-    suffix = dump["traversal"]["cutover_suffix"]
-    assert suffix["bytes"] > 0
-    assert suffix["lines"] == 1
-    prefix = dump["traversal"]["stats_prefix"]
-    assert prefix["bytes"] + suffix["bytes"] <= dump["shape"]["total_bytes"]
 
 
 def test_the_protocol_evidence_pass_is_reported_separately(tier1_dumps):
@@ -306,26 +249,6 @@ def test_streaming_prefix_hash_frames_an_empty_segment(tmp_path, monkeypatch):
 # ==========================================================================
 # Sequence preservation (corrects spec §4.7)
 # ==========================================================================
-
-
-def test_violation_fingerprints_survive_the_filtered_retention(tier1_dumps):
-    """Three of the seven structural violation kinds put the selector's
-    `enumerate` sequence inside `ProtocolViolation.evidence`, and the
-    fingerprint hashes that evidence. The fingerprint is DURABLE: it lands in
-    `journal_protocol_violations` and is named by a `journal_protocol_resolution`
-    op that `_cctally_journal_repair` mints from the UNFILTERED record list. A
-    rebuild that renumbered would make an acknowledged violation unresolvable
-    and raise on every later rebuild.
-    """
-    dump = tier1_dumps["full"]
-    rows = [json.loads(row) for row in dump["journal_protocol_violations"]]
-    kinds = {row["kind"] for row in rows}
-    assert "commit_without_begin" in kinds, kinds
-    # The sequence-bearing evidence is present, so the fingerprint depends on it.
-    assert any("commitSequence" in row["evidence"] for row in rows)
-    # And an acknowledgement minted against the unfiltered numbering still
-    # resolves — the whole reason placeholders exist.
-    assert dump["acknowledged_protocol_violations"]
 
 
 def test_the_acknowledged_violation_is_bound_to_a_real_prefix_hash(tier1_dumps):

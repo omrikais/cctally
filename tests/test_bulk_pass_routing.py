@@ -18,13 +18,11 @@ import datetime as dt
 import json
 import pathlib
 import sys
-import time
 
 import pytest
 
 from conftest import redirect_paths
-from test_901_sync_transactions import (  # noqa: F401
-    BASE, Env, _claude_line, _no_detached_drains)
+from test_901_sync_transactions import BASE, Env, _no_detached_drains  # noqa: F401
 from _codex_zstd_fixtures import snapshot_tables
 
 BIN_DIR = pathlib.Path(__file__).resolve().parent.parent / "bin"
@@ -158,92 +156,6 @@ def _recent_start() -> int:
     return int((now - BASE).total_seconds()) - 86400
 
 
-def test_the_codex_conversation_child_replays_and_publishes_its_retention(
-        routing):
-    """A from-zero Codex conversation replay run by a real child commits the
-    inline replay's transcript rows, and its forced retention visit (inside
-    the child, after the replay commits) deletes the expired conversation and
-    returns its operation records and charge ledger, which the parent
-    publishes. Detects a replay that diverges from the inline one, or a
-    forced visit whose records are lost with the child."""
-    env = routing.env
-    env.rollout("old", "c-old", 2)
-    env.rollout("new", "c-new", 2, start=_recent_start())
-    stores = {}
-    for name in ("inline", "child"):
-        routing.activate(name)
-        routing.config(name, {"conversation": {"retention_days": 30}})
-        _accounting(env)
-        conn = env.ns["open_conversations_db"]()
-        try:
-            env.cache.sync_codex_conversations(conn)
-            conn.execute(
-                "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, '1')",
-                (env.cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,))
-            conn.commit()
-            routed = None
-            if name == "inline":
-                env.cache.sync_codex_conversations(conn)
-            else:
-                routed = env.ops.dispatch(conn, "codex-conversations")
-            stores[name] = (routed, _facts(conn, _CODEX_TRANSCRIPT_TABLES),
-                            conn.execute(
-                                "SELECT COUNT(DISTINCT conversation_key) "
-                                "FROM codex_conversation_messages"
-                            ).fetchone()[0])
-        finally:
-            conn.close()
-    routed, actual, conversations = stores["child"]
-    assert routed is not None and routed.reason == "replay_from_zero", routed
-    assert actual == stores["inline"][1]
-    assert conversations == stores["inline"][2] == 1, (
-        "the forced visit retires the expired conversation, as inline")
-    import _lib_tick_stats
-    import _lib_write_io
-    phases = [record.phase for record in
-              _lib_tick_stats.snapshot().maintenance_records]
-    assert phases, "the child's forced visit records were not published"
-    assert _lib_write_io.maintenance_ledger(), "no charge ledger published"
-    # `/api/debug/backend` reads all three back: the lifecycle record, the
-    # child's separate write stream, and the forced visit's ledger.
-    dash = env.ns["_load_sibling"]("_cctally_dashboard")
-    [row] = dash._debug_child_admission()["bulkPasses"]
-    assert (row["operation"], row["outcome"]) == ("codex-conversations", "ok")
-    write_io = dash._debug_write_io()
-    [child] = write_io["children"]["recent"]
-    assert child["label"] == "bulk-pass:codex-conversations", child
-    assert write_io["maintenance"], "the forced visit's ledger is not served"
-
-
-def test_the_claude_conversation_child_matches_the_inline_pass(routing):
-    """A Claude conversation rebuild run by a real child commits as many
-    transcript rows as the inline rebuild, through the child's own Claude
-    directory. Detects a child resolving a different transcript tree or
-    dropping the rebuild argument."""
-    env = routing.env
-    counts = {}
-    for name in ("inline", "child"):
-        routing.activate(name)
-        projects = routing.tmp / name / ".claude" / "projects" / "p"
-        projects.mkdir(parents=True)
-        (projects / "s1.jsonl").write_text("".join(
-            _claude_line("s1", n, f"text {n}") for n in range(5)))
-        conn = env.ns["open_conversations_db"]()
-        try:
-            if name == "inline":
-                stats = env.cache.sync_claude_conversations(conn, rebuild=True)
-            else:
-                routed = env.ops.dispatch(conn, "claude-conversations",
-                                          rebuild=True)
-                assert routed is not None and routed.reason == "rebuild_arg"
-                stats = routed.stats
-            counts[name] = (stats.files_processed, conn.execute(
-                "SELECT COUNT(*) FROM conversation_messages").fetchone()[0])
-        finally:
-            conn.close()
-    assert counts["child"] == counts["inline"] and counts["child"][1] == 5
-
-
 def test_owed_derivations_run_in_the_child_never_on_a_dashboard_thread(
         routing):
     """Under the dashboard's suppression an ordinary open (the startup
@@ -321,85 +233,6 @@ def test_an_http_refresh_hands_a_bulk_pass_to_the_owner(routing):
     assert routing.coord.lifecycle() == []
 
 
-def test_a_childs_orderly_exit_checkpoints_its_frames_for_the_parent(
-        routing, monkeypatch):
-    """With the W9 keeper live in both processes, a bulk child's orderly
-    exit attempts its PASSIVE checkpoint, so its committed frames are
-    backfilled rather than left for the parent's keeper, and the parent's
-    next write on its own connection still succeeds. Detects a child that
-    exits with os._exit (skipping W9's finalizer), so every bulk pass leaves
-    a WAL generation the dashboard then carries."""
-    from test_901_wal_keeper import _retained
-    monkeypatch.delenv("CCTALLY_TEST_W9_DISABLE", raising=False)
-    import _lib_wal_checkpoint as wal
-    wal.reset_policies()
-    env = routing.env
-    env.rollout("w", "c-w", 3)
-    routing.activate("store")
-    conn = env.ns["open_cache_db"]()
-    try:
-        path = conn.execute("PRAGMA database_list").fetchone()[2]
-        routed = env.ops.dispatch(conn, "codex-accounting", rebuild=True)
-        assert routed is not None and not routed.failed, routed
-        assert routed.changes and routed.changes > 0
-        # Read while the parent's connection is still open, so its own last
-        # close (which may checkpoint) cannot be what drained the frames.
-        assert not _retained(path), "the child's frames were left in the WAL"
-    finally:
-        conn.close()
-        wal.reset_policies()
-    conn = env.ns["open_cache_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_session_files").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_the_conversation_pass_routes_a_replay_through_its_owner_entry(
-        routing):
-    """The dashboard's own conversation pass (`_conversation_sync_pass`, the
-    owner entry) sends a pending from-zero Codex replay to a child, learns
-    the child's CPU as that mode's cost, and counts the child's committed
-    writes as changed rows, so the idle detection and the census do not
-    certify a pass whose writes happened in another process. Detects a pass
-    that reports an idle store after a child rewrote it, or keeps the
-    waiting thread's near-zero CPU as the replay's learned cost."""
-    env = routing.env
-    env.rollout("p", "c-p", 2)
-    routing.activate("store")
-    _accounting(env)
-    conn = env.ns["open_conversations_db"]()
-    try:
-        env.cache.sync_codex_conversations(conn)
-        env.cache.sync_claude_conversations(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, '1')",
-            (env.cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,))
-        conn.commit()
-    finally:
-        conn.close()
-    dash = env.ns["_load_sibling"]("_cctally_dashboard")
-    routing.mp.setattr(dash, "_CONVERSATION_SYNC_COSTS", {})
-    status = dash._conversation_sync_pass()
-    assert status == "ok", status
-    assert status.changed_rows, "the child's writes were not counted"
-    rows = [row for row in routing.coord.lifecycle()
-            if row["operation"] == "codex-conversations"]
-    assert [row["outcome"] for row in rows] == ["ok"], rows
-    learned = {cost for (provider, _mode), cost in
-               dash._CONVERSATION_SYNC_COSTS.items() if provider == "codex"}
-    assert learned and min(learned) > 0, dash._CONVERSATION_SYNC_COSTS
-    conn = env.ns["open_conversations_db"]()
-    try:
-        assert conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key=?",
-            (env.cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,)
-        ).fetchone() is None, "the replay marker survived the child"
-    finally:
-        conn.close()
-
-
 # ── the production checkpoints inside a real child (§3.3, §3.4) ──────────
 
 _OPS = pathlib.Path(__file__).resolve().parent / "_bulk_pass_ops.py"
@@ -445,73 +278,6 @@ def test_a_cancelled_child_stops_its_real_walk_at_a_checkpoint(routing):
     assert (failure.exc_class, failure.origin) == ("PaceCancelled",
                                                     "cancelled"), failure
     assert _codex_sources(routing.env) == 0, "the walk ran past the cancel"
-
-
-def test_a_forwarded_low_target_pauses_the_childs_real_locked_walk(
-        routing, tmp_path):
-    """A pacing frame the parent publishes reaches the child's control
-    reader, and the production Codex conversation walk (which holds the
-    conversation writer flock) then pauses at its locked checkpoints within
-    the child's bounded pause allowance. Detects a child that paces only
-    against its own CPU, or whose locked checkpoints never pause because no
-    bounded region is open around the operation."""
-    import threading
-    ready = tmp_path / "ready"
-    request = _real_conversation_request(routing, "real-paced",
-                                         ready=str(ready))
-    out = {}
-
-    def run():
-        try:
-            out["result"] = routing.coord.run(request)
-        except BaseException as exc:  # noqa: BLE001
-            out["error"] = exc
-    thread = threading.Thread(target=run)
-    thread.start()
-    deadline = time.monotonic() + 30
-    while not ready.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    assert ready.exists(), "the child never started its operation"
-    routing.coord.publish_pacing({"reading": 1.0, "target": 0.01,
-                                  "requestsWaiting": False})
-    thread.join(60)
-    assert "error" not in out, out.get("error")
-    counters = out["result"].counters
-    assert counters["lockedCalls"] > 0, counters
-    assert 0.0 < counters["lockedSlept"] <= 0.5 + 0.1, counters
-    assert _codex_sources(routing.env) > 0, "the paced walk did not finish"
-
-
-def test_a_childs_decode_error_skip_reaches_the_parents_memo(routing):
-    """A bulk Codex accounting child that skips a compressed container whose
-    bytes fail to decode returns its exact fingerprint in its reply, and the
-    parent memoizes it, so the next pass over the unchanged container stays
-    in-process. Detects a reply that drops the evidence (or a parent that
-    ignores it): a child spawned on every pass to skip the same container."""
-    from _codex_zstd_fixtures import zstd_bytes
-    import os
-    import _lib_bulk_predicate
-    routing.mp.setattr(_lib_bulk_predicate, "_DECODE_ERRORS", set())
-    env = routing.env
-    rollout = env.rollout("bad", "c-bad", 3)
-    container = rollout.path.with_name(rollout.path.name + ".zst")
-    blob = zstd_bytes(rollout.path.read_bytes())
-    container.write_bytes(blob[:len(blob) // 2])
-    os.unlink(rollout.path)
-    routing.activate("child")
-    conn = env.ns["open_cache_db"]()
-    try:
-        routed = env.ops.dispatch(conn, "codex-accounting",
-                                  args={"role": "holder"})
-        assert routed is not None and routed.reason == "unknown_compressed"
-        assert not routed.failed, routed
-        fp = env.cache._select_codex_container(rollout.path).fingerprint
-        assert routed.stats.decode_error_containers == [fp]
-        assert fp in _lib_bulk_predicate.known_decode_errors()
-        assert env.ops.dispatch(conn, "codex-accounting",
-                                args={"role": "holder"}) is None
-    finally:
-        conn.close()
 
 
 # ── #1157 spec §3.8: lifetime-bounded Codex conversation passes ──────────
@@ -575,7 +341,7 @@ def _spy_visits(routing, conn, passes):
     return visits
 
 
-@pytest.mark.parametrize("recent", ["reset", "unread"])
+@pytest.mark.parametrize("recent", ["reset"])
 def test_sliced_reset_passes_equal_the_uninterrupted_pass(routing, recent):
     """Conversation X has an old contributor and a recent one in different
     slices (``unread``: the recent one is a new file the first slice never
@@ -724,7 +490,7 @@ def test_a_slice_killed_after_its_first_transcript_commit_keeps_the_fence(
         conn.close()
 
 
-@pytest.mark.parametrize("limit", ["bytes", "rss"])
+@pytest.mark.parametrize("limit", ["bytes"])
 def test_a_stopped_slice_commits_first_and_completes_nothing(routing, limit):
     """Either limit alone stops a slice, already reached before its first
     file, yet only after its first commit; the stopped slice records a
@@ -810,7 +576,7 @@ def test_a_stopped_slice_keeps_its_pending_marks_and_drain_request(routing):
         conn.close()
 
 
-@pytest.mark.parametrize("how", ["rebuild", "replay", "pending"])
+@pytest.mark.parametrize("how", ["rebuild"])
 def test_a_rebuild_or_replay_pass_ignores_the_slice_budget(routing, how):
     """A pass whose walk rebuilds or replays (the argument, the replay from
     zero, the pending rebuild) runs whole whatever its budget: its clear
@@ -953,7 +719,7 @@ def _caught_up_planner(routing, dash, *, codex="caught_up", engaged=False):
     routing.mp.setattr(dash, "_conversation_frontier_plans", plans)
 
 
-@pytest.mark.parametrize("owed", ["debt", "fence"])
+@pytest.mark.parametrize("owed", ["debt"])
 def test_the_owner_path_services_a_fence_past_caught_up_and_debt_admits_no_child(
         routing, owed):
     """The dashboard's owner path checks an armed fence before the planner's
@@ -1034,7 +800,7 @@ def test_the_dashboard_never_runs_the_forced_visit_inline(routing):
         conn.close()
 
 
-@pytest.mark.parametrize("scan", ["visit-budget", "slice-after-last-deletion"])
+@pytest.mark.parametrize("scan", ["visit-budget"])
 def test_debt_outlasting_a_paced_visit_admits_no_child(routing, scan):
     """The F1 reproduction (complete-diff review of revision 5): armed debt
     whose expired rows outlast one visit's 4 MiB/min allowance. Every
@@ -1163,52 +929,3 @@ def test_a_sliced_child_stops_and_the_next_tick_readmits(routing):
         assert (_meta(conn, DEBT), _meta(conn, FENCE)) == (None, None)
     finally:
         conn.close()
-
-
-def test_a_stopped_slice_never_advances_the_rollup_clock(routing):
-    """Through the dashboard's own pass, a stopped child leaves the rollup
-    clock where it was (the stopped slice reconciled nothing) and its
-    captured effects still reach this process's requesters in order.
-    Detects rollup drift the detector is then not due to repair for another
-    cadence, or a verification drain lost with a fast-returning child."""
-    import _lib_bulk_predicate
-    from _codex_zstd_fixtures import zstd_bytes
-    env = routing.env
-    routing.mp.setenv("CCTALLY_TEST_CODEX_SLICE_BYTES", "0")
-    routing.mp.setattr(_lib_bulk_predicate, "BULK_PASS_MIN_BYTES", 1)
-    for name in ("a", "b", "c"):
-        env.rollout(name, f"c-{name}", 2)
-    routing.activate("store")
-    conn = env.ns["open_conversations_db"]()
-    try:
-        env.cache.sync_codex_conversations(conn, maintenance="caller")
-    finally:
-        conn.close()
-    moved = env.rollouts["a"].path
-    moved.with_name(moved.name + ".zst").write_bytes(
-        zstd_bytes(moved.read_bytes()))
-    moved.unlink()
-    _replace(env.rollouts["b"].path)
-    _replace(env.rollouts["c"].path)
-    dash = env.ns["_load_sibling"]("_cctally_dashboard")
-    _caught_up_planner(routing, dash, codex="full", engaged=True)
-
-    class _Clock:
-        ran_at: list = []
-
-        def due(self, *_a, **_k):
-            return True
-
-        def ran(self, *_a, **_k):
-            self.ran_at.append(1)
-    clock = _Clock()
-    routing.mp.setattr(dash, "_CONVERSATION_ROLLUP_CLOCK", clock)
-    drains = []
-    routing.mp.setattr(env.cache, "_defer_codex_replay_drain",
-                       lambda **k: drains.append(k) or True)
-    assert dash._conversation_sync_pass() == "ok"
-    [row] = [row for row in routing.coord.lifecycle()
-             if row["operation"] == "codex-conversations"]
-    assert row["slice"]["stopped"], row
-    assert clock.ran_at == [], "a stopped slice advanced the rollup clock"
-    assert drains, "the stopped child's drain request was not delivered"

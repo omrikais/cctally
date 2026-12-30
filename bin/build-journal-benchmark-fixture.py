@@ -24,7 +24,7 @@ the hole.
 
 The artifact is written into the APP_DIR resolved from the ambient env
 (``CCTALLY_DATA_DIR`` / ``HOME``) — a SCRATCH dir; it MUST NOT enter the git
-tree. Driven by tests/test_rebuild_benchmark.py and
+tree. Driven by
 tests/test_rebuild_read_path_496_s4.py, or standalone:
 
     CCTALLY_DATA_DIR=/tmp/bench HOME=/tmp/bench-home \\

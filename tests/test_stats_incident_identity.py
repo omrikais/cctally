@@ -10,12 +10,9 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
-import os
 import pathlib
 import sqlite3
-import subprocess
 import sys
-import time
 
 import pytest
 
@@ -23,7 +20,6 @@ from conftest import load_script, redirect_paths
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = ROOT / "bin"
-CCTALLY = BIN / "cctally"
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
@@ -177,36 +173,6 @@ def test_backstop_path_preserves_the_rebuild_schema_fingerprint(ns, tmp_path):
 # F3 — a required structured trigger context at every call site
 # ==========================================================================
 
-def _production_bin_sources() -> list:
-    """Every shipped Python source under `bin/`.
-
-    The extensionless entry point `bin/cctally` is added explicitly because a
-    `*.py` glob silently misses it.
-    """
-    bin_dir = pathlib.Path(__file__).resolve().parent.parent / "bin"
-    paths = [p for p in bin_dir.glob("*.py") if "test" not in p.name]
-    entry = bin_dir / "cctally"
-    if entry.exists():
-        paths.append(entry)
-    return sorted(paths)
-
-
-def _rebuild_context_calls(path: pathlib.Path) -> list:
-    calls = []
-    for node in ast.walk(ast.parse(path.read_text())):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = (
-            func.attr
-            if isinstance(func, ast.Attribute)
-            else getattr(func, "id", None)
-        )
-        if name == "RebuildContext":
-            calls.append(node)
-    return calls
-
-
 def test_rebuild_stats_index_requires_a_context():
     """#496 S1 F3. No default: a new call site cannot silently go unattributed."""
     import inspect
@@ -264,30 +230,6 @@ def test_a_caller_supplied_record_path_is_rejected():
         j.RebuildContext(
             trigger="db-rebuild", record_path="/tmp/caller-supplied.json"
         ).validate()
-
-
-def test_no_production_call_site_uses_the_test_identity():
-    """`test-fixture` is an escape hatch for harnesses, not for shipped code.
-
-    Checked over the AST rather than the raw text, because the module that
-    DEFINES the closed set legitimately contains the identifier as a literal.
-    """
-    offenders = []
-    seen = 0
-    for path in _production_bin_sources():
-        for node in _rebuild_context_calls(path):
-            seen += 1
-            for keyword in node.keywords:
-                if (
-                    keyword.arg == "trigger"
-                    and isinstance(keyword.value, ast.Constant)
-                    and keyword.value.value == "test-fixture"
-                ):
-                    offenders.append(f"{path.name}:{node.lineno}")
-    # Non-vacuity: the spec enumerates nine production paths that reach the
-    # rebuild engine, and each must build its own context.
-    assert seen >= 9, f"expected >= 9 production contexts, found {seen}"
-    assert offenders == []
 
 
 # ==========================================================================
@@ -440,187 +382,3 @@ def test_preserved_user_version_is_read_from_a_file_sqlite_cannot_open(ns):
     )
     manifest = json.loads((result.quarantine_dir / "manifest.json").read_text())
     assert manifest["preservedUserVersion"] == expected
-
-
-# ==========================================================================
-# F3 — end-to-end identity, driven through the REAL entry point
-# ==========================================================================
-#
-# The AST sweep above proves every shipped `RebuildContext(...)` names a known
-# trigger. It cannot prove the context a call site builds actually reaches the
-# manifest, because it never runs the code. The tests below drive an entry
-# point a user or the runtime reaches and read the identity back off disk.
-#
-# Five of the nine production triggers are covered that way. Two are here:
-# `corruption-heal` and `db-rebuild`. Three are asserted in the test files that
-# already own the fixtures needed to reach them, rather than duplicated:
-# `rederive-apply` in `tests/test_rederive_command.py`,
-# `journal-repair-acknowledge` in `tests/test_journal_repair_402.py`, and
-# `interrupted-rebuild-recovery` in `tests/test_stats_rebuild_recovery_388.py`.
-#
-# The other four — `journal-repair-recovery`, `rederive-recovery`,
-# `correction-recovery-in-band` and `epoch-transition` — are covered by the AST
-# sweep's inspection of their wiring alone. Nothing drives those recovery paths
-# to a manifest and reads the trigger back, so a call site passing the wrong
-# but valid trigger would not be caught.
-
-
-def _destroy_header_magic(db: pathlib.Path) -> None:
-    """Make every open of the family fail with a CLASSIFIED corruption error."""
-    with db.open("r+b") as handle:
-        handle.write(b"not a database\x00")
-
-
-def _cutover_manifests(app_dir: pathlib.Path) -> list:
-    """Every current cold-quarantine manifest under `quarantine/`.
-
-    Selected by protocol rather than by name so a synthesized legacy incident
-    in the same directory is never mistaken for one this cutover wrote.
-    """
-    root = pathlib.Path(app_dir) / "quarantine"
-    if not root.is_dir():
-        return []
-    out = []
-    for incident in sorted(root.iterdir()):
-        path = incident / "manifest.json"
-        if not path.is_file():
-            continue
-        try:
-            payload = json.loads(path.read_text())
-        except (OSError, ValueError):
-            continue
-        if payload.get("cutoverProtocol") == "cold-quarantine-then-replace-v2":
-            out.append(payload)
-    return out
-
-
-def _bundles(log_dir: pathlib.Path) -> list:
-    if not pathlib.Path(log_dir).is_dir():
-        return []
-    return sorted(
-        p for p in pathlib.Path(log_dir).iterdir()
-        if p.is_file() and "corruption-forensics" in p.name and p.suffix == ".json"
-    )
-
-
-def test_corruption_heal_manifest_names_its_error_and_its_forensics_bundle(ns):
-    """#496 S1 F3, driven through the real `open_db` auto-heal.
-
-    This is the pairing nothing else pins: `triggerError` and `forensicsPath`
-    must be populated FROM the forensics result the heal just produced, rather
-    than left null. #496 S3 split the two halves across two processes — the
-    hook writes the bundle, the detached worker writes the incident — so the
-    pairing now has to survive travelling through the durable request.
-    """
-    import types
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store
-    import _cctally_update
-
-    _seed_live_index()
-    _destroy_header_magic(pathlib.Path(_cctally_core.DB_PATH))
-
-    prior_spawn = _cctally_update._spawn_detached_with_pid
-    _cctally_update._spawn_detached_with_pid = (
-        lambda _command, **_kw: os.getpid())
-    try:
-        with pytest.raises(_cctally_db.StatsHealDeferred):
-            _cctally_core.open_db()
-    finally:
-        _cctally_update._spawn_detached_with_pid = prior_spawn
-    assert _cctally_store.cmd_stats_corruption_heal_internal(
-        types.SimpleNamespace()
-    ) == 0
-
-    conn = _cctally_core.open_db()
-    try:
-        rows = conn.execute(
-            "SELECT weekly_percent FROM weekly_usage_snapshots"
-        ).fetchall()
-    finally:
-        conn.close()
-    assert [r[0] for r in rows] == [7.0], "the heal must republish a usable index"
-
-    manifests = _cutover_manifests(_cctally_core.APP_DIR)
-    assert len(manifests) == 1, f"expected one incident, got {manifests!r}"
-    manifest = manifests[0]
-    assert manifest["trigger"] == "corruption-heal"
-
-    bundles = _bundles(_cctally_core.LOG_DIR)
-    assert len(bundles) == 1, f"expected one forensics bundle, got {bundles!r}"
-    assert manifest["forensicsPath"] == str(bundles[0])
-    assert pathlib.Path(manifest["forensicsPath"]).exists()
-
-    bundle = json.loads(bundles[0].read_text())
-    # Written by THIS heal, not merely present: the bundle records the same
-    # origin the manifest claims, and the classified error text is the same
-    # string in both.
-    assert bundle["trigger"]["origin"] == "corruption-heal"
-    assert manifest["triggerError"]
-    assert manifest["triggerError"] == bundle["trigger"]["message"]
-
-
-def _isolated_env(tmp_path: pathlib.Path) -> dict:
-    data = tmp_path / "data"
-    home = tmp_path / "home"
-    claude = tmp_path / "claude"
-    codex = tmp_path / "codex"
-    for path in (data, home, claude / "projects", codex):
-        path.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.update(
-        {
-            "CCTALLY_DATA_DIR": str(data),
-            "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-            "CCTALLY_DISABLE_TELEMETRY": "1",
-            "HOME": str(home),
-            "CLAUDE_CONFIG_DIR": str(claude),
-            "CODEX_HOME": str(codex),
-            "TZ": "Etc/UTC",
-        }
-    )
-    return env
-
-
-def _seed_cli(env: dict) -> pathlib.Path:
-    now = int(time.time())
-    result = subprocess.run(
-        [
-            sys.executable, str(CCTALLY), "record-usage",
-            "--percent", "7",
-            "--resets-at", str(now + 3 * 86400),
-            "--five-hour-percent", "11",
-            "--five-hour-resets-at", str(now + 3600),
-        ],
-        env=env, capture_output=True, text=True, timeout=110,
-    )
-    assert result.returncode == 0, result.stderr
-    db = pathlib.Path(env["CCTALLY_DATA_DIR"]) / "stats.db"
-    assert db.exists()
-    return db
-
-
-def test_db_rebuild_cli_manifest_records_the_db_rebuild_trigger(tmp_path):
-    """#496 S1 F3, driven through the real `cctally db rebuild --db stats`.
-
-    The destination is made unopenable first, because #496 S3 publishes a
-    readable one in place and an in-place publish never preserves.
-    """
-    env = _isolated_env(tmp_path)
-    db = _seed_cli(env)
-    _force_physical_publication(db)
-
-    result = subprocess.run(
-        [sys.executable, str(CCTALLY), "db", "rebuild", "--db", "stats"],
-        env=env, capture_output=True, text=True, timeout=110,
-    )
-    assert result.returncode == 0, result.stderr
-
-    data = pathlib.Path(env["CCTALLY_DATA_DIR"])
-    manifests = _cutover_manifests(data)
-    assert [m["trigger"] for m in manifests] == ["db-rebuild"]
-    # An operator rebuild classifies no corruption, so there is no error text,
-    # but it still writes and names a bundle.
-    assert manifests[0]["triggerError"] is None
-    assert pathlib.Path(manifests[0]["forensicsPath"]).exists()

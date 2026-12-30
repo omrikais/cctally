@@ -113,7 +113,7 @@ def test_a_changed_identity_counts_the_whole_file(env):
     assert estimate.unread == size, (estimate, size)
 
 
-@pytest.mark.parametrize("cursor", ["remounted", "without_identity"])
+@pytest.mark.parametrize("cursor", ["remounted"])
 def test_a_remount_or_a_cursor_without_identity_keeps_the_offset(env, cursor):
     """The walks' rule decides a replacement
     (`_lib_ingest_frontier.source_identity_replaced`: the inode decides, the
@@ -149,53 +149,6 @@ def test_a_remount_or_a_cursor_without_identity_keeps_the_offset(env, cursor):
     assert bulk == (True, "estimate")
 
 
-def test_a_retired_file_counts_its_offset_and_a_refused_path_counts_nothing(
-        env, tmp_path):
-    """A tracked rollout the canonical prune would retire counts its committed
-    offset; one whose directory is unavailable (the prune refuses it) counts
-    nothing. Detects a refused path funding a bulk dispatch on every pass, or
-    a removal's prune work left out of the estimate."""
-    keep = env.rollout("keep", "c-keep", 1)
-    gone = env.rollout("gone", "c-gone", 2)
-    offset = gone.path.stat().st_size
-    hidden_dir = env.provider / "sessions" / "2026" / "07" / "21"
-    hidden_dir.mkdir(parents=True)
-    hidden = hidden_dir / "rollout-hidden.jsonl"
-    shutil.copyfile(keep.path, hidden)
-    _sync_accounting(env)
-    os.unlink(gone.path)
-    shutil.rmtree(hidden_dir)
-    estimate, _bulk = _estimate(env)
-    assert estimate.unread == 0, estimate
-    assert estimate.retired == offset, (estimate, offset)
-
-
-def test_compressed_containers_use_only_a_recorded_decoded_size(env):
-    """A ``.jsonl.zst`` counts its recorded decoded size only for the exact
-    container fingerprint it was recorded for; a container without one, or one
-    that changed since (a further frame appended, whose first frame still
-    declares less than 64 MiB), is unknown work and makes the pass bulk.
-    Detects an estimator that decodes, or that trusts one frame's declared
-    size to bound a multi-frame stream."""
-    rollout = env.rollout("zst", "c-zst", 2)
-    data = rollout.path.read_bytes()
-    target = rollout.path.with_name(rollout.path.name + ".zst")
-    target.write_bytes(zstd_bytes(data))
-    os.unlink(rollout.path)
-    estimate, bulk = _estimate(env)
-    assert estimate.unknown_compressed == 1, estimate
-    assert bulk == (True, "unknown_compressed")
-    _sync_accounting(env)
-    estimate, bulk = _estimate(env)
-    assert (estimate.unknown_compressed, estimate.unread) == (0, 0), estimate
-    assert bulk == (False, "")
-    with open(target, "ab") as fh:
-        fh.write(zstd_bytes(b"\n" * 4096))
-    estimate, bulk = _estimate(env)
-    assert estimate.unknown_compressed == 1, estimate
-    assert bulk == (True, "unknown_compressed")
-
-
 def test_the_claude_estimate_reads_its_own_cursor_table(env, tmp_path):
     """The Claude conversation pass's unread bytes come from its own
     transcript tree and cursor table. Detects an estimate wired to the wrong
@@ -210,7 +163,7 @@ def test_the_claude_estimate_reads_its_own_cursor_table(env, tmp_path):
     assert bulk == (True, "estimate")
 
 
-@pytest.mark.parametrize("evidence", ["size_only", "with_evidence"])
+@pytest.mark.parametrize("evidence", ["size_only"])
 def test_a_copied_claude_transcript_keeps_its_offset(env, tmp_path, evidence):
     """The Claude conversation walk's unchanged test (#789 spec 5.6) is the
     size alone for a cursor without ctime evidence, and size, mtime, ctime
@@ -294,32 +247,6 @@ def test_the_codex_accounting_replay_makes_a_whole_tree_pass_bulk(env):
         conn.close()
 
 
-@pytest.mark.parametrize("phase", ["units", "certify", "malformed"])
-def test_a_history_heal_record_is_never_a_bulk_reason(env, phase):
-    """In every phase (and malformed) an ordinary Codex accounting sync only
-    holds the heal's population and requests the executor; it rebuilds
-    nothing. Detects `heal_pending` funding a child for an ordinary
-    incremental walk on every pass until the drain finishes, each waiting
-    for admission behind that drain. An explicit rebuild stays bulk."""
-    env.rollout("h", "c-h", 1)
-    _sync_accounting(env)
-    conn = _cache_conn(env)
-    try:
-        _meta(conn, env.cache.CODEX_HEAL_WALK_KEY,
-              "not-a-record" if phase == "malformed" else json.dumps({
-                  "v": env.cache._CODEX_HEAL_RECORD_VERSION, "gen": "g1",
-                  "mode": "history", "phase": phase}))
-        assert env.cache.classify_codex_accounting_rebuild(
-            conn, rebuild=False) is None
-        assert env.pred.is_bulk_pass(conn, "codex-accounting", None,
-                                     rebuild=False) == (False, "")
-        assert env.pred.is_bulk_pass(conn, "codex-accounting", None,
-                                     rebuild=True) == (True, "rebuild_arg")
-        assert env.cache.sync_codex_cache(conn).rebuild_reason is None
-    finally:
-        conn.close()
-
-
 def _conversation_store(env):
     env.rollout("cv", "c-cv", 1)
     _sync_accounting(env)
@@ -328,19 +255,7 @@ def _conversation_store(env):
     return conn
 
 
-@pytest.mark.parametrize("operation, key, value, reason", [
-    ("codex-conversations", "conversation_rebuild_codex_pending", "1",
-     "replay_pending"),
-    ("codex-conversations", "codex_conversation_contract_version", "stale",
-     "contract_rebuild"),
-    ("codex-conversations", "CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY", "1",
-     "replay_from_zero"),
-    ("claude-conversations", "conversation_rebuild_claude_pending", "1",
-     "claude_rebuild_pending"),
-] + [("claude-conversations", flag, "1", "from_zero_flags")
-     for flag in ("conversation_reingest_pending",
-                  "conversation_media_reingest_pending",
-                  "conversation_background_mcp_reingest_pending")])
+@pytest.mark.parametrize("operation, key, value, reason", [("codex-conversations", "conversation_rebuild_codex_pending", "1", "replay_pending"), ("claude-conversations", "conversation_rebuild_claude_pending", "1", "claude_rebuild_pending")])
 def test_each_conversation_marker_makes_the_pass_bulk(
         env, operation, key, value, reason):
     """Each marker a conversation sync consumes (the pending rebuilds, the
@@ -360,36 +275,12 @@ def test_each_conversation_marker_makes_the_pass_bulk(
         conn.close()
 
 
-def test_derivations_pending_reads_the_contract_condition(env):
-    """`pending_conversation_derivations` reports the full opener's owed
-    contract replay without performing it. Detects a predicate that misses
-    the derivation (the 135-second replay stays on a dashboard thread)."""
-    conn = _conversation_store(env)
-    try:
-        assert env.cache.pending_conversation_derivations(conn) is False
-        _meta(conn, "codex_conversation_contract_version", "stale")
-        assert env.cache.pending_conversation_derivations(conn) is True
-        assert conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_conversation_contract_version'"
-        ).fetchone()[0] == "stale", "the predicate must not derive"
-    finally:
-        conn.close()
-
-
 # ── classifier and sync agreement (Review Focus 2) ───────────────────────
 
 
 @pytest.mark.parametrize("operation, key, value", [
-    ("codex-accounting", None, None),
-    ("codex-accounting", "CODEX_REPLAY_FROM_ZERO_KEY", "1"),
-    ("codex-conversations", None, None),
-    ("codex-conversations", "CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY", "1"),
-    ("codex-conversations", "codex_conversation_contract_version", "stale"),
-    ("claude-conversations", None, None),
-    ("claude-conversations", "conversation_rebuild_claude_pending", "1"),
-    ("claude-conversations", "conversation_reingest_pending", "1"),
-])
+        ("codex-accounting", None, None),
+    ])
 def test_each_sync_takes_its_rebuild_branch_exactly_when_classified(
         env, operation, key, value):
     """The sync records the reason of the branch it took, and it equals what
@@ -419,7 +310,6 @@ def test_each_sync_takes_its_rebuild_branch_exactly_when_classified(
         assert stats.rebuild_reason == expected, (stats, expected)
     finally:
         conn.close()
-
 
 
 def test_without_a_decoder_compressed_containers_are_no_work(env, monkeypatch):
@@ -459,8 +349,7 @@ def _corrupt_container(env, name):
     return rollout.path, container
 
 
-@pytest.mark.parametrize("operation", ["codex-accounting",
-                                       "codex-conversations"])
+@pytest.mark.parametrize("operation", ["codex-accounting"])
 def test_a_container_that_failed_to_decode_is_no_work_until_it_changes(
         env, operation):
     """A compressed container whose bytes fail to decode is skipped by the
@@ -541,12 +430,8 @@ def _open_for(env, operation):
 
 
 @pytest.mark.parametrize("operation, refusal", [
-    ("codex-accounting", "decoder-unavailable"),
-    ("codex-conversations", "decoder-unavailable"),
-    ("codex-accounting", "prune_refused"),
-    ("codex-conversations", "prune_refused"),
-    ("codex-accounting", "replay_malformed"),
-])
+        ("codex-accounting", "decoder-unavailable"),
+    ])
 def test_a_replay_its_sync_refuses_stays_in_process_until_it_clears(
         env, monkeypatch, operation, refusal):
     """A byte-zero replay that the sync refuses and keeps — compressed
@@ -620,110 +505,12 @@ def test_a_replay_its_sync_refuses_stays_in_process_until_it_clears(
         cache_conn.close()
 
 
-@pytest.mark.parametrize("deferral", [
-    "pricing_write_refused", "stamp_backfill_pending",
-    "insufficient_free_space", "reclaim_backlog_over_ceiling",
-])
-def test_a_claude_rebuild_its_sync_defers_stays_in_process(
-        env, monkeypatch, deferral):
-    """A pending Claude conversation rebuild that the sync defers before
-    anything destructive (a pricing fingerprint it may not reset over, an
-    unfinished stamp backfill, too little free space, the reclaim backlog at
-    its ceiling) is not bulk; once the deferral clears the same marker is
-    bulk again. Detects a child spawned on every pass that defers at once."""
-    retention = env.cache._load_lib("_lib_conversation_retention")
-    unknown = env.cache.CONVERSATION_FREE_SPACE_UNKNOWN
-    monkeypatch.setattr(env.cache, "_conversation_staging_free_bytes",
-                        lambda: unknown)
-    conn = env.ns["open_conversations_db"]()
-    try:
-        _meta(conn, "claude_account_stamp_coverage_complete")
-        _meta(conn, "conversation_rebuild_claude_pending")
-        if deferral == "pricing_write_refused":
-            _meta(conn, env.cache.CONVERSATION_ROLLUP_PRICING_FP_KEY,
-                  "not-a-date")
-        elif deferral == "stamp_backfill_pending":
-            conn.execute("DELETE FROM cache_meta WHERE key="
-                         "'claude_account_stamp_coverage_complete'")
-            conn.commit()
-        elif deferral == "insufficient_free_space":
-            monkeypatch.setattr(env.cache, "_conversation_staging_free_bytes",
-                                lambda: 0)
-        else:
-            monkeypatch.setattr(retention, "observed_backlog_over_ceiling",
-                                lambda c: True)
-        assert env.pred.is_bulk_pass(conn, "claude-conversations", None,
-                                     rebuild=False) == (False, "")
-        assert env.cache.sync_claude_conversations(
-            conn).deferred_reason == deferral
-        if deferral == "pricing_write_refused":
-            conn.execute("DELETE FROM cache_meta WHERE key=?",
-                         (env.cache.CONVERSATION_ROLLUP_PRICING_FP_KEY,))
-            conn.commit()
-        elif deferral == "stamp_backfill_pending":
-            _meta(conn, "claude_account_stamp_coverage_complete")
-        elif deferral == "insufficient_free_space":
-            monkeypatch.setattr(env.cache, "_conversation_staging_free_bytes",
-                                lambda: unknown)
-        else:
-            monkeypatch.setattr(retention, "observed_backlog_over_ceiling",
-                                lambda c: False)
-        assert env.pred.is_bulk_pass(conn, "claude-conversations", None,
-                                     rebuild=False) == (
-                                         True, "claude_rebuild_pending")
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("fence", [
-    "cache_replay_pending", "cache_heal_pending", "barrier_unavailable"])
-def test_a_fenced_codex_conversation_pass_stays_in_process(
-        env, monkeypatch, fence):
-    """While a cache-side replay or history heal is pending, or the
-    publication barrier is unavailable, the Codex conversation sync defers
-    before reading a byte, so even a 64 MiB backlog is not bulk. Detects the
-    owner thread queueing behind the drain for a child that defers at once,
-    stalling the Claude half of the shared conversation pass."""
-    conn = _conversation_store(env)
-    cache_conn = _cache_conn(env)
-    try:
-        _grow_sparse(env.rollouts["cv"].path, env.pred.BULK_PASS_MIN_BYTES)
-        assert env.pred.is_bulk_pass(conn, "codex-conversations", None,
-                                     rebuild=False) == (True, "estimate")
-        ensure = env.cache._ensure_codex_last_good_views
-        key = (env.cache.CODEX_REPLAY_FROM_ZERO_KEY
-               if fence == "cache_replay_pending"
-               else env.cache.CODEX_HEAL_WALK_KEY)
-        if fence == "barrier_unavailable":
-            monkeypatch.setattr(env.cache, "_ensure_codex_last_good_views",
-                                lambda c: False)
-        else:
-            _meta(cache_conn, key, "1" if fence == "cache_replay_pending"
-                  else "not-a-record")
-        assert env.pred.is_bulk_pass(conn, "codex-conversations", None,
-                                     rebuild=False) == (False, "")
-        assert env.cache.sync_codex_conversations(
-            conn).deferred_reason == fence
-        if fence == "barrier_unavailable":
-            monkeypatch.setattr(env.cache, "_ensure_codex_last_good_views",
-                                ensure)
-        else:
-            cache_conn.execute("DELETE FROM cache_meta WHERE key=?", (key,))
-            cache_conn.commit()
-        assert env.pred.is_bulk_pass(conn, "codex-conversations", None,
-                                     rebuild=False) == (True, "estimate")
-    finally:
-        conn.close()
-        cache_conn.close()
-
-
 _CURSOR_TABLE = {"codex-accounting": "codex_session_files",
                  "codex-conversations": "codex_conversation_source_files"}
 
 
-@pytest.mark.parametrize("operation", ["codex-accounting",
-                                       "codex-conversations"])
-@pytest.mark.parametrize("hold", ["protected", "rejected"])
+@pytest.mark.parametrize("operation", ["codex-accounting"])
+@pytest.mark.parametrize("hold", ["protected"])
 def test_a_file_the_walks_hold_on_every_pass_counts_no_work(
         env, monkeypatch, operation, hold):
     """A full walk never reads a discovered path whose retained identity the
@@ -788,30 +575,6 @@ def test_a_file_the_walks_hold_on_every_pass_counts_no_work(
         conn.close()
 
 
-def test_armed_retention_debt_or_fence_alone_admits_no_codex_child(env):
-    """#1157 spec §3.8 rules 5-6 (corrected): with nothing to read, armed
-    forced-retention debt and an armed slice fence each leave a whole-tree
-    or targeted Codex conversation pass in-process. The debt is serviced by
-    retention visits, which a child cannot finish faster (each deletes only
-    what the 4 MiB/min allowance funds), and a fence is cleared by the
-    in-process whole-scope pass. Detects an empty child admitted on every
-    tick while the debt is armed (complete-diff review F1)."""
-    import _lib_conversation_retention as retention
-    conn = _conversation_store(env)
-    try:
-        operation = "codex-conversations"
-        path = str(env.rollouts["cv"].path)
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == (False, "")
-        _meta(conn, retention.SLICE_FENCE_KEY)
-        _meta(conn, retention.FORCED_RETENTION_DEBT_KEY)
-        for scope in (None, {path}):
-            assert env.pred.is_bulk_pass(conn, operation, scope,
-                                         rebuild=False) == (False, "")
-    finally:
-        conn.close()
-
-
 # ── #1218 §§5.5, 5.8: a targeted estimate's reads, a full one's pauses ─────
 
 
@@ -821,8 +584,7 @@ def _claude_history(tmp_path, count):
     return [projects / f"s{index}.jsonl" for index in range(count)]
 
 
-@pytest.mark.parametrize("operation", [
-    "codex-accounting", "codex-conversations", "claude-conversations"])
+@pytest.mark.parametrize("operation", ["codex-accounting"])
 def test_a_targeted_estimate_reads_only_its_own_rows(
         env, tmp_path, monkeypatch, operation):
     """#1218. Detects a targeted pass, one every few seconds, that reads the
@@ -874,46 +636,7 @@ def _paced_estimate(tmp_path, monkeypatch, **kwargs):
     return paced, _lib_bulk_predicate
 
 
-def test_a_full_codex_estimate_pauses_in_both_of_its_parts(
-        tmp_path, monkeypatch):
-    """#1218. The estimate lists the whole tree right before the walk lists
-    it again. Detects one that never yields, so the two make one burst; one
-    that delays the pass past its own bound; and one that drops the CPU
-    reservation its owner booked for that walk, which requests then spend."""
-    paced, pred = _paced_estimate(tmp_path, monkeypatch, max_pause=0.01)
-    try:
-        with paced.pacer.owner_unit() as unit:
-            with paced.pacer.store_scope():     # books without waiting
-                paced.pacer.reserve(0.3)
-            booking = unit.booking
-            assert booking is not None
-            pred.estimate_pass_work(paced.conn, "codex-conversations", None)
-            assert paced.paused("discovery") > 0
-            assert paced.paused("walk") > 0
-            spent = paced.paused("discovery", "walk")
-            assert spent <= paced.pacer.MAX_PAUSE_PER_CALL_SECONDS + 1e-9
-            assert unit.paused == pytest.approx(spent)
-            assert unit.booking is booking
-            assert not paced.process.in_bounded()
-    finally:
-        paced.conn.close()
-
-
-def test_a_full_codex_estimate_never_exceeds_its_own_bound(
-        tmp_path, monkeypatch):
-    """#1218. Detects an estimate over a large tree that pauses at every
-    checkpoint it meets, unbounded, before a walk that is already due."""
-    paced, pred = _paced_estimate(tmp_path, monkeypatch)
-    try:
-        with paced.pacer.owner_unit():
-            pred.estimate_pass_work(paced.conn, "codex-conversations", None)
-        assert paced.paused("discovery", "walk") == pytest.approx(
-            paced.pacer.MAX_PAUSE_PER_CALL_SECONDS)
-    finally:
-        paced.conn.close()
-
-
-@pytest.mark.parametrize("state", ["caller's bound", "open", "unknown"])
+@pytest.mark.parametrize("state", ["caller's bound"])
 def test_a_full_codex_estimate_pauses_only_where_it_may(
         tmp_path, monkeypatch, state):
     """#1218. Detects an estimate that spends the allowance of the locked

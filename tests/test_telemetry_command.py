@@ -33,62 +33,84 @@ def cc(tmp_path, monkeypatch):
     return mod
 
 
-# ---- config key: telemetry.enabled (mirrors dashboard.live_tail) -----------
+# ---- the opt-out keys (mirror dashboard.live_tail) -------------------------
 
 
-def test_key_is_in_allowed_config_keys(cc):
-    assert _KEY in cc.ALLOWED_CONFIG_KEYS
+@pytest.fixture(params=[_KEY, "pricing.auto_update"])
+def key(request):
+    """`pricing.auto_update` (#1185) follows `telemetry.enabled`: a user who
+    turns price updates off must find them off, whatever spelling they used."""
+    return request.param
 
 
-def test_default_is_true_when_unset(cc):
+def _block(key, value):
+    block, leaf = key.split(".")
+    return {block: {leaf: value}}
+
+
+def test_key_is_in_allowed_config_keys(cc, key):
+    assert key in cc.ALLOWED_CONFIG_KEYS
+
+
+def test_default_is_true_when_unset(cc, key):
     # Opt-out semantics: absence is treated as ON.
-    assert cc._config_known_value(cc.load_config(), _KEY) is True
+    assert cc._config_known_value(cc.load_config(), key) is True
 
 
-def test_set_normalizes_truthy_falsy_strings(cc):
-    get = lambda: cc._config_known_value(cc.load_config(), _KEY)
+def test_a_bulk_get_lists_price_updates_only_once_they_are_set(cc, capsys):
+    """Fails when `config get` changes its output for a user who never touched
+    the key (#1185), or hides the choice of one who did."""
+    get = argparse.Namespace(key=None, emit_json=False)
+    for config, listed in (({}, False), (_block("pricing.auto_update", False), True)):
+        assert cc._cmd_config_get(get, config) == 0
+        assert ("pricing.auto_update=" in capsys.readouterr().out) is listed
+
+
+def test_set_normalizes_truthy_falsy_strings(cc, key):
+    get = lambda: cc._config_known_value(cc.load_config(), key)
     for v in ("true", "True", "1", "yes", "on"):
         cc.save_config({})
-        assert cc._cmd_config_set(_set_ns(_KEY, v)) == 0
+        assert cc._cmd_config_set(_set_ns(key, v)) == 0
         assert get() is True
     for v in ("false", "False", "0", "no", "off"):
         cc.save_config({})
-        assert cc._cmd_config_set(_set_ns(_KEY, v)) == 0
+        assert cc._cmd_config_set(_set_ns(key, v)) == 0
         assert get() is False
 
 
-def test_get_round_trips_real_json_bool(cc):
-    get = lambda: cc._config_known_value(cc.load_config(), _KEY)
-    cc.save_config({"telemetry": {"enabled": True}})
+def test_get_round_trips_real_json_bool(cc, key):
+    get = lambda: cc._config_known_value(cc.load_config(), key)
+    cc.save_config(_block(key, True))
     assert get() is True
-    cc.save_config({"telemetry": {"enabled": False}})
+    cc.save_config(_block(key, False))
     assert get() is False
 
 
-def test_hand_edited_junk_surfaces_default_true(cc):
+def test_hand_edited_junk_surfaces_default_true(cc, key):
     # A bare int / non-bool scalar must surface the True default, not crash
     # (mirrors dashboard.live_tail / dashboard.cache_failure_markers).
-    get = lambda: cc._config_known_value(cc.load_config(), _KEY)
-    cc.save_config({"telemetry": {"enabled": 1}})
+    get = lambda: cc._config_known_value(cc.load_config(), key)
+    cc.save_config(_block(key, 1))
     assert get() is True
-    cc.save_config({"telemetry": {"enabled": "banana"}})
+    cc.save_config(_block(key, "banana"))
     assert get() is True
 
 
-def test_set_rejects_invalid_value(cc):
+def test_set_rejects_invalid_value(cc, key, capsys):
     # Hand-edited junk on the WRITE path is rejected with rc=2; config untouched.
-    assert cc._cmd_config_set(_set_ns(_KEY, "banana")) == 2
-    assert cc._config_known_value(cc.load_config(), _KEY) is True
+    assert cc._cmd_config_set(_set_ns(key, "banana")) == 2
+    assert key in capsys.readouterr().err
+    assert cc._config_known_value(cc.load_config(), key) is True
 
 
-def test_unset_restores_default_and_prunes_block(cc):
-    get = lambda: cc._config_known_value(cc.load_config(), _KEY)
-    assert cc._cmd_config_set(_set_ns(_KEY, "false")) == 0
+def test_unset_restores_default_and_prunes_block(cc, key):
+    get = lambda: cc._config_known_value(cc.load_config(), key)
+    assert cc._cmd_config_set(_set_ns(key, "false")) == 0
     assert get() is False
-    assert cc._cmd_config_unset(argparse.Namespace(key=_KEY)) == 0
+    assert cc._cmd_config_unset(argparse.Namespace(key=key)) == 0
     assert get() is True
-    # Sole key removed → the telemetry parent block is pruned.
-    assert "telemetry" not in cc.load_config()
+    # Sole key removed → its parent block is pruned.
+    assert key.split(".")[0] not in cc.load_config()
 
 
 # ---- cmd_telemetry: on / off / reset ---------------------------------------

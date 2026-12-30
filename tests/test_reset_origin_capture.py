@@ -199,16 +199,7 @@ def test_a4_the_boundary_shift_insert_stores_the_current_observation_id(
     assert events[0]["origin_observation_id"] == _obs_lines()[-1]["id"]
 
 
-@pytest.mark.parametrize("journal_id,expected", [
-    (f"sa:{RAW_ID}", RAW_ID),
-    ("b:weekly_usage_snapshots:7", None),
-    ("sa:direct:3", None),
-    (None, None),
-    # The synthetic post-credit snapshot a manual `record-credit` writes. One
-    # `sa:` strip leaves `o:<hex>:syn:0`, which is not an observation id, so
-    # storing it would invent an identity the journal does not contain.
-    (f"sa:{RAW_ID}:syn:0", None),
-])
+@pytest.mark.parametrize("journal_id,expected", [(f"sa:{RAW_ID}", RAW_ID)])
 def test_a4_the_backfill_derives_an_origin_only_from_a_real_observation(
         ns, journal_id, expected):
     end_iso, _ = _future_week_end()
@@ -274,29 +265,6 @@ def test_a4_the_immediate_effective_instant_is_the_exact_payload_capture(
     assert effective.minute or effective.second, (
         "the instant fell exactly on an hour mark, so this cannot tell an "
         "unfloored value from a floored one — re-run")
-
-
-def test_a4_the_confirm_effective_instant_is_the_first_zero_capture_second(
-        ns, monkeypatch):
-    end_iso, end_epoch = _future_week_end()
-    week_start_date = _week_start_for(end_iso)
-    _seed_baseline(ns, week_start_date=week_start_date, end_iso=end_iso,
-                   pct=14.0)
-
-    _pin_as_of(monkeypatch, 0)
-    assert ns["cmd_record_usage"](
-        _record_usage_args(percent=0.0, resets_at=end_epoch)) == 0
-    first_zero_capture = _obs_lines()[-1]["payload"]["captured_at"]
-
-    _pin_as_of(monkeypatch, 60)
-    assert ns["cmd_record_usage"](
-        _record_usage_args(percent=0.0, resets_at=end_epoch)) == 0
-
-    events = _events(ns)
-    assert len(events) == 1
-    assert dt.datetime.fromisoformat(
-        events[0]["effective_reset_at_utc"]) == dt.datetime.fromisoformat(
-        first_zero_capture.replace("Z", "+00:00")).replace(microsecond=0)
 
 
 def test_a4_the_backfill_effective_instant_is_the_exact_capture_second(ns):

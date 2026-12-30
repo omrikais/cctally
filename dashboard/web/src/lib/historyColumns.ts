@@ -1,5 +1,5 @@
 import type { TableColumn } from './tableSort';
-import type { DashboardSelection, ModelCostRow } from '../types/envelope';
+import type { AntigravityRow, DashboardSelection, ModelCostRow } from '../types/envelope';
 
 // Decorated row type for the History (Weekly/Monthly) sortable table.
 // Mirrors the fields PeriodTable renders — reusing PeriodRow's field
@@ -10,7 +10,8 @@ export interface HistoryTableRow {
   key: string;
   source?: DashboardSelection;
   label: string;
-  cost_usd: number;
+  cost_usd: number | null;
+  antigravity?: AntigravityRow;
   used_pct: number | null;
   dollar_per_pct: number | null;
   delta_cost_pct: number | null;
@@ -63,7 +64,9 @@ export function historyColumns(
       label: 'Cost (USD)',
       defaultDirection: 'desc',
       numeric: true,
-      compare: (a, b) => a.cost_usd - b.cost_usd,
+      // An unknown cost is not a small one, so it never ranks.
+      nullKey: (r) => r.cost_usd,
+      compare: (a, b) => a.cost_usd! - b.cost_usd!,
     });
   if (variant === 'week') {
     cols.push(

@@ -327,3 +327,48 @@ def test_008_matches_writer_predicate_byte_for_byte(tmp_path, monkeypatch):
     # Each entry: 1000 opus-4-7 output tokens at $25/Mtok = $0.025.
     # Migration must include both → $0.050 total.
     assert cost == pytest.approx(0.050, abs=1e-9)
+
+
+def test_008_prices_long_claude_46_requests_at_the_standard_card(
+    tmp_path, monkeypatch
+):
+    """Detects migration 008 starting to charge the Claude 4.6 long-context
+    premium (#1231 A12). The amount it writes is baked into a user's cutover
+    snapshot, where a rebuild compares it, so a released migration keeps the
+    amount it has always written: $1.05 + $0.63, not $1.975 + $1.185."""
+    db = _load_db()
+    core = db._cctally_core
+    end_iso = "2026-03-12T00:00:00Z"
+    stats_path = tmp_path / "stats.db"
+    cache_path = tmp_path / "cache.db"
+    _stage_stats(stats_path, end_iso)
+    _stage_cache(cache_path, end_iso)
+    for path, sql in (
+        (stats_path, "UPDATE weekly_cost_snapshots "
+                     "SET range_start_iso='2026-03-05T00:00:00Z'"),
+        (cache_path, "UPDATE session_entries SET "
+                     "timestamp_utc='2026-03-10T00:00:00+00:00', "
+                     "model=CASE line_offset WHEN 0 THEN 'claude-opus-4-6' "
+                     "ELSE 'claude-sonnet-4-6' END, input_tokens=150000, "
+                     "cache_read_tokens=100000, output_tokens=10000"),
+    ):
+        staged = sqlite3.connect(path)
+        staged.execute(sql)
+        staged.commit()
+        staged.close()
+
+    _pin_resolver_to_fake_home(core, tmp_path, monkeypatch)
+    fake_projects = tmp_path / "claude_projects"
+    fake_projects.mkdir()
+    (fake_projects / "session1.jsonl").write_text("{}\n")
+    monkeypatch.setattr(core, "CACHE_DB_PATH", cache_path)
+    monkeypatch.setattr(core, "CLAUDE_PROJECTS_DIR", fake_projects)
+
+    stats = sqlite3.connect(stats_path)
+    try:
+        db._008_recompute_weekly_cost_snapshots_dedup_fix(stats)
+        cost = stats.execute(
+            "SELECT cost_usd FROM weekly_cost_snapshots").fetchone()[0]
+    finally:
+        stats.close()
+    assert cost == pytest.approx(1.68, abs=1e-9)

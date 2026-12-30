@@ -6,6 +6,8 @@ import fixture from '../../__tests__/fixtures/envelope.json';
 import {
   ACCOUNT_A,
   ACCOUNT_B,
+  makeAntigravityEnvelope,
+  makeAntigravityWindow,
   makeCodexSourceData,
   makeCodexSourceEntry,
   makeDecoratedCodexSourceData,
@@ -58,6 +60,51 @@ describe('Header — provider-native condensed readout (§5.4)', () => {
     dispatch({ type: 'SET_HERO_SCROLLED', scrolled: true });
     render(<Header />);
     expect(screen.queryByTestId('topbar-condensed')).toBeNull();
+  });
+});
+
+// #1146 — on a phone the scrolled header is the only place the current quota
+// shows. It must be Antigravity's own, one figure per pool, never a guess.
+describe('Header — Antigravity', () => {
+  type Windows = ReturnType<typeof makeAntigravityWindow>[];
+  const scrolled = (sets: Windows[]): string | null => {
+    cleanup();
+    const slice = makeAntigravityEnvelope();
+    const quota = slice.sources.antigravity!.data!.quota;
+    quota.sets = sets.map((windows, i) => ({
+      key: `set-${i}`, label: null, profile_key: `profile-${i}`, windows,
+    }));
+    updateSnapshot(slice as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    dispatch({ type: 'SET_HERO_SCROLLED', scrolled: true });
+    render(<Header />);
+    return screen.queryByTestId('topbar-condensed')?.textContent ?? null;
+  };
+  const gemini = makeAntigravityWindow('gemini-weekly');
+  const third = makeAntigravityWindow('3p-weekly');
+  const ended = { current: false, used_percent: null, resets_at: null };
+
+  it('shows both weekly pools of the one identity when scrolled', () => {
+    expect(scrolled([[makeAntigravityWindow('gemini-5h'), third, gemini]]))
+      .toBe('Gemini 34% · Third-party 12%');
+    expect(scrolled([[gemini]])).toBe('Gemini 34% · Third-party —');
+    expect(scrolled([[gemini, { ...third, ...ended }]])).toBe('Gemini 34% · Third-party —');
+  });
+
+  it('shows no figure for several identities or without a current reading', () => {
+    expect(scrolled([[gemini], [third]])).toBeNull();
+    expect(scrolled([[makeAntigravityWindow('gemini-5h'), { ...gemini, ...ended }]])).toBeNull();
+    expect(scrolled([])).toBeNull();
+  });
+
+  it('says what its sync button does, which is not what the others do', () => {
+    updateSnapshot(makeAntigravityEnvelope() as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    render(<Header />);
+    const button = screen.getByRole('button', { name: /Read new Antigravity data from this Mac/ });
+    expect(button).toHaveAttribute('title', expect.stringMatching(
+      /Read new Antigravity data from this Mac.*Last quota reading/));
+    expect(screen.queryByRole('button', { name: 'Sync now' })).toBeNull();
   });
 });
 

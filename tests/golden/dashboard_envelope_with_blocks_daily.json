@@ -1,6 +1,8 @@
 {
   "alerts": [],
   "alerts_settings": {
+    "antigravity_budget_alerts_enabled": false,
+    "antigravity_budget_configured": false,
     "budget_enabled": false,
     "budget_thresholds": [
       90,
@@ -159,10 +161,32 @@
   "source_order": [
     "claude",
     "codex",
+    "antigravity",
     "all"
   ],
-  "source_schema_version": 14,
+  "source_schema_version": 15,
   "sources": {
+    "antigravity": {
+      "availability": "unavailable",
+      "capabilities": {},
+      "data": null,
+      "data_version": "",
+      "domain_freshness": {
+        "hero": "stale",
+        "quota": "stale",
+        "sessions": "stale"
+      },
+      "freshness": "stale",
+      "last_success_at": null,
+      "metadata_health": null,
+      "warnings": [
+        {
+          "code": "source_build_failed",
+          "domain": "read_model",
+          "message": "Source data could not be built."
+        }
+      ]
+    },
     "all": {
       "availability": "unavailable",
       "capabilities": {},
@@ -251,5 +275,6 @@
     "rows": [],
     "total_cost_usd": 0.0,
     "total_tokens": 0
-  }
+  },
+  "default_source_pending": true
 }

@@ -16,19 +16,31 @@ import { openShareModal } from '../store/shareSlice';
 import {
   blocksDisplayedSpan,
   blocksFooterLegs,
+  compositionSources,
   failedSources,
   panelReadState,
   presentationBlocks,
   presentationProviders,
   type BlockPresentationRow,
 } from '../lib/dashboardPresentation';
+import { NOT_ATTRIBUTED, POOL_LABEL, prose } from '../lib/antigravity';
+import { PROVIDER_ACCENT } from '../lib/providers';
+import { SourceChip } from './sourcePanel';
 import { formatSpan } from '../lib/projectWindow';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import type { CodexSourceData } from '../types/envelope';
 
 function openBlockDetail(r: BlockPresentationRow): void {
   if (r.source === 'claude') {
-    dispatch({ type: 'OPEN_MODAL', kind: 'block', blockStartAt: r.start_at });
+    // #1168 — an All row names its own listing, which can be older than the
+    // Claude panel. A Claude-view row's key is made up here for React, so it
+    // is never sent.
+    dispatch({
+      type: 'OPEN_MODAL',
+      kind: 'block',
+      blockStartAt: r.start_at,
+      ...(getState().activeSource === 'all' ? { blockKey: r.key } : {}),
+    });
   } else {
     // #769 S9 QA P2 — the row names its OWN account, whatever the focus
     // control says. Two accounts that observed one physical quota window
@@ -75,7 +87,10 @@ function Row({
   accountLabel: string | null;
   zone: string;
 }) {
-  const fillPct = maxCost > 0 ? (r.value / maxCost) * 100 : 0;
+  // An Antigravity window has no cost, so its bar is the pool's own percentage.
+  const pooled = r.source === 'antigravity';
+  const fillPct = pooled ? Math.min(100, r.usedPct ?? 0)
+    : maxCost > 0 ? ((r.value ?? 0) / maxCost) * 100 : 0;
   const open = () => openBlockDetail(r);
   const retained = r.facts_source === 'retained';
   const partial = isPartialCost(r);
@@ -84,7 +99,9 @@ function Row({
     : '') + (partial ? `, ${PARTIAL_COST}` : '');
   const used = r.usedPct == null ? null : `${fmt.pct0(r.usedPct)} used`;
   const pool = r.modelPool ?? null;
-  const limitAccessibleHint = (pool == null
+  const limitAccessibleHint = pooled
+    ? `, ${pool} pool${used == null ? '' : `, ${used}`}, cost: ${NOT_ATTRIBUTED.toLowerCase()}`
+    : (pool == null
     ? '' : `, ${pool} limit only, not account usage`)
     + (used == null ? '' : `, ${used}`)
     + (pool == null ? '' : ', cost is Codex activity in the window');
@@ -92,7 +109,7 @@ function Row({
     <div
       className={
         `blocks-row${retained ? ' blocks-row--retained' : ''}${
-          r.source === 'codex' ? ' blocks-row--limit' : ''}`
+          r.source !== 'claude' ? ' blocks-row--limit' : ''}`
       }
       role="button"
       tabIndex={0}
@@ -112,7 +129,7 @@ function Row({
       <div className="meta">
         <span className="label">
           {showSource && (
-            <span className={`source-chip source-chip--${r.source}`}>{r.source === 'claude' ? 'Claude' : 'Codex'}</span>
+            <SourceChip source={r.source} />
           )}
           {/* #416 QA P1-A — the merged list now carries every account's
               windows, so two otherwise identical rows can belong to different
@@ -131,7 +148,7 @@ function Row({
             <span
               className="blocks-pool-chip"
               data-testid="block-pool-chip"
-              title={`${pool} limit only, not account usage`}
+              title={pooled ? `${pool} quota pool` : `${pool} limit only, not account usage`}
             >
               {compactPool(pool)}
             </span>
@@ -153,8 +170,8 @@ function Row({
           {r.is_active && <span className="pill-active">Active</span>}
         </span>
         {used != null && <span className="blocks-used">{used}</span>}
-        <span className="cost">
-          {r.valueLabel}
+        <span className="cost" title={pooled ? NOT_ATTRIBUTED : undefined}>
+          {pooled ? '—' : r.valueLabel}
           {partial && <span className="cost-mark">†</span>}
         </span>
       </div>
@@ -163,7 +180,10 @@ function Row({
           className="gauge-fill"
           // First paint of a row animates from 0 → target width;
           // subsequent SSE updates render straight to target.
-          style={{ width: isFirstMount ? '0%' : `${fillPct}%` }}
+          style={{
+            width: isFirstMount ? '0%' : `${fillPct}%`,
+            ...(pooled ? { background: PROVIDER_ACCENT.antigravity } : {}),
+          }}
         >
           {r.models.map((m) => (
             <span
@@ -219,7 +239,7 @@ export function BlocksPanel() {
   const codexAccountLabels = showCodexAccountLabels
     ? new Map((codex?.accounts ?? []).map((card) => [card.accountKey, card.label]))
     : null;
-  const accountLabelFor = (row: BlockPresentationRow): string | null => (
+  const accountLabelFor = (row: BlockPresentationRow): string | null => row.accountLabel ?? (
     row.source === 'codex' && row.accountKey != null && codexAccountLabels != null
       ? codexAccountLabels.get(row.accountKey) ?? null
       : null
@@ -234,16 +254,18 @@ export function BlocksPanel() {
   // and rejected: `Blocks (optional 5h)`, the Codex-without-a-native-window
   // form, still needed 161px against the 126px the actions cluster leaves,
   // so the unit itself would clip at 78%.
-  const blocksScope = activeSource === 'codex'
+  const blocksScope = activeSource === 'antigravity'
+    ? '5h · both quota pools'
+    : activeSource === 'codex'
     ? `${codexHasFiveHourWindow ? '5h' : 'optional 5h'} · current cycle`
     : activeSource === 'all'
       ? '5h · current provider cycles'
       : '5h · current week';
-  const maxCost = allRows.length > 0 ? Math.max(...allRows.map((r) => r.value), 0) : 0;
+  const maxCost = allRows.length > 0 ? Math.max(...allRows.map((r) => r.value ?? 0), 0) : 0;
   // Compatible provider costs can be combined once in All mode. These rows
   // are already source-qualified, so summing their displayed values preserves
   // the no-double-count invariant while keeping Codex-only totals truthful.
-  const total = allRows.reduce((sum, row) => sum + row.value, 0);
+  const total = allRows.reduce((sum, row) => sum + (row.value ?? 0), 0);
   const hasPartialCost = rows.some(isPartialCost);
   const hasHeuristic = rows.some((r) => r.anchor === 'heuristic');
   const display = useDisplayTz();
@@ -252,9 +274,15 @@ export function BlocksPanel() {
   // and the coverage it never stated. Coverage is the interval the DISPLAYED
   // rows span, never a claim of continuous coverage and never a shared cycle:
   // the two providers run independent five-hour clocks.
-  const footerLegs = activeSource === 'all' ? blocksFooterLegs(allRows, failed) : null;
+  const footerLegs = activeSource === 'all' ? blocksFooterLegs(allRows, compositionSources(env, 'all'), failed) : null;
   // A failed provider without rows leaves the total short of the panel's scope.
-  const partial = footerLegs?.some((leg) => leg.cost == null) ?? false;
+  const partial = footerLegs?.some(
+    (leg) => leg.cost == null && leg.source !== 'antigravity') ?? false;
+  // A current window whose reset is unclear has no row.
+  const unclearWindows = compositionSources(env, activeSource).includes('antigravity')
+    ? (env?.sources?.antigravity?.data?.quota.sets ?? []).flatMap((set) => set.windows.filter(
+      (window) => window.window_minutes === 300 && window.current && window.state === 'reset_ambiguous'))
+    : [];
   // Clamped to the snapshot instant: an ACTIVE block's `end_at` is its
   // projected reset, so the coverage line would otherwise name a future hour
   // as an interval windows were shown for.
@@ -350,7 +378,9 @@ export function BlocksPanel() {
             <PanelSkeleton />
           ) : (
             <div className="panel-empty">
-              {activeSource === 'codex'
+              {activeSource === 'antigravity'
+                ? prose(env?.sources?.antigravity?.data?.quota.message ?? 'No 5-hour quota readings yet.')
+                : activeSource === 'codex'
                 ? codexHasFiveHourWindow
                   ? 'No 5-hour activity blocks in the current Codex cycle.'
                   : 'No native 5-hour window is currently reported; the 7-day Codex cycle remains available.'
@@ -376,12 +406,20 @@ export function BlocksPanel() {
           ))
         )}
       </div>
+      {unclearWindows.map((item) => (
+        <div className="ag-note" key={item.key}>
+          Antigravity {item.account_label ? `${POOL_LABEL[item.pool_id]} (${item.account_label})` : POOL_LABEL[item.pool_id]}:
+          {' '}reset time unclear, so its current window is not shown.
+        </div>
+      ))}
       {allRows.length > 0 && (
         <div className="panel-foot">
           <span>
-            {allRows.length} blocks
+            {allRows.length} {allRows.length === 1 && activeSource === 'antigravity' ? 'block' : 'blocks'}
             <span className="sep" aria-hidden="true"> · </span>
-            <span className="total">{fmt.usd2(total)}{partial ? ' partial cost' : ''}</span>
+            {activeSource === 'antigravity'
+              ? `cost: ${NOT_ATTRIBUTED.toLowerCase()}`
+              : <span className="total">{fmt.usd2(total)}{partial ? ' partial cost' : ''}</span>}
             {hasHeuristic && (
               <>
                 <span className="sep" aria-hidden="true"> · </span>
@@ -406,7 +444,9 @@ export function BlocksPanel() {
                 <span key={leg.source} className="blocks-foot-leg">
                   {index > 0 && <span className="sep" aria-hidden="true"> · </span>}
                   {leg.label}{' '}
-                  {leg.cost == null
+                  {leg.source === 'antigravity'
+                    ? `${leg.count} ${leg.count === 1 ? 'block' : 'blocks'}, no cost by quota pool`
+                    : leg.cost == null
                     ? 'unavailable'
                     : <>{leg.count} {leg.count === 1 ? 'block' : 'blocks'}{' '}
                       {fmt.usd2(leg.cost)}</>}

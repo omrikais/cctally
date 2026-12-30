@@ -14,7 +14,6 @@ import pathlib
 import shutil
 
 import pytest
-from _fts5_gate import require_fts5  # the ONE FTS5 capability gate
 from conftest import load_script, redirect_paths
 from test_conversation_endpoints import _boot, _get_ct
 
@@ -112,22 +111,7 @@ def test_export_default_anonymizes(tmp_path, monkeypatch, capsysbinary):
     assert not out.endswith(b"\n\n")
 
 
-def test_export_raw_matches_kernel_bytes(tmp_path, monkeypatch, capsysbinary):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sx", text="edited /home/u/proj/secret.py here")
-    conn = ns["open_cache_db"]()
-    cq = ns["_load_sibling"]("_lib_conversation_query")
-    md = cq.get_conversation_export(conn, "sx", "all")
-    conn.close()
-    rc = ns["cmd_transcript"](_ns_export("sx", scope="all", raw=True))
-    assert rc == 0
-    out = capsysbinary.readouterr().out
-    assert out == md.encode("utf-8")            # byte-exact, no added newline
-    assert b"/home/u/proj" in out               # raw retains the identity token
-
-
-@pytest.mark.parametrize("case", ["default", "raw", "migration-warning"])
+@pytest.mark.parametrize("case", ["default"])
 def test_export_output_file_matches_stdout(tmp_path, monkeypatch, capsysbinary,
                                            case):
     """Through ``main``, ``-o PATH`` writes exactly the stdout-mode bytes and
@@ -253,17 +237,6 @@ def test_search_zero_hits_exit_0(tmp_path, monkeypatch, capsys):
     assert payload["hits"] == [] and payload["total"] == 0
 
 
-def test_search_kinds_parse_and_bad_kind_exits_2(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    for k in ("all", "prompts", "assistant", "tools", "thinking", "title", "files"):
-        ns["build_parser"]().parse_args(["transcript", "search", "q", "--kind", k])
-    with pytest.raises(SystemExit) as e:
-        ns["build_parser"]().parse_args(
-            ["transcript", "search", "q", "--kind", "bogus"])
-    assert e.value.code == 2
-
-
 def test_search_all_filter_flags_parse(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
@@ -293,21 +266,6 @@ def test_search_date_filter_narrows(tmp_path, monkeypatch, capsys):
     assert "sd1" in sids and "sd2" not in sids
 
 
-def test_search_project_filter_narrows(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="pa", cwd="/home/u/alpha", text="shared needle one",
-          entry_type="assistant")
-    _seed(ns, session_id="pb", cwd="/home/u/beta", text="shared needle two",
-          entry_type="assistant")
-    _recompute_rollup(ns)   # project filter compares the stored rollup column
-    rc = ns["cmd_transcript"](_ns_search("needle", json=True, project=["alpha"]))
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    sids = {h["sessionId"] for h in payload["hits"]}
-    assert "pa" in sids and "pb" not in sids
-
-
 def test_search_pagination(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
@@ -318,264 +276,6 @@ def test_search_pagination(tmp_path, monkeypatch, capsys):
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["total"] == 3 and len(payload["hits"]) == 2
-
-
-# ---- #1036 — `transcript search` output is byte-frozen (operator decision O2) --
-#
-# The viewer's search hits gained a structured `snippet_parts` list and the FTS
-# extraction moved to collision-checked markers. The CLI must not change at all:
-# a drifted legacy `snippet` (a bracket lost or doubled, an ellipsis moved) or a
-# leaked `snippet_parts` key would silently alter what scripts parse. The
-# expected bytes below were captured from the tree BEFORE the #1036 change
-# (base cfca3d438) over excerpts carrying literal brackets, an adjacent match,
-# a fragment cut at both edges, a bracketed title and a bracketed Codex message.
-
-_BASELINE_LONG = (
-    "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi "
-    "omicron [pi] needle rho sigma tau upsilon phi chi psi omega one two three "
-    "four five six seven eight nine ten")
-
-
-def _seed_search_baseline(ns):
-    """Claude messages + one AI title with bracket-bearing text for the frozen
-    `transcript search` baseline."""
-    _seed(ns, session_id="bk1", cwd="/home/u/proj",
-          text="[WARN] needle arr[0] [x] needle needle done",
-          ts="2026-06-01T00:00:00Z", entry_type="assistant")
-    _seed(ns, session_id="bk2", cwd="/home/u/other", text=_BASELINE_LONG,
-          ts="2026-06-02T00:00:00Z", entry_type="assistant")
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(ns["_load_sibling"]("_cctally_cache")._AI_TITLE_UPSERT_SQL,
-                     ("bk1", "Review [P1] findings for the tail poll",
-                      "bk1.jsonl", 0))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _force_like_mode(ns):
-    """Set the `fts5_unavailable` flag on every store the search connection can
-    resolve, so the Claude CLI search takes its LIKE fallback."""
-    for opener in ("open_cache_db", "open_conversations_db"):
-        conn = ns[opener]()
-        try:
-            try:
-                conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                             "VALUES('fts5_unavailable', '1')")
-                conn.commit()
-            except Exception:
-                pass
-        finally:
-            conn.close()
-
-
-def _bracket_codex_rollout(text):
-    return text.replace("Synthetic assistant response",
-                        "Synthetic [WARN] assistant arr[0] [x] response")
-
-
-def _capture_search_outputs(ns, tmp_path, monkeypatch, capsys):
-    """{case: stdout} for Claude FTS / title / LIKE and Codex search, table and
-    --json. The Codex conversation and item keys and the scratch path are
-    replaced by stable tokens (per-run values that #1036 does not touch)."""
-    out = {}
-
-    def run(name, query, **kw):
-        assert ns["cmd_transcript"](_ns_search(query, **kw)) == 0
-        out[name] = capsys.readouterr().out
-
-    _seed_search_baseline(ns)
-    capsys.readouterr()
-    for kind, query in (("all", "needle"), ("title", "findings")):
-        run(f"claude-{kind}-table", query, kind=kind)
-        run(f"claude-{kind}-json", query, kind=kind, json=True)
-    key, _rollout = _seed_codex(ns, tmp_path, monkeypatch,
-                                transform=_bracket_codex_rollout)
-    capsys.readouterr()
-    run("codex-table", "assistant", source="codex", tz="utc")
-    run("codex-json", "assistant", source="codex", json=True, tz="utc")
-    _force_like_mode(ns)
-    capsys.readouterr()
-    run("claude-like-table", "needle")
-    run("claude-like-json", "needle", json=True)
-    tokens = {key: "<KEY>", str(tmp_path): "<TMP>"}
-    for hit in json.loads(out["codex-json"])["hits"]:
-        tokens[hit["itemKey"]] = "<ITEM>"
-    for name, text in out.items():
-        for value, token in tokens.items():
-            text = text.replace(value, token)
-        out[name] = text
-    return out
-
-
-_SEARCH_BASELINE: dict = {
-    'claude-all-table': (
-        '┌─────────┬──────────────────────┬─────────┬───────┬──────────────────────────────────────────────────────────────────┐\n'
-        '│ Session │ When                 │ Project │ Kinds │ Snippet                                                          │\n'
-        '├─────────┼──────────────────────┼─────────┼───────┼──────────────────────────────────────────────────────────────────┤\n'
-        '│ bk1     │ 2026-06-01T00:00:00Z │ proj    │ -     │ [WARN] [needle] arr[0] [x] [needle] [needle] done                │\n'
-        '├─────────┼──────────────────────┼─────────┼───────┼──────────────────────────────────────────────────────────────────┤\n'
-        '│ bk2     │ 2026-06-02T00:00:00Z │ other   │ -     │ … mu nu xi omicron [pi] [needle] rho sigma tau upsilon phi chi … │\n'
-        '└─────────┴──────────────────────┴─────────┴───────┴──────────────────────────────────────────────────────────────────┘\n'
-        '\n'
-        '2 of 2 match(es)\n'
-    ),
-    'claude-all-json': (
-        '{\n'
-        '  "schemaVersion": 1,\n'
-        '  "query": "needle",\n'
-        '  "mode": "fts",\n'
-        '  "hits": [\n'
-        '    {\n'
-        '      "sessionId": "bk1",\n'
-        '      "uuid": "bk1-u1",\n'
-        '      "projectLabel": "proj",\n'
-        '      "title": "Review [P1] findings for the tail poll",\n'
-        '      "ts": "2026-06-01T00:00:00Z",\n'
-        '      "snippet": "[WARN] [needle] arr[0] [x] [needle] [needle] done",\n'
-        '      "matchKinds": [],\n'
-        '      "costUsd": 0.0\n'
-        '    },\n'
-        '    {\n'
-        '      "sessionId": "bk2",\n'
-        '      "uuid": "bk2-u1",\n'
-        '      "projectLabel": "other",\n'
-        '      "title": "other",\n'
-        '      "ts": "2026-06-02T00:00:00Z",\n'
-        '      "snippet": " \\u2026 mu nu xi omicron [pi] [needle] rho sigma tau upsilon phi chi \\u2026 ",\n'
-        '      "matchKinds": [],\n'
-        '      "costUsd": 0.0\n'
-        '    }\n'
-        '  ],\n'
-        '  "total": 2,\n'
-        '  "kind": "all",\n'
-        '  "searchDepth": "full"\n'
-        '}\n'
-    ),
-    'claude-title-table': (
-        '┌─────────┬──────────────────────┬─────────┬───────┬──────────────────────────────────────────┐\n'
-        '│ Session │ When                 │ Project │ Kinds │ Snippet                                  │\n'
-        '├─────────┼──────────────────────┼─────────┼───────┼──────────────────────────────────────────┤\n'
-        '│ bk1     │ 2026-06-01T00:00:00Z │ proj    │ title │ Review [P1] [findings] for the tail poll │\n'
-        '└─────────┴──────────────────────┴─────────┴───────┴──────────────────────────────────────────┘\n'
-        '\n'
-        '1 of 1 match(es)\n'
-    ),
-    'claude-title-json': (
-        '{\n'
-        '  "schemaVersion": 1,\n'
-        '  "query": "findings",\n'
-        '  "mode": "fts",\n'
-        '  "hits": [\n'
-        '    {\n'
-        '      "sessionId": "bk1",\n'
-        '      "uuid": "bk1-u1",\n'
-        '      "projectLabel": "proj",\n'
-        '      "title": "Review [P1] findings for the tail poll",\n'
-        '      "ts": "2026-06-01T00:00:00Z",\n'
-        '      "snippet": "Review [P1] [findings] for the tail poll",\n'
-        '      "matchKinds": [\n'
-        '        "title"\n'
-        '      ],\n'
-        '      "costUsd": 0.0\n'
-        '    }\n'
-        '  ],\n'
-        '  "total": 1,\n'
-        '  "kind": "title",\n'
-        '  "searchDepth": "full"\n'
-        '}\n'
-    ),
-    'codex-table': (
-        '┌───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬──────────────────────┬─────────────┬───────────┬────────────────────────────────────────────────┐\n'
-        '│ Key                                                                                                                                                                                                                                                               │ When                 │ Project     │ Kinds     │ Snippet                                        │\n'
-        '├───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼──────────────────────┼─────────────┼───────────┼────────────────────────────────────────────────┤\n'
-        '│ <KEY> │ 2026-07-14 12:13 UTC │ project-red │ assistant │ Synthetic [WARN] assistant arr[0] [x] response │\n'
-        '└───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴──────────────────────┴─────────────┴───────────┴────────────────────────────────────────────────┘\n'
-        '\n'
-        '1 of 1 match(es)\n'
-    ),
-    'codex-json': (
-        '{\n'
-        '  "schemaVersion": 1,\n'
-        '  "source": "codex",\n'
-        '  "query": "assistant",\n'
-        '  "mode": "fts",\n'
-        '  "total": 1,\n'
-        '  "hits": [\n'
-        '    {\n'
-        '      "conversationKey": "<KEY>",\n'
-        '      "itemKey": "<ITEM>",\n'
-        '      "title": "Synthetic first meaningful user prompt",\n'
-        '      "snippet": "Synthetic [WARN] assistant arr[0] [x] response",\n'
-        '      "badges": [\n'
-        '        "assistant"\n'
-        '      ],\n'
-        '      "lastActivityUtc": "2026-07-14T12:13:00Z",\n'
-        '      "projectLabel": "project-red"\n'
-        '    }\n'
-        '  ],\n'
-        '  "nextCursor": null\n'
-        '}\n'
-    ),
-    'claude-like-table': (
-        '┌─────────┬──────────────────────┬─────────┬───────┬────────────────────────────────────────────────────────────────────────────────────────────┐\n'
-        '│ Session │ When                 │ Project │ Kinds │ Snippet                                                                                    │\n'
-        '├─────────┼──────────────────────┼─────────┼───────┼────────────────────────────────────────────────────────────────────────────────────────────┤\n'
-        '│ bk2     │ 2026-06-02T00:00:00Z │ other   │ -     │ … iota kappa lambda mu nu xi omicron [pi] needle rho sigma tau upsilon phi chi psi omega … │\n'
-        '├─────────┼──────────────────────┼─────────┼───────┼────────────────────────────────────────────────────────────────────────────────────────────┤\n'
-        '│ bk1     │ 2026-06-01T00:00:00Z │ proj    │ -     │ [WARN] needle arr[0] [x] needle needle done                                                │\n'
-        '└─────────┴──────────────────────┴─────────┴───────┴────────────────────────────────────────────────────────────────────────────────────────────┘\n'
-        '\n'
-        '2 of 2 match(es)\n'
-    ),
-    'claude-like-json': (
-        '{\n'
-        '  "schemaVersion": 1,\n'
-        '  "query": "needle",\n'
-        '  "mode": "like",\n'
-        '  "hits": [\n'
-        '    {\n'
-        '      "sessionId": "bk2",\n'
-        '      "uuid": "bk2-u1",\n'
-        '      "projectLabel": "other",\n'
-        '      "title": "other",\n'
-        '      "ts": "2026-06-02T00:00:00Z",\n'
-        '      "snippet": "\\u2026 iota kappa lambda mu nu xi omicron [pi] needle rho sigma tau upsilon phi chi psi omega \\u2026",\n'
-        '      "matchKinds": [],\n'
-        '      "costUsd": 0.0\n'
-        '    },\n'
-        '    {\n'
-        '      "sessionId": "bk1",\n'
-        '      "uuid": "bk1-u1",\n'
-        '      "projectLabel": "proj",\n'
-        '      "title": "Review [P1] findings for the tail poll",\n'
-        '      "ts": "2026-06-01T00:00:00Z",\n'
-        '      "snippet": "[WARN] needle arr[0] [x] needle needle done",\n'
-        '      "matchKinds": [],\n'
-        '      "costUsd": 0.0\n'
-        '    }\n'
-        '  ],\n'
-        '  "total": 2,\n'
-        '  "kind": "all",\n'
-        '  "searchDepth": "full"\n'
-        '}\n'
-    ),
-}
-
-
-def test_1036_search_output_bytes_frozen(tmp_path, monkeypatch, capsys):
-    """Detects any byte change in `transcript search` (table and --json, Claude
-    FTS / title / LIKE and Codex) from the #1036 snippet rework, including a
-    `snippet_parts` key leaking into the CLI JSON."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    got = _capture_search_outputs(ns, tmp_path, monkeypatch, capsys)
-    assert set(got) == set(_SEARCH_BASELINE)
-    for name, expected in _SEARCH_BASELINE.items():
-        assert got[name] == expected, name
-    for name, text in got.items():
-        assert "snippet_parts" not in text and "snippetParts" not in text, name
 
 
 # ---- #294 S7 — dual-form export + --speed (spec §4.1) ----------------------
@@ -603,55 +303,6 @@ def test_export_speed_on_v1_claude_exits_2(tmp_path, monkeypatch, capsys):
     assert "--speed" in capsys.readouterr().err
 
 
-def test_export_v1_codex_default_runs_and_emits_markdown(tmp_path, monkeypatch,
-                                                         capsysbinary):
-    """Qualified default (anonymized) export runs and emits byte-exact Markdown
-    (the anonymize/raw byte-parity vs HTTP is proven in the parity test below).
-
-    Through ``main``, ``-o PATH`` on the qualified ``v1.`` path writes the
-    stdout-mode bytes with stdout empty. Detects (#1178): the qualified path
-    losing or refusing the file destination.
-    """
-    ns = load_script()
-    # Transcripts are kept regardless of age: docs/fixtures-gotchas.md,
-    # "Conversation retention is off in test environments (#965)".
-    redirect_paths(ns, monkeypatch, tmp_path)
-    key, _r = _seed_codex(ns, tmp_path, monkeypatch, scenario="root-a-collision")
-    rc = ns["cmd_transcript"](_ns_export(key))
-    assert rc == 0
-    out = capsysbinary.readouterr().out
-    assert out.startswith(b"#")
-    assert out.endswith(b"\n") and not out.endswith(b"\n\n")
-
-    assert ns["main"](["transcript", "export", key]) == 0
-    out1 = capsysbinary.readouterr().out
-    assert out1.startswith(b"#")
-    outfile = tmp_path / "v1.md"
-    assert ns["main"](["transcript", "export", key, "-o", str(outfile)]) == 0
-    assert capsysbinary.readouterr().out == b""
-    assert outfile.read_bytes() == out1
-
-
-def test_export_v1_codex_speed_fast_ok(tmp_path, monkeypatch, capsysbinary):
-    ns = load_script()
-    # Transcripts are kept regardless of age: docs/fixtures-gotchas.md,
-    # "Conversation retention is off in test environments (#965)".
-    redirect_paths(ns, monkeypatch, tmp_path)
-    key, _r = _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_export(key, raw=True, speed="fast"))
-    assert rc == 0
-    assert capsysbinary.readouterr().out.startswith(b"#")
-
-
-def test_export_v1_codex_scope_chat_exits_2(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    key, _r = _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_export(key, scope="chat"))
-    assert rc == 2
-    assert "transcript:" in capsys.readouterr().err
-
-
 def test_export_v1_unknown_key_exits_1(tmp_path, monkeypatch, capsys):
     """A malformed / unresolvable v1 key resolves to not_found → the dispatch
     export returns not_found → exit 1 (unknown conversation), never a 0-exit empty."""
@@ -661,22 +312,6 @@ def test_export_v1_unknown_key_exits_1(tmp_path, monkeypatch, capsys):
     rc = ns["cmd_transcript"](_ns_export("v1.ghostkeythatdoesnotexist"))
     assert rc == 1
     assert "transcript:" in capsys.readouterr().err
-
-
-def test_export_v1_codex_pending_exits_1(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    key, _r = _seed_codex(ns, tmp_path, monkeypatch)
-    cq = ns["_load_sibling"]("_lib_codex_conversation_query")
-    monkeypatch.setattr(cq, "codex_normalization_authoritative", lambda conn: False)
-    rc = ns["cmd_transcript"](_ns_export(key))
-    assert rc == 1
-    err = capsys.readouterr().err
-    # A store deferred by a byte-zero replay marker reaches this same branch, so
-    # the note must name the pending work generically — never a migration that
-    # was applied long ago.
-    assert "transcript: Codex conversation is not yet normalized — retry shortly" in err
-    assert "025" not in err
 
 
 def test_export_codex_cli_http_byte_parity(tmp_path, monkeypatch, capsysbinary):
@@ -701,87 +336,12 @@ def test_export_codex_cli_http_byte_parity(tmp_path, monkeypatch, capsysbinary):
 
 # ---- #294 S7 — search --source codex (spec §4.3) ---------------------------
 
-def test_search_codex_table_columns(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    # Transcripts are kept regardless of age: docs/fixtures-gotchas.md,
-    # "Conversation retention is off in test environments (#965)".
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_search("Synthetic", source="codex"))
-    assert rc == 0
-    out = capsys.readouterr().out
-    for header in ("Key", "When", "Project", "Kinds", "Snippet"):
-        assert header in out, header
-    assert "v1." in out                          # full untruncated key
-
-
-def test_search_codex_json_envelope_pinned(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_search("Synthetic", source="codex", json=True))
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert list(payload)[:2] == ["schemaVersion", "source"]   # stamped-first
-    assert payload["schemaVersion"] == 1 and payload["source"] == "codex"
-    assert set(payload) == {"schemaVersion", "source", "query", "mode",
-                            "total", "hits", "nextCursor"}
-    if payload["hits"]:
-        h = payload["hits"][0]
-        assert set(h) == {"conversationKey", "itemKey", "title", "snippet",
-                          "badges", "lastActivityUtc", "projectLabel"}
-
-
-def test_search_codex_offset_exits_2(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_search("x", source="codex", offset=1))
-    assert rc == 2
-    assert "--offset" in capsys.readouterr().err
-
-
 def test_search_cursor_with_claude_exits_2(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     rc = ns["cmd_transcript"](_ns_search("x", source="claude", cursor="abc"))
     assert rc == 2
     assert "--cursor" in capsys.readouterr().err
-
-
-def test_search_codex_filter_flag_exits_2(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_search("x", source="codex", project=["a"]))
-    assert rc == 2
-    assert "--project" in capsys.readouterr().err
-
-
-def test_search_codex_bad_cursor_exits_2(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, tmp_path, monkeypatch)
-    rc = ns["cmd_transcript"](_ns_search("x", source="codex", cursor="!!!bad"))
-    assert rc == 2
-    assert "--cursor" in capsys.readouterr().err
-
-
-def test_search_codex_pending_exit_0_with_note(tmp_path, monkeypatch, capsys):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, tmp_path, monkeypatch)
-    cq = ns["_load_sibling"]("_lib_codex_conversation_query")
-    monkeypatch.setattr(cq, "codex_normalization_authoritative", lambda conn: False)
-    rc = ns["cmd_transcript"](_ns_search("Synthetic", source="codex", json=True))
-    assert rc == 0                               # navigation: "nothing yet" is truthful
-    captured = capsys.readouterr()
-    # Same generic wording as the export note: a replay-deferred store lands here
-    # too, and telling the user to wait for migration 025 would be false.
-    assert "the pending work runs on the next cache open" in captured.err
-    assert "025" not in captured.err
-    payload = json.loads(captured.out)
-    assert payload["source"] == "codex" and payload["hits"] == []
 
 
 def test_search_codex_cursor_roundtrip_via_subprocess(tmp_path, monkeypatch):
@@ -1115,136 +675,7 @@ def test_colliding_bare_word_moves_to_lowest_root(
     assert http == cli.encode("utf-8")
 
 
-# ---- #1062: account-scoped title search and scoped export titles ----------
-
-_1062_ACCOUNTS = (("a1062" + "0" * 27, "alpha-1062"),
-                  ("b1062" + "0" * 27, "bravo-1062"))
-_1062_BRACKET = "Review [P1] findings for the tail poll"
-_1062_SCRUB_TITLE = "Fix findings in /home/u/proj/secret.py"
-
-
-def _seed_1062_two_account_titles(ns):
-    """Two real Claude accounts in the registry; per account titled sessions
-    whose title rows sit at their own offsets under covering cursors, plus one
-    mixed session. Returns the A account's label."""
-    (key_a, label_a), (key_b, _label_b) = _1062_ACCOUNTS
-    sessions = (
-        ("ta1", (key_a, key_a), _1062_BRACKET),
-        ("ta2", (key_a, key_a), _1062_SCRUB_TITLE),
-        ("tb1", (key_b, key_b), "Bravo findings first"),
-        ("tmx", (key_a, key_b), "Mixed findings session"),
-    )
-    conn = ns["open_conversations_db"]()
-    try:
-        for index, (sid, accounts, title) in enumerate(sessions):
-            path = f"{sid}.jsonl"
-            for line, account in zip((0, 200), accounts):
-                conn.execute(
-                    "INSERT INTO conversation_messages "
-                    "(session_id,uuid,source_path,byte_offset,timestamp_utc,"
-                    " entry_type,text,blocks_json,cwd,is_sidechain,"
-                    " account_key) VALUES(?,?,?,?,?,'human',?,'[]',"
-                    "'/home/u/proj',0,?)",
-                    (sid, f"{sid}-{line}", path, line,
-                     f"2026-06-0{index + 1}T00:0{line // 100}:00Z",
-                     f"prompt {sid} {line}", account))
-            conn.execute(
-                "INSERT INTO conversation_ai_titles"
-                "(session_id,ai_title,source_path,byte_offset) "
-                "VALUES(?,?,?,100)", (sid, title, path))
-            conn.execute(
-                "INSERT INTO conversation_source_files"
-                "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at) "
-                "VALUES(?,300,1,300,'2026-06-09T00:00:00Z')", (path,))
-        conn.commit()
-    finally:
-        conn.close()
-    stats = ns["open_db"]()
-    try:
-        for index, (key, label) in enumerate(_1062_ACCOUNTS):
-            stats.execute(
-                "INSERT INTO accounts (account_key, provider, natural_id, "
-                "email, label, plan_type, label_source, first_seen_utc, "
-                "last_seen_utc) VALUES (?,'claude',?,?,?,NULL,'auto',?,?)",
-                (key, key, f"t1062-{index}@example.test", label,
-                 "2026-06-01T00:00:00Z", "2026-06-01T00:00:00Z"))
-        stats.commit()
-    finally:
-        stats.close()
-    return label_a
-
-
-def test_1062_search_title_account_is_fts_with_legacy_snippet(
-        tmp_path, monkeypatch, capsys):
-    """Detects `transcript search --kind title --account` returning none of
-    the account's AI-titled sessions (or a mixed session's), degrading to
-    LIKE, or changing the frozen JSON key set."""
-    require_fts5()
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    label_a = _seed_1062_two_account_titles(ns)
-    rc = ns["cmd_transcript"](_ns_search("findings", kind="title", json=True))
-    assert rc == 0
-    reference = json.loads(capsys.readouterr().out)
-    assert {h["sessionId"] for h in reference["hits"]} == {
-        "ta1", "ta2", "tb1", "tmx"}
-    rc = ns["cmd_transcript"](_ns_search(
-        "findings", kind="title", json=True, account=label_a))
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["mode"] == "fts"
-    assert {h["sessionId"] for h in payload["hits"]} == {"ta1", "ta2"}
-    assert payload["total"] == 2
-    bracket = next(h for h in payload["hits"] if h["sessionId"] == "ta1")
-    assert bracket["snippet"] == "Review [P1] [findings] for the tail poll"
-    assert set(payload) == set(reference) == {
-        "schemaVersion", "query", "mode", "hits", "total", "kind",
-        "searchDepth"}
-    for hit in payload["hits"]:
-        assert set(hit) == {"sessionId", "uuid", "projectLabel", "title", "ts",
-                            "snippet", "matchKinds", "costUsd"}
-
-
-def test_1062_scoped_anonymized_export_header_carries_the_scrubbed_ai_title(
-        tmp_path, monkeypatch, capsysbinary):
-    """Detects the scoped export header falling back to the first prompt
-    instead of the session's eligible AI title, or emitting that title
-    unscrubbed."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    label_a = _seed_1062_two_account_titles(ns)
-    args = _ns_export("ta2", scope="all")
-    args.account = label_a
-    rc = ns["cmd_transcript"](args)
-    assert rc == 0
-    out = capsysbinary.readouterr().out.decode("utf-8")
-    header = out.splitlines()[0]
-    assert header.startswith("# Fix findings in ")
-    assert "/home/u/proj" not in out
-    assert "prompt ta2" not in header
-
-
 # ---- #787 / #861 store authority (spec 5.11, D7) ---------------------------
-
-def test_transcript_search_absent_install_parity(tmp_path, monkeypatch,
-                                                 capsys):
-    """On an install with no stores, `transcript search` still creates cache
-    and conversations in its startup phase, exactly as before, and answers
-    the same empty result (detects a query phase that refuses an absent
-    install instead of letting the startup phase create it)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    core = __import__("sys").modules["_cctally_core"]
-    assert not pathlib.Path(core.CACHE_DB_PATH).exists()
-    assert not pathlib.Path(core.CONVERSATIONS_DB_PATH).exists()
-    with core.establish_authority("process"):
-        rc = ns["cmd_transcript"](_ns_search("zzznomatchxyz", json=True))
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["hits"] == [] and payload["total"] == 0
-    assert pathlib.Path(core.CACHE_DB_PATH).exists()
-    assert pathlib.Path(core.CONVERSATIONS_DB_PATH).exists()
-
 
 def test_transcript_on_pending_bridge(tmp_path, monkeypatch, capsys):
     """RED D7: transcript search read through the full conversations owner

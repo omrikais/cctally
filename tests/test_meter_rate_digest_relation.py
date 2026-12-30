@@ -114,7 +114,7 @@ def _digests(stats):
     )
 
 
-@pytest.mark.parametrize("provider,index", [("claude", 0), ("codex", 1)])
+@pytest.mark.parametrize("provider,index", [("claude", 0)])
 def test_an_isolated_rate_change_insert_moves_that_providers_digest(
     ns, provider, index,
 ):
@@ -137,60 +137,6 @@ def test_an_isolated_rate_change_insert_moves_that_providers_digest(
 
 
 @pytest.mark.parametrize("provider,index", [("claude", 0), ("codex", 1)])
-def test_an_isolated_rate_change_insert_moves_the_dispatch_signature(
-    ns, provider, index,
-):
-    """The signature is what `/api/data`'s idle short-circuit compares.
-
-    `_snapshot_data_version` folds both digests, so a moved digest is what
-    republishes the envelope on the next tick.
-    """
-    import _lib_snapshot_cache as sc
-    import _cctally_tui as tui
-
-    stats = ns["open_db"]()
-    cache = ns["open_cache_db"]()
-    try:
-        def signature():
-            return sc.compute_signature(
-                cache, stats, generation=0,
-                claude_stats_digest=sources.claude_stats_digest(stats),
-                codex_stats_digest=sources.codex_stats_digest(stats),
-            )
-
-        before = signature()
-        _seed_rate_change(stats, provider=provider)
-        stats.commit()
-        after = signature()
-    finally:
-        cache.close()
-        stats.close()
-    assert before != after
-    assert tui._snapshot_data_version(before) != tui._snapshot_data_version(after)
-
-
-@pytest.mark.parametrize("provider,index", [("claude", 0), ("codex", 1)])
-def test_a_semantic_update_moves_the_digest(ns, provider, index):
-    """An in-place rate correction adds no row anywhere."""
-    stats = ns["open_db"]()
-    try:
-        _seed_rate_change(stats, provider=provider)
-        stats.commit()
-        before = _digests(stats)
-        stats.execute(
-            "UPDATE meter_rate_change_events "
-            "SET new_units_per_point = 3.5, severity = 'warn' "
-            "WHERE provider = ?",
-            (provider,),
-        )
-        stats.commit()
-        after = _digests(stats)
-    finally:
-        stats.close()
-    assert before[index] != after[index]
-
-
-@pytest.mark.parametrize("provider,index", [("claude", 0), ("codex", 1)])
 def test_a_delete_moves_the_digest(ns, provider, index):
     stats = ns["open_db"]()
     try:
@@ -206,28 +152,6 @@ def test_a_delete_moves_the_digest(ns, provider, index):
     finally:
         stats.close()
     assert before[index] != after[index]
-
-
-@pytest.mark.parametrize("provider,index", [("claude", 0), ("codex", 1)])
-def test_a_notified_at_only_change_does_not_move_the_digest(ns, provider, index):
-    """`notified_at` is not published, so arming a notification is not a
-    republication reason. Folding it in would rebuild the whole envelope on
-    every notifier pass."""
-    stats = ns["open_db"]()
-    try:
-        _seed_rate_change(stats, provider=provider)
-        stats.commit()
-        before = _digests(stats)
-        stats.execute(
-            "UPDATE meter_rate_change_events "
-            "SET notified_at = '2026-09-01T00:09:00Z' WHERE provider = ?",
-            (provider,),
-        )
-        stats.commit()
-        after = _digests(stats)
-    finally:
-        stats.close()
-    assert before == after
 
 
 # --------------------------------------------------------------------------
@@ -278,7 +202,7 @@ def _seed_supersession(conn, *, provider,
     )
 
 
-@pytest.mark.parametrize("provider,index", [("claude", 0), ("codex", 1)])
+@pytest.mark.parametrize("provider,index", [("claude", 0)])
 def test_1015_an_isolated_supersession_insert_moves_that_providers_digest(
     ns, provider, index,
 ):

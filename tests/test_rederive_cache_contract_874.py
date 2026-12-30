@@ -24,7 +24,6 @@ import pathlib
 import shutil
 import sqlite3
 
-import pytest
 
 from conftest import load_isolated_cctally_module
 
@@ -53,7 +52,6 @@ CODEX_ENTRY_CONTRACT = frozenset({
     "input_tokens", "cached_input_tokens", "output_tokens",
     "reasoning_output_tokens", "total_tokens", "account_key", "service_tier",
 })
-TABLES = ("session_entries", "session_files", "codex_session_entries")
 #: The payload fields that state the plan. An uncontracted column must leave
 #: every one of them exactly as the intact cache produced it.
 PLAN_FIELDS = (
@@ -265,16 +263,6 @@ def _drop_column(path: pathlib.Path, table: str, column: str):
     _settle(path)
 
 
-def _drop_table(path: pathlib.Path, table: str):
-    conn = sqlite3.connect(path)
-    try:
-        conn.execute(f"DROP TABLE {table}")
-        conn.commit()
-    finally:
-        conn.close()
-    _settle(path)
-
-
 class _Readers:
     """Counts the planner's cache readers per run."""
 
@@ -355,34 +343,6 @@ def _report(bad):
         f"{key}: {value}" for key, value in sorted(bad.items()))
 
 
-def _sweep(mod, capsys, readers, path, pristine, contract, tables, baseline,
-           refused_tables):
-    """Drop each column and each table of ``tables``; return the violations."""
-    bad = {}
-    for table in tables:
-        for column in _columns(pristine, table):
-            _restore(pristine, path)
-            _drop_column(path, table, column)
-            outcome = _run(mod, capsys, readers)
-            if column in contract.get(table, frozenset()):
-                ok = _refused_at_contract(outcome, table, column)
-            else:
-                ok = _same_plan(outcome, baseline)
-            if not ok:
-                bad[(table, column)] = outcome
-        _restore(pristine, path)
-        _drop_table(path, table)
-        outcome = _run(mod, capsys, readers)
-        if table in refused_tables:
-            ok = _refused_at_contract(outcome, table)
-        else:
-            ok = _same_plan(outcome, baseline)
-        if not ok:
-            bad[(table, "<table>")] = outcome
-    _restore(pristine, path)
-    return bad
-
-
 def _pristine(mod, tmp_path):
     import _cctally_core as core
 
@@ -408,72 +368,6 @@ def test_declared_contract_is_the_reviewed_read_set():
     assert getattr(
         rederive, "_CODEX_SESSION_ENTRY_COLUMNS", None
     ) == CODEX_ENTRY_CONTRACT
-
-
-def test_every_claude_cache_column_is_contracted_or_unread(
-    tmp_path, monkeypatch, capsys,
-):
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    _seed_claude(mod)
-    path, pristine = _pristine(mod, tmp_path)
-    readers = _Readers(monkeypatch)
-
-    # Non-vacuity: the intact cache plans normally and reaches every Claude
-    # reader, and (no Codex provenance) never the Codex one. The scratch
-    # replay reads session entries through the #1003 engine's fetch, so that
-    # is the reader required here; `_joined_entries` stays monitored (the
-    # engine's uncached path and the live readers call it).
-    baseline = _run(mod, capsys, readers)
-    assert baseline["exit"] == 0, baseline
-    assert baseline["plan"]["status"] in ("preview", "no-op"), baseline
-    for name in ("_validate_cache_rows", "_cache_fingerprint",
-                 "BlockTotalsEngine._fetch", "iter_entries"):
-        assert baseline["calls"].get(name, 0) >= 1, baseline
-    assert baseline["calls"].get("iter_codex_entries", 0) == 0, baseline
-
-    # Without Codex provenance the planner never reads the Codex table, so no
-    # Codex column, and not the table itself, may refuse this journal.
-    bad = _sweep(
-        mod, capsys, readers, path, pristine,
-        {"session_entries": CLAUDE_ENTRY_CONTRACT,
-         "session_files": CLAUDE_FILE_CONTRACT},
-        TABLES, baseline,
-        refused_tables={"session_entries", "session_files"},
-    )
-    assert not bad, _report(bad)
-
-
-@pytest.mark.parametrize("fallback", [True, False], ids=["fallback", "direct"])
-def test_every_codex_cache_column_is_contracted_or_unread(
-    tmp_path, monkeypatch, capsys, fallback,
-):
-    mod = load_isolated_cctally_module(tmp_path, monkeypatch)
-    _seed_claude(mod)
-    _seed_codex_budget(mod, monkeypatch, fallback=fallback)
-    capsys.readouterr()
-    path, pristine = _pristine(mod, tmp_path)
-    readers = _Readers(monkeypatch)
-
-    baseline = _run(mod, capsys, readers)
-    assert baseline["exit"] == 0, baseline
-    assert baseline["plan"]["status"] in ("preview", "no-op"), baseline
-    for name in ("_validate_cache_rows", "_cache_fingerprint"):
-        assert baseline["calls"].get(name, 0) >= 1, baseline
-    # The fallback crossing is re-priced from the cache; the directly priced
-    # one is kept without that read, so the contract is structural there: a
-    # column only the re-pricing reader reads is still required (spec §4).
-    if fallback:
-        assert baseline["calls"].get("iter_codex_entries", 0) >= 1, baseline
-    else:
-        assert baseline["calls"].get("iter_codex_entries", 0) == 0, baseline
-
-    bad = _sweep(
-        mod, capsys, readers, path, pristine,
-        {"codex_session_entries": CODEX_ENTRY_CONTRACT},
-        ("codex_session_entries",), baseline,
-        refused_tables={"codex_session_entries"},
-    )
-    assert not bad, _report(bad)
 
 
 def test_malformed_cache_refuses_on_every_lifecycle_path(

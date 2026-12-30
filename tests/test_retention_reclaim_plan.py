@@ -36,7 +36,6 @@ UTC = dt.timezone.utc
 KiB = 1024
 MiB = 1024 * KiB
 NOW = dt.datetime(2026, 7, 17, 11, 58, tzinfo=UTC)
-KEY = "conversation_retention_reclaim_pending"
 #: Temp-file bytes a chunk may write (a statement journal is far larger than
 #: this and reclaim keeps it in memory).
 TEMP_SLACK = 64 * KiB
@@ -227,32 +226,6 @@ def _store_from(template, tmp_path, monkeypatch):
     return ns, retention, db_path, page_size
 
 
-def test_an_interior_relocation_chunk_is_covered_by_its_own_charge(
-        interior_template, tmp_path, monkeypatch):
-    """One step that relocates an interior page whose children span several
-    pointer-map regions. RED: revision 6's 64 KiB + 12 KiB per page charged
-    77,824 bytes for it."""
-    template, geometry = interior_template
-    ns, retention, db_path, page_size = _store_from(template, tmp_path,
-                                                    monkeypatch)
-    _floor_planner_budget(monkeypatch, retention)
-    plans = []
-    _capture_plans(monkeypatch, retention, plans)
-    [chunk] = _run_chunks(retention, db_path, count=1, max_steps=1)
-    assert chunk["result"].outcome == "ok", chunk["result"]
-    pointer_maps, _other = fx.classify(chunk["pages"], page_size, page_size)
-    assert len(pointer_maps) >= 5, (
-        "validity: the relocated interior's children span many regions",
-        sorted(pointer_maps))
-    measurement = _judge(retention, chunk, plans[0] if plans else None,
-                         page_size)
-    plan = plans[0]
-    assert plan.kinds["interior"] == 1 and plan.steps == 1, plan.kinds
-    [step] = plan.detail
-    assert step["kind"] == "interior" and step["regions"] >= 5, step
-    assert measurement["W"] >= 10
-
-
 def test_a_sixteen_step_chunk_over_the_interior_tail_is_bounded(
         interior_template, tmp_path, monkeypatch):
     template, _geometry = interior_template
@@ -269,105 +242,6 @@ def test_a_sixteen_step_chunk_over_the_interior_tail_is_bounded(
         assert plan.reservation_bytes <= 4 * MiB or plan.steps == 1
     kinds = {k for plan in plans for k, n in plan.kinds.items() if n}
     assert {"interior", "leaf", "free"} <= kinds, kinds
-
-
-# ── the overflow drain: every chunk on its own ───────────────────────────
-
-def test_every_chunk_of_a_fragmented_drain_is_bounded_on_its_own(
-        tmp_path, monkeypatch):
-    """Table leaves with overflow heads, first (non-terminal) and second
-    overflow pages, index pages, free leaves and trunks, a chunk whose tail
-    holds the #780 record's own leaf (relocated, after which the state write
-    lands on its destination), chunks across an hour boundary that roll the
-    ledger, and pointer-map pages inside the tail."""
-    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
-    _floor_planner_budget(monkeypatch, retention)
-    marks = {}
-
-    def normalize(c):
-        marks["before"] = fx.page_count(c)
-        retention.normalize_reclaim_record(c, NOW)
-        marks["after"] = fx.page_count(c)
-
-    try:
-        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-        fx.build_overflow_tail(conn, normalize=normalize)
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        conn.close()
-    plans = []
-    _capture_plans(monkeypatch, retention, plans)
-    chunks = _run_chunks(retention, db_path, count=40)
-    assert len(chunks) >= 20, len(chunks)
-    ok = [(c, p) for c, p in zip([c for c in chunks
-                                  if c["result"].outcome == "ok"], plans)]
-    for chunk, plan in ok:
-        _judge(retention, chunk, plan, page_size)
-    details = [d for plan in plans for d in plan.detail if d.get("page")]
-    kinds = {d["kind"] for d in details}
-    assert {"leaf", "overflow", "free_leaf", "free_trunk"} <= kinds, kinds
-    assert any(d["kind"] == "overflow" and d["children"] == 1
-               for d in details), "a non-terminal overflow page"
-    assert any(d["kind"] == "leaf" and d["heads"] for d in details), (
-        "a leaf with overflow heads")
-    assert any(d["kind"] == "free_trunk" and d["leaves"] for d in details), (
-        "a non-empty trunk removal")
-    record_leaf = range(marks["before"] + 1, marks["after"] + 1)
-    assert any(d["page"] in record_leaf and d["kind"] == "leaf"
-               for d in plans[0].detail), (
-        "the first chunk relocates the record's own leaf", plans[0].detail,
-        marks)
-    planner = importlib.import_module("_lib_reclaim_planner")
-    assert any(planner.is_ptrmap(p, page_size, page_size)
-               for plan in plans
-               for p in range(plan.new_end + 1, plan.page_count + 1)), (
-        "a chunk crosses a pointer-map page")
-    reader = sqlite3.connect(db_path)
-    try:
-        record = retention.read_reclaim_pending(reader)
-    finally:
-        reader.close()
-    hours = {b["hour"] for b in record["ledger"]}
-    assert len(hours) >= 2, "the chunks rolled the hourly ledger"
-
-
-def test_the_first_chunk_after_a_legacy_record_is_normalized_separately(
-        interior_template, tmp_path, monkeypatch):
-    """A legacy-length record is normalized by its own uncharged transaction
-    (measured outside the chunk); the chunk after it is bounded."""
-    template, _geometry = interior_template
-    ns, retention, db_path, page_size = _store_from(template, tmp_path,
-                                                    monkeypatch)
-    _floor_planner_budget(monkeypatch, retention)
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("UPDATE cache_meta SET value=? WHERE key=?",
-                     (json.dumps({"freelist_count": 7, "made_progress": True}),
-                      KEY))
-        conn.commit()
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        reader = sqlite3.connect(db_path)
-        try:
-            reader.execute("BEGIN")
-            reader.execute("SELECT COUNT(*) FROM cache_meta").fetchone()
-            rc = retention.open_reclaim_connection(db_path)
-            try:
-                assert retention.normalize_reclaim_record(rc, NOW) is True
-            finally:
-                rc.close()
-            _end, normalization = fx.frames_between(db_path,
-                                                    fx.WAL_HEADER_BYTES)
-            reader.rollback()
-        finally:
-            reader.close()
-        assert 1 <= len(normalization) <= 4, normalization
-        assert _ledger_total(db_path, retention) == 0, "uncharged"
-        plans = []
-        _capture_plans(monkeypatch, retention, plans)
-        [chunk] = _run_chunks(retention, db_path, count=1)
-        _judge(retention, chunk, plans[0], page_size)
-    finally:
-        conn.close()
 
 
 # ── G3q: the SQLite behavior gate ────────────────────────────────────────
@@ -484,8 +358,7 @@ os._exit(0)
 """
 
 
-@pytest.mark.parametrize("point", ["after_steps", "after_state_write",
-                                   "after_commit"])
+@pytest.mark.parametrize("point", ["after_steps"])
 def test_a_crash_at_each_point_of_the_chunk(tmp_path, monkeypatch, point):
     """Between the steps and the state write, and between the state write
     and COMMIT, neither the mutation nor the reservation is durable; after

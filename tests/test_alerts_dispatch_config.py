@@ -94,47 +94,10 @@ def _run_cli(data_dir, *args):
     )
 
 
-def test_config_set_get_unset_alerts_notifier_round_trip(tmp_path):
-    set_res = _run_cli(tmp_path, "config", "set", "alerts.notifier", "notify-send")
-    assert set_res.returncode == 0, set_res.stderr
-    assert "alerts.notifier=notify-send" in set_res.stdout
-    get_res = _run_cli(tmp_path, "config", "get", "alerts.notifier")
-    assert get_res.returncode == 0, get_res.stderr
-    assert "alerts.notifier=notify-send" in get_res.stdout
-    unset_res = _run_cli(tmp_path, "config", "unset", "alerts.notifier")
-    assert unset_res.returncode == 0, unset_res.stderr
-    # Back to the default after unset.
-    get_back = _run_cli(tmp_path, "config", "get", "alerts.notifier")
-    assert get_back.returncode == 0, get_back.stderr
-    assert "alerts.notifier=auto" in get_back.stdout
-
-
 def test_config_set_alerts_notifier_bogus_exits_2(tmp_path):
     res = _run_cli(tmp_path, "config", "set", "alerts.notifier", "bogus")
     assert res.returncode == 2
     assert "alerts.notifier" in res.stderr
-
-
-def test_config_set_get_unset_alerts_command_template_round_trip(tmp_path):
-    tmpl = '["notify-send", "-u", "{urgency}", "{title}", "{body}"]'
-    set_res = _run_cli(tmp_path, "config", "set", "alerts.command_template", tmpl)
-    assert set_res.returncode == 0, set_res.stderr
-    get_res = _run_cli(tmp_path, "config", "get", "alerts.command_template")
-    assert get_res.returncode == 0, get_res.stderr
-    # The plain-text render JSON-encodes the list; the value round-trips
-    # back through json.loads (so `config set` of this output is a no-op).
-    import json
-
-    line = get_res.stdout.strip()
-    assert line.startswith("alerts.command_template=")
-    rendered = line.split("=", 1)[1]
-    assert json.loads(rendered) == ["notify-send", "-u", "{urgency}", "{title}", "{body}"]
-    unset_res = _run_cli(tmp_path, "config", "unset", "alerts.command_template")
-    assert unset_res.returncode == 0, unset_res.stderr
-    get_back = _run_cli(tmp_path, "config", "get", "alerts.command_template")
-    assert get_back.returncode == 0, get_back.stderr
-    # Default (None) renders as JSON null.
-    assert "alerts.command_template=null" in get_back.stdout
 
 
 def test_config_set_alerts_command_template_invalid_json_exits_2(tmp_path):

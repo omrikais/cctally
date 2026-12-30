@@ -7,6 +7,7 @@ import {
   _resetForTests,
 } from '../src/store/store';
 import type { Envelope } from '../src/types/envelope';
+import { makeAntigravityEnvelope } from '../src/test-utils/sourceEnvelope';
 
 vi.mock('../src/hooks/useConnectionStatus', () => ({
   useConnectionStatus: () => ({
@@ -244,5 +245,50 @@ describe('<SyncChip /> aria-live', () => {
     rerender(<SyncChip />);
     chip = document.getElementById('sync-chip')!;
     expect(chip.getAttribute('aria-live')).toBe('polite');
+  });
+});
+
+describe('<SyncChip /> on the Antigravity tab', () => {
+  const show = (source: 'antigravity' | 'all', state: 'participating' | 'neutral' = 'participating') => {
+    updateSnapshot({
+      ...mkEnvelopeWithSyncAge(5), ...makeAntigravityEnvelope(state),
+      sync_activity: { server_epoch: 'e1', rebuilding: false, requested_id: 0, started_id: 0, settled_id: 0, settled_status: null, settled_warnings: [] },
+    } as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    return render(<SyncChip />).container;
+  };
+  const result = (status: 'ok' | 'incomplete' | 'failed' | 'skipped') => act(() => dispatch({
+    type: 'SET_ANTIGRAVITY_SYNC_RESULT', status, untilMs: Date.now() + 3000,
+  }));
+
+  it.each([
+    ['participating', /Last quota reading .*12:55/],
+    ['neutral', /No quota reading yet/],
+  ] as const)('says when quota was last read (%s)', (state, text) => {
+    const root = show('antigravity', state);
+    result('ok');
+    expect(root).toHaveTextContent(text);
+  });
+
+  it('says Reading… until its own check ends, then what came of it', () => {
+    const root = show('antigravity');
+    act(() => dispatch({ type: 'REGISTER_ANTIGRAVITY_SYNC', id: 4, epoch: 'e1' }));
+    expect(root).toHaveTextContent('Reading…');
+    expect(root).not.toHaveTextContent('updated');
+    result('ok');
+    expect(root).toHaveTextContent(/updated.*Last quota reading/);
+    act(() => { vi.advanceTimersByTime(3100); });
+    expect(root).not.toHaveTextContent('updated');
+    for (const status of ['incomplete', 'failed', 'skipped'] as const) {
+      result(status);
+      expect(root).not.toHaveTextContent('updated');
+    }
+  });
+
+  it('under All names Antigravity beside the state of the other two', () => {
+    const root = show('all');
+    expect(root).not.toHaveTextContent('quota reading');
+    act(() => dispatch({ type: 'REGISTER_ANTIGRAVITY_SYNC', id: 4, epoch: 'e1' }));
+    expect(root).toHaveTextContent(/synced \d+s ago.*Antigravity: reading…/);
   });
 });

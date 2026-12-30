@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import pathlib
+import shlex
 import sys
 from typing import Optional
 
@@ -156,6 +157,9 @@ class DoctorState:
     # "new_units_per_point": float | None}` — §6.6's DERIVED marker
     # predicate, which is "the active open regime has a confirmed
     # predecessor" and requires no new durable state.
+    #
+    # #1038: with several real Claude accounts each is `{"accounts": [...]}`,
+    # one such dict per account plus its `account_key` and `account_label`.
     quota_calibration: Optional[dict] = None
     quota_rate_change: Optional[dict] = None
     # Conversation viewer (Plan 2, spec §5): the resolved
@@ -279,6 +283,10 @@ class DoctorState:
     stats_db_quick_check: Optional[str] = None
     cache_db_quick_check: Optional[str] = None
     conversations_db_quick_check: Optional[str] = None
+    # #1063: the deep gather opened conversations.db but left its full scan
+    # to `cctally doctor --deep`, so the result above is None. False when the
+    # store was scanned, is absent, or already has another result.
+    conversations_db_scan_skipped: bool = False
     # #787 / #861 AD20/AD22: the stores ("stats.db", "cache.db",
     # "conversations.db") whose deep quick_check the diagnostic session
     # refused as unavailable (never corruption): their result above is None,
@@ -527,6 +535,13 @@ class DoctorState:
     # read-only. None = not gathered: every Antigravity leg is then OK
     # "not applicable".
     antigravity: Optional[dict] = None
+    # #1001: the data folder's location (`_gather_data_dir`). None reports the
+    # resolved ``app_dir`` alone.
+    data_dir: Optional[dict] = None
+    # #1185: `_cctally_pricing_pack.facts()`: the prices in use and the last
+    # update check. None where price updates are off or do not apply; the
+    # `pricing.revision` check is then left out.
+    pricing_facts: Optional[dict] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -740,6 +755,73 @@ def _check_install_dev_mode(s: DoctorState) -> CheckResult:
             "channel": s.channel,
         },
     )
+
+
+def _check_install_data_dir(s: DoctorState) -> CheckResult:
+    """Where the data folder is, how it was selected, and what a move left
+    behind (#1001 §4.10)."""
+    facts = s.data_dir or {
+        "folder": s.app_dir, "defaultPath": s.app_dir, "source": "default",
+        "state": "default"}
+    source, folder = facts["source"], facts.get("folder")
+    retained = facts.get("retainedCopies") or []
+    leftovers = facts.get("leftovers") or []
+    move = facts.get("unfinishedMove")
+    unsealed = [entry["path"] for entry in retained if not entry["sealed"]]
+    severity, summary, remediation = "ok", f"{folder} ({source})", None
+    if facts.get("problem"):
+        severity, summary = "fail", facts["problem"]
+        remediation = ("The checks that read the data folder are left out until this is "
+                       f"solved. {facts['nextStep']}")
+    elif move:
+        severity = "warn"
+        summary += f"; a move from {move['from']} to {move['to']} is not finished"
+        remediation = f"Finish it: `{facts['finishCommand']}`"
+    elif leftovers:
+        severity = "warn"
+        summary += f"; an interrupted move left {leftovers[0]['path']}"
+        size = leftovers[0].get("bytes")
+        if size is not None:
+            summary += f" ({_format_leftover_bytes(size)})"
+        remediation = "Nothing uses it. Remove it: " + ", ".join(
+            f"`rm -rf {shlex.quote(entry['path'])}`" for entry in leftovers)
+    elif unsealed:
+        severity = "warn"
+        summary += f"; the replaced copy {unsealed[0]} is not write-protected yet"
+        remediation = (f"Connect its disk, then finish that: `{facts['finishCommand']}`")
+    elif facts.get("besideData"):
+        severity = "warn"
+        summary += f"; there is other cctally data in {facts['besideData']}"
+        remediation = ("CCTALLY_DATA_DIR selects this folder. Unset it to use the "
+                       "other data; the two are never merged.")
+    return CheckResult(
+        id="install.data_dir", title="Data folder", severity=severity,
+        summary=summary, remediation=remediation,
+        details={
+            "folder": folder,
+            "defaultPath": facts["defaultPath"],
+            "source": source,
+            "state": facts["state"],
+            "retainedCopies": retained,
+            "leftovers": leftovers,
+            "unfinishedMove": move,
+        },
+    )
+
+
+def _format_leftover_bytes(size: int) -> str:
+    return f"{size / 1e9:.1f} GB" if size >= 1e8 else f"{size / 1e6:.1f} MB"
+
+
+def _name_effective_folder(result: CheckResult, s: DoctorState) -> CheckResult:
+    """Every instruction names the folder in use (#1001 §4.10). The texts are
+    written for the default path."""
+    facts = s.data_dir
+    if (not facts or facts["source"] == "default" or not facts.get("folder")
+            or "~/.local/share/cctally/" not in (result.remediation or "")):
+        return result
+    return dataclasses.replace(result, remediation=result.remediation.replace(
+        "~/.local/share/cctally/", shlex.quote(facts["folder"]) + "/"))
 
 
 def _check_install_update_channel(s: DoctorState) -> CheckResult:
@@ -3638,6 +3720,50 @@ def _check_pricing_coverage(s: DoctorState) -> CheckResult:
     )
 
 
+_PRICING_UPDATE_OUTCOMES = {
+    "updated": "stored new prices",
+    "current": "already up to date",
+    "rejected": "the published prices were refused",
+    "needs_upgrade": "newer prices need a newer cctally",
+    "failed": "failed",
+}
+
+
+def _check_pricing_revision(s: DoctorState) -> CheckResult:
+    """Which prices are in use, and how the last update check ended (#1185).
+
+    Always OK: whatever a check found, the prices in use are complete."""
+    facts = s.pricing_facts
+    revision = facts["revision"]
+    source = ("downloaded" if facts["source"] == "downloaded"
+              else "built into this version")
+    summary = (f"Claude and Codex {revision['claudeCodex']}, "
+               f"Antigravity {revision['antigravity']} ({source}); ")
+    last = facts["lastFetch"]
+    remediation = None
+    if last is None:
+        summary += "updates not checked yet"
+    else:
+        try:
+            at = dt.datetime.fromisoformat(
+                str(last["attemptedAt"]).replace("Z", "+00:00"))
+            age = _relative_age(max((s.now_utc - at).total_seconds(), 0))
+        except (TypeError, ValueError):
+            age = _relative_age(None)
+        outcome = last["outcome"]
+        summary += (f"last update check {age}: "
+                    f"{_PRICING_UPDATE_OUTCOMES.get(outcome, outcome)}")
+        if outcome in ("rejected", "failed") and last["detail"]:
+            summary += f" ({last['detail']})"
+        if outcome == "needs_upgrade":
+            remediation = "Run `cctally update`"
+    return CheckResult(
+        id="pricing.revision", title="Prices in use",
+        severity="ok", summary=summary, remediation=remediation,
+        details=facts, remediation_on_ok=True,
+    )
+
+
 _LOOPBACK_HOSTS = frozenset({"loopback", "127.0.0.1", "::1", "localhost"})
 
 
@@ -3967,7 +4093,34 @@ def _check_data_parse_health(s: DoctorState) -> CheckResult:
     )
 
 
+_CONVERSATIONS_NOT_SCANNED = (
+    "conversations.db not scanned (run `cctally doctor --deep`)")
+
+
 def _check_db_integrity(s: DoctorState) -> CheckResult:
+    """The stores' quick_check results. #1063: a conversations.db left
+    unscanned is named on every severity, so no result reads as covering it;
+    the skip alone never changes the severity or the remediation."""
+    result = _db_integrity_result(s)
+    if not s.conversations_db_scan_skipped:
+        return result
+    checked = [label for label, value in (
+        ("stats.db", s.stats_db_quick_check),
+        ("cache.db", s.cache_db_quick_check)) if value is not None]
+    if result.severity != "ok":
+        summary = f"{result.summary}; {_CONVERSATIONS_NOT_SCANNED}"
+    elif checked:
+        summary = (f"quick_check ok ({' and '.join(checked)}); "
+                   f"{_CONVERSATIONS_NOT_SCANNED}")
+    else:
+        summary = _CONVERSATIONS_NOT_SCANNED
+    return dataclasses.replace(
+        result, summary=summary,
+        details={**result.details, "skipped_stores": ["conversations.db"]})
+
+
+def _db_integrity_result(s: DoctorState) -> CheckResult:
+    """`db.integrity` over the stores that were checked."""
     details = {"stats_quick_check": s.stats_db_quick_check,
                "cache_quick_check": s.cache_db_quick_check,
                "conversations_quick_check":
@@ -4555,7 +4708,7 @@ def _journal_unreadable_remediation(s: DoctorState) -> str:
     checkout or `CCTALLY_DATA_DIR` is not the default path)."""
     journal = f"{str(s.app_dir or '').rstrip('/')}/journal/"
     return (f"Check the permissions of {journal} and the disk, then run "
-            "`cctally doctor --deep` again")
+            "`cctally doctor` again")
 
 
 def _journal_scan_unavailable(check_id: str, title: str, s: DoctorState,
@@ -6314,6 +6467,7 @@ def _check_data_antigravity_store_revision(s: DoctorState) -> CheckResult:
 _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
     ("install", "Install", (
         ("install.mode", "_check_install_dev_mode"),
+        ("install.data_dir", "_check_install_data_dir"),
         ("install.update_channel", "_check_install_update_channel"),
         ("install.symlinks", "_check_install_symlinks"),
         ("install.path", "_check_install_path"),
@@ -6413,6 +6567,8 @@ _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] 
         # store is degraded but usable.
         ("pricing.conversation_rollup_writer",
          "_check_pricing_conversation_rollup_writer"),
+        # #1185. Left out while price updates are off (`run_checks`).
+        ("pricing.revision", "_check_pricing_revision"),
     )),
     # #661 S2 §7. NEITHER check can FAIL, so `doctor`'s exit code is
     # unaffected — the same posture `pricing.coverage` and
@@ -6477,6 +6633,40 @@ _QUOTA_CALIBRATION_OK: dict = {
 }
 
 
+def _quota_result_by_account(rows, check_one, rank) -> CheckResult:
+    """One quota check over each account's own calibration, on an install with
+    several real Claude accounts (#1038).
+
+    ``check_one`` judges one row exactly as it judges a single-account
+    install. The summary names every account, or says once what holds for all
+    of them. The result that ``rank`` puts first sets the severity and the
+    top-level details, which name its account; ``details.accounts`` carries
+    every account's."""
+    results = [(row, check_one(row)) for row in rows]
+    owner, first = min(results, key=lambda pair: rank(pair[1]))
+
+    def named(row, details):
+        return {"account_key": row["account_key"],
+                "account_label": row["account_label"], **details}
+
+    def lines(texts):
+        return [f"{row['account_label']}: {text}"
+                for (row, _result), text in zip(results, texts) if text]
+
+    summaries = [result.summary for _row, result in results]
+    remedies = [result.remediation for _row, result in results]
+    return dataclasses.replace(
+        first,
+        summary=(f"All accounts: {summaries[0]}" if len(set(summaries)) == 1
+                 else "; ".join(lines(summaries))),
+        remediation=(remedies[0] if len(set(remedies)) == 1
+                     else "\n".join(lines(remedies))),
+        details={**named(owner, first.details),
+                 "accounts": [named(row, result.details)
+                              for row, result in results]},
+    )
+
+
 def _check_quota_calibration(s: DoctorState) -> CheckResult:
     """WARN on an unreadable, version-ahead or fingerprint-mismatched
     calibration; OK on an absent one or one with insufficient history.
@@ -6485,6 +6675,15 @@ def _check_quota_calibration(s: DoctorState) -> CheckResult:
     on the next `cctally quota` run, and `doctor` FAIL exits 2.
     """
     state = s.quota_calibration
+    if state and state.get("accounts"):
+        return _quota_result_by_account(
+            state["accounts"], _quota_calibration_result,
+            lambda r: (r.severity == "ok", r.details["rejection"] is None))
+    return _quota_calibration_result(state)
+
+
+def _quota_calibration_result(state) -> CheckResult:
+    """`_check_quota_calibration` for one calibration bucket."""
     if not state:
         return CheckResult(
             id="quota.calibration", title="Calibration",
@@ -6576,6 +6775,15 @@ def _check_quota_meter_drift(s: DoctorState) -> CheckResult:
     already owns that conversion.
     """
     state = s.quota_rate_change
+    if state and state.get("accounts"):
+        return _quota_result_by_account(
+            state["accounts"], _quota_meter_drift_result,
+            lambda r: (not r.details["active"], r.details["assessed"]))
+    return _quota_meter_drift_result(state)
+
+
+def _quota_meter_drift_result(state) -> CheckResult:
+    """`_check_quota_meter_drift` for one calibration bucket."""
     if not state:
         return _quota_meter_not_assessed()
     active = bool(state.get("active"))
@@ -6649,7 +6857,8 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
     ledger is over its allowance (so that leg needs no running dashboard).
     OK otherwise: none running, within budget, a statistic that has no
     verdict yet (named by its reason), a dashboard doctor cannot measure from
-    here (a token-mode or non-loopback bind), or a platform with no counter.
+    here (a token-mode or non-loopback bind), a `--no-sync` dashboard, or a
+    platform with no counter.
     Never FAIL."""
     import _lib_write_budget as wb
 
@@ -6660,7 +6869,7 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
               if isinstance(s.conversations_reclaim_pending, dict) else {})
     maintenance = wb.maintenance_statistic(record.get("ledger"), s.now_utc)
     rows, over, cannot, within, warming, platform = [], [], [], [], [], []
-    unmeasured = []
+    unmeasured, frozen = [], []
     for entry in gathered.get("instances") or ():
         if not isinstance(entry, dict):
             continue
@@ -6691,7 +6900,8 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
             else:
                 verdict = "insufficient"
                 reason = (budget.get("reasons") or ["warming_up"])[0]
-                warming.append((port, reason))
+                (frozen if reason == wb.SYNC_DISABLED else warming).append(
+                    (port, reason))
         rows.append({
             "instance_id": entry.get("instance_id"),
             "port": port,
@@ -6759,6 +6969,10 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
         summary = (f"Disk writes: the dashboard on port {port} "
                    f"{_NOT_MEASURABLE_FROM_HERE[reason]}, so it is not "
                    "measured from here.")
+    elif frozen:
+        # #938: after every dashboard that syncs, because the row names no
+        # port here.
+        summary = f"Disk writes: {wb.statistic_reason_phrase(frozen[0][1])}."
     elif platform:
         summary = f"Disk writes: unavailable ({_words(platform[0][1])})."
     elif gathered.get("mode") == "error":
@@ -6805,16 +7019,24 @@ def _evaluate_one(check_id: str, check_fn_name: str,
         )
 
 
-def run_checks(state: DoctorState) -> DoctorReport:
+def run_checks(state: DoctorState, *, only=None) -> DoctorReport:
+    """Evaluate every check, or only the ids in ``only``."""
     categories: list[CategoryResult] = []
     counts = {"ok": 0, "warn": 0, "fail": 0}
     for cat_id, cat_title, check_specs in _CATEGORY_DEFINITIONS:
         results: list[CheckResult] = []
         for check_id, fn_name in check_specs:
+            if only is not None and check_id not in only:
+                continue
+            if check_id == "pricing.revision" and state.pricing_facts is None:
+                continue
             r = _apply_claude_presence(
                 check_id, _evaluate_one(check_id, fn_name, state), state)
+            r = _name_effective_folder(r, state)
             results.append(r)
             counts[r.severity] = counts.get(r.severity, 0) + 1
+        if not results:
+            continue
         cat_sev = _max_severity([r.severity for r in results])
         categories.append(CategoryResult(
             id=cat_id, title=cat_title,

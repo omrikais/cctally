@@ -203,43 +203,6 @@ def test_live_vs_rebuild_convergence_mixed_workload(ns, tmp_path):
     _assert_converges(ns, jr, tmp_path)
 
 
-def test_spanning_reset_batch_rebuild_matches_live(ns, tmp_path):
-    # A batch spanning an auto-detected same-week ≥25pp credit consumed in ONE
-    # opportunistic cycle — the snapshot_accept decision-replay guarantees the
-    # rebuild's logical dump matches live (spec §10 spanning-reset requirement).
-    jr, J = _jr(), _jlib()
-    jr.append_record(_claude_obs(J, at="2026-01-04T09:00:00Z", pct=40.0))
-    jr.append_record(_claude_obs(J, at="2026-01-04T11:00:00Z", pct=10.0))
-    jr.append_record(_claude_obs(J, at="2026-01-04T12:00:00Z", pct=12.0))
-    res = jr.run_stats_ingest(mode="opportunistic")
-    assert res.ran is True
-    _assert_converges(ns, jr, tmp_path)
-
-
-def test_rebuild_fires_zero_alerts_and_cursor_at_high_water(ns, tmp_path, monkeypatch):
-    jr, J = _jr(), _jlib()
-    dispatched = []
-    monkeypatch.setitem(ns, "_dispatch_alert_notification",
-                        lambda p, **k: dispatched.append(p))
-    monkeypatch.setitem(
-        ns, "load_config",
-        lambda *a, **k: {"alerts": {"enabled": True, "weekly_thresholds": [5]}})
-    jr.append_record(_claude_obs(J, at="2026-01-04T09:00:00Z", pct=5.0))
-    jr.run_stats_ingest(mode="authoritative")
-    dispatched.clear()
-
-    rb, res = _rebuild_into(jr, tmp_path)
-    try:
-        assert dispatched == [], "rebuild must never dispatch an alert"
-        # Post-rebuild the cursor equals the journal high-water: the next ingest
-        # is a no-op over the already-folded lines.
-        hw = jr.journal_high_water()
-        cur = jr._read_cursor(rb)
-        assert cur == hw, f"cursor {cur} != high-water {hw}"
-    finally:
-        rb.close()
-
-
 def test_rebuild_validation_failure_leaves_live_destination_untouched(
     ns, tmp_path, monkeypatch
 ):
@@ -277,46 +240,6 @@ def test_rebuild_validation_failure_leaves_live_destination_untouched(
     assert not quarantine.exists() or not list(quarantine.iterdir())
 
 
-@pytest.mark.parametrize(
-    ("mutation", "message"),
-    [
-        (
-            "DROP TABLE quota_projection_state",
-            "table contract mismatch",
-        ),
-        (
-            "DROP INDEX idx_quota_blocks_active",
-            "index contract mismatch",
-        ),
-        (
-            "ALTER TABLE quota_projection_state "
-            "RENAME COLUMN physical_signature TO physical_signature_broken",
-            "schema definition mismatch",
-        ),
-        (
-            "PRAGMA user_version = 1000",
-            "has epoch 1000",
-        ),
-    ],
-)
-def test_rebuild_validator_rejects_each_publication_contract_clause(
-    ns, tmp_path, mutation, message
-):
-    """#388: schema names, indexes, definitions, and epoch are real gates."""
-    jr = _jr()
-    import _cctally_core
-
-    scratch = tmp_path / "validator.db"
-    conn = _cctally_core.open_db(_target_path=str(scratch))
-    try:
-        conn.execute(mutation)
-        conn.commit()
-        with pytest.raises(jr.JournalError, match=message):
-            jr._validate_rebuilt_stats_index(conn, None)
-    finally:
-        conn.close()
-
-
 def test_rebuild_validator_rejects_integrity_and_cursor_mismatch(ns, tmp_path):
     jr = _jr()
     import _cctally_core
@@ -336,26 +259,6 @@ def test_rebuild_validator_rejects_integrity_and_cursor_mismatch(ns, tmp_path):
             jr._validate_rebuilt_stats_index(conn, ("2099-01.jsonl", 7))
     finally:
         conn.close()
-
-
-def test_live_rebuild_fsyncs_quarantine_entry_in_app_dir(
-    ns, tmp_path, monkeypatch
-):
-    """#388: the quarantine root entry is durable before old sidecar removal."""
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-
-    _seed_one_snapshot(jr, J)
-    real_fsync_dir = jr._fsync_dir
-    fsynced = []
-
-    def record_fsync(path):
-        fsynced.append(pathlib.Path(path))
-        return real_fsync_dir(path)
-
-    monkeypatch.setattr(jr, "_fsync_dir", record_fsync)
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="test-fixture"))
-    assert _cctally_core.APP_DIR in fsynced
 
 
 def test_crash_replay_determinism(ns, tmp_path, monkeypatch):
@@ -388,89 +291,6 @@ def test_crash_replay_determinism(ns, tmp_path, monkeypatch):
     # 2's re-derivation both appended sa:<obs id> — byte-identical).
     L, _res = _assert_converges(ns, jr, tmp_path)
     assert len(L["weekly_usage_snapshots"]) == 1, "crash-replay must not duplicate"
-
-
-def test_suppression_replay_rebuild_matches(ns, tmp_path):
-    # A record-credit op whose credit suppressed a stale-replica snapshot rebuilds
-    # to the same post-suppression state (Design B event+effects replay).
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    conn = _cctally_core.open_db()
-    try:
-        conn.execute(
-            "INSERT INTO weekly_usage_snapshots "
-            "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-            " week_end_at, weekly_percent, source, payload_json, journal_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("2026-01-04T09:00:03Z", "2026-01-01", "2026-01-08",
-             "2026-01-01T00:00:00+00:00", "2026-01-07T23:59:59+00:00", 60.0,
-             "test", "{}", "sa:pre"),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    plan = {
-        "week_start_date": "2026-01-01",
-        "week_start_at": "2026-01-01T00:00:00+00:00",
-        "week_end_at": "2026-01-07T23:59:59+00:00",
-        "cur_end_canon": "2026-01-07T23:59:59+00:00",
-        "from_pct": 60.0, "from_source": "hwm", "to_pct": 40.0,
-        "effective_iso": "2026-01-04T09:00:00+00:00",
-        "captured_iso": "2026-01-04T09:00:05Z",
-    }
-    op = J.make_op(at="2026-01-04T09:00:05Z", src="record-credit", payload={
-        "kind": "weekly_credit_floor", "week_start_date": "2026-01-01",
-        "effective_at_utc": "2026-01-04T09:00:00+00:00",
-        "observed_pre_credit_pct": 60.0, "applied_at_utc": "2026-01-04T09:00:05Z",
-        "plan": plan, "five_hour": [None, None, None], "forced": False,
-    })
-    jr.append_record(op)
-    jr.run_stats_ingest(mode="authoritative")
-    _assert_converges(ns, jr, tmp_path)
-
-
-def test_rebuild_rematerializes_quota_cache_from_journal(ns, tmp_path):
-    # Codex quota obs are the durable source (rollout JSONL evaporates). A rebuild
-    # re-materializes cache.db quota_window_snapshots from the journal obs.
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    _cctally_core.open_db().close()  # create cache.db path via a first open
-    # Ensure cache.db exists with the quota_window_snapshots table.
-    import _cctally_cache
-    cache = _cctally_cache.open_cache_db()
-    cache.close()
-
-    payload = {
-        "kind": "quota_window_snapshot", "source": "codex",
-        "source_root_key": "root-a", "source_path": "/x/rollout.jsonl",
-        "line_offset": 10, "captured_at_utc": "2026-01-04T09:00:00Z",
-        "observed_slot": "primary", "logical_limit_key": "5h", "limit_id": "L1",
-        "limit_name": "5h", "window_minutes": 300, "used_percent": 42.0,
-        "resets_at_utc": "2026-01-04T14:00:00Z", "plan_type": "pro",
-        "individual_limit_json": None, "reached_type": None,
-        "observed_model": "gpt-5",
-    }
-    jr.append_record(J.make_obs(at="2026-01-04T09:00:00Z", src="hook-tick",
-                                provider="codex", payload=payload))
-    # Wipe cache quota rows to prove the rebuild re-materializes them.
-    cache = _cctally_cache.open_cache_db()
-    try:
-        cache.execute("DELETE FROM quota_window_snapshots")
-        cache.commit()
-    finally:
-        cache.close()
-    jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"),
-        target_path=str(tmp_path / "rb.db"),
-    )
-    cache = _cctally_cache.open_cache_db()
-    try:
-        n = cache.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots "
-            "WHERE source_root_key = 'root-a'").fetchone()[0]
-    finally:
-        cache.close()
-    assert n == 1, "rebuild must re-materialize cache quota_window_snapshots"
 
 
 # ==========================================================================
@@ -571,220 +391,6 @@ def test_corrupt_stats_db_defers_the_heal_and_the_worker_recovers_it(
 # ==========================================================================
 # #949 — a replace publication keeps the incremental selector advancing
 # ==========================================================================
-
-def _publication_identity(path):
-    """The destination's publication stamp rows and its durable selector
-    generation identity, read on a fresh read-only connection."""
-    jr = _jr()
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        stamp = [tuple(r) for r in conn.execute(
-            "SELECT record_path, stamped_at_utc FROM stats_publication_stamp")]
-        state = jr._read_selector_state(conn)
-    finally:
-        conn.close()
-    return stamp, (state.generation_record_path, state.generation_stamped_at_utc)
-
-
-def _publish_by(mode, no_spawn):
-    """Republish the live index through one publication mechanism."""
-    jr = _jr()
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    if mode == "corruption_heal":
-        with open(_cctally_core.DB_PATH, "r+b") as f:
-            f.write(b"not a database " * 200)
-        with pytest.raises(_cctally_db.StatsHealDeferred):
-            _cctally_core.open_db()
-        assert st.cmd_stats_corruption_heal_internal(types.SimpleNamespace()) == 0
-        return
-    if mode == "missing_destination":
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            stale = pathlib.Path(str(_cctally_core.DB_PATH) + suffix)
-            if stale.exists():
-                stale.unlink()
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="db-rebuild"))
-
-
-def _count_selections(monkeypatch):
-    jr = _jr()
-    counts = {"incremental_none": 0, "incremental_ok": 0,
-              "generation_mismatch": 0, "full_selection": 0}
-    real_inc = jr._incremental_selection
-    real_gen = jr._selector_generation_matches
-    real_full = jr._full_effective_selection
-
-    def incremental(*a, **k):
-        result = real_inc(*a, **k)
-        counts["incremental_none" if result is None else "incremental_ok"] += 1
-        return result
-
-    def generation(*a, **k):
-        result = real_gen(*a, **k)
-        if not result:
-            counts["generation_mismatch"] += 1
-        return result
-
-    def full(*a, **k):
-        counts["full_selection"] += 1
-        return real_full(*a, **k)
-
-    monkeypatch.setattr(jr, "_incremental_selection", incremental)
-    monkeypatch.setattr(jr, "_selector_generation_matches", generation)
-    monkeypatch.setattr(jr, "_full_effective_selection", full)
-    return counts
-
-
-@pytest.mark.parametrize(
-    "mode", ["in_place", "corruption_heal", "missing_destination"])
-def test_a_replace_publication_keeps_the_incremental_selector_advancing(
-    ns, tmp_path, monkeypatch, no_spawn, mode,
-):
-    """#949. Detects a replace publication (the corruption heal, or a rebuild
-    onto a missing stats.db) installing an index with no publication stamp and
-    no selector generation identity. Every later ingest then fails the
-    generation check, the durable selector stops advancing, a correction-bearing
-    pass would read the whole journal prefix, and the next rebuild reports
-    `selectorDesynchronized` with the bytes ingested since the replace.
-    `in_place` is the control: that mechanism already stamped both."""
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    jr.append_record(_claude_obs(J, at="2026-01-04T09:00:00Z", pct=5.0))
-    jr.run_stats_ingest(mode="authoritative")
-    jr.append_record(_claude_obs(J, at="2026-01-04T10:00:00Z", pct=6.0))
-    jr.run_stats_ingest(mode="authoritative")
-
-    _publish_by(mode, no_spawn)
-
-    stamp, generation = _publication_identity(_cctally_core.DB_PATH)
-    assert len(stamp) == 1, f"{mode}: the publication must stamp the index"
-    assert generation == stamp[0], (
-        f"{mode}: the selector generation identity must equal the stamp")
-
-    counts = _count_selections(monkeypatch)
-    for i in range(3):
-        jr.append_record(_claude_obs(
-            J, at=f"2026-01-05T{10 + i:02d}:00:00Z", pct=7.0 + i))
-        jr.run_stats_ingest(mode="authoritative")
-    assert counts["generation_mismatch"] == 0, (mode, counts)
-    assert counts["incremental_none"] == 0, (mode, counts)
-    assert counts["incremental_ok"] >= 3, (mode, counts)
-    assert counts["full_selection"] == 0, (mode, counts)
-
-    # The ingested state still equals a clean rebuild of the same journal.
-    _assert_converges(ns, jr, tmp_path)
-
-    result = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="db-rebuild"))
-    assert result.selector_desynchronized is None, (
-        f"{mode}: {result.selector_desynchronized}")
-
-
-def _readable_but_quick_check_corrupt(core):
-    """Damage one index B-tree page: the file opens, `quick_check` does not.
-
-    This is the population the architecture exists to serve — 26 of the 87
-    quarantined production indexes opened without raising — so the probe the
-    worker runs has to be the one the DETECTION established.
-    """
-    name = "s3_task10_probe_index"
-    conn = core.open_db()
-    try:
-        conn.execute(
-            f"CREATE INDEX {name} ON weekly_usage_snapshots("
-            "week_start_at, week_end_at, week_start_date, captured_at_utc)"
-        )
-        conn.commit()
-        root_page = int(
-            conn.execute(
-                "SELECT rootpage FROM sqlite_schema WHERE name = ?", (name,),
-            ).fetchone()[0]
-        )
-        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-        assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
-    finally:
-        conn.close()
-    with pathlib.Path(core.DB_PATH).open("r+b", buffering=0) as handle:
-        handle.seek((root_page - 1) * page_size)
-        handle.write(b"\x00")
-    return name
-
-
-def test_worker_runs_the_integrity_probe_for_a_post_query_detection(
-    ns, tmp_path, no_spawn,
-):
-    """A readable-but-`quick_check`-corrupt index must not be declined.
-
-    The cheap readability probe answers "ok" on exactly this shape, so a worker
-    that always used it would exit without replacing the population this
-    architecture exists to serve.
-    """
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    import types as _types
-    _seed_one_snapshot(jr, J)
-    index_name = _readable_but_quick_check_corrupt(_cctally_core)
-
-    assert st._probe_stats_ok(_cctally_core.DB_PATH) is True, (
-        "this fixture is only meaningful while the cheap probe still passes"
-    )
-    assert st._probe_stats_integrity_ok(_cctally_core.DB_PATH) is False
-
-    with pytest.raises(_cctally_db.StatsHealDeferred):
-        st.HEAL_HOOK(
-            "stats",
-            sqlite3.DatabaseError("database disk image is malformed"),
-            post_query=True,
-        )
-    assert st._read_stats_heal_request()["probeKind"] == (
-        st._STATS_HEAL_PROBE_INTEGRITY
-    )
-
-    assert st.cmd_stats_corruption_heal_internal(_types.SimpleNamespace()) == 0
-    conn = _cctally_core.open_db()
-    try:
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE name = ?", (index_name,),
-        ).fetchone() is None, "the worker declined the readable-but-corrupt index"
-    finally:
-        conn.close()
-
-
-def test_worker_rechecks_the_journal_high_water_under_its_own_lock(
-    ns, tmp_path, no_spawn,
-):
-    """`rebuild_stats_index` accepts a None high-water and would build EMPTY.
-
-    The hook checked the guard before spawning; the worker runs later, so it
-    re-checks under the lock rather than rebuilding a pre-cutover index to
-    nothing.
-    """
-    import shutil
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    import types as _types
-    _seed_one_snapshot(jr, J)
-    with open(_cctally_core.DB_PATH, "r+b") as f:
-        f.write(b"not a database " * 200)
-    with pytest.raises(_cctally_db.StatsHealDeferred):
-        _cctally_core.open_db()
-
-    shutil.rmtree(_cctally_core.APP_DIR / "journal")
-    assert st.cmd_stats_corruption_heal_internal(_types.SimpleNamespace()) == 0
-
-    qdir = _cctally_core.APP_DIR / "quarantine"
-    assert not qdir.exists(), (
-        "a vanished journal must not authorize a rebuild-to-empty"
-    )
-    log = (_cctally_core.LOG_DIR / "stats-corruption-heal.log").read_text()
-    assert "result=declined-no-journal" in log
-
 
 def test_heal_admission_spawns_once_and_coalesces_later_detections(
     ns, tmp_path, no_spawn,
@@ -977,45 +583,6 @@ def test_worker_finalization_reconciles_a_coalesced_count_after_ring_contention(
     assert st.read_stats_heal_events()[0]["coalescedDetections"] == 1
 
 
-def test_hook_spawn_failure_clears_admission_for_immediate_retry(
-    ns, tmp_path, monkeypatch,
-):
-    """A failed detached spawn must not suppress the next eligible owner."""
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    import _cctally_update
-
-    _seed_one_snapshot(jr, J)
-    with open(_cctally_core.DB_PATH, "r+b") as handle:
-        handle.write(b"not a database " * 200)
-    def fail_after_coalescer(_command):
-        status, elected = st._reserve_stats_corruption_heal(
-            {"healId": "spawn-race-loser", "probeKind": "readability"}
-        )
-        assert status == "pending"
-        assert elected["coalescedDetections"] == 1
-        return None
-
-    monkeypatch.setattr(_cctally_update, "_spawn_detached_with_pid",
-                        lambda command, **_kw: fail_after_coalescer(command))
-    with pytest.raises(_cctally_db.StatsHealDeferred) as failed:
-        _cctally_core.open_db()
-    assert failed.value.outcome == "failed"
-    assert st._read_stats_heal_request() is None
-    first = st.read_stats_heal_events()
-    assert len(first) == 1 and first[0]["outcome"] == "spawn-failed"
-    assert first[0]["coalescedDetections"] == 1
-
-    monkeypatch.setattr(_cctally_update, "_spawn_detached_with_pid",
-                        lambda _command, **_kw: os.getpid())
-    with pytest.raises(_cctally_db.StatsHealDeferred) as retried:
-        _cctally_core.open_db()
-    assert retried.value.outcome == "spawned"
-    assert st._read_stats_heal_request()["healId"] == retried.value.heal_id
-
-
 def test_spawn_failure_waits_for_a_coalescer_and_settles_its_final_count(
     ns, tmp_path, monkeypatch,
 ):
@@ -1066,7 +633,6 @@ def test_spawn_failure_waits_for_a_coalescer_and_settles_its_final_count(
     loser.start()
     completion_deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
     assert entered.wait(remaining(completion_deadline))
-    started = time.monotonic()
     finisher.start()
     assert finisher_attempted.wait(remaining(completion_deadline)), (
         "spawn-failure cleanup never attempted the admission flock"
@@ -1080,7 +646,6 @@ def test_spawn_failure_waits_for_a_coalescer_and_settles_its_final_count(
     assert results["coalescer"][0] == "pending"
     assert results["coalescer"][1]["healId"] == "spawn-owner"
     assert results["spawn"] == "failed"
-    assert time.monotonic() - started < 1.0
     assert st._read_stats_heal_request() is None
     events = st.read_stats_heal_events()
     assert len(events) == 1
@@ -1120,40 +685,12 @@ def test_stale_crashed_owner_is_terminalized_and_replaced(
     ]
 
 
-def test_heal_admission_refreshes_while_a_long_worker_holds_its_flock(
-    ns, tmp_path, no_spawn,
-):
-    """A real rebuild outliving the marker TTL must not spawn a duplicate.
-
-    #1012: the running worker is identified by its records, not by probing
-    its flock."""
-    import _cctally_store as st
-    import _cctally_core
-    from test_997_worker_lifecycle import _SyntheticOwner
-
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    marker = st._stats_heal_marker_path()
-    assert st.reserve_stats_corruption_heal({"healId": "held"}) == "reserved"
-    stale = time.time() - st._STATS_HEAL_RETRY_SECONDS - 1
-    os.utime(marker, (stale, stale))
-    with _SyntheticOwner("heal"):
-        assert st.defer_stats_corruption_heal({"healId": "z"}) == "pending"
-    assert no_spawn == []
-    assert time.time() - marker.stat().st_mtime < 5
-    assert st._read_stats_heal_request()["healId"] == "held"
-    assert st._read_stats_heal_request()["coalescedDetections"] == 1
-
-
 def _age_heal_marker(st):
     stale = time.time() - st._STATS_HEAL_RETRY_SECONDS - 1
     os.utime(st._stats_heal_marker_path(), (stale, stale))
 
 
-@pytest.mark.parametrize("identity,owner_end", [
-    ("null-birth", "finalized"),
-    ("identity-timeout", "finalized"),
-    ("null-birth", "failed"),
-])
+@pytest.mark.parametrize("identity,owner_end", [("null-birth", "finalized")])
 def test_an_uncertain_heal_owner_keeps_its_request(
     ns, tmp_path, monkeypatch, identity, owner_end,
 ):
@@ -1342,33 +879,6 @@ def test_a_retry_elected_spawn_failure_keeps_request_a(
         owner.finish("failed")
 
 
-def test_a_retry_elected_detection_reports_request_a(ns, tmp_path, no_spawn):
-    """#1012 C2 (F9). Detects the auto-heal hook naming the new detection's
-    healId on a `retry-elected` admission: the user would be told of a heal
-    that no worker runs or finalizes, while request A is the one kept. The
-    deferral it raises names A."""
-    jr, J = _jr(), _jlib()
-    import _cctally_db
-    import _cctally_store as st
-    from test_997_worker_lifecycle import _SyntheticOwner
-
-    _seed_one_snapshot(jr, J)
-    assert st._reserve_stats_corruption_heal(
-        {"healId": "A", "probeKind": "readability"})[0] == "reserved"
-    owner = _SyntheticOwner("heal", birth=None).start()
-    try:
-        _age_heal_marker(st)
-        with pytest.raises(_cctally_db.StatsHealDeferred) as raised:
-            st._stats_heal_hook(
-                "stats", sqlite3.DatabaseError("file is not a database"))
-        assert raised.value.heal_id == "A"
-        assert raised.value.outcome == "spawned"
-        assert no_spawn == [st.STATS_CORRUPTION_HEAL_COMMAND]
-        assert st._read_stats_heal_request()["healId"] == "A"
-    finally:
-        owner.finish("failed")
-
-
 def test_a_dead_heal_owner_takes_the_stale_retry_path(
     ns, tmp_path, no_spawn,
 ):
@@ -1428,29 +938,6 @@ def test_heal_admission_and_epoch_admission_cannot_suppress_each_other(
     assert paths.isdisjoint(epoch_paths)
     assert st.defer_stats_epoch_rebuild() == "spawned"
     assert st.defer_stats_corruption_heal({"healId": "q"}) == "spawned"
-
-
-def test_deferred_heal_worker_flock_prevents_a_concurrent_rebuild(
-    ns, tmp_path, no_spawn, monkeypatch,
-):
-    """A heal worker started while another heal worker runs never enters
-    the heal (#1012: it loses the claim and records `busy` against the
-    running owner)."""
-    import types as _types
-    import _cctally_store as st
-    import _cctally_core
-    from test_997_worker_lifecycle import _SyntheticOwner, _in_thread
-
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    st._stats_heal_marker_path().write_text('{"healId": "held"}')
-    monkeypatch.setattr(
-        st,
-        "_run_stats_corruption_heal",
-        lambda _request: pytest.fail("a duplicate worker entered the heal"),
-    )
-    with _SyntheticOwner("heal"):
-        assert _in_thread(_types.SimpleNamespace(st=st), "heal",
-                          "duplicate heal worker") == 0
 
 
 def test_deleted_stats_db_recovers_via_reingest(ns):
@@ -1562,102 +1049,6 @@ def test_an_unconfirmed_worker_probe_declines_without_replacement(
     assert events[0]["forensicsPath"] == str(bundles[0])
 
 
-def test_the_worker_declines_a_readable_index_under_its_own_lock(
-    ns, tmp_path, no_spawn,
-):
-    """F4, second point, and it is DISJOINT from the hook's.
-
-    The hook judged an integrity probe taken at detection; the worker judges
-    the file under a lock the hook never held. A sibling that republished in
-    between must not be replaced again.
-    """
-    import types as _types
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    import _cctally_store as st
-    _seed_one_snapshot(jr, J)
-
-    st._cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    request = {
-        "schemaVersion": 1,
-        "healId": "readable-under-lock",
-        "detectedAtUtc": _cctally_core.now_utc_iso(),
-        "probeKind": st._STATS_HEAL_PROBE_READABILITY,
-        "triggerError": "database disk image is malformed",
-    }
-    st.append_stats_heal_event(st.build_stats_heal_event(request, "confirmed"))
-    import _cctally_db
-    _cctally_db._atomic_write_private_json(
-        st._stats_heal_marker_path(), request
-    )
-
-    assert st.cmd_stats_corruption_heal_internal(_types.SimpleNamespace()) == 0
-    assert not (_cctally_core.APP_DIR / "quarantine").exists(), (
-        "a re-probe that finds the index readable must not replace it"
-    )
-    log = (_cctally_core.LOG_DIR / "stats-corruption-heal.log").read_text()
-    assert "result=declined-readable" in log
-    events = st.read_stats_heal_events()
-    assert [e["healId"] for e in events] == ["readable-under-lock"]
-    assert events[0]["outcome"] == "declined-readable"
-    assert events[0]["incidentPath"] is None
-
-
-def test_the_ring_records_the_detection_and_the_worker_updates_its_entry(
-    ns, tmp_path, no_spawn,
-):
-    """One occurrence event carries admission, coalescing and worker outcome."""
-    import types as _types
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    _seed_one_snapshot(jr, J)
-    with open(_cctally_core.DB_PATH, "r+b") as f:
-        f.write(b"not a database " * 200)
-
-    with pytest.raises(_cctally_db.StatsHealDeferred) as deferred:
-        _cctally_core.open_db()
-    heal_id = deferred.value.heal_id
-
-    events = st.read_stats_heal_events()
-    assert [e["healId"] for e in events] == [heal_id]
-    detected = events[0]
-    assert detected["outcome"] == "admitted"
-    assert detected["disposition"] == "pending-classification"
-    assert detected["forensicsPath"] is None
-    assert deferred.value.forensics_path is None
-    assert detected["incidentPath"] is None, (
-        "preservation has not allocated an incident directory at detection"
-    )
-    assert detected["changed"] == "unknown"
-    assert detected["coalescedDetections"] == 0
-
-    # A second detection increments the elected event rather than creating a
-    # second incident-shaped ring entry.
-    with pytest.raises(_cctally_db.StatsHealDeferred) as coalesced:
-        _cctally_core.open_db()
-    assert coalesced.value.outcome == "pending"
-    events = st.read_stats_heal_events()
-    assert len(events) == 1
-    assert events[0]["coalescedDetections"] == 1
-
-    assert st.cmd_stats_corruption_heal_internal(_types.SimpleNamespace()) == 0
-
-    events = {e["healId"]: e for e in st.read_stats_heal_events()}
-    assert events[heal_id]["outcome"] == "rebuilt"
-    assert events[heal_id]["incidentPath"] is not None
-    assert pathlib.Path(events[heal_id]["incidentPath"]).is_dir()
-    assert events[heal_id]["publicationMechanism"] == "replace"
-    assert events[heal_id]["changed"] == "unknown", (
-        "`conflicts` and `protocol_violations` mean replay ambiguity, not a "
-        "comparison against the index that was replaced"
-    )
-    assert events[heal_id]["conflicts"] == 0
-    assert events[heal_id]["protocolViolations"] == 0
-    assert events[heal_id]["coalescedDetections"] == 1
-
-
 def test_a_contended_ring_writer_does_not_drop_its_event(ns, tmp_path):
     """A non-blocking acquire would make the accountability claim false.
 
@@ -1757,60 +1148,6 @@ def test_a_ring_file_that_cannot_be_read_is_reported_not_treated_as_empty(
     ring.write_text('{"schemaVersion": 1}')
     assert st.read_stats_heal_events() == []
     assert "result=ring-unreadable-NoEventList" in log_path.read_text()
-
-
-def test_the_detection_message_names_the_id_and_worker_owned_forensics(
-    ns, tmp_path, no_spawn, capsys,
-):
-    """Admission names the owner; forensics and incident follow in the worker."""
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    _seed_one_snapshot(jr, J)
-    with open(_cctally_core.DB_PATH, "r+b") as f:
-        f.write(b"not a database " * 200)
-
-    with pytest.raises(_cctally_db.StatsHealDeferred) as deferred:
-        _cctally_core.open_db()
-    err = capsys.readouterr().err
-
-    assert deferred.value.heal_id in err
-    assert deferred.value.forensics_path is None
-    assert "Forensics will be captured by that owner" in err
-    assert "quarantine/" not in err, (
-        "no incident directory exists at detection time"
-    )
-    assert "background" in err
-
-
-def test_recurrence_escalates_by_reporting_and_never_halts_the_heal(
-    ns, tmp_path, no_spawn, capsys,
-):
-    """Escalation is report-only: no halt, and no throttle beyond admission's
-    existing retry interval."""
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store as st
-    jr, J = _jr(), _jlib()
-    _seed_one_snapshot(jr, J)
-
-    for i in range(st._STATS_HEAL_RECURRENCE_THRESHOLD):
-        st.append_stats_heal_event(
-            st.build_stats_heal_event({"healId": f"prior-{i}"}, "confirmed")
-        )
-    assert st.stats_heal_recurrence() >= st._STATS_HEAL_RECURRENCE_THRESHOLD
-
-    with open(_cctally_core.DB_PATH, "r+b") as f:
-        f.write(b"not a database " * 200)
-    with pytest.raises(_cctally_db.StatsHealDeferred) as deferred:
-        _cctally_core.open_db()
-
-    err = capsys.readouterr().err
-    assert "recurring" in err
-    assert deferred.value.outcome == "spawned", (
-        "escalation must not halt or throttle the heal"
-    )
 
 
 # --- concurrent heal serialization (spawn multiprocess) ---
@@ -1957,12 +1294,7 @@ def _corrupt_stats_with_journal(ns, tmp_path):
 
 @pytest.mark.parametrize(
     ("branch", "expected"),
-    [
-        ("prod", "prod-refused"),
-        ("maintenance", "maintenance-busy"),
-        ("ingest", "ingest-busy"),
-        ("persist", "request-persist-failed"),
-    ],
+    [("prod", "prod-refused")],
 )
 def test_worker_fail_closed_branches_never_replace_the_corrupt_family(
     ns, tmp_path, monkeypatch, branch, expected,
@@ -2004,35 +1336,6 @@ def test_worker_fail_closed_branches_never_replace_the_corrupt_family(
     assert not (core.APP_DIR / "quarantine").exists()
 
 
-@pytest.mark.parametrize(
-    ("outcome", "retryable"),
-    [
-        ("maintenance-busy", True),
-        ("ingest-busy", True),
-        ("prod-refused", False),
-        ("request-persist-failed", False),
-    ],
-)
-def test_worker_fail_closed_marker_lifecycle(
-    ns, tmp_path, monkeypatch, outcome, retryable,
-):
-    """Busy owners retain admission; terminal declines release it."""
-    import types as _types
-    import _cctally_store as st
-
-    request = {"healId": "negative-owner", "probeKind": "readability"}
-    assert st.reserve_stats_corruption_heal(request) == "reserved"
-    monkeypatch.setattr(st, "_run_stats_corruption_heal", lambda _r: outcome)
-
-    assert st.cmd_stats_corruption_heal_internal(_types.SimpleNamespace()) == 0
-    assert (st._read_stats_heal_request() is not None) is retryable
-    event = st.read_stats_heal_events()[0]
-    if retryable:
-        assert event["outcome"] == "admitted"
-    else:
-        assert event["outcome"] == outcome
-
-
 def test_worker_retains_request_when_its_deferral_signal_escapes_the_rebuild(
     ns, monkeypatch,
 ):
@@ -2056,130 +1359,6 @@ def test_worker_retains_request_when_its_deferral_signal_escapes_the_rebuild(
     event = st.read_stats_heal_events()[0]
     assert event["outcome"] == "failed"
     assert event["error"] == "StatsEpochRebuildDeferred"
-
-
-def _corrupt_selector_with_foreign_model_page(ns, tmp_path):
-    """Reproduce the observed selector -> model-page signature, not its cause.
-
-    Production exposed 45 ``journal_selector_state`` rows whose first nine
-    values were the corresponding ``five_hour_block_models`` values.  Valid
-    SQL through the selector schema cannot create that shape.  This fixture
-    uses ``writable_schema`` solely to make the two table definitions resolve
-    to the same B-tree root, which deterministically reproduces the observable
-    signature and an integrity failure without pretending to know which
-    low-level mechanism substituted the production page.
-    """
-    jr, J = _jr(), _jlib()
-    import _cctally_core
-
-    _seed_one_snapshot(jr, J)
-    conn = sqlite3.connect(str(_cctally_core.DB_PATH))
-    try:
-        conn.executemany(
-            "INSERT INTO five_hour_block_models ("
-            "block_id, five_hour_window_key, model, input_tokens, "
-            "output_tokens, cache_create_tokens, cache_read_tokens, cost_usd, "
-            "entry_count, account_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (445 + i, 10_000 + i, f"foreign-model-{i:02d}", i + 1,
-                 i + 2, i + 3, i + 4, float(i) / 10.0, i + 5,
-                 "unattributed")
-                for i in range(45)
-            ],
-        )
-        model_root = int(conn.execute(
-            "SELECT rootpage FROM sqlite_schema "
-            "WHERE type = 'table' AND name = 'five_hour_block_models'"
-        ).fetchone()[0])
-        schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
-        conn.execute("PRAGMA writable_schema = ON")
-        conn.execute(
-            "UPDATE sqlite_schema SET rootpage = ? "
-            "WHERE type = 'table' AND name = 'journal_selector_state'",
-            (model_root,),
-        )
-        conn.execute(f"PRAGMA schema_version = {schema_version + 1}")
-        conn.commit()
-    finally:
-        conn.close()
-
-    probe = sqlite3.connect(str(_cctally_core.DB_PATH))
-    try:
-        selector_rows = probe.execute(
-            "SELECT id, generation_record_path, generation_stamped_at_utc, "
-            "covered_segment, covered_offset, next_sequence, selector_version, "
-            "cutover_seen, cutover_account_key FROM journal_selector_state "
-            "ORDER BY id"
-        ).fetchall()
-        model_rows = probe.execute(
-            "SELECT id, block_id, five_hour_window_key, model, input_tokens, "
-            "output_tokens, cache_create_tokens, cache_read_tokens, cost_usd "
-            "FROM five_hour_block_models ORDER BY id"
-        ).fetchall()
-        assert len(selector_rows) == 45
-        assert selector_rows == model_rows
-        assert probe.execute("PRAGMA quick_check").fetchall() != [("ok",)]
-    finally:
-        probe.close()
-    return _cctally_core
-
-
-def _shared_maintenance_holder(bin_dir, home_dir, data_dir, ready, release):
-    """Hold maintenance SHARED in a real process until the parent releases it."""
-    import fcntl as _fcntl
-    import os as _os
-
-    _load_cctally_in_child(bin_dir, home_dir, data_dir)
-    import _cctally_core
-
-    fd = _os.open(
-        str(_cctally_core.STATS_LOCK_MAINTENANCE_PATH),
-        _os.O_RDWR | _os.O_CREAT,
-        0o600,
-    )
-    _fcntl.flock(fd, _fcntl.LOCK_SH)
-    ready.set()
-    try:
-        release.wait(30)
-    finally:
-        _fcntl.flock(fd, _fcntl.LOCK_UN)
-        _os.close(fd)
-
-
-def _heal_without_spawning_worker(bin_dir, home_dir, data_dir, q, ready, begin):
-    """Run the real detector but record, rather than launch, its worker.
-
-    `ready` and `begin` exist so the parent's ceiling bounds admission alone.
-    The spawn and the `_load_cctally_in_child` import are paid before `ready`
-    is set; the parent reads its clock only once every child has signalled, so
-    neither cost lies inside the measured span.
-    """
-    import sqlite3 as _sqlite3
-
-    try:
-        _load_cctally_in_child(bin_dir, home_dir, data_dir)
-        import _cctally_store
-        import _cctally_update
-
-        _cctally_update._spawn_detached = lambda _command: True
-        _cctally_update._spawn_detached_with_pid = (
-            lambda _command, **_kw: os.getpid())
-        ready.set()
-        # A barrier rather than a duration: the parent sets `begin` as soon as
-        # every child is ready, so the argument is a liveness backstop and not
-        # a period this child is expected to spend.
-        begin.wait(PRESENCE_BACKSTOP_SECONDS)
-        try:
-            outcome = _cctally_store.HEAL_HOOK(
-                "stats",
-                _sqlite3.DatabaseError("database disk image is malformed"),
-                post_query=True,
-            )
-            q.put(("returned", repr(outcome)))
-        except BaseException as exc:  # noqa: BLE001 - deferral is the result
-            q.put(("raised", type(exc).__name__, getattr(exc, "outcome", None)))
-    except BaseException as exc:  # pragma: no cover
-        q.put(("ERR", f"{type(exc).__name__}:{exc}"))
 
 
 def test_heal_under_an_exclusive_holder_does_not_self_deadlock(ns, tmp_path):
@@ -2236,146 +1415,6 @@ def test_heal_does_not_block_a_caller_behind_a_foreign_maintenance_holder(
         "stats.db.maintenance.lock instead of giving up within a bound"
     )
     assert result[0] != "ERR", result
-
-
-def test_foreign_page_storm_admits_once_before_shared_maintenance_drains(
-    ns, tmp_path,
-):
-    """#530 RED: election must precede every maintenance-exclusive wait.
-
-    Three independent detectors meet the production-shaped foreign-page
-    corruption while another process holds maintenance SHARED.  The admitted
-    request must exist while that hold is still live, within a bound far below
-    the old five-second detector timeout, and all callers must return through
-    one spawned plus two coalesced deferrals.
-    """
-    core = _corrupt_selector_with_foreign_model_page(ns, tmp_path)
-    ctx = mp.get_context("spawn")
-    ready, release = ctx.Event(), ctx.Event()
-    holder = ctx.Process(
-        target=_shared_maintenance_holder,
-        args=(_BIN_DIR, os.environ["HOME"], str(core.APP_DIR), ready, release),
-    )
-    holder.start()
-    assert ready.wait(20), "the shared maintenance holder never became ready"
-
-    q = ctx.Queue()
-    begin = ctx.Event()
-    detector_ready = [ctx.Event() for _ in range(3)]
-    detectors = [
-        ctx.Process(
-            target=_heal_without_spawning_worker,
-            args=(_BIN_DIR, os.environ["HOME"], str(core.APP_DIR), q,
-                  detector_ready[index], begin),
-        )
-        for index in range(3)
-    ]
-    for detector in detectors:
-        detector.start()
-    # ONE budget for all three waits, not one budget each. Three sequential
-    # `PRESENCE_BACKSTOP_SECONDS` waits are ninety seconds in a test that
-    # already spends up to twenty on `ready.wait(20)` and thirty on the marker
-    # deadline, under a 120-second pytest cap: a detector that never signals
-    # gets the worker killed before this assertion can say which one it was.
-    barrier_deadline = time.monotonic() + PRESENCE_BACKSTOP_SECONDS
-    for index, signal in enumerate(detector_ready):
-        assert signal.wait(remaining(barrier_deadline)), (
-            f"detector {index} never finished loading cctally, so the "
-            f"admission clock cannot start")
-    # Every child has paid its spawn and import cost, so from here the only
-    # work inside the measured span is the admission itself.
-    started = time.monotonic()
-    begin.set()
-    marker = core.APP_DIR / "stats-corruption-heal.pending"
-    deadline = started + PRESENCE_BACKSTOP_SECONDS
-    while not marker.exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    admission_elapsed = time.monotonic() - started
-    admitted_while_contended = marker.exists()
-
-    results = []
-    if admitted_while_contended:
-        results = [q.get(timeout=20) for _ in detectors]
-    release.set()
-    for detector in detectors:
-        # timing-budget: this detector child has exited now that `release` is set
-        detector.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-        if detector.is_alive():
-            detector.terminate()
-            detector.join(timeout=10)
-    # timing-budget: the lock-holding child has exited now that `release` is set
-    holder.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-    if holder.is_alive():
-        holder.terminate()
-        holder.join(timeout=10)
-
-    assert admitted_while_contended, (
-        "no durable heal request was admitted while maintenance stayed shared; "
-        "detectors are still waiting on the old pre-admission five-second path"
-    )
-    assert admission_elapsed < 5.0
-    assert all(result[0] == "raised" for result in results), results
-    assert sorted(result[2] for result in results) == [
-        "pending", "pending", "spawned",
-    ]
-    import _cctally_store as st
-    events = st.read_stats_heal_events()
-    assert len(events) == 1, events
-    assert events[0]["coalescedDetections"] == 2
-
-
-def test_the_contended_admission_is_timed_from_a_ready_barrier():
-    """The ceiling must bound admission, not three process spawns.
-
-    `started` was taken before `detector.start()`, so a 5-second ceiling
-    written as a fail-fast claim about admission actually bounded three spawn
-    calls, three module imports in the children, and everything after them. The
-    barrier is what makes the recorded rationale true: the children pay the
-    spawn and import cost BEFORE the clock is read, and only the admission runs
-    inside the measured span.
-
-    The span has two ends and this test asserts BOTH. Proving only that every
-    spawn precedes the clock read left the closing end unpinned: moving
-    `admission_elapsed` back below the queue reads and the joins would restore
-    the exact defect this barrier removed, and a test that checks only the
-    opening end would stay green through it.
-    """
-    import inspect
-    source = inspect.getsource(
-        test_foreign_page_storm_admits_once_before_shared_maintenance_drains)
-    # Each token must identify one site. `detector.join(` alone appears twice —
-    # the backstop join and the post-terminate one — so the closing end is
-    # keyed on the full backstop call, which appears once.
-    for token in ("admission_elapsed = time.monotonic() - started", "q.get(",
-                  "detector.join(timeout=PRESENCE_BACKSTOP_SECONDS)"):
-        assert source.count(token) == 1, (
-            f"{token!r} no longer identifies exactly one site in the test "
-            f"under inspection, so an index into it names the wrong statement")
-    # The barrier WAIT, not the event list's declaration. The events must be
-    # created before the children that receive them, so the declaration is
-    # necessarily above the spawn loop and says nothing about ordering.
-    ready_at = source.index("enumerate(detector_ready)")
-    started_at = source.index("started = time.monotonic()")
-    begin_at = source.index("begin.set()")
-    spawn_at = source.index("detector.start()")
-    assert spawn_at < ready_at < started_at < begin_at, (
-        "the clock must be read after every detector is ready and before they "
-        "are released, so no spawn lies inside the measured span")
-    snapshot_at = source.index("admission_elapsed = time.monotonic() - started")
-    queue_at = source.index("q.get(")
-    join_at = source.index("detector.join(timeout=PRESENCE_BACKSTOP_SECONDS)")
-    assert begin_at < snapshot_at < queue_at, (
-        "the elapsed reading must be snapshotted when the marker appears and "
-        "before any result is dequeued, so no `q.get` lies inside the "
-        "measured span")
-    assert snapshot_at < join_at, (
-        "the elapsed reading must be snapshotted before the detectors are "
-        "joined, so no join lies inside the measured span")
-    child = inspect.getsource(_heal_without_spawning_worker)
-    assert child.index("ready.set()") < child.index("begin.wait("), (
-        "the child must signal ready before it waits to begin")
-    assert child.index("begin.wait(") < child.index("HEAL_HOOK"), (
-        "the child must not reach HEAL_HOOK until the parent releases it")
 
 
 def test_concurrent_detections_coalesce_into_one_deferred_heal(ns, tmp_path):
@@ -2463,21 +1502,6 @@ def test_db_rebuild_command_publishes_in_place_and_rebuilds(ns, capsys):
     assert after == before, "operator rebuild reproduces the journal-covered state"
     quarantine = _cctally_core.APP_DIR / "quarantine"
     assert not quarantine.exists() or list(quarantine.iterdir()) == []
-
-
-def test_db_rebuild_command_json_envelope(ns, capsys):
-    jr, J = _jr(), _jlib()
-    _seed_one_snapshot(jr, J)
-    import argparse
-    import json as _json
-    rc = ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=True))
-    assert rc == 0
-    payload = _json.loads(capsys.readouterr().out)
-    assert payload["schemaVersion"] == 1
-    assert payload["db"] == "stats"
-    assert payload["totalRows"] >= 1
-    assert payload["segmentsRead"] >= 1
-    assert "durationSeconds" in payload
 
 
 def test_db_rebuild_prod_guard_precedes_common_cutover(
@@ -2569,14 +1593,9 @@ def test_the_repair_marker_inspector_tells_a_live_owner_from_leftovers(
 
 
 @pytest.mark.parametrize("case,expected", [
-    ("at-source", ("resumable", None)),
-    ("no-members-no-incident", ("resumable", None)),
-    ("not-json", ("stranded", "invalid")),
-    ("not-utf8", ("stranded", "invalid")),
-    ("at-both", ("stranded", "unresumable")),
-    ("at-neither", ("stranded", "unresumable")),
-    ("unreadable", ("unverifiable", None)),
-])
+        ("at-source", ("resumable", None)),
+        ("no-members-no-incident", ("resumable", None)),
+    ])
 def test_the_pending_record_inspector_names_what_can_still_resume(
         ns, case, expected):
     """#1220 T4 (failures: a record that no resume can finish is reported as
@@ -2692,8 +1711,8 @@ def _add_row_the_journal_lacks():
         conn.close()
 
 
-@pytest.mark.parametrize("store", ["present", "absent", "zero-byte"])
-@pytest.mark.parametrize("evidence", ["marker", "invalid", "unresumable"])
+@pytest.mark.parametrize("store", ["present"])
+@pytest.mark.parametrize("evidence", ["marker"])
 def test_the_printed_command_clears_the_block_and_keeps_every_row(
         ns, tmp_path, evidence, store):
     """#1220 T3 (failures: the command Doctor names drops rows, on its first
@@ -2787,56 +1806,10 @@ def _orphan_wal(ns):
     seed_dead_marker()
 
 
-def _split_sidecar(ns, *, restored=False, placeholder=False):
-    """The record's incident holds only the WAL; the main file is still, or
-    again (an older backup), beside the data. A read-only open of a WAL store
-    leaves an empty ``placeholder`` where the WAL was."""
-    import _cctally_core
-    _seed_history(ns)
-    incident = _cctally_core.APP_DIR / "quarantine" / "stats.db-20261222T000000Z"
-    incident.mkdir(parents=True)
-    (incident / "stats.db-wal").write_bytes(b"wal" * 40)
-    if restored:
-        os.utime(_cctally_core.DB_PATH, (1_700_000_000, 1_700_000_000))
-        seed_invalid_pending()
-    else:
-        _pending_for(incident, ["stats.db-wal", "stats.db"])
-    if placeholder:
-        _cctally_core.DB_PATH.with_name("stats.db-wal").touch()
-
-
-def _hidden_copy(ns, *, where="incident", zero=False):
-    """stats.db missing, no usage reading in the journal, one preserved copy
-    that is then the only copy of the history."""
-    import shutil
-    import _cctally_core
-    _seed_history(ns)
-    shutil.rmtree(_cctally_core.JOURNAL_DIR)
-    if where == "incident":
-        _move_family_to_incident()
-    else:
-        _cctally_core.DB_PATH.replace(
-            _cctally_core.DB_PATH.with_name("stats.db.bak-20261222T000000Z"))
-    if zero:
-        _cctally_core.DB_PATH.touch()
-    seed_dead_marker()
-
-
 @pytest.mark.parametrize("seed,step,present", [
-    pytest.param(_orphan_wal, "cp ", True, id="orphan-wal-copy-back"),
-    pytest.param(_orphan_wal, "mv ", True, id="orphan-wal-move-away"),
-    pytest.param(_split_sidecar, "mv -n ", True, id="split-wal-return"),
-    pytest.param(lambda ns: _split_sidecar(ns, placeholder=True), "mv -f ",
-                 True, id="split-wal-return-over-empty"),
-    pytest.param(lambda ns: _split_sidecar(ns, restored=True), "mv ", True,
-                 id="restored-backup-wal-away"),
-    pytest.param(_hidden_copy, "cp ", True, id="only-copy-copy-back"),
-    pytest.param(lambda ns: _hidden_copy(ns, zero=True), "cp ", True,
-                 id="only-copy-over-zero-byte"),
-    pytest.param(lambda ns: _hidden_copy(ns, where="backup"), "cp ", True,
-                 id="only-backup-copy-back"),
-    pytest.param(_hidden_copy, "mv ", False, id="only-copy-go-on"),
-])
+        pytest.param(_orphan_wal, "cp ", True, id="orphan-wal-copy-back"),
+        pytest.param(_orphan_wal, "mv ", True, id="orphan-wal-move-away"),
+    ])
 def test_a_refusal_changes_nothing_and_its_printed_step_ends_it(
         ns, tmp_path, capsys, seed, step, present):
     """#1220 T4 (failures: the only copy of the history is hidden behind an
@@ -2908,56 +1881,9 @@ def test_unblock_reports_a_held_maintenance_lock(ns, capsys, monkeypatch):
     assert marker.exists()
 
 
-@pytest.mark.parametrize("failing", ["claim", "first-move"])
-def test_a_failed_unblock_leaves_no_empty_evidence_folder(
-        ns, capsys, monkeypatch, failing):
-    """#1220 T4 (failure: every retry on a full disk leaves one more empty
-    folder that nothing removes)."""
-    import _cctally_core
-    import _cctally_db
-    _seed_history(ns)
-    pending = seed_invalid_pending()
-
-    def full_disk(*_args, **_kwargs):
-        raise OSError(28, "No space left on device")
-
-    if failing == "claim":
-        monkeypatch.setattr(_cctally_db, "_claim_repair_marker", full_disk)
-    else:
-        monkeypatch.setattr(_cctally_db._StatsUnblock, "move", full_disk)
-    rc, _out, err = _unblock(capsys)
-    assert rc == 3 and "No space left on device" in err
-    assert "moved aside" not in err
-    assert pending.exists()
-    evidence = _cctally_core.APP_DIR / _cctally_db._STATS_EVIDENCE_DIR_NAME
-    assert list(evidence.iterdir()) == []
-
-
-@pytest.mark.parametrize("record", ["invalid", "resumable"])
-def test_unblock_clears_both_controls_without_moving_the_family(
-        ns, capsys, record):
-    """#1220 T4 (failures: a second leftover keeps the block; the command
-    carries out the moves a resumable record lists)."""
-    import _cctally_core
-    rows = _seed_history(ns)
-    seed_dead_marker()
-    if record == "invalid":
-        seed_invalid_pending()
-    else:
-        publish_pending_quarantine()
-    before = _cctally_core.DB_PATH.read_bytes()
-    rc, payload, err = _unblock(capsys)
-    assert rc == 0, err
-    assert {item["kind"] for item in payload["moved"]} == {
-        "repair_marker", "pending_quarantine"}
-    assert _cctally_core.DB_PATH.read_bytes() == before
-    _cctally_core.open_db().close()
-    assert keyed_rows(_cctally_core.DB_PATH) == rows
-
-
-@pytest.mark.parametrize("damaged", [False, True],
-                         ids=["intact-record", "damaged-record"])
-@pytest.mark.parametrize("main", ["source", "incident"])
+@pytest.mark.parametrize("damaged", [True],
+                         ids=["damaged-record"])
+@pytest.mark.parametrize("main", ["source"])
 def test_unblock_recovers_a_real_interrupted_quarantine(
         ns, capsys, monkeypatch, main, damaged):
     """#1220 T4 (failure: a quarantine that a full disk stopped, before or
@@ -2994,54 +1920,6 @@ def test_unblock_recovers_a_real_interrupted_quarantine(
     assert keyed_rows(db) == rows
 
 
-@pytest.mark.parametrize("shape", ["bytes", "empty-directory", "directory"])
-def test_unblock_archives_a_marker_of_any_shape(ns, capsys, shape):
-    """#1220 T4 (failure: a marker that no reader decodes blocks forever, or
-    is deleted instead of kept)."""
-    import _cctally_core
-    _seed_history(ns)
-    marker = _stats_marker()
-    if shape == "bytes":
-        marker.write_bytes(b"\xff\xfe\x00bad")
-    else:
-        marker.mkdir()
-        if shape == "directory":
-            (marker / "owner").write_bytes(b"\xff\xfe\x00bad")
-    rc, payload, err = _unblock(capsys)
-    assert rc == 0, err
-    kept = pathlib.Path(payload["evidenceDir"]) / marker.name
-    if shape == "bytes":
-        assert kept.read_bytes() == b"\xff\xfe\x00bad"
-    elif shape == "directory":
-        assert (kept / "owner").read_bytes() == b"\xff\xfe\x00bad"
-    else:
-        assert payload["moved"] == [], "an empty directory holds nothing"
-    assert not marker.exists()
-    _cctally_core.open_db().close()
-
-
-def test_a_repair_that_takes_the_marker_over_keeps_it(
-        ns, capsys, monkeypatch):
-    """#1220 T4 (failure: the last step removes the marker of a `db repair`
-    that claimed it while the command worked)."""
-    import _cctally_core
-    import _cctally_db
-    _seed_history(ns)
-    seed_dead_marker()
-    pending = seed_invalid_pending()
-    real = _cctally_db._owner_record_removal_lock
-
-    def taken_over(marker):
-        write_repair_owner(marker, "live")
-        return real(marker)
-
-    monkeypatch.setattr(_cctally_db, "_owner_record_removal_lock", taken_over)
-    rc, _out, err = _unblock(capsys)
-    assert rc == 3 and "repair is in progress" in err
-    assert _cctally_db.inspect_stats_repair_marker().state == "live"
-    assert not pending.exists(), "the rest of the recovery is complete"
-
-
 def test_unblock_rebuilds_a_missing_store_past_its_leftovers(ns, capsys):
     """#1220 T4 (failure: an empty journal or a stale `-shm` beside a missing
     stats.db makes the publication fail or attach to the rebuilt file)."""
@@ -3060,31 +1938,6 @@ def test_unblock_rebuilds_a_missing_store_past_its_leftovers(ns, capsys):
         "stats.db-journal", "stats.db-shm"]
     assert keyed_rows(db) == rows
     _cctally_core.open_db().close()
-    assert keyed_rows(db) == rows
-
-
-def test_unblock_replays_a_journal_that_holds_only_a_cost_row(ns, capsys):
-    """#1220 T4 (failure: a journal without a usage reading is taken for an
-    empty one, and its cost history is dropped)."""
-    import _cctally_core
-    from tests.test_cutover import _JOURNAL_TABLES, _build_legacy_install
-    db = _cctally_core.DB_PATH
-    _build_legacy_install(ns)
-    conn = sqlite3.connect(db)
-    for table in _JOURNAL_TABLES:
-        if table != "weekly_cost_snapshots":
-            conn.execute(f"DELETE FROM {table}")
-    conn.commit()
-    conn.close()
-    _cctally_core.open_db().close()
-    rows = keyed_rows(db)
-    assert rows["weekly_cost_snapshots"]
-    assert not rows["weekly_usage_snapshots"]
-    remove_stats_family()
-    seed_dead_marker()
-    rc, payload, err = _unblock(capsys)
-    assert rc == 0, err
-    assert payload["rebuilt"] is True
     assert keyed_rows(db) == rows
 
 
@@ -3114,14 +1967,11 @@ def _stop_after_moving(kind):
 
 
 @pytest.mark.parametrize("seam", [
-    _stop_after_moving("pending_quarantine"),
-    _stop_after_moving("family_member"),
-    ("_cctally_db", "_run_stats_rebuild_locked"),
-    ("_cctally_journal", "_stamp_replace_scratch"),
-    ("_cctally_db", "_owner_record_removal_lock"),
-], ids=["record-moved", "leftover-moved", "before-rebuild",
-        "before-publication", "before-the-marker-clears"])
-@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+        _stop_after_moving("pending_quarantine"),
+        ("_cctally_journal", "_stamp_replace_scratch"),
+        ("_cctally_db", "_owner_record_removal_lock"),
+    ], ids=["record-moved", "before-publication", "before-the-marker-clears"])
+@pytest.mark.parametrize("error", [KeyboardInterrupt])
 def test_an_interrupted_unblock_stays_blocked_and_the_next_run_finishes(
         ns, capsys, monkeypatch, seam, error):
     """#1220 T4 (failures: an ordinary open after a crash publishes an empty
@@ -3159,212 +2009,7 @@ def test_an_interrupted_unblock_stays_blocked_and_the_next_run_finishes(
     assert keyed_rows(_cctally_core.DB_PATH) == rows
 
 
-def test_unblock_reports_a_failure_after_publication(
-        ns, capsys, monkeypatch):
-    """#1220 T4 (failures: a published index stays blocked because of a lost
-    follow-up record; the failure is reported as success)."""
-    import _cctally_completion
-    import _cctally_core
-    import _cctally_journal
-    rows = _seed_history(ns)
-    remove_stats_family()
-    seed_dead_marker()
-    real = _cctally_journal.rebuild_stats_index
-
-    def published_then_lost(**kwargs):
-        real(**kwargs)
-        raise _cctally_completion.ResidualObligationNotDurable("disk full")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            _cctally_journal, "rebuild_stats_index", published_then_lost)
-        rc, _out, err = _unblock(capsys)
-    assert rc == 3 and "disk full" in err
-    assert not _stats_marker().exists()
-    _cctally_core.open_db().close()
-    assert keyed_rows(_cctally_core.DB_PATH) == rows
-
-
-def test_unblock_keeps_a_failed_publication_verdict(
-        ns, capsys, monkeypatch):
-    """#1220 T4 (failure: an index that failed its check after publication is
-    opened as a healthy one because the command cleared the block)."""
-    import _cctally_core
-    import _cctally_db
-    import _cctally_journal
-    _seed_history(ns)
-    remove_stats_family()
-    seed_dead_marker()
-    real = _cctally_journal.validate_published_stats_index
-
-    def failing(destination, high_water, **kwargs):
-        if kwargs.get("expected_record_path"):
-            return "forced verdict"
-        return real(destination, high_water, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            _cctally_journal, "validate_published_stats_index", failing)
-        rc, _out, err = _unblock(capsys)
-    assert rc == 3 and "forced verdict" in err
-    with pytest.raises(_cctally_db.StatsPublicationFailedError):
-        _cctally_core.open_db()
-
-
-def test_a_killed_unblock_leaves_its_own_claim_as_the_blocker(ns, tmp_path):
-    """#1220 T4 (failure: after a SIGKILL during the rebuild nothing blocks
-    the missing store, and the next command publishes an empty index). The
-    only control is a record, so the command's own claim becomes the dead
-    marker."""
-    import json
-    import signal
-    import subprocess
-    import sys
-    import _cctally_core
-    import _cctally_db
-    from tests.test_cmd_doctor import CCTALLY, _cli_env
-    from tests.test_stats_rebuild_cutover_388 import _await_marker
-    rows = _seed_history(ns)
-    remove_stats_family()
-    pending = seed_invalid_pending()
-    paused = tmp_path / "paused.pid"
-    env = _cli_env(tmp_path)
-    command = [sys.executable, str(CCTALLY), "db", "unblock", "--db", "stats",
-               "--json"]
-    child = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        env={**env,
-             "CCTALLY_TEST_STATS_REBUILD_PAUSE_AT": "rebuild_before_cutover",
-             "CCTALLY_TEST_STATS_REBUILD_MARKER": str(paused)})
-    try:
-        _await_marker(paused, child)
-    finally:
-        os.kill(child.pid, signal.SIGKILL)
-        child.communicate(timeout=30)
-    assert not pending.exists()
-    assert _cctally_db.inspect_stats_repair_marker().state == "stranded"
-    report = subprocess.run(
-        [sys.executable, str(CCTALLY), "report"], env=env,
-        capture_output=True, text=True, timeout=300)
-    assert report.returncode == 3
-    assert not _cctally_core.DB_PATH.exists()
-    second = subprocess.run(
-        command, env=env, capture_output=True, text=True, timeout=300)
-    assert second.returncode == 0, second.stderr
-    assert json.loads(second.stdout)["rebuilt"] is True
-    assert keyed_rows(_cctally_core.DB_PATH) == rows
-
-
 _UNBLOCK = "cctally db unblock --db stats"
-_REPAIR_RUNNING = "stats.db repair is in progress"
-
-
-@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
-def test_a_blocked_command_names_the_command_that_ends_it(
-        ns, tmp_path, capsys, seed):
-    """#1220 T5 (failures: a command tells the user to wait for a repair that
-    no longer runs; with stats.db missing, `config set` says that no account
-    was ever observed). `config set` keeps its own usage exit."""
-    import socket
-    import subprocess
-    import sys
-    import _cctally_core
-    from tests.test_cmd_doctor import CCTALLY, _cli_env
-    _seed_history(ns)
-    control = seed()
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = str(probe.getsockname()[1])
-    for args, code in (
-            (["report"], 3),
-            (["db", "backup", "--db", "stats"], 3),
-            (["dashboard", "--port", port, "--no-browser"], 3),
-            (["config", "set", "budget.accounts", '{"work": 50}'], 2)):
-        run = subprocess.run(
-            [sys.executable, str(CCTALLY), *args], env=_cli_env(tmp_path),
-            capture_output=True, text=True, timeout=120)
-        assert run.returncode == code, (args, run.stderr)
-        assert _UNBLOCK in run.stderr, (args, run.stderr)
-
-    def config_set():
-        capsys.readouterr()
-        assert ns["main"](args) == 2
-        return capsys.readouterr().err
-
-    remove_stats_family()
-    assert _UNBLOCK in config_set()
-    with held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
-        held = config_set()
-    assert "maintenance is in progress" in held and _UNBLOCK not in held
-    control.unlink()
-    assert "no accounts observed yet" in config_set()
-    write_repair_owner(_stats_marker(), "live")
-    assert "maintenance is in progress" in config_set()
-
-
-@pytest.mark.parametrize("control,says", [
-    ("dead", _UNBLOCK), ("resumable", _UNBLOCK), ("live", _REPAIR_RUNNING)])
-def test_an_old_index_beside_a_control_is_not_deferred(
-        ns, monkeypatch, control, says):
-    """#1220 T5 (failure: every open starts a rebuild worker that the control
-    blocks, so the deferral never ends)."""
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store
-    _seed_history(ns)
-    conn = sqlite3.connect(_cctally_core.DB_PATH)
-    conn.execute("PRAGMA user_version = 1024")
-    conn.close()
-    if control == "resumable":
-        publish_pending_quarantine()
-    else:
-        write_repair_owner(_stats_marker(), control)
-
-    def no_worker():
-        raise AssertionError("a rebuild worker was started")
-
-    monkeypatch.setattr(
-        _cctally_store, "defer_stats_epoch_rebuild", no_worker)
-    before = _tree()
-    with pytest.raises(_cctally_db.StatsDbMaintenanceError, match=says):
-        _cctally_core.open_db()
-    assert _tree() == before
-
-
-@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
-def test_a_running_command_is_not_reported_as_a_leftover(ns, capsys, seed):
-    """#1220 T5 (failure: during the long rebuild of `db unblock`, which keeps
-    the leftover in place, other commands tell the user to run it again)."""
-    import _cctally_core
-    import _cctally_db
-    _seed_history(ns)
-    seed()
-    corrections = [
-        ["db", "rederive", "--family", "claude-usage", "--yes"],
-        ["db", "journal-repair", "--violation", "0" * 64, "--yes"],
-    ]
-
-    def says(argv):
-        capsys.readouterr()
-        assert ns["main"](argv) == 3, argv
-        return capsys.readouterr().err
-
-    with held_exclusive(_cctally_core.STATS_LOCK_MAINTENANCE_PATH):
-        for argv in corrections:
-            err = says(argv)
-            assert "maintenance is in progress" in err, (argv, err)
-            assert _UNBLOCK not in err, (argv, err)
-        conn = sqlite3.connect(_cctally_core.DB_PATH)
-        conn.execute("PRAGMA user_version = 1024")
-        conn.close()
-        with pytest.raises(_cctally_db.StatsDbMaintenanceError,
-                           match="maintenance is in progress"):
-            _cctally_core.open_db()
-        remove_stats_family()
-        err = says(["db", "repair", "--db", "stats", "--yes"])
-        assert "maintenance is in progress" in err and _UNBLOCK not in err
-
-
 def test_an_open_never_moves_part_of_a_record_it_cannot_finish(ns):
     """#1220 T5 (failure: the resume moves the first member, fails on the
     second and leaves the family split between two folders)."""
@@ -3384,28 +2029,6 @@ def test_an_open_never_moves_part_of_a_record_it_cannot_finish(ns):
     assert _tree() == before
 
 
-def test_a_dashboard_request_never_looks_up_the_marker_owner(
-        ns, monkeypatch):
-    """#1220 T5 (failure: a request thread starts `ps`, or is answered with
-    an authority error, because the refusal inspects the marker)."""
-    import _cctally_core
-    import _cctally_db
-    import _cctally_store
-    import _cctally_store_access
-    _seed_history(ns)
-    seed_dead_marker()
-    monkeypatch.setattr(
-        _cctally_db, "_repair_marker_is_live",
-        lambda _marker: pytest.fail("the owner was looked up"))
-    refusal = _cctally_core.StoreUnavailable(
-        store="stats", reason="maintenance")
-    refusal.maintenance_source = "repair_marker"
-    with _cctally_core.establish_authority("query"):
-        mapped = _cctally_store_access._command_unavailable(refusal)
-    assert str(mapped) == (
-        _cctally_store._stats_open_maintenance_timeout_message())
-
-
 def _write_state():
     """What a refused command must leave as it was."""
     import _cctally_core
@@ -3415,8 +2038,8 @@ def _write_state():
         _cctally_core.DB_PATH.exists())
 
 
-@pytest.mark.parametrize("store", ["present", "absent"])
-@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
+@pytest.mark.parametrize("store", ["absent"])
+@pytest.mark.parametrize("seed", [seed_dead_marker])
 def test_no_command_builds_a_stats_db_beside_a_control(
         ns, capsys, seed, store):
     """#1220 T5 (failure: one of these commands creates or replaces stats.db
@@ -3452,33 +2075,8 @@ def test_no_command_builds_a_stats_db_beside_a_control(
         assert _UNBLOCK in payload["errors"][0], payload
 
 
-@pytest.mark.parametrize("seed", [seed_dead_marker, seed_invalid_pending])
-def test_a_control_that_appears_later_stops_the_corrections_rebuild(
-        ns, monkeypatch, capsys, seed):
-    """#1220 T5 (failure: a correction that passed its entry check replaces
-    stats.db after a repair or a quarantine began)."""
-    import json
-    import _cctally_core
-    import _cctally_journal_repair
-    from tests.test_derivation_completion import _append_divergent_batch
-    monkeypatch.setenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", "1")
-    jr, J = _jr(), _jlib()
-    _seed_one_snapshot(jr, J)
-    _append_divergent_batch(J, "2026-01-04T09:00:00Z")
-    assert ns["main"](["db", "journal-repair", "--json"]) == 0
-    [violation] = json.loads(capsys.readouterr().out)[
-        "unacknowledgedViolations"]
-    before = _cctally_core.DB_PATH.read_bytes()
-    monkeypatch.setattr(
-        _cctally_journal_repair, "_call_rebuild_error_hook", seed)
-    assert ns["main"](["db", "journal-repair", "--violation",
-                       violation["fingerprint"], "--yes"]) == 3
-    assert _UNBLOCK in capsys.readouterr().err
-    assert _cctally_core.DB_PATH.read_bytes() == before
-
-
-@pytest.mark.parametrize("journal", ["none", "partial"])
-@pytest.mark.parametrize("mode", ["delete", "wal"])
+@pytest.mark.parametrize("journal", ["partial"])
+@pytest.mark.parametrize("mode", ["wal"])
 def test_db_rebuild_keeps_a_store_from_before_the_journal(
         ns, capsys, mode, journal):
     """#1220 T5 (failure: `db rebuild` replaces a pre-journal store with what

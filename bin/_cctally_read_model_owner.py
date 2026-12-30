@@ -7194,7 +7194,10 @@ def prune_feed(conn, provider: str, *, budget: TxBudget = TxBudget(),
 
 
 def _prune_owed(store: str) -> bool:
-    return any(key[0] == store for key in _PRUNE_OWED)
+    """Whether ``_owed_prunes`` has a turn to give. Antigravity's debt is not
+    one: its own writer prunes its feed (#1146 S3 §6.3), so counting it would
+    keep the legacy catch-up awake for nothing."""
+    return any(key[0] == store and key[1] in TICK_PROVIDERS for key in _PRUNE_OWED)
 
 
 def _owed_prunes(conn, store: str, tick_deadline: float,

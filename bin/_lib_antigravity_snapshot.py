@@ -23,9 +23,20 @@ Request::
 Framed output lines::
 
     {"unit": <id>, "kind", "outcome", "fingerprint" | "cursor", "records",
-     "meta", "attempts", "mirror_mode"}
+     "meta", "attempts", "mirror_mode", "tail": "clear" | "ambiguous"}
     {"receipt": {<db unit id>: <fingerprint> | null}}
     {"done": true, "units": <n>}
+
+``tail`` (#1146 S3 §6.2) is reported for every DB unit read, an unchanged
+one included: ``ambiguous`` when a committed frame follows the published
+endpoint, so its publication may touch the shared memory alone, which no
+file time shows.  For those units the dashboard's worker sends a header
+probe, which needs no scratch and copies and decodes nothing::
+
+    {"probe": [<abs path>, ...], "budget_s": <seconds>}
+
+    {"probed": <abs path>, "endpoint": <opaque token> | "unreadable"}
+    {"done": true, "probes": <n>}
 
 A request the child cannot parse yields ``{"error": {"code", "detail"}}``
 and a non-zero exit, never a traceback.
@@ -71,6 +82,7 @@ import struct
 import subprocess
 import sys
 import time
+from typing import Callable, Sequence
 
 if __name__ == "__main__":
     # ``-I`` keeps the script directory out of sys.path; the child imports
@@ -96,6 +108,9 @@ SCRATCH_DIRNAME = "antigravity-scratch"
 OUTCOME_ADMITTED = "admitted"
 OUTCOME_UNCHANGED = "unchanged"
 EVIDENCE_OUTCOMES = frozenset((OUTCOME_ADMITTED, OUTCOME_UNCHANGED))
+TAIL_CLEAR = "clear"
+TAIL_AMBIGUOUS = "ambiguous"
+PROBE_UNREADABLE = "unreadable"
 
 # ── SQLite WAL / wal-index constants (same values as _lib_reclaim_planner) ─
 WAL_MAGIC_LE = 0x377F0682
@@ -366,6 +381,36 @@ def scan_quiescent_frames(read, wal_size: int, wal: WalHeader) -> "dict":
             "frame_checksum": list(last[2]), "salt": wal.salt.hex()}
 
 
+def scan_tail(read, wal_size: int, wal: WalHeader, *, after: int,
+              checksum: "tuple[int, int]") -> str:
+    """``ambiguous`` when a frame beyond frame ``after`` commits: it carries
+    the header salts, continues the cumulative ``checksum`` and has a nonzero
+    commit field (#1146 S3 §6.2).  Frames of an open transaction are passed
+    over; the first invalid frame ends the scan."""
+    frame_size = FRAME_HEADER_BYTES + wal.page_size
+    offset = WAL_HEADER_BYTES + after * frame_size
+    while offset + frame_size <= wal_size:
+        frame = read(frame_size, offset)
+        if len(frame) != frame_size or frame[8:16] != wal.salt:
+            break
+        checksum = wal_checksum(frame[:8], *checksum, wal.big_endian)
+        checksum = wal_checksum(frame[24:], *checksum, wal.big_endian)
+        if checksum != struct.unpack(">II", frame[16:24]):
+            break
+        if struct.unpack(">I", frame[4:8])[0]:
+            return TAIL_AMBIGUOUS
+        offset += frame_size
+    return TAIL_CLEAR
+
+
+def _restarted(index: IndexHeader, wal: WalHeader) -> bool:
+    """Whether the WAL file still holds the generation before the index's: a
+    restart advances the first salt by one in the index alone, and the file's
+    header follows with the next write.  Its frames are checkpointed."""
+    return (int.from_bytes(wal.salt[:4], "big") + 1) & _U32 == int.from_bytes(
+        index.salt[:4], "big")
+
+
 # ── the stable probe (§6.3 step 3) ────────────────────────────────────────
 
 def _file_ident(st) -> "tuple[int, int, int, int, int]":
@@ -524,6 +569,27 @@ class OpenedStore:
         _check_geometry(header, main.header, main_size, None)
         return scan_quiescent_frames(self.reader("wal"), wal.ident[2], header)
 
+    def tail(self, endpoint: dict) -> str:
+        """The unit's ``tail`` after ``endpoint`` in this pass.  Without an
+        SHM the endpoint is already the last commit, and a tail behind it
+        makes the store unavailable."""
+        wal, shm = self.first["wal"], self.first["shm"]
+        if endpoint["kind"] not in ("published", "main_only") or not shm.present:
+            return TAIL_CLEAR
+        index = parse_index_header(shm.header)
+        try:
+            header = parse_wal_header(wal.header)
+        except Unstable:
+            return TAIL_CLEAR  # no valid WAL header, so no committed frame
+        if index.max_frame == 0:
+            if _restarted(index, header):
+                return TAIL_CLEAR
+            checksum = header.checksum
+        else:
+            checksum = index.frame_checksum
+        return scan_tail(self.reader("wal"), wal.ident[2], header,
+                         after=index.max_frame, checksum=checksum)
+
 
 def fingerprint(first: "dict[str, Reading]", endpoint: dict) -> dict:
     """The source fingerprint (§6.3): main and WAL identity and presence,
@@ -661,10 +727,11 @@ def process_db_unit(unit: dict, scratch: str, *, ordinal: int = 0,
                             "fingerprint": last_fp, "attempts": attempt}
                 fp = fingerprint(opened.first, endpoint)
                 _hook(hooks, "after_first_read", opened, attempt)
+                tail = opened.tail(endpoint)
                 if expected is not None and fp == expected:
                     opened.reread()
                     return {"outcome": OUTCOME_UNCHANGED, "fingerprint": fp,
-                            "attempts": attempt}
+                            "attempts": attempt, "tail": tail}
                 _copy_prefix(opened.reader("main"), opened.first["main"].ident[2], db_copy)
                 _rendezvous(paths["main"])
                 if endpoint["kind"] == "published" or (
@@ -686,6 +753,7 @@ def process_db_unit(unit: dict, scratch: str, *, ordinal: int = 0,
             outcome = (OUTCOME_ADMITTED if decoded.recognition.outcome == wire.STORE_RECOGNIZED
                        else decoded.recognition.outcome)
             return {"outcome": outcome, "fingerprint": fp, "attempts": attempt,
+                    "tail": tail,
                     "records": [r.to_wire() for r in decoded.records],
                     "meta": decoded.meta.to_wire() if decoded.meta is not None else None}
         except Unstable:
@@ -712,6 +780,32 @@ def receipt_probe(unit: dict, *, clock_ns=time.time_ns) -> "dict | None":
             return fingerprint(opened.first, endpoint)
     except (Unstable, Unavailable, Unreadable):
         return None
+
+
+# ── the header probe (#1146 S3 §6.2) ──────────────────────────────────────
+
+def endpoint_token(endpoint: dict) -> str:
+    """One opaque text per published endpoint, comparable between a sync's
+    fingerprint and a later probe."""
+    text = json.dumps(endpoint, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def probe_store(path: str, *, clock_ns=time.time_ns) -> str:
+    """The endpoint token of one store from its headers (without an SHM, from
+    its WAL's frames), or ``unreadable``."""
+    for _attempt in range(COPY_ATTEMPTS):
+        try:
+            with OpenedStore(unit_paths({"path": path}), clock_ns=clock_ns) as opened:
+                opened.open()
+                endpoint = opened.endpoint()
+                opened.reread()
+                return endpoint_token(endpoint)
+        except Unstable:
+            continue
+        except (Unavailable, Unreadable):
+            break
+    return PROBE_UNREADABLE
 
 
 # ── mirror units (§6.3 step 7) ────────────────────────────────────────────
@@ -782,6 +876,13 @@ class BadRequest(ValueError):
     pass
 
 
+def _parse_budget(request: dict) -> float:
+    budget = request.get("budget_s", DEFAULT_BUDGET_S)
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0:
+        raise BadRequest("budget_s must be a positive number")
+    return float(budget)
+
+
 def parse_request(raw: bytes) -> dict:
     try:
         request = json.loads(raw.decode("utf-8"))
@@ -789,6 +890,12 @@ def parse_request(raw: bytes) -> dict:
         raise BadRequest("request is not JSON") from exc
     if not isinstance(request, dict):
         raise BadRequest("request is not an object")
+    if "probe" in request:
+        paths = request["probe"]
+        if not isinstance(paths, list) or not all(
+                isinstance(p, str) and os.path.isabs(p) for p in paths):
+            raise BadRequest("probe must be a list of absolute paths")
+        return {"probe": paths, "budget_s": _parse_budget(request)}
     scratch = request.get("scratch")
     if not isinstance(scratch, str) or not os.path.isabs(scratch):
         raise BadRequest("scratch must be an absolute path")
@@ -798,9 +905,7 @@ def parse_request(raw: bytes) -> dict:
         raise BadRequest("scratch is not reachable") from exc
     if not stat.S_ISDIR(st.st_mode):
         raise BadRequest("scratch is not a directory")
-    budget = request.get("budget_s", DEFAULT_BUDGET_S)
-    if isinstance(budget, bool) or not isinstance(budget, (int, float)) or budget <= 0:
-        raise BadRequest("budget_s must be a positive number")
+    budget = _parse_budget(request)
     units = request.get("units")
     if not isinstance(units, list):
         raise BadRequest("units must be a list")
@@ -819,14 +924,23 @@ def parse_request(raw: bytes) -> dict:
         for key in ("wal", "shm"):
             if unit.get(key) is not None and not isinstance(unit[key], str):
                 raise BadRequest(f"unit {key}")
-    request["budget_s"] = float(budget)
+    request["budget_s"] = budget
     return request
 
 
 def run_request(request: dict, emit, *, hooks=None, clock=time.monotonic) -> int:
-    """Process every unit in order within the budget, then the receipt."""
+    """Process every unit in order within the budget, then the receipt; or,
+    for a ``probe`` request, one endpoint token per path."""
     deadline = clock() + request["budget_s"]
     emitted = 0
+    if "probe" in request:
+        for path in request["probe"]:
+            if clock() >= deadline:
+                break
+            emit({"probed": path, "endpoint": probe_store(path)})
+            emitted += 1
+        emit({"done": True, "probes": emitted})
+        return 0
     for ordinal, unit in enumerate(request["units"]):
         if clock() >= deadline:
             break
@@ -886,6 +1000,7 @@ class UnitResult:
     mirror_mode: "str | None" = None
     attempts: "int | None" = None
     detail: "str | None" = None
+    tail: "str | None" = None       # a DB unit's clear | ambiguous
 
 
 @dataclasses.dataclass(frozen=True)
@@ -922,7 +1037,8 @@ def _unit_from_line(obj: dict, unit: dict) -> UnitResult:
         meta=wire.ConversationMeta.from_wire(meta) if meta is not None else None,
         mirror_mode=obj.get("mirror_mode") if isinstance(obj.get("mirror_mode"), str) else None,
         attempts=attempts if isinstance(attempts, int) else None,
-        detail=obj.get("detail") if isinstance(obj.get("detail"), str) else None)
+        detail=obj.get("detail") if isinstance(obj.get("detail"), str) else None,
+        tail=obj.get("tail") if obj.get("tail") in (TAIL_CLEAR, TAIL_AMBIGUOUS) else None)
 
 
 def parse_child_output(request: dict, stdout: bytes, *, returncode=None,
@@ -989,8 +1105,59 @@ def child_argv() -> "list[str]":
     return [sys.executable, "-I", os.path.realpath(__file__)]
 
 
+class _Child(subprocess.Popen):
+    """A child whose own CPU is known once it is reaped: ``wait4`` instead of
+    ``waitpid``, because the process-wide child times would add the children
+    of every other thread. ``None`` when another path reaped it."""
+
+    cpu_s: "float | None" = None
+
+    def _try_wait(self, wait_flags):
+        try:
+            pid, status, usage = os.wait4(self.pid, wait_flags)
+        except ChildProcessError:
+            return self.pid, 0
+        if pid == self.pid:
+            self.cpu_s = usage.ru_utime + usage.ru_stime
+        return pid, status
+
+
+def _communicate_child(payload: dict, *, timeout_s: float,
+                       argv: "list[str] | None", on_start):
+    """Run one child on ``payload``; ``(stdout, stderr, returncode, timed
+    out)``.  ``on_start`` gets the process as soon as it exists, so a caller
+    that is stopping can kill it from another thread; this thread always
+    reaps it."""
+    data = json.dumps(payload).encode("utf-8")
+    # #1001 §4.3: the child writes its scratch into the data folder, so it holds
+    # that folder too. Looked up, not imported: the child runs this same file
+    # with only the stdlib and the wire decoder on its path.
+    gate = sys.modules.get("_lib_data_dir")
+    proc = _Child(
+        argv or child_argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, close_fds=True,
+        pass_fds=gate.held_fds() if gate else ())
+    timed_out = False
+    try:
+        if on_start is not None:
+            on_start(proc)
+        try:
+            out, err = proc.communicate(data, timeout=timeout_s + KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            out, err = proc.communicate()
+    except BaseException:
+        proc.kill()
+        proc.communicate()
+        raise
+    return out or b"", err or b"", proc.returncode, timed_out
+
+
 def run_child(request: dict, *, timeout_s: float = DEFAULT_BUDGET_S,
-              argv: "list[str] | None" = None) -> ChildResult:
+              argv: "list[str] | None" = None,
+              on_start: "Callable[[subprocess.Popen], None] | None" = None
+              ) -> ChildResult:
     """Run the snapshot child on ``request``.  ``timeout_s`` is the child's
     wall-time budget; the child is killed at ``timeout_s + KILL_GRACE_S``.
     It holds no lock, so killing it is safe.  The parent never opens a
@@ -998,22 +1165,41 @@ def run_child(request: dict, *, timeout_s: float = DEFAULT_BUDGET_S,
 
     ``argv`` is a test seam only: the pytest write detector refuses a ``-I``
     child it cannot instrument, so tests launch the same file with ``-P``.
-    Production always uses ``child_argv()``."""
+    Production always uses ``child_argv()``.  ``on_start`` is
+    ``_communicate_child``'s."""
     payload = dict(request)
     payload["budget_s"] = float(timeout_s)
-    data = json.dumps(payload).encode("utf-8")
-    proc = subprocess.Popen(
-        argv or child_argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, close_fds=True)
-    timed_out = False
-    try:
-        out, err = proc.communicate(data, timeout=timeout_s + KILL_GRACE_S)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        out, err = proc.communicate()
-    return parse_child_output(payload, out or b"", returncode=proc.returncode,
-                              timed_out=timed_out, stderr=err or b"")
+    out, err, returncode, timed_out = _communicate_child(
+        payload, timeout_s=timeout_s, argv=argv, on_start=on_start)
+    return parse_child_output(payload, out, returncode=returncode,
+                              timed_out=timed_out, stderr=err)
+
+
+def probe_endpoints(paths: "Sequence[str]", *,
+                    on_start: "Callable[[subprocess.Popen], None] | None" = None,
+                    timeout_s: float = 10.0,
+                    argv: "list[str] | None" = None) -> "dict[str, str]":
+    """The published endpoint of each store as an opaque token, or
+    ``"unreadable"`` (also for a path the child did not reach).  The child
+    copies and decodes nothing, so it needs no scratch directory.  ``argv``
+    is ``run_child``'s test seam."""
+    wanted = list(dict.fromkeys(paths))
+    if not wanted:
+        return {}
+    out, _err, _code, _timed_out = _communicate_child(
+        {"probe": wanted, "budget_s": float(timeout_s)}, timeout_s=timeout_s,
+        argv=argv, on_start=on_start)
+    found = dict.fromkeys(wanted, PROBE_UNREADABLE)
+    for raw in out.split(b"\n")[:-1]:
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        path, token = ((obj.get("probed"), obj.get("endpoint"))
+                       if isinstance(obj, dict) else (None, None))
+        if isinstance(path, str) and path in found and isinstance(token, str):
+            found[path] = token
+    return found
 
 
 # ── scratch (§6.3 step 2) ─────────────────────────────────────────────────

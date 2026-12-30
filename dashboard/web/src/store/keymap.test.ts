@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Dispatcher-level coverage for the #156 view filter + scope-aware default,
 // and the SCOPE_ORDER-over-insertion-order Esc contract. Uses synthetic
 // bindings (no React render) driven through the real document keydown

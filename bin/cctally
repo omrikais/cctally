@@ -248,6 +248,7 @@ PUBLIC_REPO = "omrikais/cctally"
 # before any other sibling's module body runs). Spec
 # 2026-05-17-cctally-core-kernel-extraction.md §2.5. ===
 _cctally_core = _load_sibling("_cctally_core")
+import _lib_data_dir  # noqa: E402 — the leaf `_cctally_core` resolves paths with
 
 # Eager re-exports for the 24 kernel symbols. Preserves
 # `cctally.<name>` attribute access AND `ns["<name>"]` dict-subscript
@@ -1461,6 +1462,10 @@ _should_show_update_banner = _cctally_update._should_show_update_banner
 _format_update_banner = _cctally_update._format_update_banner
 
 
+# Pricing pack (#1185): fetched model prices. `adopt` runs in `_run_command`.
+_cctally_pricing_pack = _load_sibling("_cctally_pricing_pack")
+cmd_pricing_update_internal = _cctally_pricing_pack.cmd_pricing_update_internal
+
 # Anonymous install-count telemetry kernel (spec 2026-07-07). Eagerly
 # re-exported so tests reach the pure functions via the ``cctally``
 # namespace (mirroring the ``_check_npm_latest_version`` re-export above)
@@ -1642,6 +1647,11 @@ _credit_aware_block_weekly_axes = (
 # #834 S1 (#836): the ONE five-hour milestone read, shared by the CLI
 # breakdown and both dashboard routes.
 _load_five_hour_milestones = _cctally_five_hour._load_five_hour_milestones
+# #961: which weekly crossings hold a five-hour reading a later credit
+# retired, and the wire keys both dashboard shapers add for one.
+RetiredFiveHourCrossing = _cctally_five_hour.RetiredFiveHourCrossing
+retired_five_hour_crossings = _cctally_five_hour.retired_five_hour_crossings
+retired_crossing_wire = _cctally_five_hour.retired_crossing_wire
 _parse_date_filter = _cctally_five_hour._parse_date_filter
 _load_breakdown = _cctally_five_hour._load_breakdown
 cmd_five_hour_blocks = _cctally_five_hour.cmd_five_hour_blocks
@@ -1734,6 +1744,12 @@ def cmd_antigravity_quota(args):
     time so no other command imports the quota module."""
     import _cctally_antigravity_quota
     return _cctally_antigravity_quota.cmd_antigravity_quota(args)
+
+
+def cmd_antigravity_percent_breakdown(args):
+    """`cctally antigravity percent-breakdown`, loaded at call time."""
+    import _cctally_antigravity_quota
+    return _cctally_antigravity_quota.cmd_antigravity_percent_breakdown(args)
 
 # Eager re-export of bin/_cctally_quota.py — the five canonical nested
 # `cctally codex quota` leaves use the durable S2 projection/interpretation
@@ -2192,6 +2208,7 @@ def _sum_cost_and_tokens_for_range(
             entry.usage,
             mode=mode,
             cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         ))
         usage = entry.usage
         tokens += (
@@ -3283,6 +3300,12 @@ canonical_projection = _cctally_diagnosis.canonical_projection
 render_diagnosis_terminal = _cctally_diagnosis.render_terminal
 
 
+# #1001: loaded on demand, because no hook and no report needs it.
+def cmd_data_dir(args):
+    import _cctally_data_dir
+    return _cctally_data_dir.cmd_data_dir(args)
+
+
 # Provider-aware analytics deliberately wrap the established command entries
 # here, leaving their Claude implementation modules untouched below the branch.
 _cmd_project_claude = cmd_project
@@ -3749,12 +3772,12 @@ def _is_source_flag_with_value(token: str) -> bool:
 def _antigravity_data_dir_overlap(raw_argv: list[str]) -> bool:
     """#1144 S1 §6.7: whether ``APP_DIR`` lies inside an Antigravity store
     root, probed only for an argv that could select Antigravity: a
-    ``cache-sync`` or ``all`` token, ``--source=`` in full or abbreviated,
+    ``cache-sync``, ``dashboard`` (#1146 S3) or ``all`` token, ``--source=`` in full or abbreviated,
     or any token that contains ``antigravity`` (the subgroup and
     ``--antigravity``, but also ``--vendor=antigravity`` and a
     ``budget.antigravity.…`` config key; #1145 S2 §6.1). A false positive
     only runs the probe."""
-    if not any(token in ("cache-sync", "all") or "antigravity" in token
+    if not any(token in ("cache-sync", "dashboard", "all") or "antigravity" in token
                or _is_source_flag_with_value(token) for token in raw_argv):
         return False
     import _cctally_antigravity_ingest
@@ -3768,14 +3791,136 @@ def _antigravity_data_dir_overlap(raw_argv: list[str]) -> bool:
         _cctally_core.APP_DIR, os.environ, pathlib.Path.home())
 
 
+def _data_dir_command_class(raw_argv: "list[str]") -> str:
+    """What a command needs of the data folder (#1001 §4.4), read from its raw
+    arguments because the fast paths in `main` run before the parser does.
+
+    ``bare`` never looks at the folder. ``inspect`` reports on it in any state.
+    ``relocate`` changes the location, so it takes its own exclusive locks.
+    ``hook`` and ``statusline`` have to stay quiet for the program that called
+    them. Everything else is ``ordinary``.
+    """
+    words = raw_argv[:raw_argv.index("--")] if "--" in raw_argv else raw_argv
+    command = next((w for w in words if not w.startswith("-")), None)
+    if command is None or "-h" in words or "--help" in words:
+        return "bare"
+    if {"--version", "-v"} & set(words[:words.index(command)]):
+        return "bare"
+    rest = words[words.index(command) + 1:]
+    if command == "repair-symlinks":
+        return "bare"
+    if command == "doctor":
+        return "inspect"
+    if command == "data-dir":
+        moves = "move" in rest and "--yes" in rest
+        return "relocate" if moves else "inspect"
+    if command == "setup":
+        given = {_setup_flag(word) for word in rest}
+        if given & {"--status", "--dry-run"}:
+            return "inspect"
+        if "--data-dir" in given:
+            return "relocate"
+        if "--uninstall" in given and not given & {"--antigravity", "--antigravity-hooks"}:
+            return "relocate"
+        return "ordinary"
+    if command == "hook-tick":
+        return "ordinary" if "--explain" in rest else "hook"
+    if command == "statusline" or (command == "claude" and rest[:1] == ["statusline"]):
+        return "statusline"
+    return "ordinary"
+
+
+#: The `setup` flags that decide its class, and the others that share a prefix
+#: with one of them: argparse accepts every unambiguous abbreviation.
+_SETUP_CLASS_FLAGS = ("--status", "--dry-run", "--uninstall", "--data-dir",
+                      "--antigravity", "--antigravity-hooks")
+
+
+def _setup_flag(word: str) -> "str | None":
+    name = word.partition("=")[0]
+    if name in _SETUP_CLASS_FLAGS:
+        return name
+    if len(name) < 3:
+        return None
+    found = [flag for flag in _SETUP_CLASS_FLAGS if flag.startswith(name)]
+    return found[0] if len(found) == 1 else None
+
+
+def _data_dir_refusal(kind: str, raw_argv: "list[str]",
+                      admission) -> "int | None":
+    """The exit code of a command that may not use the data folder, or None for
+    one that still runs (§4.4). The refused gate stays, so whatever runs writes
+    nothing there."""
+    moving = admission.status == "moving"
+    if kind == "hook":
+        with contextlib.suppress(Exception):
+            sys.stdin.buffer.read()    # The caller may be blocked on the pipe.
+        return 0
+    if kind == "statusline" or "data-dir" in raw_argv[:1]:
+        return None
+    if kind == "inspect" and not moving:
+        return None
+    print(_lib_data_dir.refusal_text(admission.location, moving=moving),
+          file=sys.stderr)
+    return 1 if kind == "ordinary" and "setup" in raw_argv[:1] else 3
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = sys.argv[1:] if argv is None else list(argv)
+    kind = _data_dir_command_class(raw_argv)
+    try:
+        return _run_command(argv, raw_argv, kind)
+    except _lib_data_dir.DataDirLost as exc:
+        return _data_dir_lost(kind, exc)
+    finally:
+        # The program keeps its folder locked until it ends. A caller in the
+        # same process, such as a test, gets its own state back.
+        if __name__ != "__main__":
+            _lib_data_dir.release_gate()
+
+
+def _data_dir_lost(kind: str, exc: BaseException) -> int:
+    if kind in ("hook", "statusline"):
+        return 0
+    print(str(exc), file=sys.stderr)
+    return 3
+
+
+def _run_command(argv: "list[str] | None", raw_argv: "list[str]",
+                 kind: str) -> int:
     if os.environ.get("CCTALLY_ACCEPTANCE_PROCESS_LOG"):
         # #1145 S2 §11.2: acceptance-only process log; unset, one lookup.
         import _lib_antigravity_paths
         _lib_antigravity_paths.acceptance_process_log(
             "worker" if raw_argv[:1] == ["_antigravity-quota-worker"] else "cli",
             [sys.argv[0]] + raw_argv)
+    worker = raw_argv[:1] in (["_bulk-pass"], ["_antigravity-quota-worker"],
+                              ["_antigravity-usage-capture"])
+    # #1144 S1 §6.7: a data directory equal to or inside an Antigravity store
+    # root is refused for an Antigravity selection before anything is written
+    # (the legacy-directory migration included). Only an invocation that can
+    # select Antigravity pays for the probe: realpaths, no file is opened.
+    migrates = not worker and (kind in ("ordinary", "hook", "statusline")
+                               or raw_argv[:1] == ["doctor"])
+    antigravity_overlap = migrates and _antigravity_data_dir_overlap(raw_argv)
+    refused = False
+    if kind not in ("bare", "relocate"):
+        # #1001 §4.3: before every fast path, so no process of this program
+        # reads or writes a data folder that is being moved or was replaced.
+        admission = _lib_data_dir.admit(
+            pathlib.Path.home(), _cctally_core.APP_DIR,
+            migrate=(_migrate_legacy_data_dir
+                     if migrates and not antigravity_overlap else None),
+            **_cctally_core.data_dir_request())
+        refused = admission.status not in ("admitted", "bootstrap")
+        if refused:
+            rc = _data_dir_refusal(kind, raw_argv, admission)
+            if rc is not None:
+                return rc
+        else:
+            # #1185: before every worker dispatch and fast path, so nothing in
+            # this program prices from the embedded tables first.
+            _cctally_pricing_pack.adopt()
     if raw_argv[:1] == ["_bulk-pass"]:
         # #1157 §3.3: the dashboard's exiting bulk child. Dispatched before
         # the legacy data-dir migration, banners, the update check and
@@ -3789,23 +3934,23 @@ def main(argv: list[str] | None = None) -> int:
         # update check and telemetry, under the same bounded store authority.
         import _cctally_antigravity_quota
         return _cctally_antigravity_quota.worker_main(raw_argv[1:])
-    if (raw_argv[:1] == ["setup"] and "--antigravity" in raw_argv
+    if raw_argv[:1] == ["_antigravity-usage-capture"]:
+        # Detached App/IDE hook worker that queries `agy usage --json` and
+        # folds a standard v1 receipt into the Antigravity quota store.
+        import _cctally_antigravity_quota
+        return _cctally_antigravity_quota.usage_capture_main(raw_argv[1:])
+    if (raw_argv[:1] == ["setup"]
+            and ("--antigravity" in raw_argv or "--antigravity-hooks" in raw_argv)
             and ("--status" in raw_argv or "--dry-run" in raw_argv)):
         # #1145 S2 §6.13: the read-only Antigravity setup previews run before
         # the legacy data-dir migration, banners, the update check and
         # telemetry, and write nothing anywhere.
         preview = build_parser().parse_args(argv)
-        if getattr(preview, "antigravity", False) and (
+        if (getattr(preview, "antigravity", False)
+                or getattr(preview, "antigravity_hooks", False)) and (
                 getattr(preview, "status", False) or getattr(preview, "dry_run", False)):
             import _cctally_setup
             return _cctally_setup.cmd_setup(preview)
-    # #1144 S1 §6.7: a data directory equal to or inside an Antigravity store
-    # root is refused for an Antigravity selection before anything is written
-    # (the legacy-directory migration included). Only an invocation that can
-    # select Antigravity pays for the probe: realpaths, no file is opened.
-    antigravity_overlap = _antigravity_data_dir_overlap(raw_argv)
-    if not antigravity_overlap:
-        _migrate_legacy_data_dir()
     parser = build_parser()
     args = parser.parse_args(argv)
     if antigravity_overlap:
@@ -3816,7 +3961,10 @@ def main(argv: list[str] | None = None) -> int:
                       or getattr(args, "command", None) or "cctally")
             if prefix == "setup":
                 import _lib_antigravity_paths
-                print("setup --antigravity: refusing: "
+                flag = ("--antigravity-hooks"
+                        if getattr(args, "antigravity_hooks", False)
+                        else "--antigravity")
+                print(f"setup {flag}: refusing: "
                       + _lib_antigravity_paths.PROTECTED_DATA_DIR_MESSAGE,
                       file=sys.stderr)
                 return 2
@@ -3831,7 +3979,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{prefix}: {_cctally_antigravity_ingest.OVERLAP_MESSAGE}",
                   file=sys.stderr)
             return 2
-        _migrate_legacy_data_dir()
+        if not refused:
+            _migrate_legacy_data_dir()
     # `--version` is a top-level flag that reads CHANGELOG.md's latest
     # release header (issue #24); handle BEFORE subcommand dispatch so it
     # works without a subcommand (`cctally --version`).
@@ -3855,6 +4004,11 @@ def main(argv: list[str] | None = None) -> int:
         if _cctally_core.is_preview_channel():
             base += " (preview)"
         print(base)
+        # #1001: always a second line, so a reader of the version takes the
+        # first one.
+        location = _cctally_core.data_dir_location(scan=False)
+        print(f"data folder: {_cctally_core.data_dir_shown(location)} "
+              f"({_lib_data_dir.label(location)})")
         return 0
     if not getattr(args, "func", None):
         parser.error("a subcommand is required")
@@ -3892,7 +4046,9 @@ def main(argv: list[str] | None = None) -> int:
             "process",
             owner_wait_s=_cli_owner_wait_s(getattr(args, "command", None))):
         with _cctally_core.operation_boundary("cli"):
-            rc = _dispatch_parsed_command(args)
+            rc = _dispatch_parsed_command(
+                args, quiet=refused or kind in ("bare", "relocate") or (
+                    kind == "inspect" and raw_argv[:1] != ["doctor"]))
             if rc == 0:
                 _cctally_core.check_publishable()
             return rc
@@ -3923,10 +4079,13 @@ def _cli_owner_wait_s(command: "str | None") -> "float | None":
     return _cctally_core._CLI_OWNER_MAINTENANCE_WAIT_S
 
 
-def _dispatch_parsed_command(args) -> int:
+def _dispatch_parsed_command(args, *, quiet: bool = False) -> int:
     """The parsed command's dispatch, its exit mapping and the post-command
-    hooks, under the authority `main` established."""
-    _print_migration_error_banner_if_needed(args)
+    hooks, under the authority `main` established. ``quiet`` leaves out what is
+    not the command itself: the banner, the update hooks and the retention
+    visit, which read and write the data folder (#1001 §4.4)."""
+    if not quiet:
+        _print_migration_error_banner_if_needed(args)
     try:
         rc = int(args.func(args))
         # Flush now, inside the guard, so a buffered broken pipe (small output
@@ -3936,6 +4095,8 @@ def _dispatch_parsed_command(args) -> int:
         sys.stdout.flush()
     except KeyboardInterrupt:
         return 130
+    except _lib_data_dir.DataDirLost:
+        raise    # `main` maps it (#1001 §4.4).
     except SourceCapabilityError as exc:
         # #1144 S1 spec §6.1: a typed provider refusal that escaped its
         # handler keeps its own Appendix C line and exit status.
@@ -4003,9 +4164,10 @@ def _dispatch_parsed_command(args) -> int:
         if _is_sqlite_corruption_error(exc):
             eprint(
                 "cctally: a SQLite database is corrupt — run `cctally doctor` "
-                "to identify it. For stats.db run `cctally db repair --db "
-                "stats --yes`; cache.db is re-derivable (except Antigravity "
-                "calls whose source Antigravity has deleted) via `cctally "
+                "to identify it, or `cctally doctor --deep` if that finds "
+                "nothing. For stats.db run `cctally db repair --db stats "
+                "--yes`; cache.db is re-derivable (except Antigravity calls "
+                "whose source Antigravity has deleted) via `cctally "
                 "cache-sync --rebuild`."
             )
             return 3
@@ -4028,6 +4190,8 @@ def _dispatch_parsed_command(args) -> int:
             )
         eprint(f"Error: {exc}")
         rc = 1
+    if quiet:
+        return rc
     # Post-command update hooks (spec §4.2). Best-effort: any exception
     # in the banner / background-spawn path must not perturb the parent
     # command's exit code or perceived output. Runs on both success and
@@ -4141,12 +4305,13 @@ def _post_command_update_hooks(command: str | None, args) -> None:
         # (it runs before the wrapper sets CCTALLY_DATA_DIR, so APP_DIR is
         # still cctally-dev at this point). Same rationale class as doctor.
         return
-    if command in ("_update-check", "_telemetry-beat", "_codex-quota-verify",
+    if command in ("_update-check", "_telemetry-beat", "_pricing-update",
+                   "_codex-quota-verify",
                    "_stats-epoch-rebuild", "_stats-corruption-heal",
                    "_codex-replay-drain", "_codex-prune-drain", "_artifact-retention",
                    "_statusline-continue", "_quota-index-rebuild",
                    "_codex-inventory-bootstrap", "_bulk-pass",
-                   "_antigravity-quota-worker"):
+                   "_antigravity-quota-worker", "_antigravity-usage-capture"):
         # All six hidden workers are detached and have already done their one job
         # in their own command handler; none must re-enter this hook.
         # Without the guard the ``_update-check`` worker would fall through to
@@ -4172,6 +4337,9 @@ def _post_command_update_hooks(command: str | None, args) -> None:
         sys.stderr.write(_format_update_banner(state) + "\n")
     if _is_update_check_due(config):
         _spawn_background_update_check()
+    # #1185: fetched model prices. Eligibility and the 6-hour cadence are the
+    # function's own.
+    _cctally_pricing_pack.spawn_if_due()
     # Anonymous install-count telemetry (spec 2026-07-07). Broad-but-
     # throttled, placed after the same early-returns that guard the update
     # check so it inherits every side-effect skip (read-only/no-mutation

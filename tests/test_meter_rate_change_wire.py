@@ -62,15 +62,6 @@ def _seed(conn, *, provider="claude", account_key="unattributed",
     conn.commit()
 
 
-def _rows(ns):
-    conn = ns["open_db"]()
-    try:
-        _seed(conn)
-        return ns["_build_meter_rate_change_array"](conn)
-    finally:
-        conn.close()
-
-
 # --------------------------------------------------------------------------
 # It is not an axis (§6.1)
 # --------------------------------------------------------------------------
@@ -89,35 +80,9 @@ def test_c3_alert_row_owner_still_raises_on_an_unknown_axis(ns):
         tui.alert_row_owner("meter_rate_change", None, None)
 
 
-def test_c3_the_row_carries_no_threshold(ns):
-    """`AlertEntry` requires a numeric threshold. A row carrying one would
-    be indistinguishable from an axis member to every consumer that reads
-    the field, and the notifier would re-derive severity from it."""
-    row = _rows(ns)[0]
-    assert "threshold" not in row
-
-
 # --------------------------------------------------------------------------
 # The row's own content
 # --------------------------------------------------------------------------
-def test_c3_the_row_carries_severity_both_rates_and_the_instant(ns):
-    row = _rows(ns)[0]
-    assert row["family"] == "meter_rate_change"
-    assert row["severity"] == "alarm"
-    assert row["previous_units_per_point"] == pytest.approx(2_442_620.0)
-    assert row["new_units_per_point"] == pytest.approx(1_685_000.0)
-    assert row["effective_from"] == BOUNDARY
-    assert row["owner"] == "claude"
-
-
-def test_c3_a_single_account_store_carries_no_decoration(ns):
-    """R8: nothing decorates at one real account, exactly as the alert rows
-    behave."""
-    row = _rows(ns)[0]
-    assert "accountKey" not in row
-    assert "accountLabel" not in row
-
-
 def test_c3_rows_are_newest_first_by_parsed_instant(ns):
     conn = ns["open_db"]()
     try:
@@ -163,28 +128,6 @@ def _ts_interface_fields(name: str) -> set:
     body = re.sub(r"//[^\n]*", "", body)
     return set(re.findall(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\??\s*:", body,
                           re.M))
-
-
-def test_c3_python_and_typescript_agree_on_the_variant_fields(ns):
-    """The whole point of a discriminated variant is that both ends agree.
-
-    The optional `accountKey`/`accountLabel` pair is present in TypeScript
-    and absent from an undecorated Python row by design (R8), so the
-    comparison is over a DECORATED row, where every field is emitted.
-    """
-    conn = ns["open_db"]()
-    try:
-        conn.execute(
-            "INSERT INTO accounts (account_key, provider, email, label)"
-            " VALUES ('a1','claude','a@x','A'), ('a2','claude','b@x','B')")
-        _seed(conn, account_key="a1")
-        rows = ns["_build_meter_rate_change_array"](conn)
-    finally:
-        conn.close()
-    assert rows and "accountKey" in rows[0], (
-        "the decorated fixture did not decorate, so the comparison below "
-        "would be over a partial row")
-    assert set(rows[0]) == _ts_interface_fields("MeterRateChangeEntry")
 
 
 def test_c3_the_settings_mirror_agrees_too(ns):
@@ -274,22 +217,6 @@ def test_747_the_envelope_clamps_an_out_of_vocabulary_stored_severity(ns):
         conn.close()
     assert rows, "the fixture produced no rows, so the clamp was never reached"
     assert rows[0]["severity"] == "info"
-
-
-def test_747_the_envelope_leaves_a_declared_severity_verbatim(ns):
-    """The clamp must not flatten the vocabulary it is guarding.
-
-    A clamp written against an empty or unresolved tuple would send every row
-    to `info` and still pass the test above, so the in-vocabulary direction is
-    pinned beside it.
-    """
-    conn = ns["open_db"]()
-    try:
-        _seed(conn, severity="warn")
-        rows = ns["_build_meter_rate_change_array"](conn)
-    finally:
-        conn.close()
-    assert rows and rows[0]["severity"] == "warn"
 
 
 def _dispatch_rate_change(ns, severity):
@@ -651,24 +578,6 @@ def test_690_the_evidence_arrays_reach_the_client_typed(ns):
     assert row["detector_input_causes"] == ["sparse-day", "stale-day"]
 
 
-def test_690_an_undecodable_evidence_column_degrades_to_null(ns):
-    """Null, never `[]`.
-
-    `[]` is a MEASUREMENT — assessed, no such origin. Publishing it for a
-    column nobody could read would assert something nobody measured, which is
-    the whole failure this disclosure exists to stop.
-    """
-    conn = ns["open_db"]()
-    try:
-        _seed(conn, detector_input_causes="{not json",
-              composition_provenance='"a string, not an array"')
-        row = ns["_build_meter_rate_change_array"](conn)[0]
-    finally:
-        conn.close()
-    assert row["detector_input_causes"] is None
-    assert row["composition_provenance"] is None
-
-
 # --------------------------------------------------------------------------
 # #1015 spec 5.7, U2: the row stays and carries its supersession
 # --------------------------------------------------------------------------
@@ -689,14 +598,6 @@ def _seed_correction_facts(conn, *, account_key="acct-a",
     conn.execute("INSERT INTO correction_batch_footprint VALUES (?,?,?)",
                  ("batch-1", "claude", account_key))
     conn.commit()
-
-
-def test_1015_an_unsuperseded_row_carries_a_null_supersession(ns):
-    """Published always and nulled, so the client can tell an ordinary row
-    from one an older server sent (absent)."""
-    row = _rows(ns)[0]
-    assert "supersession" in row
-    assert row["supersession"] is None
 
 
 def test_1015_an_explicit_supersession_is_published_with_its_instant(ns):

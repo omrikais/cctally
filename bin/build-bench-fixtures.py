@@ -1040,6 +1040,7 @@ PRODUCER_SOURCES = (
     "bin/_cctally_config.py",
     "bin/_cctally_core.py",
     "bin/_cctally_dashboard.py",
+    "bin/_cctally_dashboard_antigravity.py",
     "bin/_cctally_dashboard_cache_report.py",
     "bin/_cctally_dashboard_conversation.py",
     "bin/_cctally_dashboard_envelope.py",
@@ -1632,7 +1633,7 @@ def _is_generator_owned(root: pathlib.Path) -> bool:
 
     Either it carries the sentinel, or it holds NONE of the paths the clear
     would remove. The predicate is scoped to what is actually destroyed rather
-    than to "is the directory empty": `bin/cctally-bench-test` legitimately
+    than to "is the directory empty": a harness legitimately
     passes a `mktemp -d` root into which it has already written its own stderr
     log, and refusing that would have made the guard reject a caller it has no
     quarrel with. An unrelated file in the root is neither read nor deleted.
@@ -2350,9 +2351,7 @@ def validate_corpus(conn: sqlite3.Connection, scale: str) -> dict:
     # `_resolve_codex_weekly_cycle` still raises, and then the per-cycle
     # accounting read this corpus exists to exercise is never called at all.
     # Asserted on the stored anchors rather than by building a snapshot, so the
-    # generator keeps no dependency on the dashboard source layer; the realised
-    # end-to-end property is asserted by
-    # tests/test_bench_corpus_discriminators.py against a real build.
+    # generator keeps no dependency on the dashboard source layer.
     # The REALISED classification, through the same three kernel calls a reader
     # makes: build_history -> select_baseline -> codex_history_is_model_scoped.
     #

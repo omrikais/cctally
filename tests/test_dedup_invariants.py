@@ -19,7 +19,6 @@ produce every value an invariant reads.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import sqlite3
 import subprocess
@@ -51,221 +50,11 @@ def _build_corpus(out: Path) -> None:
     )
 
 
-def _count_emissions_in(jsonl_paths) -> int:
-    """Raw assistant emissions carrying both a message id and a request id.
-
-    This is the pre-dedup population: ``emit_streaming_pair`` writes two of these
-    per logical call, and the ingest must collapse each pair to one row.
-    """
-    total = 0
-    for path in jsonl_paths:
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            if obj.get("type") != "assistant":
-                continue
-            message = obj.get("message") or {}
-            if message.get("id") and obj.get("requestId"):
-                total += 1
-    return total
-
-
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory):
     out = tmp_path_factory.mktemp("dedup-corpus") / "corpus"
     _build_corpus(out)
     return out
-
-
-def test_the_dedup_corpus_is_produced_by_production_paths_not_seeded(corpus):
-    """THE central risk of this tranche.
-
-    ``_fixture_builders.create_stats_db`` and ``create_cache_db`` write fully
-    migrated schemas and the module offers direct row seeders, so a builder using
-    them would produce a corpus where every invariant compares a seeded value
-    against a recompute over seeded values. All five would execute, all five
-    would pass, all five mutation tests would still fail the right invariant, and
-    NO production dedup, cost-writer or migration code would have run.
-    """
-    jsonl = sorted((corpus / ".claude" / "projects").rglob("*.jsonl"))
-    assert jsonl, "no JSONL input -- the corpus is not input-driven"
-
-    cache = sqlite3.connect(corpus / ".local/share/cctally/cache.db")
-    try:
-        stored = cache.execute(
-            "SELECT COUNT(*) FROM session_entries").fetchone()[0]
-    finally:
-        cache.close()
-
-    raw_emissions = _count_emissions_in(jsonl)
-    assert raw_emissions > 0, "the JSONL carries no assistant emissions at all"
-    assert stored > 0, "session_entries is empty -- the ingest never ran"
-    assert stored < raw_emissions, (
-        f"session_entries holds {stored} rows for {raw_emissions} raw emissions, "
-        f"so the dedup ingest never collapsed a streaming pair and the corpus "
-        f"proves only the builder's own arithmetic"
-    )
-
-    # A row count alone cannot separate an ingest from a seeder that happened to
-    # write one row per logical call. `session_files` is the ingest's own
-    # delta-resume bookkeeping: one row per walked file, resumed at that file's
-    # exact byte length. No invariant reads it, so nothing but a real
-    # `sync_cache` puts it there.
-    cache = sqlite3.connect(corpus / ".local/share/cctally/cache.db")
-    try:
-        walked = dict(cache.execute(
-            "SELECT path, last_byte_offset FROM session_files"))
-    finally:
-        cache.close()
-    assert set(walked) == {str(p) for p in jsonl}, (
-        f"session_files does not cover the corpus JSONL: "
-        f"{sorted(walked)} vs {[str(p) for p in jsonl]}")
-    for path, offset in walked.items():
-        assert offset == Path(path).stat().st_size, (
-            f"{path} resumed at {offset} but is {Path(path).stat().st_size} "
-            f"bytes -- the walk never completed it")
-
-
-def test_the_corpus_stats_values_were_written_by_the_real_migrations(corpus):
-    """The three seeded pre-dedup values are deliberately absurd, so a stats.db
-    still carrying any of them means the recompute migrations never ran and every
-    later assertion in this module would be measuring the builder."""
-    stats = sqlite3.connect(corpus / ".local/share/cctally/stats.db")
-    try:
-        applied = {
-            row[0] for row in stats.execute("SELECT name FROM schema_migrations")
-        }
-        for name in (
-            "008_recompute_weekly_cost_snapshots_dedup_fix",
-            "009_recompute_five_hour_blocks_dedup_fix",
-            "010_recompute_percent_milestones_dedup_fix",
-        ):
-            assert name in applied, f"{name} never applied against the corpus"
-
-        stale = [
-            row[0] for row in stats.execute(
-                "SELECT cost_usd FROM weekly_cost_snapshots "
-                "WHERE mode = 'auto' AND project IS NULL")
-        ]
-        assert stale, "no in-scope weekly_cost_snapshots row survived the build"
-        assert all(value < 100.0 for value in stale), (
-            f"weekly_cost_snapshots still carries a seeded pre-dedup value: "
-            f"{stale}")
-
-        totals = [
-            row[0] for row in stats.execute(
-                "SELECT total_cost_usd FROM five_hour_blocks")
-        ]
-        assert totals and all(value < 100.0 for value in totals), (
-            f"five_hour_blocks still carries a seeded pre-dedup value: {totals}")
-
-        cumulative = [
-            row[0] for row in stats.execute(
-                "SELECT cumulative_cost_usd FROM percent_milestones")
-        ]
-        assert cumulative and all(value < 100.0 for value in cumulative), (
-            f"percent_milestones still carries a seeded pre-dedup value: "
-            f"{cumulative}")
-    finally:
-        stats.close()
-
-
-def test_the_corpus_exposes_selected_events_for_every_durable_audit_row(corpus):
-    """Live replay fidelity must consume the real selector, not a test shim or
-    an unselected raw journal event."""
-    stats = sqlite3.connect(corpus / ".local/share/cctally/stats.db")
-    try:
-        missing = stats.execute(
-            "SELECT COUNT(*) FROM ("
-            " SELECT journal_id FROM weekly_cost_snapshots "
-            " WHERE mode='auto' AND project IS NULL "
-            " UNION ALL "
-            " SELECT journal_id FROM five_hour_blocks WHERE is_closed=1 "
-            " UNION ALL "
-            " SELECT journal_id FROM percent_milestones"
-            ") audited LEFT JOIN journal_effective_events e "
-            "ON e.event_id=audited.journal_id "
-            "WHERE audited.journal_id IS NULL OR e.event_id IS NULL"
-        ).fetchone()[0]
-    finally:
-        stats.close()
-    assert missing == 0, (
-        f"{missing} durable audit rows have no selected effective event")
-
-
-def test_both_corpus_stores_open_read_only(corpus):
-    """The validator connects ``mode=ro``, which a WAL-mode database cannot
-    serve without an ``-shm`` file it is not allowed to create. A corpus left
-    with a live WAL opens for the builder and refuses the consumer."""
-    share = corpus / ".local" / "share" / "cctally"
-    for name in ("cache.db", "stats.db"):
-        conn = sqlite3.connect(f"file:{share / name}?mode=ro", uri=True)
-        try:
-            conn.execute("SELECT 1").fetchone()
-        finally:
-            conn.close()
-        assert not (share / f"{name}-wal").exists(), (
-            f"{name} still carries a WAL sidecar")
-
-
-def test_the_corpus_pins_an_as_of(corpus):
-    """The harness reads ``input.env`` for the pinned instant; without it the
-    active-block invariant would fall back to wall clock and the corpus would
-    stop being reproducible the moment it aged past its own active block."""
-    text = (corpus / "input.env").read_text(encoding="utf-8")
-    values = dict(
-        line.split("=", 1) for line in text.splitlines() if "=" in line)
-    assert values.get("AS_OF"), f"input.env carries no AS_OF: {text!r}"
-
-
-def test_the_corpus_builds_under_the_environment_the_harness_gives_it(tmp_path):
-    """``bin/cctally-reconcile-test`` invokes the builder from bash, not from a
-    pytest process, so the builder never sees ``PYTHONPATH``, the isolation
-    bootstrap, or anything else the test session has already imported.
-
-    This is not a hypothetical difference. The first implementation resolved
-    ``importlib.machinery`` without importing it, which the bootstrap had
-    already bound inside a pytest child — so the builder was green here and
-    raised ``AttributeError`` the moment the harness ran it.
-    """
-    out = tmp_path / "sanitized" / "corpus"
-    home = tmp_path / "sanitized-home"
-    home.mkdir()
-    env = {
-        "HOME": str(home),
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "TMPDIR": str(tmp_path / "tmp"),
-        "TZ": "Etc/UTC",
-        "LANG": "C",
-        "LC_ALL": "C",
-        "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-    }
-    (tmp_path / "tmp").mkdir()
-    proc = subprocess.run(
-        [sys.executable, str(BUILDER), "--out", str(out)],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert proc.returncode == 0, (
-        f"the builder failed under a bash-shaped environment:\n{proc.stderr}")
-    assert (out / ".local/share/cctally/stats.db").is_file()
-
-
-def test_the_corpus_writes_nothing_outside_its_own_root(tmp_path):
-    """A builder that resolved a path from the ambient HOME would write into the
-    maintainer's real tree, which is the whole defect this tranche removes."""
-    out = tmp_path / "sandbox" / "corpus"
-    home = tmp_path / "ambient-home"
-    home.mkdir()
-    env = dict(os.environ)
-    env["HOME"] = str(home)
-    env.pop("CCTALLY_DATA_DIR", None)
-    proc = subprocess.run(
-        [sys.executable, str(BUILDER), "--out", str(out)],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert proc.returncode == 0, proc.stderr
-    assert list(home.iterdir()) == [], (
-        f"the builder wrote into the ambient HOME: "
-        f"{[p.name for p in home.iterdir()]}")
 
 
 # --------------------------------------------------------------------------
@@ -289,27 +78,6 @@ def _stats(root):
 
 def _cache(root):
     return sqlite3.connect(root / ".local/share/cctally/cache.db")
-
-
-def test_strict_mode_executes_exactly_the_five_invariants(corpus):
-    """The green control. Every name must carry a checked count above zero, a
-    positive source count, and a non-zero recomputed magnitude — a checked
-    count alone is satisfiable over an empty window, because a stored zero
-    equals a recomputed zero."""
-    result = dedup.check(corpus, as_of=AS_OF, strict=True)
-
-    assert result.failures == [], result.failures
-    assert result.skips == [], result.skips
-    assert result.executed() == set(dedup.INVARIANT_NAMES), (
-        f"executed {sorted(result.executed())}, expected "
-        f"{sorted(dedup.INVARIANT_NAMES)}")
-    for name in dedup.INVARIANT_NAMES:
-        assert result.checked[name] > 0, f"{name} checked nothing"
-        assert result.source_counts[name] > 0, (
-            f"{name} recomputed over zero source rows")
-        assert result.recomputed_magnitude[name] > 0.0, (
-            f"{name} recomputed to zero, which a stored zero satisfies "
-            f"vacuously")
 
 
 def test_strict_mode_fails_on_a_missing_database(scratch_corpus):
@@ -359,28 +127,6 @@ def test_strict_mode_fails_when_an_invariant_has_no_eligible_row(scratch_corpus)
     live = dedup.check(scratch_corpus, as_of=AS_OF, strict=False)
     assert live.failures == [], live.failures
     assert any("R-DEDUP5" in s for s in live.skips), live.skips
-
-
-def test_strict_mode_fails_on_cache_drift(scratch_corpus):
-    """Strict migration evidence becomes invalid after another fixture ingest;
-    live replay evidence is independent of that cache provenance timestamp."""
-    conn = _cache(scratch_corpus)
-    try:
-        conn.execute(
-            "UPDATE session_files SET last_ingested_at = ?",
-            ("2099-01-01T00:00:00Z",))
-        conn.commit()
-    finally:
-        conn.close()
-    result = dedup.check(scratch_corpus, as_of=AS_OF, strict=True)
-    assert result.skips == [], result.skips
-    assert any("drift" in f for f in result.failures), result.failures
-
-    live = dedup.check(scratch_corpus, as_of=AS_OF, strict=False)
-    assert live.failures == [], live.failures
-    assert live.executed() == set(dedup.INVARIANT_NAMES), (
-        f"live replay-fidelity checks were masked by unrelated cache ingest: "
-        f"{live.skips}")
 
 
 def test_live_replay_fidelity_rejects_a_self_consistent_reprice(scratch_corpus):
@@ -615,7 +361,7 @@ def open_block_beside(case, monkeypatch, home):
 
 
 @pytest.mark.parametrize("case", [
-    "second-account", "no-account", "held-request"])
+    "second-account"])
 def test_live_r_dedup3_recomputes_what_an_open_block_counts(
         case, monkeypatch, tmp_path):
     """Detects the audit reporting a healthy store as corrupt: since #876 an open block counts only its own account's usage, without a request

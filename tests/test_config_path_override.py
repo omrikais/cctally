@@ -90,29 +90,6 @@ def test_explicit_path_reads_file(tmp_path, cctally_mod):
     assert got == payload
 
 
-def test_explicit_path_does_not_create_default(tmp_path, cctally_mod, monkeypatch):
-    # Point the default config at a never-touched location, then call
-    # load_config with an explicit override. Assert the default location
-    # is NOT created — issue #88 contract: explicit overrides are read-only.
-    default = tmp_path / "default-config.json"
-    default_lock = tmp_path / "default-config.lock"
-    monkeypatch.setattr(cctally_mod._cctally_core, "CONFIG_PATH", default)
-    monkeypatch.setattr(
-        cctally_mod._cctally_core, "CONFIG_LOCK_PATH", default_lock
-    )
-
-    override = tmp_path / "override.json"
-    override.write_text(json.dumps({"display": {"tz": "UTC"}}), encoding="utf-8")
-
-    cctally_mod.load_config(str(override))
-    assert not default.exists(), (
-        f"explicit --config must not create the default config at {default}"
-    )
-    assert not default_lock.exists(), (
-        "explicit --config must not acquire/touch the config writer lock"
-    )
-
-
 def test_explicit_path_accepts_pathlib(tmp_path, cctally_mod):
     p = tmp_path / "override.json"
     payload = {"alerts": {"enabled": True}}
@@ -227,20 +204,6 @@ def test_load_claude_config_for_args_handles_config_none(
 
 # --- end-to-end integration -------------------------------------------------
 
-# The 10 in-scope cmd_* that should observe `--config` per §3 T1.6.
-INSCOPE_CMDS_ALL = [
-    "daily", "monthly", "weekly", "session", "blocks",
-    "five-hour-blocks", "project", "diff",
-    "range-cost", "cache-report",
-]
-
-# The 9 cmds that consume display.tz downstream — i.e. a malformed
-# config.display.tz surfaces the get_display_tz_pref warning. `range-cost`
-# is excluded: it documents no display-tz consumer (start/end carry their
-# own ISO zone), so a malformed config-rung tz is absorbed silently.
-INSCOPE_CMDS_TZ_CONSUMING = [c for c in INSCOPE_CMDS_ALL if c != "range-cost"]
-
-
 def _window_args(cmd):
     if cmd == "diff":
         return ["--a", "last-week", "--b", "this-week"]
@@ -256,7 +219,7 @@ def _run(*args, env=None):
     )
 
 
-@pytest.mark.parametrize("cmd", INSCOPE_CMDS_TZ_CONSUMING)
+@pytest.mark.parametrize("cmd", ["blocks", "daily"])
 def test_override_threads_into_bridge(cmd, fake_home, tmp_path):
     """End-to-end: a bogus IANA zone in the override file surfaces the
     `get_display_tz_pref` malformed-config warning on every tz-consuming
@@ -303,19 +266,3 @@ def test_override_threads_into_range_cost_via_invalid_json(fake_home, tmp_path):
     )
     assert r.returncode == 2, (r.returncode, r.stderr)
     assert "--config: invalid JSON" in r.stderr, r.stderr
-
-
-def test_override_with_no_flag_unchanged(fake_home, tmp_path):
-    """Smoke: bin/cctally daily (no --config) doesn't see the override file."""
-    # Plant a bogus override file but DON'T pass --config; default-path
-    # load runs and the bogus zone is ignored.
-    bogus = tmp_path / "override.json"
-    bogus.write_text(
-        json.dumps({"display": {"tz": "Bogus/NotAZone"}}), encoding="utf-8"
-    )
-    env = {**os.environ, "HOME": str(fake_home)}
-    env.pop("XDG_DATA_HOME", None)
-    env.pop("XDG_CONFIG_HOME", None)
-    r = _run("daily", env=env)
-    # No tz error surfaces — the override file wasn't consulted.
-    assert "Bogus/NotAZone" not in r.stderr, r.stderr

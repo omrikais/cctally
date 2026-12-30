@@ -404,9 +404,10 @@ def test_1179_only_a_rebuild_nobody_runs_reads_as_failed(ns, monkeypatch):
 def test_1179_a_failed_walk_carries_its_own_panels_ids(ns, monkeypatch):
     """Detects: a failed first walk whose defaulted panels read as empty,
     with a source bundle or without one; a held generation that loses its own
-    failed reads or takes the live build's; a freeze that hides a failed live
-    read (alerts are read from stats on every build); and a persisted freeze
-    that breaks an older binary."""
+    failed reads, or its Blocks rows' anchors (#1168), or takes the live
+    build's; a freeze that hides a failed live read (alerts are read from
+    stats on every build); and a persisted freeze that breaks an older
+    binary."""
     import _cctally_read_model_serving as serving
     tui = ns["_cctally_tui"]
     seed = _1179_seed(ns)
@@ -422,9 +423,11 @@ def test_1179_a_failed_walk_carries_its_own_panels_ids(ns, monkeypatch):
                 list(held.panel_read_failures))
         serving.reset_process_state()
         prior = dataclasses.replace(
-            seed, panel_read_failures=("alerts", "sessions"))
+            seed, panel_read_failures=("alerts", "sessions"),
+            blocks_panel_anchors=(("held",), (), ()))
         live = dataclasses.replace(
-            seed, panel_read_failures=("milestones", "trend"))
+            seed, panel_read_failures=("milestones", "trend"),
+            blocks_panel_anchors=(("live",), (), ()))
         serving.note_walk_failed("claude", dataclasses.replace(
             prior, source_bundle=dataclasses.replace(
                 seed.source_bundle, sources={
@@ -432,8 +435,9 @@ def test_1179_a_failed_walk_carries_its_own_panels_ids(ns, monkeypatch):
                                               data={})
                     for name, state in seed.source_bundle.sources.items()})),
             sync_error="e", prior_sync_at=None, coherent=True)
-        assert serving.retain_failed(live).panel_read_failures == (
-            "milestones", "sessions")
+        held = serving.retain_failed(live)
+        assert held.panel_read_failures == ("milestones", "sessions")
+        assert held.blocks_panel_anchors == (("held",), (), ())
         freeze = serving._FAILED["claude"].freeze
         # An older binary replaces the frame's fields with the payload's
         # panels, so a name it does not know there ends its every build.
@@ -455,6 +459,57 @@ def test_1179_a_failed_walk_carries_its_own_panels_ids(ns, monkeypatch):
             freeze, panels=older)}).panel_read_failures == ("milestones",)
     finally:
         serving.reset_process_state()
+
+
+def test_1168_a_frozen_listing_keeps_its_anchors(ns):
+    """Detects: opening a Blocks row after a restart or during a rebuild
+    answers that the listing changed, or another block's cost, because the
+    held listing lost the 5-hour anchors it was grouped with or took those of
+    the listing beside it; and an older binary's payload served under the live
+    build's anchors."""
+    import _cctally_read_model_serving as serving
+    from _lib_blocks import pack_recorded_anchors, unpack_recorded_anchors
+
+    def anchors(day):
+        reset = dt.datetime(2026, 12, day, 10, 20, tzinfo=dt.timezone.utc)
+        start = reset - dt.timedelta(hours=5)
+        exact = (start, reset + dt.timedelta(seconds=7))
+        zone = dt.timezone(dt.timedelta(hours=2))
+        grouped = {"recorded_windows": [reset],
+                   "block_start_overrides": {reset: start},
+                   "canonical_intervals": {reset: exact}}
+        packed = pack_recorded_anchors(
+            [reset.astimezone(zone)], {reset: start.astimezone(zone)},
+            {reset: exact})
+        assert unpack_recorded_anchors(packed) == grouped
+        assert packed[0][0].tzinfo is dt.timezone.utc
+        return packed
+
+    key = ns["_cctally_tui"]._CLAUDE_BLOCK_ANCHORS_KEY
+    seed = _1179_seed(ns)
+    listed, current, live = anchors(20), anchors(21), anchors(22)
+    state = dataclasses.replace(
+        seed.source_bundle.sources["claude"], data_version="gen", data={},
+        clock_data={key: listed})
+    panels = serving._frame_panels(
+        dataclasses.replace(seed, blocks_panel_anchors=current))
+    building = dataclasses.replace(seed, blocks_panel_anchors=live)
+
+    def served(payload):
+        held, held_panels, _legs = serving.decode_payload("claude", payload)
+        snap = serving._apply(building, {"claude": serving.Freeze(
+            "claude", "t", held, held_panels)})
+        return (held.clock_data[key], snap.blocks_panel_anchors,
+                snap.source_bundle.sources["claude"].clock_data[key])
+
+    payload = serving.encode_payload("claude", state, panels)
+    assert served(payload) == (listed, current, listed)
+    older = {k: v for k, v in json.loads(payload).items()
+             if k != "blocks_panel_anchors"}
+    assert served(json.dumps(older).encode()) == (listed, None, listed)
+    # Nothing to serve while the rows are refilled: no rows, no anchors.
+    assert serving._apply(building, {"claude": serving.Freeze(
+        "claude", "t", None, None)}).blocks_panel_anchors is None
 
 
 def test_1179_a_failed_rate_change_read_is_flagged_and_recovers(

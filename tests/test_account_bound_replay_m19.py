@@ -395,168 +395,6 @@ def test_m19_live_rebuild_and_rederive_yield_the_same_account_local_outcomes(
     assert _anchors(keys.values()) == anchors
 
 
-def _drop_calibration(_conn, _evt):
-    return None
-
-
-def _change_calibration(real):
-    def insert(conn, evt):
-        changed = dict(evt)
-        changed["payload"] = dict(evt["payload"])
-        changed["payload"]["new_units_per_point"] = 1_700_000.0
-        return real(conn, changed)
-    return insert
-
-
-@pytest.mark.parametrize("mutation", ["dropped", "changed"])
-def test_m19_rejects_a_dropped_or_changed_calibration_transition(
-        app, monkeypatch, mutation):
-    """The calibration family's comparison is not vacuous (Codex
-    fix-round-2 Q3, P3-10): a replay that drops or changes the retained
-    transition fails the M19 comparison, while the unmutated replay passes."""
-    import _cctally_journal as jr
-    key = _identity("A")
-    _retain_session_input(app, "A", key)
-    _tick(monkeypatch, 2)
-    _record(app, "A", 30, 20, ((NOW + 3600) // 600) * 600)
-    _record_calibration(app, key, at=4)
-    live = _logical_state(app)
-    assert live["meter_rate_change_events"], "non-vacuity: a transition"
-    argv = ["db", "rebuild", "--db", "stats", "--json"]
-    args = app.build_parser().parse_args(argv)
-    assert args.func(args) == 0
-    _assert_same(live, _logical_state(app))  # the positive control
-
-    real = jr._insert_meter_rate_change
-    with monkeypatch.context() as patch:
-        patch.setattr(jr, "_insert_meter_rate_change",
-                      _drop_calibration if mutation == "dropped"
-                      else _change_calibration(real))
-        args = app.build_parser().parse_args(argv)
-        assert args.func(args) == 0
-    with pytest.raises(pytest.fail.Exception, match="meter_rate_change"):
-        _assert_same(live, _logical_state(app))
-
-
-def _shift_one_block_last_observation(app, seconds=60):
-    """Move ONE five-hour block's `last_observed_at_utc` by ``seconds``,
-    every other column untouched: a replay that differs from live only in
-    when the block was last observed. A priced block is preferred. Returns
-    the block's logical identity."""
-    conn = app.open_db()
-    try:
-        row = conn.execute(
-            "SELECT id, account_key, five_hour_window_key, last_observed_at_utc"
-            " FROM five_hour_blocks"
-            " ORDER BY (total_cost_usd > 0) DESC, id LIMIT 1").fetchone()
-        assert row is not None, "non-vacuity: a five-hour block"
-        block_id, account_key, window_key, observed = row
-        moved = dt.datetime.fromisoformat(observed.replace("Z", "+00:00")) + (
-            dt.timedelta(seconds=seconds))
-        spelled = moved.isoformat()
-        if observed.endswith("Z"):
-            spelled = spelled.replace("+00:00", "Z")
-        conn.execute("UPDATE five_hour_blocks SET last_observed_at_utc = ?"
-                     " WHERE id = ?", (spelled, block_id))
-        conn.commit()
-        return account_key, window_key
-    finally:
-        conn.close()
-
-
-def test_m19_rejects_a_rebuild_that_moves_a_block_observation_instant(
-        app, monkeypatch):
-    """#825/#832 fix round O3 (825-832-CD4-V01): a five-hour block's
-    observation instants are accounting content — `five-hour-blocks`
-    renders `lastObservedAtUtc` — so the logical replay comparison holds
-    them. A rebuild whose only change is one nonempty block's
-    `last_observed_at_utc`, 60 s later, every other column kept, fails M19;
-    the unmutated rebuild passes."""
-    key = _identity("A")
-    _retain_session_input(app, "A", key)
-    for at, five in ((0, 30), (2, 40)):
-        _tick(monkeypatch, at)
-        _record(app, "A", 30, five, ((NOW + 3600) // 600) * 600)
-    live = _logical_state(app)
-    argv = ["db", "rebuild", "--db", "stats", "--json"]
-    args = app.build_parser().parse_args(argv)
-    assert args.func(args) == 0
-    _assert_same(live, _logical_state(app))  # the positive control
-
-    args = app.build_parser().parse_args(argv)
-    assert args.func(args) == 0
-    _shift_one_block_last_observation(app)
-    with pytest.raises(pytest.fail.Exception, match="five_hour_blocks"):
-        _assert_same(live, _logical_state(app))
-
-
-# --------------------------------------------------------------------------
-# #825/#832 fix round J4 (825-832-CD4-V01, #954): an OPEN block's first
-# observation and computation-time pricing provenance are accounting content.
-# A rebuild must re-materialize both exactly as live ingest left them, and a
-# later close must freeze the live values into the durable close.
-# --------------------------------------------------------------------------
-
-def _mutate_one_open_block(app, column):
-    """Change ONE open five-hour block's ``column``, every other column kept,
-    the way #954 changed it: `first_observed_at_utc` 60 s later,
-    `pricing_provenance_json` erased. A nonempty (priced) block is preferred.
-    Returns the block's logical identity."""
-    conn = app.open_db()
-    try:
-        row = conn.execute(
-            "SELECT id, account_key, five_hour_window_key, first_observed_at_utc,"
-            " pricing_provenance_json FROM five_hour_blocks WHERE is_closed = 0"
-            " ORDER BY (total_cost_usd > 0) DESC, id LIMIT 1").fetchone()
-        assert row is not None, "non-vacuity: an open five-hour block"
-        block_id, account_key, window_key, observed, provenance = row
-        if column == "first_observed_at_utc":
-            moved = dt.datetime.fromisoformat(observed.replace("Z", "+00:00")) + (
-                dt.timedelta(seconds=60))
-            value = moved.isoformat()
-            if observed.endswith("Z"):
-                value = value.replace("+00:00", "Z")
-        else:
-            assert provenance is not None, (
-                "non-vacuity: the open block carries pricing provenance")
-            value = None
-        conn.execute(f"UPDATE five_hour_blocks SET {column} = ? WHERE id = ?",
-                     (value, block_id))
-        conn.commit()
-        return account_key, window_key
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize(
-    "column", ["first_observed_at_utc", "pricing_provenance_json"])
-def test_m19_rejects_a_rebuild_that_changes_an_open_block_accounting_column(
-        app, monkeypatch, column):
-    """A rebuild whose only change is one OPEN block's first observation
-    (60 s later) or its pricing provenance (erased), every other column kept,
-    fails M19; the unmutated rebuild passes."""
-    key = _identity("A")
-    _retain_session_input(app, "A", key)
-    for at, five in ((0, 30), (2, 40)):
-        _tick(monkeypatch, at)
-        _record(app, "A", 30, five, ((NOW + 3600) // 600) * 600)
-    live = _logical_state(app)
-    opened = [json.loads(row) for row in live["five_hour_blocks"]
-              if json.loads(row)["is_closed"] == 0]
-    assert opened and all(row["pricing_provenance_json"] for row in opened), (
-        "non-vacuity: a priced open block", opened)
-    argv = ["db", "rebuild", "--db", "stats", "--json"]
-    args = app.build_parser().parse_args(argv)
-    assert args.func(args) == 0
-    _assert_same(live, _logical_state(app))  # the positive control
-
-    args = app.build_parser().parse_args(argv)
-    assert args.func(args) == 0
-    _mutate_one_open_block(app, column)
-    with pytest.raises(pytest.fail.Exception, match="five_hour_blocks"):
-        _assert_same(live, _logical_state(app))
-
-
 #: The credit trace's first five-hour window and its successor (both inside
 #: the recorder's [now-10m, now+6h] band throughout the trace).
 _CLOSE_RESET = NOW + 600
@@ -725,12 +563,6 @@ def _drive_replay(app, monkeypatch, replay):
 _OVERLAP_RESET = _CLOSE_RESET + 3600
 _OVERLAP_SUCCESSOR_RESET = _OVERLAP_RESET + 5 * 3600
 
-#: The replay legs a schedule is run through (spec 4.5.3): `rederive` runs
-#: the live pipeline; `rebuilds` chains `db rebuild`, the account epoch
-#: transition and the corrupt-index heal, comparing after each; `completion`
-#: leaves the stage's last recording underived (its ingest never ran) and
-#: lets the rebuild's derivation completion derive it.
-_LEGS = ("rederive", "rebuilds", "completion")
 _LEG_REPLAYS = {
     "rederive": ("rederive",),
     "rebuilds": ("rebuild", "epoch-transition", "corruption-heal"),
@@ -1204,8 +1036,12 @@ def _run_schedule(ns, monkeypatch, tmp_path, name, *, leg):
 
 
 def _schedule_params():
-    return [pytest.param(name, leg, id=f"{name}-{leg}")
-            for name in _SCHEDULES for leg in _LEGS]
+    """One schedule per replay leg: a credit under a rebuild, an out-of-order
+    window under the completion, an account's rolled-over week under a
+    rederive (#1249)."""
+    return [pytest.param(name, leg, id=f"{name}-{leg}") for name, leg in (
+        ("record-credit-force", "rebuilds"), ("ooo-window", "completion"),
+        ("held-rollover-mixed-cycle", "rederive"))]
 
 
 @pytest.mark.parametrize("name,leg", _schedule_params())

@@ -16,6 +16,21 @@
                 },
                 {
                     "details": {
+                        "defaultPath": "$HOME/.local/share/cctally",
+                        "folder": "$HOME/.local/share/cctally",
+                        "leftovers": [],
+                        "retainedCopies": [],
+                        "source": "default",
+                        "state": "default",
+                        "unfinishedMove": null
+                    },
+                    "id": "install.data_dir",
+                    "severity": "ok",
+                    "summary": "$HOME/.local/share/cctally (default)",
+                    "title": "Data folder"
+                },
+                {
+                    "details": {
                         "channel": "stable"
                     },
                     "id": "install.update_channel",
@@ -1420,7 +1435,7 @@
     "overall": {
         "counts": {
             "fail": 3,
-            "ok": 62,
+            "ok": 63,
             "warn": 10
         },
         "severity": "fail"

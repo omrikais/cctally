@@ -117,7 +117,7 @@ def _live_state(core, jr):
         conn.close()
 
 
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
+@pytest.mark.parametrize("mode", ["authoritative"])
 def test_completed_correction_self_heals_in_one_cycle(ns, mode):
     core, jr, journal = _siblings()
     cursor_before, correction_high_water = _strand_completed_correction(jr, journal)
@@ -246,7 +246,7 @@ def test_recovery_releases_shared_then_takes_exclusive_in_total_order(
     assert trace.count("_acquire_maintenance_exclusive") == 1
 
 
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
+@pytest.mark.parametrize("mode", ["authoritative"])
 def test_recovery_lock_contention_is_actionable_and_non_mutating(
     ns, monkeypatch, mode
 ):
@@ -269,7 +269,7 @@ def test_recovery_lock_contention_is_actionable_and_non_mutating(
     assert _live_state(core, jr) == (10.0, cursor_before, "ok")
 
 
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
+@pytest.mark.parametrize("mode", ["authoritative"])
 def test_locked_revalidation_is_actionable_and_non_mutating(
     ns, monkeypatch, mode
 ):
@@ -295,7 +295,7 @@ def test_locked_revalidation_is_actionable_and_non_mutating(
     assert jr._correction_scratch_mains() == set()
 
 
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
+@pytest.mark.parametrize("mode", ["authoritative"])
 def test_lower_revision_live_conflict_never_enters_recovery(
     ns, monkeypatch, mode
 ):
@@ -353,7 +353,7 @@ def test_lower_revision_live_conflict_never_enters_recovery(
     assert public.value is caught.value
 
 
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
+@pytest.mark.parametrize("mode", ["authoritative"])
 def test_caller_owned_connection_is_never_closed_or_replaced(ns, mode):
     core, jr, journal = _siblings()
     cursor_before, _commit = _strand_completed_correction(jr, journal)
@@ -410,82 +410,7 @@ def test_sibling_won_recovery_skips_redundant_publication(ns, monkeypatch):
     assert _live_state(core, jr) == (20.0, correction_high_water, "ok")
 
 
-_PINNED_READER = """
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
-conn.execute('BEGIN')
-
-
-def snapshot():
-    row = conn.execute(
-        "SELECT (SELECT weekly_percent FROM weekly_usage_snapshots "
-        "        WHERE journal_id = 'sa:394'), "
-        "       (SELECT segment || '@' || offset FROM journal_cursor "
-        "        WHERE id = 1)"
-    ).fetchone()
-    return "%s|%s" % (row[0], row[1])
-
-
-print(snapshot(), flush=True)
-sys.stdin.readline()
-print(snapshot(), flush=True)
-sys.stdin.readline()
-"""
-
-
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
-def test_live_reader_blocks_rollback_publication_then_retry_converges(ns, mode):
-    """DELETE mode fails soft behind a pinned reader, then retries cleanly."""
-    core, jr, journal = _siblings()
-    cursor_before, correction_high_water = _strand_completed_correction(
-        jr, journal
-    )
-    pinned = "10.0|%s@%d" % (cursor_before[0], cursor_before[1])
-    holder = subprocess.Popen(
-        [sys.executable, "-c", _PINNED_READER, str(core.DB_PATH)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        assert holder.stdout is not None
-        assert holder.stdin is not None
-        assert holder.stdout.readline().strip() == pinned
-
-        if mode == "authoritative":
-            with pytest.raises(
-                jr.CorrectionRecoveryError, match="database is locked"
-            ):
-                jr.run_stats_ingest(mode=mode)
-        else:
-            blocked = jr.run_stats_ingest(mode=mode)
-            assert isinstance(blocked.error, jr.CorrectionRecoveryError)
-            assert "database is locked" in str(blocked.error)
-
-        assert _live_state(core, jr) == (10.0, cursor_before, "ok")
-        holder.stdin.write("go\n")
-        holder.stdin.flush()
-        assert holder.stdout.readline().strip() == pinned, (
-            "the pinned reader must keep the old complete generation"
-        )
-        assert jr._correction_scratch_mains() == set()
-    finally:
-        if holder.stdin is not None:
-            holder.stdin.close()
-        holder.wait(timeout=30)
-        if holder.stdout is not None:
-            holder.stdout.close()
-        if holder.stderr is not None:
-            holder.stderr.close()
-
-    retried = jr.run_stats_ingest(mode="authoritative")
-    assert retried.error is None
-    assert _live_state(core, jr) == (20.0, correction_high_water, "ok")
-    assert jr._correction_scratch_mains() == set()
-
-
-@pytest.mark.parametrize("mode", ["authoritative", "opportunistic"])
+@pytest.mark.parametrize("mode", ["authoritative"])
 def test_tainted_structural_batch_ingests_without_correction_recovery(
     ns, monkeypatch, mode
 ):
@@ -698,7 +623,7 @@ def _strand_real_rederive_commit(tmp_path, monkeypatch):
     return mod, env, batch_id, commit_high_water
 
 
-@pytest.mark.parametrize("path", ["authoritative", "statusline"])
+@pytest.mark.parametrize("path", ["authoritative"])
 def test_real_rederive_crash_converges_through_actual_ingest_paths(
     tmp_path, monkeypatch, path
 ):

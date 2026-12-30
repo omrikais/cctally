@@ -26,6 +26,10 @@ export const SHARE_PANEL_MATRIX: Record<DashboardSelection, ReadonlySet<SharePan
   codex: new Set<SharePanelId>([
     'current-week', 'trend', 'weekly', 'daily', 'monthly', 'blocks', 'forecast', 'sessions', 'projects',
   ]),
+  // No trend: Antigravity's spend is not attributed to a quota.
+  antigravity: new Set<SharePanelId>([
+    'current-week', 'weekly', 'daily', 'monthly', 'blocks', 'forecast', 'sessions', 'projects',
+  ]),
   all: new Set<SharePanelId>([
     'current-week', 'trend', 'weekly', 'daily', 'monthly', 'blocks', 'forecast', 'sessions', 'projects',
   ]),
@@ -38,11 +42,7 @@ export function isSharePanelAllowed(source: DashboardSelection, panel: SharePane
 
 // #294 S5 §7 — human label for a source selection (share chrome, chips, preset/
 // history rows). Covers 'all' too, unlike the alert SOURCE_LABEL.
-export const SELECTION_LABEL: Record<DashboardSelection, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-  all: 'All',
-};
+export { SELECTION_LABEL } from '../lib/providers';
 
 export interface SharePeriod {
   kind: 'current' | 'previous' | 'custom';

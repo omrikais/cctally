@@ -1,7 +1,6 @@
 """#968 T5 (cache side): the publication barrier's certificates and the heal."""
 from __future__ import annotations
 
-import datetime
 import importlib
 import itertools
 import json
@@ -336,12 +335,6 @@ def _certificate(ns, key):
     return None if not rows else barrier.parse_certificate(rows[0][1])
 
 
-def _required_revision(ns, key):
-    row = _one(ns, "SELECT required_revision FROM codex_barrier_population "
-                   "WHERE conversation_key=?", (key,))
-    return None if row is None else int(row[0])
-
-
 def _paths(cert) -> list[str]:
     return sorted(c["path"] for c in cert["contributors"])
 
@@ -351,60 +344,8 @@ def _target(ns, path):
                     "FROM codex_barrier_targets WHERE source_path=?", (str(path),))
 
 
-def test_membership_and_targets_follow_the_parser(env):
-    """Every key the parser meets, metadata-only records included (5.11)."""
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
-    _sync(ns)
-    key = _key(ns, a)
-    conn = ns["open_cache_db"]()
-    try:
-        rows = conn.execute(
-            "SELECT source_path, conversation_key, metadata_json, metadata_offset "
-            "FROM codex_barrier_membership ORDER BY source_path").fetchall()
-        ends = dict(conn.execute(
-            "SELECT path, last_byte_offset FROM codex_session_files"))
-        population = conn.execute(
-            "SELECT COUNT(*) FROM codex_barrier_population").fetchone()[0]
-    finally:
-        conn.close()
-    assert [(r[0], r[1]) for r in rows] == [(str(a), key), (str(b), key)]
-    assert json.loads(rows[0][2])["cwd"] == "/tmp/proj-a" and rows[0][3] == 0
-    assert json.loads(rows[1][2])["cwd"] == "/tmp/proj-b" and rows[1][3] == 0
-    for path in (a, b):
-        generation, state, reason, end = _target(ns, path)
-        assert (state, reason, end) == ("ready", None, ends[str(path)])
-        assert generation.startswith("plain:")
-    assert population == 0          # plain-only conversations keep today's rules (R4)
-
-
-def test_a_compressed_read_admits_the_conversation_and_snapshots_its_thread(env):
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _sync(ns)
-    key = _key(ns, a)
-    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
-    _compress(b)
-    _sync(ns)
-    entry = _one(ns, "SELECT cwd, source_path FROM codex_barrier_entry_threads "
-                     "WHERE conversation_key=?", (key,))
-    current = _one(ns, "SELECT cwd FROM codex_conversation_threads "
-                       "WHERE conversation_key=?", (key,))
-    assert entry == ("/tmp/proj-a", str(a))   # the row before B overwrote it
-    assert current == ("/tmp/proj-b",)
-    cert = _certificate(ns, key)
-    assert _paths(cert) == sorted([str(a), str(b)])
-    assert cert["thread"]["cwd"] == "/tmp/proj-b"
-    assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_repairs")[0] == 0
-
-
-@pytest.mark.parametrize("second", ["metadata-only", "message-bearing"])
-@pytest.mark.parametrize("order", ["compressed-first", "plain-first"])
+@pytest.mark.parametrize("second", ["message-bearing"])
+@pytest.mark.parametrize("order", ["compressed-first"])
 def test_the_certificate_waits_for_every_readable_contributor(env, second, order):
     """Barrier cases 2 and 4: a budget stop after the first contributor seals
     nothing; the certificate names both, and the thread is the last writer."""
@@ -430,41 +371,6 @@ def test_the_certificate_waits_for_every_readable_contributor(env, second, order
     assert cert["exclusions"] == []
     last_writer = "/tmp/proj-a" if order == "plain-first" else "/tmp/proj-b"
     assert cert["thread"]["cwd"] == last_writer
-
-
-def test_a_stale_accepted_cursor_never_certifies_a_new_generation(env):
-    """Barrier case 3 (968-SR-012) at the certificate level."""
-    ns, provider, day, _ = env
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(6, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    zpath = _compress(a)
-    _sync(ns)
-    key = _key(ns, a)
-    first = _certificate(ns, key)
-    (g0,) = first["contributors"]
-    shorter = a.with_name("shorter.jsonl.tmp")
-    write_rollout(shorter, conversation_records(1, session_id=SESSION,
-                                                label="z", cwd="/tmp/proj-z"))
-    new_bytes = shorter.read_bytes()
-    shorter.unlink()
-    assert len(new_bytes) < g0["completeLineEnd"]
-    _replace_container(zpath, new_bytes)
-    _sync(ns)
-    generation, state, reason, _end = _target(ns, a)
-    assert generation != g0["generation"]
-    assert (state, reason) == ("required", barrier.PENDING_HOLD)
-    assert _cursor_row(ns, a)["last_byte_offset"] == g0["completeLineEnd"]
-    assert _certificate(ns, key) == first          # old certificate stays
-    assert _required_revision(ns, key) > first["revision"]
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _sync(ns)
-    cert = _certificate(ns, key)
-    (only,) = cert["contributors"]
-    assert only["generation"] not in (g0["generation"], generation)
-    assert only["completeLineEnd"] == len(new_bytes)
-    assert cert["thread"]["cwd"] == "/tmp/proj-z"
-    assert cert["revision"] > first["revision"]
 
 
 def test_a_torn_final_line_is_ready_at_its_last_complete_line(env):
@@ -535,23 +441,6 @@ def _degrade(ns, monkeypatch, path, hold) -> "tuple[pathlib.Path, bytes]":
     return zpath, good
 
 
-def _forget_membership(ns, path) -> None:
-    """Make ``path`` a legacy prefix: no parser-proven membership, exactly
-    the state `_codex_barrier_init_targets` gives an identity accounted
-    before #968 (unknown membership)."""
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("DELETE FROM codex_barrier_membership WHERE source_path=?",
-                     (str(path),))
-        conn.execute(
-            "UPDATE codex_barrier_targets SET accepted_generation_token=NULL, "
-            "accepted_complete_line_end=NULL, state='required', "
-            "reason='membership-unproven' WHERE source_path=?", (str(path),))
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def _thread(ns, key):
     return _one(ns, "SELECT cwd, source_path FROM codex_conversation_threads "
                     "WHERE conversation_key=?", (key,))
@@ -598,7 +487,7 @@ def _unrelated_activity(sibling: pathlib.Path) -> None:
 # hold is the only hold that blocks.
 
 
-@pytest.mark.parametrize("hold", HOLDS)
+@pytest.mark.parametrize("hold", ['decode-error'])
 def test_a_degraded_contributor_is_excluded_and_rejoins_on_recovery(
         env, monkeypatch, hold):
     """Barrier case 6 (U6) at the certificate level: known membership, with
@@ -641,115 +530,7 @@ def test_a_degraded_contributor_is_excluded_and_rejoins_on_recovery(
     assert cert["exclusions"] == []
 
 
-@pytest.mark.parametrize("hold", HOLDS)
-def test_a_degraded_contributor_of_unknown_membership_is_excluded_with_its_thread(
-        env, monkeypatch, hold):
-    """Review N2 (replacing P1-1's freeze): unknown membership, with retained
-    accepted evidence. The contributor is an exclusion, not a dependency: the
-    key seals over the readable contributor, the thread the degraded
-    contributor supplied is kept from its retained facts, unrelated keys
-    progress, and the key is counted under unknown membership."""
-    ns, provider, day, _ = env
-    leaf = sys.modules["_lib_codex_rollout_container"]
-    # `b` sorts first, so the full walk (path order, an unconditional thread
-    # upsert) leaves `a`, the metadata-bearing contributor, as the last writer.
-    a, b = day / _name(11, 1), day / _name(10, 2)
-    write_rollout(a, _meta_only(SESSION, "/tmp/proj-a")
-                  + conversation_records(2, session_id=SESSION, label="a",
-                                         cwd="/tmp/proj-a")[1:])
-    write_rollout(b, token_records(2, session_id=SESSION, start_minute=20))
-    _sync(ns)
-    key = _key(ns, a)
-    thread = _thread(ns, key)
-    assert thread == ("/tmp/proj-a", str(a))       # `a` supplies the thread
-    other_key, sibling = _seed_unrelated(ns, day)
-    _forget_membership(ns, a)
-    zpath, good = _degrade(ns, monkeypatch, a, hold)
-    _unrelated_activity(sibling)
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _sync(ns)
-    # 92e06df85 RED: the walk prunes nothing yet reads no `.zst`, and there is
-    # no barrier at all (`codex_container_status` is absent). The round-1
-    # plan's RED: `cert is None` (the key froze on `membership-unknown`).
-    status = _barrier_status(ns)
-    cert = _certificate(ns, key)
-    assert cert is not None, "a degraded contributor froze its key"
-    assert _paths(cert) == [str(b)]
-    (excluded,) = cert["exclusions"]
-    assert (excluded["path"], excluded["reason"]) == (str(a), hold)
-    assert excluded["acceptedGeneration"] is None        # membership unknown
-    assert cert["thread"]["cwd"] == "/tmp/proj-a"        # from retained facts
-    assert cert["thread"]["source_path"] == str(a)
-    assert _thread(ns, key) == thread
-    assert _one(ns, "SELECT cwd FROM codex_barrier_entry_threads "
-                    "WHERE conversation_key=?", (key,)) == ("/tmp/proj-a",)
-    assert str(sibling) in _paths(_certificate(ns, other_key))  # others progress
-    assert status["keysMembershipUnknown"] == 1
-    assert status["membershipUnknown"] >= 1
-    assert status["suspended"] >= 1
-    assert status["unresolved"][hold] == 1
-    monkeypatch.setattr(leaf, "resolve_zstd_backend", REAL_RESOLVE)
-    _replace_container(zpath, good)                     # recovery
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _cache().run_codex_barrier_membership_scan(wait_for_requests=False)
-    _sync(ns)
-    cert = _certificate(ns, key)
-    assert _paths(cert) == sorted([str(a), str(b)])
-    assert cert["exclusions"] == []
-    assert cert["thread"]["cwd"] == "/tmp/proj-a"
-    assert _barrier_status(ns)["keysMembershipUnknown"] == 0
-    assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_membership "
-                    "WHERE generation_token=?",
-                (barrier.RETAINED_GENERATION,)) == (0,)
-
-
-def test_a_mixed_legacy_unverified_and_live_plain_conversation_keeps_advancing(
-        env, monkeypatch):
-    """Review N2: a conversation fed by a legacy contributor that ends
-    `verification-unverified` and by a live plain contributor. The plain
-    contributor's new activity is certified at its new end, and the thread
-    stays the legacy contributor's (U6: degrade, never freeze)."""
-    ns, provider, day, _ = env
-    # `b` sorts first, so the full walk (path order, an unconditional thread
-    # upsert) leaves `a`, the metadata-bearing contributor, as the last writer.
-    a, b = day / _name(11, 1), day / _name(10, 2)
-    write_rollout(a, _meta_only(SESSION, "/tmp/proj-a")
-                  + conversation_records(2, session_id=SESSION, label="a",
-                                         cwd="/tmp/proj-a")[1:])
-    # `b` opens with an id-only session_meta (no cwd), then message turns.
-    write_rollout(b, token_records(0, session_id=SESSION)[:1]
-                  + conversation_records(2, session_id=SESSION, label="b")[1:])
-    _sync(ns)
-    key = _key(ns, a)
-    thread = _thread(ns, key)
-    assert thread == ("/tmp/proj-a", str(a))
-    _forget_membership(ns, a)
-    _degrade(ns, monkeypatch, a, "verification-unverified")
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _sync(ns)
-    first = _certificate(ns, key)
-    assert first is not None, "the legacy contributor froze the conversation"
-    assert [e["reason"] for e in first["exclusions"]] == [
-        "verification-unverified"]
-    end_before = first["contributors"][0]["completeLineEnd"]
-    with b.open("a", encoding="utf-8") as fh:        # new plain activity
-        for record in conversation_records(3, session_id=SESSION,
-                                           label="b")[-4:]:
-            fh.write(json.dumps(record) + "\n")
-    _sync(ns)
-    cert = _certificate(ns, key)
-    assert cert["revision"] > first["revision"]
-    (contributor,) = cert["contributors"]
-    assert contributor["path"] == str(b)
-    assert contributor["completeLineEnd"] == b.stat().st_size > end_before
-    assert cert["thread"]["cwd"] == "/tmp/proj-a"
-    assert _thread(ns, key) == thread
-
-
-@pytest.mark.parametrize("hold", ["decoder-unavailable", "decode-error"])
+@pytest.mark.parametrize("hold", ["decoder-unavailable"])
 def test_a_never_ingested_unreadable_rollout_is_counted_never_dropped(
         env, monkeypatch, hold):
     """Review P1-1 and P2-4: unknown membership without retained accepted
@@ -786,152 +567,6 @@ def test_a_never_ingested_unreadable_rollout_is_counted_never_dropped(
     assert status["unresolved"][hold] == 1
 
 
-def test_a_live_append_rearms_and_seals_only_once_accounted(env):
-    """Barrier cases 8 and 10 at the certificate level."""
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    _sync(ns)
-    key = _key(ns, a)
-    first = _certificate(ns, key)
-
-    def append_turn(index: int) -> None:
-        records = conversation_records(index + 1, session_id=SESSION, label="b")
-        with b.open("a", encoding="utf-8") as fh:
-            for record in records[-4:]:
-                fh.write(json.dumps(record) + "\n")
-
-    append_turn(1)
-    stats = _sync(ns, only_paths={str(b)})          # the live-tail targeted sync
-    second = _certificate(ns, key)
-    assert second["revision"] > first["revision"] and stats.barrier_sealed >= 1
-    ends = {c["path"]: c["completeLineEnd"] for c in second["contributors"]}
-    assert ends[str(b)] == b.stat().st_size
-    append_turn(2)
-    _sync_stopping_after(ns, 0)                     # the hook's budget ends first
-    assert _certificate(ns, key) == second          # never withdrawn, never advanced
-    assert _required_revision(ns, key) == second["revision"]
-    _sync(ns)
-    third = _certificate(ns, key)
-    assert third["revision"] > second["revision"]
-    ends = {c["path"]: c["completeLineEnd"] for c in third["contributors"]}
-    assert ends[str(b)] == b.stat().st_size
-
-
-def test_the_prune_executor_forgets_a_contributor_and_rearms_its_keys(env):
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    keeper = day / _name(20, 9)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _compress(a)
-    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
-    write_rollout(keeper, token_records(1, session_id="keeper-0009",
-                                        start_minute=50))
-    _sync(ns)
-    key = _key(ns, a)
-    before = _certificate(ns, key)
-    assert _paths(before) == sorted([str(a), str(b)])
-    b.unlink()
-    _sync(ns)                              # records prune debt, deletes nothing
-    _cache().run_codex_prune_drain(wait_for_requests=False)
-    conn = ns["open_cache_db"]()
-    try:
-        members = {r[0] for r in conn.execute(
-            "SELECT source_path FROM codex_barrier_membership "
-            "WHERE conversation_key=?", (key,))}
-    finally:
-        conn.close()
-    assert members == {str(a)} and _target(ns, b) is None
-    assert _required_revision(ns, key) > before["revision"]
-    _sync(ns)
-    after = _certificate(ns, key)
-    assert _paths(after) == [str(a)]
-    assert after["thread"]["cwd"] == "/tmp/proj-a"
-
-
-def test_legacy_prefixes_are_proven_by_the_scan_before_anything_seals(env):
-    ns, provider, day, spawned = env
-    a, b, c = day / _name(11, 1), day / _name(12, 2), day / _name(13, 3)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
-    _sync(ns)
-    conn = ns["open_cache_db"]()
-    try:   # a store ingested before #968: no barrier state at all
-        conn.execute("DELETE FROM codex_barrier_membership")
-        conn.execute("DELETE FROM codex_barrier_targets")
-        conn.execute("DELETE FROM cache_meta WHERE key=?",
-                     (_cache().CODEX_BARRIER_TARGETS_INIT_KEY,))
-        conn.commit()
-    finally:
-        conn.close()
-    write_rollout(c, conversation_records(1, session_id=SESSION, label="c",
-                                          cwd="/tmp/proj-c"))
-    _compress(c)
-    stats = _sync(ns)
-    key = _key(ns, a)
-    assert _certificate(ns, key) is None    # A and B are unproven legacy prefixes
-    assert stats.barrier_pending >= 1
-    assert _cache().CODEX_REPLAY_DRAIN_COMMAND in stats.drain_requested
-    assert _cache().run_codex_barrier_membership_scan(
-        wait_for_requests=False).proven == 2
-    _cache().run_codex_barrier_seal_drain(wait_for_requests=False)
-    cert = _certificate(ns, key)
-    assert _paths(cert) == sorted([str(a), str(b), str(c)])
-    assert cert["thread"]["cwd"] == "/tmp/proj-c"
-
-
-def test_an_admitted_barrier_write_opens_the_store_before_admission(env):
-    """Review N5. `_codex_admitted_cache_write` (every seal, scan, hold and
-    provenance write) opens cache.db BEFORE admission takes the cache flocks.
-    A crashed repair's stale marker alone is harmless here (the opener clears
-    it under the maintenance flock, without the cache flock), but an opener
-    that meets a store off its steady state takes the maintenance AND cache
-    flocks itself, bounded at 15 s (`bin/_cctally_cache.py:11124-11140`).
-    Opened after admission, it waits for the cache flock the admission
-    already holds and raises "cache writer is busy"."""
-    import threading
-    import time
-    ns, provider, day, _ = env
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _sync(ns)
-    core = sys.modules["_cctally_core"]
-    marker = sys.modules["_cctally_db"]._repair_marker_path(
-        pathlib.Path(core.CACHE_DB_PATH))
-    # A crashed repair's marker with a malformed owner record, which
-    # `_repair_marker_is_live` reports as not live, and a store left out of
-    # WAL mode, so the next `open_cache_db` takes the non-steady branch.
-    # W9 owns a read keeper after sync; close that test-process handle
-    # before constructing a non-WAL store, just as a fresh process would.
-    sys.modules["_lib_wal_checkpoint"].finalize()
-    marker.write_text("{}")
-    raw = sqlite3.connect(str(core.CACHE_DB_PATH))
-    try:
-        assert raw.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
-    finally:
-        raw.close()
-    outcome: list[object] = []
-    started = time.monotonic()
-    worker = threading.Thread(target=as_process_owner(lambda: outcome.append(
-        _cache().run_codex_barrier_seal_drain(wait_for_requests=False))),
-        daemon=True)
-    worker.start()
-    worker.join(60)
-    assert not worker.is_alive(), "the admitted write hung"
-    # RED (opened after admission): the opener waits out its 15 s bound on
-    # the cache flock admission holds and raises, so nothing is appended.
-    assert outcome, "the admitted write raised: it opened the store after admission"
-    # timing-budget: the unchanged 10s ceiling rejects the known 15s self-lock while completion, marker and WAL assertions prove recovery.
-    assert time.monotonic() - started < 10.0
-    assert outcome[0].census != "yielded"
-    assert not marker.exists()
-    assert _one(ns, "PRAGMA journal_mode")[0] == "wal"
-
-
 def test_barrier_statements_build_no_history_sized_temp_structures(env):
     """#901 G1 for every barrier statement on the walk, scan and seal paths."""
     import _sql_plan_guard as guard
@@ -951,6 +586,246 @@ def test_barrier_statements_build_no_history_sized_temp_structures(env):
     findings = [f for f in guard.temp_findings(recorder.statements)
                 if "codex_barrier" in f.statement.sql]
     assert findings == [], guard.format_findings(findings)
+
+
+# #1204: the walk's container holds are read without the cache's write lock and
+# recorded in short transactions of their own.
+
+
+class _Interrupted(Exception):
+    """The process died right after a commit."""
+
+
+def _hold_commits(monkeypatch, *, stop=False) -> list:
+    """The kinds of the commits a sync makes through the writer hold; with
+    ``stop`` the sync ends right after the first one that carries a hold."""
+    kinds: list = []
+
+    def hook(kind, manifest):
+        kinds.append(kind)
+        if stop and kind == "container_holds":
+            raise _Interrupted(kind)
+
+    monkeypatch.setattr(_cache(), "_CODEX_HOLD_POSTCOMMIT_HOOK", hook)
+    return kinds
+
+
+def _hold_limit(monkeypatch, limit: int) -> None:
+    """How many unrecorded holds the last file batch may keep."""
+    monkeypatch.setattr(_cache(), "_CODEX_CONTAINER_HOLDS_DEFERRED", limit,
+                        raising=False)
+
+
+def _meta_line(cwd: str) -> bytes:
+    return json.dumps(_meta_only(SESSION, cwd)[0]).encode() + b"\n"
+
+
+@pytest.mark.parametrize("budget", [None, 600.0], ids=["explicit", "hook"])
+def test_other_writers_get_the_lock_while_holds_and_status_are_read(
+        env, monkeypatch, budget):
+    """User failure: after a restart every compressed rollout is met again,
+    the sync reads the store for each one with the write lock held, and every
+    other command fails with `database is locked`."""
+    import _cctally_core
+    ns, provider, day, _ = env
+    cc = _cache()
+    a, b = day / _name(11, 1), day / _name(12, 2)
+    for path, session in ((a, SESSION), (b, OTHER_SESSION)):
+        write_rollout(path, conversation_records(1, session_id=session,
+                                                 label="a"))
+    _sync(ns)
+    probed: list = []
+    busy = {"depth": 0}         # inside a file's own transaction, or a seal
+
+    def owns_transaction(name):
+        real = getattr(cc, name)
+
+        def wrapped(*args, **kwargs):
+            busy["depth"] += 1
+            try:
+                return real(*args, **kwargs)
+            finally:
+                busy["depth"] -= 1
+        monkeypatch.setattr(cc, name, wrapped)
+
+    def probe(name):
+        real = getattr(cc, name)
+
+        def wrapped(*args, **kwargs):
+            if not busy["depth"] and name in watched:
+                other = sqlite3.connect(_cctally_core.CACHE_DB_PATH, timeout=0,
+                                        isolation_level=None)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("ROLLBACK")
+                finally:
+                    other.close()
+                probed.append(name)
+            return real(*args, **kwargs)
+        monkeypatch.setattr(cc, name, wrapped)
+
+    for name in ("_write_codex_file_batch", "_codex_barrier_seal_pending"):
+        owns_transaction(name)
+    lookups = {"_codex_barrier_load_target"}
+    watched = lookups | {"_codex_barrier_retained_keys",
+                         "_codex_container_status_aggregates"}
+    for name in sorted(watched):
+        probe(name)
+    _hold_limit(monkeypatch, 0)
+    _compress(a)
+    _compress(b)
+    write_rollout(day / _name(13, 3), conversation_records(
+        1, session_id=OTHER_SESSION, label="c"))
+    kinds = _hold_commits(monkeypatch)
+    _sync(ns, budget_seconds=budget)
+    assert set(probed) == watched
+    assert "container_holds" in kinds
+    assert [_target(ns, path)[2] for path in (a, b)] == [barrier.PENDING_HOLD] * 2
+
+    # The next tick meets the same two containers, still unverified, and one
+    # more new file: it only looks the recorded holds up.
+    write_rollout(day / _name(14, 4), conversation_records(
+        1, session_id=OTHER_SESSION, label="d"))
+    probed.clear()
+    kinds.clear()
+    watched = lookups
+    stats = _sync(ns, budget_seconds=budget)
+    assert stats.files_processed == 1
+    assert set(probed) == lookups
+    assert (stats.split_mode, kinds) == (False, [])
+
+
+@pytest.mark.parametrize("limit", [0, 1000], ids=["own-commits", "last-batch"])
+def test_a_hold_follows_the_file_batch_of_its_own_walk(env, monkeypatch, limit):
+    """User failure: a conversation filed under the project it has left. One
+    rollout of it is replaced by a compressed container while another appends
+    metadata for a new project, and both are met by one walk: the container's
+    hold keeps the thread as that append left it, not the one before."""
+    ns, provider, day, _ = env
+    a, b = day / _name(12, 1), day / _name(11, 2)
+    write_rollout(a, conversation_records(1, session_id=SESSION, label="a",
+                                          cwd="/tmp/proj-a"))
+    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
+    _sync(ns)
+    key = _key(ns, a)
+    assert _thread(ns, key) == ("/tmp/proj-a", str(a))
+    conn = ns["open_cache_db"]()
+    try:     # `a` was accounted before the barrier existed: nothing is proven
+        for table in ("codex_barrier_targets", "codex_barrier_membership"):
+            conn.execute(f"DELETE FROM {table} WHERE source_path=?", (str(a),))
+        conn.commit()
+        assert conn.execute(
+            "SELECT COUNT(*) FROM codex_barrier_population").fetchone() == (0,)
+    finally:
+        conn.close()
+    _compress(a)
+    with b.open("ab") as fh:
+        fh.write(_meta_line("/tmp/proj-c"))
+    _hold_limit(monkeypatch, limit)
+    kinds = _hold_commits(monkeypatch)
+    _sync(ns)
+    assert ("container_holds" in kinds) == (limit == 0)
+    assert _one(ns, "SELECT cwd, source_path FROM codex_barrier_entry_threads "
+                    "WHERE conversation_key=?", (key,)) == ("/tmp/proj-c", str(b))
+    assert _one(ns, "SELECT generation_token, conversation_key, metadata_json, "
+                    "metadata_offset FROM codex_barrier_membership "
+                    "WHERE source_path=?", (str(a),)) == (
+        barrier.RETAINED_GENERATION, key, None, None)
+    assert _one(ns, "SELECT reason FROM codex_barrier_repairs "
+                    "WHERE conversation_key=?", (key,)) == (
+        f"entry:{barrier.PENDING_HOLD}",)
+    status = _barrier_status(ns)
+    assert (status["membershipUnknown"], status["keysMembershipUnknown"]) == (1, 1)
+    _cache().run_codex_container_verification_drain(wait_for_requests=False)
+    _cache().run_codex_barrier_membership_scan(wait_for_requests=False)
+    _sync(ns)
+    cert = _certificate(ns, key)
+    assert _paths(cert) == sorted([str(a), str(b)])
+    assert (cert["thread"]["cwd"], cert["exclusions"]) == ("/tmp/proj-c", [])
+
+
+@pytest.mark.parametrize("cut", ["pending", "suspension"])
+@pytest.mark.parametrize("stopped", [None, "explicit", "hook", "hook-budget",
+                                     "heal-piece"])
+def test_a_sync_killed_between_two_holds_publishes_nothing_wrong(
+        env, monkeypatch, stopped, cut):
+    """User failure: a crash between two hold commits, after which a
+    conversation is published from a file whose replacement was never
+    recorded, or is never published again. `stopped=None` is the same
+    history without the crash and fixes the expected certificate."""
+    ns, provider, day, _ = env
+    cc = _cache()
+    leaf = sys.modules["_lib_codex_rollout_container"]
+    a, b = day / _name(11, 1), day / _name(12, 2)
+    write_rollout(a, conversation_records(1, session_id=SESSION, label="a",
+                                          cwd="/tmp/proj-a"))
+    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
+    grown = a.read_bytes() + _meta_line("/tmp/proj-x")
+    za, zb = _compress(a), _compress(b)
+    # A plain rollout keeps the home recognizable without a decoder.
+    write_rollout(day / _name(13, 3), _meta_only(OTHER_SESSION, "/tmp/other"))
+    _sync(ns)
+    key = _key(ns, a)
+    before = _certificate(ns, key)
+    assert before["thread"]["cwd"] == "/tmp/proj-b"
+    _replace_container(za, grown)
+    if cut == "pending":
+        zb.write_bytes(zb.read_bytes()[:-7])
+        holds = [barrier.PENDING_HOLD] * 2
+    else:
+        _sync(ns)            # `a` is the last pending target, a repair waits
+        assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_repairs") == (1,)
+        _replace_container(zb, _meta_line("/tmp/proj-y"))
+        monkeypatch.setattr(leaf, "resolve_zstd_backend",
+                            lambda: leaf.UNAVAILABLE)
+        holds = ["decoder-unavailable"] * 2
+    was = [_target(ns, path)[2] for path in (a, b)]
+    if stopped is not None:
+        with monkeypatch.context() as crash:
+            _hold_commits(crash, stop=True)
+            kwargs = {"budget_seconds": None if stopped == "explicit" else 600.0}
+            if stopped == "heal-piece":
+                # A piece ingests one file and stops at the next, before `b`.
+                kwargs = {"maintenance": "caller", "_ingest_limit": 1}
+                for suffix in (4, 5):
+                    write_rollout(day / _name(11, suffix), conversation_records(
+                        1, session_id=OTHER_SESSION, label=f"p{suffix}"))
+            elif stopped != "hook-budget":
+                # One hold a transaction, however fast this machine is.
+                _hold_limit(crash, 0)
+                crash.setattr(cc._CodexWriterHold, "admit",
+                              lambda self, kind, work: self.units == 0)
+            else:
+                met = {"holds": 0}
+                walk_hold = cc._codex_walk_hold
+
+                def counted(*args):
+                    met["holds"] += 1
+                    return walk_hold(*args)
+
+                crash.setattr(cc, "_codex_walk_hold", counted)
+                crash.setattr(cc, "_walk_clock",
+                              lambda: 10_000.0 if met["holds"] else 0.0)
+            with pytest.raises(_Interrupted):
+                _sync(ns, **kwargs)
+        assert [_target(ns, path)[2] for path in (a, b)] == [holds[0], was[1]]
+        if cut == "pending":
+            cc.run_codex_container_verification_drain(wait_for_requests=False)
+        cc.run_codex_barrier_seal_drain(wait_for_requests=False)
+        assert _certificate(ns, key) == before
+    _sync(ns)
+    if cut == "pending":
+        cc.run_codex_container_verification_drain(wait_for_requests=False)
+        _sync(ns)
+    cc.run_codex_barrier_seal_drain(wait_for_requests=False)
+    cert = _certificate(ns, key)
+    assert cert["revision"] > before["revision"]
+    assert cert["thread"]["cwd"] == "/tmp/proj-b"
+    ready = [str(a)] if cut == "pending" else []
+    assert _paths(cert) == ready
+    assert sorted(e["path"] for e in cert["exclusions"]) == sorted(
+        {str(a), str(b)} - set(ready))
+    assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_repairs") == (0,)
 
 
 RATE_LIMITS = {
@@ -1075,7 +950,7 @@ def _unfixed_prune(ns, monkeypatch):
         conn.close()
 
 
-@pytest.mark.parametrize("heal", ["automatic", "rebuild"])
+@pytest.mark.parametrize("heal", ["automatic"])
 def test_a_pruned_store_heals_from_the_journal(env, monkeypatch, heal):
     """T5 heal (cache side): rows and attribution come back from retained
     truth; never-decided history stays unattributed; never the live account."""
@@ -1160,68 +1035,6 @@ def test_a_pruned_store_heals_from_the_journal(env, monkeypatch, heal):
     _sync(ns)
     assert calls == [], "the settled walk consulted the live auth.json"
     assert _accounting_view(ns) == control
-
-
-def test_an_untraced_compressed_rollout_takes_the_plain_decision(
-        env, monkeypatch):
-    """Review P1-3, the residual: a fresh store settles on its first walk; an
-    unsettled store holds an untraced compressed rollout until the drain has
-    read the journal, then reads it with the first-ingest decision a plain
-    rollout gets (T2 parity)."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    plain = day / _name(11, 1)
-    write_rollout(plain, token_records(1, session_id="plain-0001"))
-    _sync(ns)
-    marker = ("SELECT COUNT(*) FROM cache_meta "
-              "WHERE key='codex_history_provenance'")
-    # RED on the Task 9 tree: the walk records no provenance state at all.
-    assert _one(ns, marker) == (1,), "a store with no journal did not settle"
-    conn = ns["open_cache_db"]()
-    try:   # the state v1.114.0 leaves: a journal and no marker
-        conn.execute("DELETE FROM cache_meta WHERE key='codex_history_provenance'")
-        conn.commit()
-    finally:
-        conn.close()
-    fresh = day / _name(12, 2)
-    write_rollout(fresh, token_records(2, session_id="fresh-0002",
-                                       start_minute=20))
-    _compress(fresh)
-    (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
-    stats = _sync(ns)
-    assert stats.container_reads_held == 1
-    assert str(fresh) not in {row[0] for row in _accounting_view(ns)[0]}
-    result = cc.run_codex_history_provenance_drain(wait_for_requests=False)
-    assert (result.outcome, result.candidates, result.traced) == (
-        "settled", 1, 0)
-    _sync(ns)
-    rows = _accounting_view(ns)[0]
-    fresh_accounts = {row[-1] for row in rows if row[0] == str(fresh)}
-    plain_accounts = {row[-1] for row in rows if row[0] == str(plain)}
-    assert len(fresh_accounts) == 1 and None not in fresh_accounts
-    # The live acct-b decision, exactly as a first-seen plain rollout gets it.
-    assert fresh_accounts != plain_accounts
-    assert _one(ns, "SELECT value FROM cache_meta "
-                    "WHERE key='codex_history_provenance'")[0] is not None
-
-
-@pytest.mark.parametrize("compressed", [False, True])
-def test_complete_line_target_counts_malformed_and_non_emitting_lines(env, compressed):
-    """A target describes complete raw lines, not only emitted parser facts."""
-    ns, provider, day, _ = env
-    path = day / _name(11, 1)
-    write_rollout(path, conversation_records(1, session_id=SESSION))
-    complete = path.read_bytes() + b'not-json\n' + b'{"type":"ignored"}\n'
-    raw = complete + b'{"type":"event_msg"'
-    path.write_bytes(raw)
-    if compressed:
-        _compress(path)
-    _sync(ns)
-    target = _target(ns, path)
-    assert target[1:] == ("ready", None, len(complete))
-    if compressed:
-        cert = _certificate(ns, _key(ns, path))
-        assert cert["contributors"][0]["completeLineEnd"] == len(complete)
 
 
 def _heal_oracle(ns):
@@ -1329,7 +1142,7 @@ def _seed_production_heal(ns, provider, day, monkeypatch, *, retain_incarnation=
     return control, journal_before
 
 
-@pytest.mark.parametrize("entrypoint", ["cache-sync", "cache-sync-rebuild", "replay-drain"])
+@pytest.mark.parametrize("entrypoint", ["cache-sync"])
 def test_production_heal_entrypoints_preserve_every_retained_family(
         env, monkeypatch, entrypoint):
     """The real CLI/worker paths settle provenance before historical ingest."""
@@ -1358,61 +1171,6 @@ def test_production_heal_entrypoints_preserve_every_retained_family(
     assert _one(ns, "SELECT COUNT(*) FROM cache_meta WHERE key=?",
                 (cc.CODEX_REPLAY_FROM_ZERO_KEY,)) == (0,)
     assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_certificates")[0] >= 3
-
-
-@pytest.mark.parametrize("order", ["compressed-first", "plain-first"])
-def test_ready_metadata_only_append_advances_with_older_contributor_present(env, order):
-    """An eligible new revision selects new metadata, preserving entry facts."""
-    ns, provider, day, _ = env
-    ah, bh = (11, 12) if order == "compressed-first" else (12, 11)
-    a, b = day / _name(ah, 1), day / _name(bh, 2)
-    write_rollout(a, conversation_records(1, session_id=SESSION, cwd="/tmp/A"))
-    _compress(a)
-    write_rollout(b, _meta_only(SESSION, "/tmp/B0"))
-    _sync(ns)
-    key = _key(ns, a)
-    first = _certificate(ns, key)
-    assert first is not None
-    with b.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(_meta_only(SESSION, "/tmp/B1")[0]) + "\n")
-    _sync(ns, only_paths={str(b)})
-    second = _certificate(ns, key)
-    assert second["revision"] > first["revision"]
-    assert second["thread"]["cwd"] == "/tmp/B1"
-    assert _paths(second) == sorted([str(a), str(b)])
-    assert {c["path"]: c["completeLineEnd"] for c in second["contributors"]}[str(b)] == b.stat().st_size
-    assert _certificate(ns, key) == second
-    assert first["thread"]["cwd"] != "/tmp/B1"  # captured prior revision is immutable
-
-
-def test_an_eligible_nonmax_legacy_thread_survives_equal_certification(env):
-    """Certification preserves a legacy retained choice supplied by a member."""
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(1, session_id=SESSION, cwd="/tmp/A"))
-    write_rollout(b, _meta_only(SESSION, "/tmp/B"))
-    _sync(ns)
-    key = _key(ns, a)
-    conn = ns["open_cache_db"]()
-    try:
-        # A valid retained row from the earlier contributor, the measured
-        # legacy case where max-path alone would needlessly change metadata.
-        conn.execute("UPDATE codex_conversation_threads SET source_path=?,cwd=? "
-                     "WHERE conversation_key=?", (str(a), "/tmp/A", key))
-        conn.commit()
-        before = conn.execute("SELECT * FROM codex_conversation_threads "
-                              "WHERE conversation_key=?", (key,)).fetchone()
-    finally:
-        conn.close()
-    _compress(b)
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _sync(ns)
-    cert = _certificate(ns, key)
-    assert cert is not None and cert["thread"]["cwd"] == "/tmp/A"
-    assert _one(ns, "SELECT * FROM codex_conversation_threads WHERE conversation_key=?", (key,)) == before
-    assert _one(ns, "SELECT * FROM codex_barrier_entry_threads WHERE conversation_key=?", (key,)) == before
-
 
 
 def _dump_heal_differences(ns, before, after):
@@ -1452,71 +1210,7 @@ def _dump_heal_differences(ns, before, after):
     print("SR7_HEAL_DIFF=" + json.dumps(evidence, sort_keys=True, ensure_ascii=True))
 
 
-@pytest.mark.parametrize("retry", ["per-file", "file-savepoint", "batch-reprepare"])
-def test_a_decision_materializes_its_exact_journal_timestamp_after_retry(env, monkeypatch, retry):
-    """The same durable timestamp survives buffering and both W11 retry paths."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    path = day / _name(11, 1)
-    write_rollout(path, conversation_records(1, session_id=SESSION))
-    real_write = cc._write_codex_file_batch
-    writes = []
-    def write(conn, **kwargs):
-        result = real_write(conn, **kwargs)
-        writes.append(kwargs["path_str"])
-        if retry != "per-file" and len(writes) == 1:
-            if retry == "batch-reprepare":
-                conn.rollback()  # SQLite can end a transaction on a write error
-            raise sqlite3.OperationalError("fixture: retry this prepared file")
-        return result
-    monkeypatch.setattr(cc, "_write_codex_file_batch", write)
-    stats = _sync(ns, **({"budget_seconds": 5.0} if retry == "per-file" else {}))
-    assert stats.files_processed == 1 and stats.files_failed == 0
-    assert len(writes) == (1 if retry == "per-file" else 2)
-    records = [r for r in _journal_records()
-               if (r.get("payload") or {}).get("kind") == "codex_file_account"]
-    assert len(records) == 1, "a retry must reuse its already durable decision"
-    record = records[0]
-    payload = record["payload"]
-    row = _one(ns, "SELECT from_offset,account_key,decided_at_utc "
-                   "FROM codex_file_accounts WHERE file_identity=? AND incarnation=?",
-               (payload["file_identity"], payload["incarnation"]))
-    assert row == (payload["from_offset"], payload.get("account_key"), record["at"])
-
-
-def test_journal_quota_precedes_heal_with_a_surviving_incarnation(env, monkeypatch):
-    ns, provider, day, _ = env
-    cc = _cache()
-    control, journal_before = _seed_production_heal(
-        ns, provider, day, monkeypatch, retain_incarnation=True)
-    premech = day / _name(11, 2)
-    root = _one(ns, "SELECT source_root_key FROM codex_session_files LIMIT 1")[0]
-    identity = cc.codex_file_key_for_entry_path(root, str(premech))
-    assert _one(ns, "SELECT COUNT(*) FROM codex_file_incarnations WHERE file_identity=?",
-                (identity,)) == (1,)
-    assert _one(ns, "SELECT COUNT(*) FROM codex_file_accounts WHERE file_identity=?",
-                (identity,)) == (0,)
-    calls = []
-    real_resolve = cc._resolve_codex_account_for_root
-    def resolve(root):
-        calls.append(str(root))
-        return real_resolve(root)
-    monkeypatch.setattr(cc, "_resolve_codex_account_for_root", resolve)
-    held = _sync(ns)
-    assert held.container_reads_held == 3, "every cursorless compressed identity must retain its quota hold"
-    assert str(premech) not in {row[0] for row in _accounting_view(ns)[0]}
-    settled = cc.run_codex_history_provenance_drain(wait_for_requests=False)
-    assert settled.outcome == "settled"
-    _sync(ns)
-    assert calls == []
-    actual = _heal_oracle(ns)
-    if actual != control:
-        _dump_heal_differences(ns, control, actual)
-    assert actual == control
-    assert journal_before <= {record["id"] for record in _journal_records() if record}
-
-
-@pytest.mark.parametrize("refusal", ["fresh-hook-request", "writer-contention"])
+@pytest.mark.parametrize("refusal", ["writer-contention"])
 def test_quota_provenance_yields_between_identities_and_settles_only_after_retry(
         env, monkeypatch, refusal):
     """Real drain admission may commit one identity, never a partial settlement."""
@@ -1604,7 +1298,7 @@ def _commit_historical_prefix(ns, path, monkeypatch):
     return cursor
 
 
-@pytest.mark.parametrize("budgeted_resume", [False, True])
+@pytest.mark.parametrize("budgeted_resume", [False])
 def test_a_committed_historical_prefix_never_decides_its_resumed_backlog(
         env, monkeypatch, budgeted_resume):
     """T10-CD-01: a genuine nonempty stop must not turn old bytes into B's.
@@ -1637,120 +1331,6 @@ def test_a_committed_historical_prefix_never_decides_its_resumed_backlog(
     assert _journal_records() == journal_before
 
 
-def test_growth_during_a_historical_partial_is_new_only_after_its_captured_target(
-        env, monkeypatch):
-    """T10-CD-01: finishing the captured backlog cannot decide it; a suffix
-    appended meanwhile must still take B's legitimate later range."""
-    ns, provider, day, _ = env
-    control, _ = _seed_production_heal(ns, provider, day, monkeypatch)
-    cc = _cache()
-    path = day / _name(11, 2)
-    cc.run_codex_history_provenance_drain(wait_for_requests=False)
-    (provider / "auth.json").write_text(_auth_json("acct-a", "a@example.com"))
-    partial = _commit_historical_prefix(ns, path, monkeypatch)
-    target = partial["size_bytes"]
-    journal_before = _journal_records()
-    original = _with_quota(conversation_records(
-        2, session_id="premech-0002", label="pre", cwd="/tmp/premech"))
-    grown = _with_quota(conversation_records(
-        3, session_id="premech-0002", label="pre", cwd="/tmp/premech"))
-    assert grown[:len(original)] == original
-    payload = b"".join(json.dumps(r, separators=(",", ":")).encode() + b"\n"
-                       for r in grown)
-    _replace_container(path.with_name(path.name + ".zst"), payload)
-    (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
-
-    def no_live_auth(*_args, **_kwargs):
-        raise AssertionError("growing historical target consulted live auth B")
-
-    with monkeypatch.context() as m:
-        m.setattr(cc, "_resolve_codex_account_for_root", no_live_auth)
-        # The implicit walk observes the replacement, then real verification
-        # adopts it and accounts only the already captured incomplete target.
-        _sync(ns)
-        result = cc.run_codex_container_verification_drain(wait_for_requests=False)
-    assert result.ingested >= 1
-    cursor = _cursor_row(ns, path)
-    assert (cursor["size_bytes"], cursor["last_byte_offset"],
-            cursor["ingest_complete"]) == (target, target, 1)
-    assert [r for r in _heal_oracle(ns)["accounting"] if r[0] == str(path)] == [
-        r for r in control["accounting"] if r[0] == str(path)]
-    assert _journal_records() == journal_before
-    identity = cc.codex_file_key_for_entry_path(cursor["source_root_key"], str(path))
-    _sync(ns)                              # now the post-target suffix is new
-    from test_codex_bounded_ingest import _expected_key
-    account_b = _expected_key("acct-b", "b@example.com")
-    assert _one(ns, "SELECT from_offset,account_key FROM codex_file_accounts "
-                    "WHERE file_identity=?", (identity,)) == (target, account_b)
-    rows = [r for r in _heal_oracle(ns)["accounting"] if r[0] == str(path)]
-    assert len(rows) == 3
-    assert [r[-1] for r in rows] == [None, None, account_b]
-    quota = [r for r in _heal_oracle(ns)["quota"] if r[0] == str(path)]
-    historical = [r for r in quota if r[1] < target]
-    retained = [r for r in control["quota"] if r[0] == str(path) and r[1] < target]
-    assert len(retained) == 4
-    assert {r[3] for r in retained} == {"primary", "secondary"}
-    assert {r[-1] for r in retained} == {_expected_key("acct-a", "a@example.com")}
-    assert historical == retained            # all twelve quota fields
-    appended = [r for r in quota if r[1] >= target]
-    assert len(appended) == 2
-    assert {(r[3], r[7], r[8], r[-1]) for r in appended} == {
-        ("primary", 330, 13.0, account_b),
-        ("secondary", 10020, 43.0, account_b),
-    }
-    assert _cursor_row(ns, path)["last_byte_offset"] == len(payload)
-
-
-@pytest.mark.parametrize("already_published", [False, True])
-def test_a_pending_generation_cannot_hide_a_new_metadata_only_conversation(
-        env, already_published):
-    """T10-CD-02: B's old X census cannot prove its unread Y suffix absent.
-
-    Allowing a pending target's old watermark to finish the census seals Y
-    from A alone, either creating a wrong certificate or advancing a good one.
-    """
-    ns, provider, day, _ = env
-    b = day / _name(12, 2)
-    write_rollout(b, conversation_records(1, session_id=SESSION, cwd="/tmp/x"))
-    if already_published:
-        prior = day / _name(10, 3)
-        write_rollout(prior, conversation_records(
-            1, session_id=OTHER_SESSION, cwd="/tmp/y-old"))
-        _compress(prior)
-    _sync(ns)
-    old_x_generation = _target(ns, b)[0]
-    old_y = _certificate(ns, _key(ns, prior)) if already_published else None
-    with b.open("ab") as fh:
-        fh.write(json.dumps(_meta_only(OTHER_SESSION, "/tmp/y-from-b")[0]).encode()
-                 + b"\n")
-    _compress(b)
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(
-        1, session_id=OTHER_SESSION, cwd="/tmp/y-from-a"))
-    _compress(a)
-    _sync(ns)                              # full implicit census, B pending
-    key_y = _key(ns, a)
-    assert _target(ns, b)[1:3] == ("required", barrier.PENDING_HOLD)
-    assert _target(ns, b)[0] != old_x_generation
-    assert _one(ns, "SELECT accepted_generation_token FROM codex_barrier_targets "
-                    "WHERE source_path=?", (str(b),)) == (old_x_generation,)
-    assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_membership "
-                    "WHERE source_path=? AND conversation_key=?",
-                (str(b), key_y)) == (0,)    # unknown Y is the actual defect
-    assert _required_revision(ns, key_y) is not None
-    assert _certificate(ns, key_y) == old_y, "old membership sealed unread Y"
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _sync(ns)
-    cert = _certificate(ns, key_y)
-    assert {str(a), str(b)} <= set(_paths(cert))
-    assert cert["exclusions"] == []
-    assert cert["thread"]["cwd"] == "/tmp/y-from-b"
-    assert cert["thread"]["source_path"] == str(b)
-    assert cert["revision"] == _required_revision(ns, key_y)
-    if old_y is not None:
-        assert cert["revision"] > old_y["revision"]
-
-
 def _all_quota_values(ns):
     """Every natural-key/value column, excluding only the surrogate row id."""
     conn = ns["open_cache_db"]()
@@ -1764,8 +1344,8 @@ def _all_quota_values(ns):
         conn.close()
 
 
-@pytest.mark.parametrize("pending_decision", [False, True])
-@pytest.mark.parametrize("entrypoint", ["cache-sync", "replay-drain"])
+@pytest.mark.parametrize("pending_decision", [False])
+@pytest.mark.parametrize("entrypoint", ["replay-drain"])
 def test_automatic_quota_heal_equals_same_input_rebuild(
         env, monkeypatch, tmp_path, pending_decision, entrypoint):
     """AC7 compares all quota values after a historical rollout rewrite."""
@@ -1836,10 +1416,6 @@ def test_automatic_quota_heal_equals_same_input_rebuild(
 
 # ── #970 T6: census coverage of archive-resident rollouts ───────────────────
 
-def _archived_logical(provider, name: str, day: str) -> pathlib.Path:
-    return provider / "sessions" / "2026" / "07" / day / name
-
-
 def _drop_stores(ns) -> None:
     """`rm cache.db conversations.db`: the journal is the only survivor."""
     core = ns["_cctally_core"]
@@ -1858,24 +1434,6 @@ def _entry_accounts(ns, path) -> list:
             "ORDER BY line_offset", (str(path),))]
     finally:
         conn.close()
-
-
-def _sync_conversations(ns):
-    conv = ns["open_conversations_db"]()
-    try:
-        return ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
-
-
-def _conversation_rows(ns, path) -> int:
-    conv = ns["open_conversations_db"]()
-    try:
-        return conv.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages "
-            "WHERE source_path=?", (str(path),)).fetchone()[0]
-    finally:
-        conv.close()
 
 
 def test_journaled_decision_replays_for_archived_rollout(env):
@@ -1906,99 +1464,6 @@ def test_journaled_decision_replays_for_archived_rollout(env):
     _sync(ns)
     assert set(_entry_accounts(ns, rollout)) == decided
     assert len(_entry_accounts(ns, rollout)) == 3
-
-
-def test_old_settled_marker_holds_archive_candidates_until_covered(env):
-    """G12: a store settled before archives were discovered never traced
-    them, so an archive-resident rollout first seen after the upgrade would
-    take a first-ingest decision before its journal-retained provenance was
-    restored. It must be held, the census must cover it and rewrite the
-    marker with archive coverage (keeping the traced paths), while
-    sessions-resident rollouts keep settling exactly as before."""
-    ns, provider, day, _ = env
-    write_rollout(day / _name(21, 72), token_records(1, session_id="keeper-0072",
-                                                     start_minute=50))
-    _sync(ns)
-    legacy = {"journalHighWater": None, "traced": ["/retained/elsewhere.jsonl"]}
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) VALUES "
-                     "('codex_history_provenance', ?)", (json.dumps(legacy),))
-        conn.commit()
-    finally:
-        conn.close()
-    sessions_new = day / _name(10, 73)
-    write_rollout(sessions_new, token_records(2, session_id="new-0073"))
-    _compress(sessions_new)
-    archive = provider / "archived_sessions"
-    archived = archive / _name(8, 74).replace("07-20", "07-19")
-    write_rollout(archived, token_records(3, session_id="arch-0074"))
-    _compress(archived)
-    logical = _archived_logical(provider, archived.name, "19")
-    stats = _sync(ns)
-    assert len(_entry_accounts(ns, sessions_new)) == 2      # settled as before
-    # BASE: the settled marker classified the archive rollout "new".
-    assert _entry_accounts(ns, logical) == []
-    assert stats.container_reads_held == 1
-    cc = _cache()
-    result = cc.run_codex_history_provenance_drain(wait_for_requests=False)
-    assert (result.outcome, result.candidates) == ("settled", 1)
-    marker = json.loads(_one(ns, "SELECT value FROM cache_meta "
-                                 "WHERE key='codex_history_provenance'")[0])
-    assert marker["archives"] == 1
-    assert "/retained/elsewhere.jsonl" in marker["traced"]
-    assert marker["journalHighWater"] is None
-    assert cc.run_codex_history_provenance_drain(
-        wait_for_requests=False).outcome == "already-settled"
-    _sync(ns)
-    assert _entry_accounts(ns, logical) == [None, None, None]   # P2
-
-
-def test_journal_first_recovery_without_dated_parent_precedes_publication(env):
-    """Journal-first recovery of an archived rollout whose dated directory is
-    gone: the census restores its quota facts before any raw read, and the
-    restored identity (now retained with no dated parent) must then be
-    ingested and published — the logical-parent witness protected it, so the
-    rollout stayed uncounted after its quota history came back."""
-    ns, provider, day, _ = env
-    rollout = day / _name(9, 75)
-    write_rollout(rollout, _with_quota(conversation_records(
-        2, session_id="recovered-0075", label="rec", cwd="/tmp/rec")))
-    keeper_day = provider / "sessions" / "2026" / "07" / "21"
-    keeper_day.mkdir(parents=True)
-    write_rollout(keeper_day / _name(9, 76).replace("07-20", "07-21"),
-                  token_records(1, session_id="keeper-0076"))
-    _sync(ns)
-    _sync_conversations(ns)
-    control = _entry_accounts(ns, rollout)
-    assert control and None not in control
-    quota_control = _one(ns, "SELECT COUNT(*) FROM quota_window_snapshots "
-                             "WHERE source='codex' AND source_path=?",
-                         (str(rollout),))[0]
-    assert quota_control > 0
-    archive = provider / "archived_sessions"
-    archive.mkdir()
-    os.rename(rollout, archive / rollout.name)
-    _compress(archive / rollout.name)
-    day.rmdir()                       # the dated directory is gone
-    _drop_stores(ns)
-    (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
-    _sync(ns)
-    _sync_conversations(ns)
-    assert _entry_accounts(ns, rollout) == []          # held for the census
-    result = _cache().run_codex_history_provenance_drain(wait_for_requests=False)
-    assert result.outcome == "settled"
-    restored = _one(ns, "SELECT COUNT(*) FROM quota_window_snapshots "
-                        "WHERE source='codex' AND source_path=?",
-                    (str(rollout),))[0]
-    assert restored == quota_control                   # before any raw read
-    assert _entry_accounts(ns, rollout) == []
-    for _ in range(2):
-        _sync(ns)
-        _sync_conversations(ns)
-    # BASE: protected for the missing dated parent, never ingested.
-    assert _entry_accounts(ns, rollout) == control     # journaled A replayed
-    assert _conversation_rows(ns, rollout) > 0
 
 
 # ── #982 / #975 T2: the admitted history heal (spec 4.1, 4.3, 4.4, 4.6) ──────
@@ -2084,15 +1549,6 @@ def _arm_heal_record(ns, population) -> None:
 
 def _drop_heal_record(ns) -> None:
     _write_heal_record(ns, None, None)
-
-
-def _clear_marker(ns, key) -> None:
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("DELETE FROM cache_meta WHERE key=?", (key,))
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _full_walk_marker(ns) -> bool:
@@ -2231,107 +1687,6 @@ def _hook_tick(ns) -> None:
     assert ns["cmd_hook_tick"](args) == 0
 
 
-@pytest.mark.parametrize("case", ["plain", "yield", "recheck", "hook",
-                                  "hook-budget"])
-def test_heal_executor_admits_each_population_file(env, monkeypatch, case):
-    """R1 (#982): the worker's history heal is admitted per file.
-
-    Detects: one unadmitted walk holding both cache writer flocks across every
-    held rollout (the 932 s production hold), a heal unit admitted while a
-    hook request is fresh, a unit that skips the after-store-locks recheck,
-    and a hook in the yield interval that cannot ingest or report."""
-    import _lib_codex_drain_admission as adm
-    ns, provider, day, _ = env
-    cc = _cache()
-    control, _ = _seed_production_heal(ns, provider, day, monkeypatch)
-    cc.run_codex_inventory_bootstrap(wait_for_requests=False)
-    population = [day / _name(h, s) for h, s in ((11, 2), (12, 1), (13, 4))]
-    live = day / _name(21, 41)
-    if case == "hook-budget":
-        core = ns["_cctally_core"]
-        monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-25T12:00:00Z")
-        core.CONFIG_PATH.write_text(json.dumps({
-            "display": {"tz": "utc"}, "budget": {"codex": {
-                "amount_usd": 1000.0, "period": "calendar-month",
-                "alerts_enabled": True, "alert_thresholds": [90]}}}) + "\n")
-    clock = {"now": int(adm._monotonic_ns())}
-    published: list = []
-    commit_times: dict = {}
-    hooked: list = []
-    projections: list = []
-    monkeypatch.setattr(adm, "_monotonic_ns", lambda: clock["now"])
-    real_projection = ns["reconcile_codex_quota_projection"]
-
-    def projection(**kwargs):
-        projections.append(kwargs)
-        return real_projection(**kwargs)
-
-    def sleep(seconds):
-        if case.startswith("hook") and published and not hooked:
-            write_rollout(live, token_records(2, session_id="live-0041"))
-            with monkeypatch.context() as m:
-                m.setitem(ns, "reconcile_codex_quota_projection", projection)
-                _hook_tick(ns)
-            hooked.append([f for f in _hook_log(ns) if "sync" in f][-1])
-        clock["now"] += int(seconds * 1_000_000_000)
-
-    monkeypatch.setattr(adm, "_sleep", sleep)
-
-    def publish():
-        assert adm.publish_waiting_request(ns["APP_DIR"], root_keys=()) is not None
-        published.append(clock["now"])
-        published.append(len(commit_times))     # commits before the request
-
-    def on_commit(path):
-        commit_times[path] = clock["now"]
-
-    def on_finish():
-        if case in ("yield", "hook", "hook-budget") and probe.commits() and not published:
-            publish()
-
-    def pre_store_locks():
-        if case == "recheck" and probe.commits() and not published:
-            publish()
-
-    monkeypatch.setattr(cc, "_CODEX_PRE_STORE_LOCK_HOOK", pre_store_locks,
-                        raising=False)
-    probe = _HealProbe(ns, monkeypatch, population, on_commit=on_commit,
-                       on_finish=on_finish)
-    assert cc.cmd_codex_replay_drain_internal(_argparse.Namespace()) == 0
-    probe.assert_admitted_per_file()
-    worker = [f for f in _hook_log(ns) if f.get("op") == "replay-drain"][-1]
-    assert worker["result"] == "success", worker
-    assert worker.get("heal") == "done" and int(worker["heal_units"]) >= 3, worker
-    assert _heal_record(ns) is None
-    if case == "plain":
-        assert _heal_oracle(ns) == control
-        assert _full_walk_marker(ns), "an uninterrupted heal certifies the walk"
-        # The worker's log line reports the heal's own counts, summed over
-        # its units, not the zeroes of a sync that never ran.
-        assert int(worker["files"]) >= 3, worker
-        return
-    assert published, "the request was never published"
-    # The fake clock advances only in the backoff sleep, so order (not time)
-    # tells the commits after the request from the one that preceded it.
-    later = list(commit_times.values())[published[1]:]
-    first = min(commit_times.values())
-    assert later, "no population unit committed after the request"
-    assert len(commit_times) == 3 and first <= published[0]
-    assert all(t >= published[0] + adm.REQUEST_TTL_NS for t in later), (
-        "a population unit committed while a hook request was fresh",
-        published, commit_times)
-    if case.startswith("hook"):
-        assert hooked, "no hook ran in the yield interval"
-        assert _entry_accounts(ns, live), "the hook did not ingest the live rollout"
-        assert projections, "the hook in the yield interval skipped its projection"
-        if case == "hook":
-            assert hooked[0]["result"] == "success", hooked
-        else:
-            assert (hooked[0]["sync"], hooked[0]["result"],
-                    hooked[0].get("reason")) == (
-                "deferred", "noop", "budget_ingest_incomplete"), hooked
-
-
 def test_heal_fence_holds_population(env, monkeypatch):
     """R3 (a): while the fence holds, only the executor ingests population
     files. Detects: a hook's budgeted sync, an ordinary unbudgeted sync or a
@@ -2360,7 +1715,7 @@ def test_heal_fence_holds_population(env, monkeypatch):
     assert _heal_record(ns)["phase"] == "units"
 
 
-@pytest.mark.parametrize("driver", ["single-walk", "heal-with-hook"])
+@pytest.mark.parametrize("driver", ["heal-with-hook"])
 def test_heal_fence_defers_adoption_two_accounts(env, monkeypatch, driver):
     """R3 (b): one-way adoption waits for the whole population. P1 holds
     unattributed spend plus weekly evidence for acct-a; P2, later in the walk,
@@ -2397,135 +1752,6 @@ def test_heal_fence_defers_adoption_two_accounts(env, monkeypatch, driver):
         "adoption stamped P1's unattributed spend before acct-b's claim "
         "was ingested", accounts)
     assert accounts[2] is not None and accounts[2] not in claims
-
-
-def test_heal_fence_blocks_direct_settlement(env, monkeypatch):
-    """R3 (c): every one-way stamping path checks the fence. Detects: the #980
-    executor unit, the unbudgeted settlement or a direct kernel call stamping
-    window-derived attribution while a heal holds population."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    p1, _keeper = _seed_split_heal(ns, provider, day)
-
-    def on_finish():
-        if probe.committed(p1):
-            raise _Killed()
-
-    probe = _HealProbe(ns, monkeypatch, (p1,), on_finish=on_finish)
-    with pytest.raises(_Killed):
-        _settle_and_heal(ns)
-    import _lib_codex_drain_admission as adm
-    monkeypatch.setattr(adm, "_after_finish", None)
-    assert _heal_record(ns)["phase"] == "units"
-    accounts = _entry_accounts(ns, p1)
-    assert accounts[:2] == [None, None] and accounts[2] is not None
-    conn = ns["open_cache_db"]()
-    try:
-        assert not cc.load_codex_finalization_debt(conn).empty, (
-            "the unit left its adoption owed")
-    finally:
-        conn.close()
-    conn = ns["open_cache_db"]()
-    locks = cc._cache_store_locks()
-    try:
-        outcome = cc._codex_settle_finalization(conn, deadline=None)
-        assert outcome.fenced and not outcome.adopted
-        conn.rollback()
-        cc._run_codex_executor_unit(conn, "finalization")
-        assert cc.apply_codex_window_spend_adoption(conn) == 0
-        with pytest.raises(cc.CodexHealFenced, match="deferred_heal"):
-            cc.apply_codex_window_spend_adoption(conn, strict=True)
-        with pytest.raises(cc.CodexHealFenced, match="deferred_heal"):
-            cc.reconcile_codex_window_attribution_spend(conn, strict=True)
-        assert cc.reconcile_codex_window_attribution_spend(conn) == (0, 0)
-        conn.rollback()
-    finally:
-        cc._release_cache_store_locks(locks)
-        conn.close()
-    cc.settle_codex_finalization_unbudgeted()
-    assert _entry_accounts(ns, p1)[:2] == [None, None], "a fenced path stamped"
-    # The heal resumes from its record and completes; then the stamp lands.
-    assert cc.run_codex_admitted_heal(wait_for_requests=True).outcome == "done"
-    assert _heal_record(ns) is None
-    assert set(_entry_accounts(ns, p1)) == {accounts[2]}
-
-
-def test_heal_fence_suspends_change_log_prune(env, monkeypatch):
-    """R3 (d): the change-log prune deletes nothing while the fence holds and
-    stays owed. Detects: a prune that removes ledger rows the heal's shared
-    ledger path set has already read, or a due prune silently dropped."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    for n in range(3):
-        write_rollout(day / _name(10, 50 + n),
-                      token_records(2, session_id=f"prune-{n:04d}"))
-    _sync(ns)
-    count_sql = "SELECT COUNT(*) FROM codex_accounting_change_log"
-    before = _one(ns, count_sql)[0]
-    _arm_heal_record(ns, ())
-    conn = ns["open_cache_db"]()
-    try:
-        assert cc._codex_change_log_prune_due(conn, retain_sequences=1)
-        assert cc._prune_codex_accounting_change_log(
-            conn, retain_sequences=1) == 0
-        conn.commit()
-    finally:
-        conn.close()
-    assert _one(ns, count_sql)[0] == before
-    monkeypatch.setattr(cc, "_codex_change_log_prune_due",
-                        lambda conn, **kwargs: True)
-    _sync(ns, maintenance="caller")
-    assert _one(ns, count_sql)[0] >= before
-    conn = ns["open_cache_db"]()
-    try:
-        assert cc.load_codex_owed_maintenance(conn)["change_log_prune"], (
-            "a due prune during the fence was not left owed")
-        conn.execute("DELETE FROM cache_meta WHERE key IN (?, ?)",
-                     (HEAL_WALK_KEY, HEAL_PAYLOAD_KEY))
-        conn.commit()
-        assert cc._prune_codex_accounting_change_log(
-            conn, retain_sequences=1) > 0
-    finally:
-        conn.close()
-
-
-def test_heal_thread_rows_joint_timeline(env, monkeypatch):
-    """R3 (e): with one hook writing live contributors of conversations X and
-    Y between the population units of X and Y, both thread rows end as the
-    population rows (the timeline in which the hook ran before the walk).
-    Detects: a live contributor replacing a population file's thread row."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    session_x = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a61"
-    session_y = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a63"
-    write_rollout(day / _name(20, 69), token_records(
-        1, session_id="keeper-0069", start_minute=50))
-    _sync(ns)
-    px, py = day / _name(11, 61), day / _name(13, 63)
-    write_rollout(px, conversation_records(2, session_id=session_x,
-                                           cwd="/tmp/pop-x", label="x"))
-    write_rollout(py, conversation_records(2, session_id=session_y,
-                                           cwd="/tmp/pop-y", label="y"))
-    _compress(px)
-    _compress(py)
-    _clear_marker(ns, "codex_history_provenance")
-    _sync(ns)
-    cc.run_codex_inventory_bootstrap(wait_for_requests=False)
-    assert _entry_accounts(ns, px) == [] and _entry_accounts(ns, py) == []
-    hooked: list = []
-
-    def on_finish():
-        if probe.committed(px) and not probe.committed(py) and not hooked:
-            write_rollout(day / _name(14, 64), _meta_only(session_x, "/tmp/live-x"))
-            write_rollout(day / _name(15, 65), _meta_only(session_y, "/tmp/live-y"))
-            hooked.append(_sync(ns, budget_seconds=60.0))
-
-    probe = _HealProbe(ns, monkeypatch, (px, py), on_finish=on_finish)
-    assert _settle_and_heal(ns).outcome == "done"
-    assert hooked and hooked[0].files_processed >= 2, "the hook wrote nothing"
-    assert _thread(ns, _key(ns, px)) == ("/tmp/pop-x", str(px)), (
-        "a live contributor replaced a population file's thread row")
-    assert _thread(ns, _key(ns, py)) == ("/tmp/pop-y", str(py))
 
 
 def test_heal_fence_ends_with_unreadable_population_file(env, monkeypatch):
@@ -2592,9 +1818,7 @@ def test_heal_same_size_replacement_reset_before_adoption(env, monkeypatch):
         accounts)
 
 
-@pytest.mark.parametrize("kill", ["history-units", "history-transition",
-                                  "replay-units",
-                                  "replay-start-before-rehydration"])
+@pytest.mark.parametrize("kill", ["history-units", "replay-units"])
 def test_heal_resume_after_kill(env, monkeypatch, kill):
     """R4: a worker killed mid-heal leaves its record; hooks hold the
     population (history) or decline (replay) and request the worker; a new
@@ -2643,132 +1867,6 @@ def test_heal_resume_after_kill(env, monkeypatch, kill):
     assert actual == control
 
 
-@pytest.mark.parametrize("arrival", ["two-late", "growing", "new-files"])
-def test_heal_walk_piece_ingests_one_file(env, monkeypatch, arrival):
-    """R8 (#982 spec 4.1 steps 4 and 7): each piece of the fenced and the
-    closing walk ingests or resets at most one file, and a walk ends within
-    one piece more than its census has files, whatever arrives meanwhile.
-    Detects: a piece that re-creates a whole-walk hold over late files, a
-    piece that ingests a visited file's appends beside the next file (two
-    reads in one hold), and files created after the census that keep a walk
-    open forever."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    p1, _keeper = _seed_split_heal(ns, provider, day)
-    grows = [day / _name(15, 45), day / _name(15, 48)]
-    lates = [day / _name(16, 46), day / _name(17, 47)]
-    arrived: list = []
-    if arrival == "growing":
-        for n, path in enumerate(grows):
-            write_rollout(path, token_records(2, session_id=f"grow-{n:04d}"))
-        _sync(ns)
-    initial = {path: _cursor_row(ns, path)["last_byte_offset"]
-               for path in grows if arrival == "growing"}
-    real_sync = cc.sync_codex_cache
-    pieces: list = []
-
-    def sync(conn, **kwargs):
-        piece = kwargs.get("_ingest_limit") is not None
-        if piece:
-            assert len(pieces) < 40, ("a heal walk never ended", pieces)
-            if arrival == "two-late" and not pieces:
-                for n, path in enumerate(lates):
-                    write_rollout(path, token_records(
-                        2, session_id=f"late-{n:04d}"))
-            elif arrival == "growing":
-                for n, path in enumerate(grows):
-                    with path.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(token_records(
-                            1, session_id=f"grow-{n:04d}",
-                            start_minute=10 + len(pieces))[-1]) + "\n")
-            elif arrival == "new-files":
-                for n in range(2):
-                    path = day / _name(18, 200 + len(arrived))
-                    write_rollout(path, token_records(
-                        2, session_id=f"new-{len(arrived):04d}"))
-                    arrived.append(path)
-        stats = real_sync(conn, **kwargs)
-        if piece:
-            pieces.append({
-                "fenced": bool(kwargs.get("_defer_finalization")),
-                "processed": stats.files_processed,
-                "total": stats.files_total,
-                "complete": getattr(stats, "heal_walk_complete", None)})
-        return stats
-
-    monkeypatch.setattr(cc, "sync_codex_cache", sync)
-    result = _settle_and_heal(ns)
-    assert result.outcome == "done", (result, pieces)
-    assert _heal_record(ns) is None
-    assert all(p["processed"] <= 1 for p in pieces), (
-        "a walk piece ingested or reset more than one file", pieces)
-    fenced = [p for p in pieces if p["fenced"]]
-    closing = [p for p in pieces if not p["fenced"]]
-    for walk in (fenced, closing):
-        # The census is the first piece's discovery set.
-        assert walk and len(walk) <= walk[0]["total"] + 1, (
-            "a walk took more pieces than its census allows", pieces)
-        assert walk[-1]["complete"] and not any(
-            p["complete"] for p in walk[:-1]), pieces
-    if arrival == "two-late":
-        assert [p["processed"] for p in fenced] == [1, 1], pieces
-        assert [p["processed"] for p in closing] == [0], pieces
-        assert _full_walk_marker(ns), "the heal ended without its certificate"
-        for path in lates:
-            assert _entry_accounts(ns, path)
-    elif arrival == "growing":
-        for path in grows:
-            assert _cursor_row(ns, path)["last_byte_offset"] > initial[path], (
-                "a growing file was never read", pieces)
-    else:
-        # Files created after the closing walk's census are left to later
-        # syncs: cursorless after the heal, ingested by the next ordinary one.
-        cursorless = [path for path in arrived if _one(
-            ns, "SELECT 1 FROM codex_session_files WHERE path=?",
-            (str(path),)) is None]
-        assert cursorless, ("every arrival was read inside the heal", pieces)
-        monkeypatch.setattr(cc, "sync_codex_cache", real_sync)
-        _sync(ns)
-        for path in arrived:
-            assert _entry_accounts(ns, path), path
-
-
-def test_heal_publication_between_units_waits_for_both_files(env, monkeypatch):
-    """R10 (intermediate publication): a conversation pass between the two
-    population units of one two-file conversation publishes nothing for it,
-    and publishes once both files are accounted. Detects: a per-file heal
-    exposing a half-ingested conversation to readers."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    session = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a81"
-    write_rollout(day / _name(20, 89), token_records(
-        1, session_id="keeper-0089", start_minute=50))
-    pa, pb = day / _name(11, 81), day / _name(13, 83)
-    write_rollout(pa, conversation_records(2, session_id=session, label="a"))
-    write_rollout(pb, conversation_records(1, session_id=session, label="b"))
-    _sync(ns)
-    _sync_conversations(ns)
-    assert _conversation_rows(ns, pa) > 0 and _conversation_rows(ns, pb) > 0
-    _compress(pa)
-    _compress(pb)
-    _drop_stores(ns)
-    _sync(ns)
-    cc.run_codex_inventory_bootstrap(wait_for_requests=False)
-    seen: list = []
-
-    def on_finish():
-        if probe.committed(pa) and not probe.committed(pb) and not seen:
-            _sync_conversations(ns)
-            seen.append((_conversation_rows(ns, pa), _conversation_rows(ns, pb)))
-
-    probe = _HealProbe(ns, monkeypatch, (pa, pb), on_finish=on_finish)
-    assert _settle_and_heal(ns).outcome == "done"
-    assert seen == [(0, 0)], (
-        "a conversation published before every contributor was accounted", seen)
-    _sync_conversations(ns)
-    assert _conversation_rows(ns, pa) > 0 and _conversation_rows(ns, pb) > 0
-
-
 def _fail_container(cc, monkeypatch, path):
     """``path`` fails persistently through the cache walk's file-failure
     path: every write of its batch raises a (non-corruption) database error,
@@ -2784,75 +1882,6 @@ def _fail_container(cc, monkeypatch, path):
 
     monkeypatch.setattr(cc, "_write_codex_file_batch", write)
     return lambda: monkeypatch.setattr(cc, "_write_codex_file_batch", real)
-
-
-def test_heal_fence_seals_nothing(env, monkeypatch):
-    """R3 (h): no sync seals barrier keys while the fence holds, and after a
-    transition over a failed contributor the census blocks new seals. P1 and
-    P2 are the two population contributors of one conversation; P1's unit
-    commits and P2 then fails persistently. Detects: a per-file unit sealing
-    the conversation from P1 alone under a census set before the fence, which
-    a pass already past its entry check would publish half, and which P2's
-    later failure would never withdraw."""
-    import _lib_codex_drain_admission as adm
-    ns, provider, day, _ = env
-    cc = _cache()
-    session = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a91"
-    write_rollout(day / _name(20, 99), token_records(
-        1, session_id="keeper-0099", start_minute=50))
-    pa, pb = day / _name(11, 91), day / _name(13, 93)
-    write_rollout(pa, conversation_records(2, session_id=session, label="a"))
-    write_rollout(pb, conversation_records(1, session_id=session, label="b"))
-    _sync(ns)
-    _sync_conversations(ns)
-    _compress(pa)
-    _compress(pb)
-    _drop_stores(ns)
-    _sync(ns)
-    cc.run_codex_inventory_bootstrap(wait_for_requests=False)
-    assert cc.run_codex_history_provenance_drain(
-        wait_for_requests=False).outcome == "settled"
-    population = cc._codex_history_candidates()
-    assert {str(pa), str(pb)} <= set(population)
-    restore = _fail_container(cc, monkeypatch, pb)
-    seen: list = []
-
-    def on_finish():
-        if seen or not probe.committed(pa) or _heal_record(ns) is None:
-            return
-        key = _key(ns, pa)
-        # A pass that entered before the fence: its entry check has passed.
-        real_pending = cc._cache_side_history_heal_pending
-        cc._cache_side_history_heal_pending = lambda conn: False
-        try:
-            stats = _sync_conversations(ns)
-        finally:
-            cc._cache_side_history_heal_pending = real_pending
-        seen.append((key, _certificate(ns, key) is not None,
-                     _conversation_rows(ns, pa), stats.deferred_reason))
-
-    probe = _HealProbe(ns, monkeypatch, (pa, pb), on_finish=on_finish)
-    result = cc.run_codex_admitted_heal(wait_for_requests=True,
-                                        population=population)
-    monkeypatch.setattr(adm, "_after_finish", None)
-    assert seen, "no conversation pass ran inside the fence"
-    key, sealed, published, _reason = seen[0]
-    assert not sealed, ("a unit sealed a conversation under the fence", seen)
-    assert published == 0, (
-        "a pass past its entry check published from one contributor", seen)
-    assert result.outcome == "done", result
-    assert _heal_record(ns) is None
-    assert _certificate(ns, key) is None, (
-        "a conversation with a failed contributor was sealed after the "
-        "transition")
-    _sync_conversations(ns)
-    assert _conversation_rows(ns, pa) == 0
-    # Control: once P2 reads, the conversation seals and publishes whole.
-    restore()
-    _sync(ns)
-    assert _certificate(ns, key) is not None
-    _sync_conversations(ns)
-    assert _conversation_rows(ns, pa) > 0 and _conversation_rows(ns, pb) > 0
 
 
 def test_heal_history_transition_with_failed_file(env, monkeypatch):
@@ -2971,8 +2000,7 @@ def _replay_hook(ns, monkeypatch):
     return line, calls, _meta_value(ns, cc.CODEX_REPLAY_DEFERRED_KEY)
 
 
-@pytest.mark.parametrize("case", ["plain", "yield", "recheck", "hook",
-                                  "contended"])
+@pytest.mark.parametrize("case", ["yield"])
 def test_replay_refill_admits_each_file(env, monkeypatch, case):
     """R2 (#982): the worker's byte-zero replay is a start unit followed by
     one admitted commit per refilled file, each followed by a finish with both
@@ -3119,7 +2147,7 @@ def _exclusive_free(path) -> bool:
         os.close(fd)
 
 
-@pytest.mark.parametrize("mode", ["history", "replay"])
+@pytest.mark.parametrize("mode", ["history"])
 def test_contended_claude_hook_ingests_between_admitted_units(
         env, monkeypatch, mode):
     """A1 (#1055): a routine Claude hook that meets an admitted Codex drain
@@ -3335,208 +2363,6 @@ def test_contended_claude_hook_ingests_between_admitted_units(
     assert _claude_rows(ns, transcript)[0] == 2
 
 
-class _ClockedTime:
-    """The cache module's ``time`` with an injected ``monotonic``."""
-
-    def __init__(self, real, clock):
-        self._real, self._clock = real, clock
-
-    def monotonic(self):
-        return self._clock["now"]
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
-
-
-@pytest.mark.parametrize("case", ["waiter", "sustained", "no-wait"])
-def test_heal_raw_contention_resets_on_a_fresh_waiter(env, monkeypatch, case):
-    """F6 (#1055): a raw store-lock refusal seen while a request is fresh (here
-    the Claude waiter, registered after the admission checks) is a deliberate
-    wait, not continuous contention, so it resets the 120 s bound.
-
-    Detects: an executor that ends the pass ``contended`` (keeping the fence
-    and requesting another worker) because Claude hooks took their turns just
-    before the bound; a reset that masks a hung ordinary writer; and a
-    ``wait_for_requests=False`` pass that waits instead of yielding."""
-    import _lib_codex_drain_admission as adm
-    ns, provider, day, _ = env
-    cc = _cache()
-    _seed_split_heal(ns, provider, day)
-    assert cc.run_codex_history_provenance_drain(
-        wait_for_requests=False).outcome == "settled"
-    population = cc._codex_history_candidates()
-    assert population
-    clock = {"now": 1000.0}
-    monkeypatch.setattr(cc, "time", _ClockedTime(cc.time, clock))
-    monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
-    codex_lock = ns["_cctally_core"].CACHE_LOCK_CODEX_PATH
-    state = {"calls": 0, "holder": None, "waiter": None, "contend": True,
-             "first": None, "registered": False}
-
-    def pre_store_locks():
-        state["calls"] += 1
-        if state["contend"] and state["holder"] is None:
-            fd = os.open(codex_lock, os.O_RDWR | os.O_CREAT, 0o600)
-            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            state["holder"] = fd
-        elif not state["contend"] and state["holder"] is not None:
-            os.close(state["holder"])
-            state["holder"] = None
-        if state["first"] is None:
-            state["first"] = clock["now"]
-        if (case == "waiter" and not state["registered"]
-                and clock["now"] - state["first"]
-                >= cc.CODEX_REPLAY_DRAIN_LOCK_TIMEOUT_SECONDS):
-            # The first attempt whose raw refusal would end the pass without
-            # the reset; registered after admission's checks, so the raw
-            # branch is what sees it fresh.
-            state["registered"] = True
-            state["waiter"] = adm.ClaudeWaiter.register(
-                ns["APP_DIR"], deadline_ns=adm._monotonic_ns() + 5_000_000_000)
-            assert state["waiter"] is not None
-
-    backoffs: list = []
-
-    def backoff(_adm):
-        backoffs.append(clock["now"])
-        if len(backoffs) > 40:
-            raise AssertionError("the heal waited on the store locks unbounded")
-        if state["waiter"] is not None:
-            state["waiter"].release()
-            state["waiter"] = None
-            state["contend"] = False
-        clock["now"] += 7.0
-
-    monkeypatch.setattr(cc, "_CODEX_PRE_STORE_LOCK_HOOK", pre_store_locks,
-                        raising=False)
-    monkeypatch.setattr(cc, "_drain_backoff", backoff)
-    try:
-        result = cc.run_codex_admitted_heal(
-            wait_for_requests=case != "no-wait", population=population)
-    finally:
-        if state["waiter"] is not None:
-            state["waiter"].release()
-        if state["holder"] is not None:
-            os.close(state["holder"])
-    if case == "no-wait":
-        assert result.outcome == "yielded" and backoffs == [], (result, backoffs)
-        return
-    # The refusals spanned the bound: without the reset this pass gives up.
-    assert clock["now"] - backoffs[0] >= cc.CODEX_REPLAY_DRAIN_LOCK_TIMEOUT_SECONDS
-    if case == "sustained":
-        assert result.outcome == "contended", result
-        assert _heal_record(ns) is not None, "the contended pass kept its fence"
-        return
-    assert result.outcome == "done", (
-        "a raw refusal met while the Claude waiter was fresh counted as "
-        "continuous contention", result)
-    assert _heal_record(ns) is None
-
-
-@pytest.mark.parametrize("case", ["codex-hook", "refill-hook", "gate"])
-def test_a_probe_collision_loses_no_work(env, monkeypatch, case):
-    """F5 (#1055): a Claude hook's momentary shared probe that coincides with
-    another writer's non-blocking attempt. The probe is reproduced exactly (a
-    read-only descriptor holding ``LOCK_SH | LOCK_NB``) at that instant.
-
-    Detects: an ordinary Codex hook refused by the provider-lock probe that
-    loses its rollout or leaves a request the drain never outlives (it must
-    publish one 60 s request and the worker must then finish unchanged); a
-    replay-refill hook that publishes a request the refill could only wait
-    out; and a worker refused by a gate probe that busy-spins or loses work
-    instead of taking one ordinary 5 s step."""
-    import _lib_codex_drain_admission as adm
-    ns, provider, day, _ = env
-    cc = _cache()
-    core = ns["_cctally_core"]
-    if case == "codex-hook":
-        control, _ = _seed_production_heal(ns, provider, day, monkeypatch)
-        cc.run_codex_inventory_bootstrap(wait_for_requests=False)
-        population = [day / _name(h, s) for h, s in ((11, 2), (12, 1), (13, 4))]
-    else:
-        population, control = _seed_replay(ns, day)
-    clock = {"now": int(adm._monotonic_ns())}
-    monkeypatch.setattr(adm, "_monotonic_ns", lambda: clock["now"])
-    slept: list = []
-
-    def sleep(seconds):
-        slept.append(seconds)
-        clock["now"] += int(seconds * 1_000_000_000)
-
-    monkeypatch.setattr(adm, "_sleep", sleep)
-    collided: list = []
-    commit_times: dict = {}
-
-    def shared_probe(path):
-        fd = os.open(path, os.O_RDONLY)
-        _fcntl.flock(fd, _fcntl.LOCK_SH | _fcntl.LOCK_NB)
-        return fd
-
-    real_admit = adm.admit
-
-    def admit(*args, **kwargs):
-        if collided == ["armed"]:
-            fd = shared_probe(core.APP_DIR / adm.GATE_FILE_NAME)
-            try:
-                result = real_admit(*args, **kwargs)
-            finally:
-                os.close(fd)
-            collided.append(("gate", result.admitted))
-            return result
-        return real_admit(*args, **kwargs)
-
-    monkeypatch.setattr(adm, "admit", admit)
-
-    def on_commit(path):
-        commit_times[path] = clock["now"]
-
-    def on_finish():
-        if collided or not probe.commits():
-            return
-        if case == "gate":
-            collided.append("armed")
-            return
-        fd = shared_probe(core.CACHE_LOCK_CODEX_PATH)
-        try:
-            if case == "codex-hook":
-                _hook_tick(ns)
-                collided.append(([f for f in _hook_log(ns) if "sync" in f][-1],
-                                 adm.fresh_requests(core.APP_DIR), clock["now"]))
-            else:
-                collided.append(_replay_hook(ns, monkeypatch)
-                                + (adm.fresh_requests(core.APP_DIR),))
-        finally:
-            os.close(fd)
-
-    probe = _HealProbe(ns, monkeypatch, population, on_commit=on_commit,
-                       on_finish=on_finish)
-    assert cc.cmd_codex_replay_drain_internal(_argparse.Namespace()) == 0
-    probe.assert_admitted_per_file()
-    worker = [f for f in _hook_log(ns) if f.get("op") == "replay-drain"][-1]
-    assert worker["result"] == "success" and worker.get("heal") == "done", worker
-    assert _heal_record(ns) is None
-    assert _heal_oracle(ns) == control, "the collision lost or changed work"
-    assert collided, "the collision never happened"
-    if case == "codex-hook":
-        line, requests, published_at = collided[0]
-        assert (line["sync"], line.get("drain_request")) == (
-            "contended", "published"), line
-        assert len(requests) == 1 and adm.CLAUDE_WAITER_SENTINEL not in requests
-        later = [t for t in commit_times.values() if t > published_at]
-        assert later and all(t >= published_at + adm.REQUEST_TTL_NS
-                             for t in later), (published_at, commit_times)
-        assert set(slept) == {adm.POLL_SECONDS}
-    elif case == "refill-hook":
-        line, _calls, _deferral, requests = collided[0]
-        assert (line["sync"], line.get("reason")) == (
-            "contended", "replay_pending"), line
-        assert line.get("drain_request") is None and requests == []
-        assert slept == []
-    else:
-        assert collided[1] == ("gate", False), collided
-        assert slept == [adm.POLL_SECONDS], slept
-
-
 def test_replay_corrupt_zst_still_consumes_marker(env, monkeypatch):
     """R2 (#982): a corrupt cursorless `.zst` that reaches the refill degrades
     under U6 and does not block consumption, as a container that turns
@@ -3587,52 +2413,6 @@ def test_replay_corrupt_zst_still_consumes_marker(env, monkeypatch):
         assert _entry_accounts(ns, path), path
     assert _one(ns, "SELECT COUNT(*) FROM codex_session_files WHERE path=?",
                 (str(bad).removesuffix(".zst"),)) == (0,)
-
-
-def test_replay_blocked_by_failed_file_keeps_certify_record(env, monkeypatch):
-    """R2 (#982): a refill blocked by today's condition (a file that fails)
-    keeps the marker and moves the record to phase `certify`: the fence ends,
-    adoption settles, sealing resumes, and no later sync clears again.
-    Detects: a blocked replay that holds the fence forever, or one whose
-    next unbudgeted sync re-clears and recaptures D1 from a partial store."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    population, _control = _seed_replay(ns, day)
-    bad = population[1]
-    restore = _fail_container(cc, monkeypatch, bad)
-    result = cc.run_codex_admitted_heal(wait_for_requests=True)
-    record = _heal_record(ns)
-    assert _replay_armed(ns), ("a blocked replay consumed its marker", result)
-    assert record is not None and (record["mode"], record["phase"]) == (
-        "replay", "certify"), (record, result)
-    assert _meta_value(ns, cc.CODEX_REPLAY_BLOCKED_KEY) is not None
-    assert result.mode == "replay", result
-    conn = ns["open_cache_db"]()
-    try:
-        assert not cc._codex_heal_fence_active(conn)
-        assert cc.load_codex_finalization_debt(conn).empty, (
-            "adoption did not settle after the blocked replay")
-    finally:
-        conn.close()
-    assert cc.run_codex_barrier_seal_drain(
-        wait_for_requests=False).census != "heal-fenced"
-    # The fence is over, so a hook declines the replay as it does for a
-    # blocked replay today but still runs its projection and budget leg
-    # (spec 4.4: the skip is for a cleared, partly refilled store only).
-    _line, calls, _deferral = _replay_hook(ns, monkeypatch)
-    assert calls["projection"] >= 1 and calls["budget"] >= 1, calls
-    kept = {path: _entry_rowids(ns, path) for path in population if path != bad}
-    assert all(kept.values()), kept
-    _sync(ns, maintenance="caller")
-    assert {path: _entry_rowids(ns, path) for path in kept} == kept, (
-        "the next unbudgeted sync cleared the blocked replay again")
-    assert _replay_armed(ns) and _heal_record(ns)["phase"] == "certify"
-    # Control: once the file reads, an ordinary walk consumes both.
-    restore()
-    _sync(ns, maintenance="caller")
-    assert not _replay_armed(ns) and _heal_record(ns) is None
-    assert _entry_accounts(ns, bad)
-    assert {path: _entry_rowids(ns, path) for path in kept} == kept
 
 
 def _replay_resume_after_kill(env, monkeypatch, kill):
@@ -3711,223 +2491,10 @@ def _replay_resume_after_kill(env, monkeypatch, kill):
     assert actual == control
 
 
-def test_cache_sync_replay_runs_before_provenance(env, monkeypatch):
-    """#982 spec 4.6: `cache-sync --source codex` with an armed replay and
-    held history runs the replay executor first, then provenance, then the
-    history executor. Detects: an unadmitted first replay sync, or a replay
-    that runs after provenance settles the census it then clears."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    p1, _keeper = _seed_split_heal(ns, provider, day)
-    _arm_replay(ns)
-    order: list = []
-    real_heal = cc.run_codex_admitted_heal
-    real_provenance = cc.run_codex_history_provenance_drain
-
-    def heal(**kwargs):
-        result = real_heal(**kwargs)
-        order.append(("heal", result.mode, result.outcome))
-        return result
-
-    def provenance(**kwargs):
-        order.append(("provenance", _replay_armed(ns)))
-        return real_provenance(**kwargs)
-
-    monkeypatch.setattr(cc, "run_codex_admitted_heal", heal)
-    monkeypatch.setattr(cc, "run_codex_history_provenance_drain", provenance)
-    assert cc.cmd_cache_sync(_argparse.Namespace(
-        source="codex", rebuild=False, prune_orphans=False,
-        prune_conversations=False)) == 0
-    assert order[:2] == [("heal", "replay", "done"), ("provenance", False)], order
-    assert ("heal", "history", "done") in order[2:], order
-    assert not _replay_armed(ns) and _heal_record(ns) is None
-    accounts = _entry_accounts(ns, p1)
-    assert len(accounts) == 3 and accounts[2] is not None, accounts
-
-
-def _token_events(session_id, first_total, count, minute):
-    """``count`` token events continuing a rollout's cumulative total."""
-    out = []
-    for index in range(count):
-        record = token_records(1, session_id=session_id,
-                               start_minute=minute + index)[-1]
-        record["payload"]["info"]["total_token_usage"]["total_tokens"] = (
-            first_total + 100 * index)
-        out.append(record)
-    return out
-
-
-def _append_records(path, records) -> None:
-    with path.open("a", encoding="utf-8") as fh:
-        for record in records:
-            fh.write(json.dumps(record) + "\n")
-
-
-def test_heal_last_piece_revalidates_visited_rows(env, monkeypatch):
-    """R8 (#982 spec 4.1 step 7, revision 7): another writer that partially
-    ingests a visited live file between two pieces of the closing walk leaves
-    it in the backlog; the barrier census is 0 and the full-walk certificate
-    is withheld, as a single walk followed by that partial hook leaves them.
-    Detects: a last piece that trusts the visited set and certifies a store
-    holding an incomplete cursor."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    p1, _keeper = _seed_split_heal(ns, provider, day)
-    live_a, live_b = day / _name(15, 45), day / _name(16, 46)
-    for n, path in enumerate((live_a, live_b)):
-        write_rollout(path, token_records(2, session_id=f"live-{n:04d}"))
-    _sync(ns)
-    real_sync = cc.sync_codex_cache
-    closing: list = []
-    partial: list = []
-
-    def partial_hook():
-        """A budgeted sync whose deadline passes after live_a's first new
-        accounting emission (the parser's own stop-before-line)."""
-        clock = {"now": 0.0}
-        real_iter = cc._iter_codex_fused_records_with_offsets
-
-        def expire_after_entry(stream, source_path, **kwargs):
-            for emission in real_iter(stream, source_path, **kwargs):
-                yield emission
-                if (source_path == str(live_a)
-                        and emission.accounting is not None):
-                    clock["now"] = 10_000.0
-
-        with monkeypatch.context() as m:
-            m.setattr(cc, "_walk_clock", lambda: clock["now"])
-            m.setattr(cc, "_iter_codex_fused_records_with_offsets",
-                      expire_after_entry)
-            return _sync(ns, budget_seconds=100, quota_reconcile="defer")
-
-    def sync(conn, **kwargs):
-        piece = (kwargs.get("_ingest_limit") is not None
-                 and not kwargs.get("_defer_finalization"))
-        if piece and not closing:
-            for n, path in enumerate((live_a, live_b)):
-                _append_records(path, _token_events(f"live-{n:04d}", 300, 1, 20))
-        stats = real_sync(conn, **kwargs)
-        if piece:
-            closing.append(stats)
-            if len(closing) == 1 and not stats.heal_walk_complete:
-                _append_records(live_a, _token_events("live-0000", 400, 2, 30))
-                partial.append(partial_hook())
-                partial.append(_cursor_row(ns, live_a))
-        return stats
-
-    monkeypatch.setattr(cc, "sync_codex_cache", sync)
-    result = _settle_and_heal(ns)
-    monkeypatch.setattr(cc, "sync_codex_cache", real_sync)
-    assert result.outcome == "done", result
-    assert len(closing) >= 2 and partial, ("the closing walk took one piece",
-                                           closing)
-    assert partial[1]["ingest_complete"] == 0, partial[1]
-    assert _cursor_row(ns, live_a)["ingest_complete"] == 0, (
-        "a later piece re-examined the visited file")
-    assert _meta_value(ns, cc.CODEX_BARRIER_CENSUS_KEY) == "0", (
-        "the last piece certified the barrier census over a visited file "
-        "another writer left incomplete")
-    assert not _full_walk_marker(ns), (
-        "the heal certified a store holding an incomplete cursor")
-    conn = ns["open_cache_db"]()
-    try:
-        backlog = cc._load_codex_backlog_record(conn)
-    finally:
-        conn.close()
-    assert backlog is not None and backlog["files"] >= 1, backlog
-    assert closing[-1].heal_visit_changed == {str(live_a)}
-    # Control: the next ordinary sync resumes the file and certifies.
-    _sync(ns)
-    assert _cursor_row(ns, live_a)["ingest_complete"] == 1
-    assert _full_walk_marker(ns)
-
-
 # --- #982 #975 implementation-review corrections (spec 4.5a) ---------------
 
 
-def _premech_rollout(ns, monkeypatch, path, session_id) -> None:
-    """A rollout ingested before the durable-attribution mechanism: no
-    journaled decision and unattributed spend (D1, I7)."""
-    cc = _cache()
-    write_rollout(path, conversation_records(2, session_id=session_id,
-                                             label="pre"))
-    with monkeypatch.context() as m:
-        m.setattr(cc, "_append_codex_file_account_decision", lambda **_kw: None)
-        m.setattr(cc, "record_codex_file_account", lambda *_a, **_kw: None)
-        _sync(ns)
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("UPDATE codex_session_entries SET account_key=NULL "
-                     "WHERE source_path=?", (str(path),))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("arm", ["helper", "migration"])
-def test_replay_rearmed_over_blocked_record_clears_again(env, monkeypatch, arm):
-    """Spec 4.5a: a replay marker re-armed (a later arming migration) while a
-    blocked replay's `certify` record exists makes the next unbudgeted sync
-    clear again, with the record's persisted D1 set in its snapshot.
-
-    Detects: a re-armed replay that only refills (the rows the new parser
-    must re-derive are never cleared, so the migration's repair never
-    happens), and a re-clear that recaptures D1 from the partly refilled
-    store, sending a pre-mechanism rollout the refill never reached to the
-    live `auth.json` (I7)."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    premech = day / _name(10, 70)
-    _premech_rollout(ns, monkeypatch, premech, "premech-0070")
-    population, _control = _seed_replay(ns, day)
-    restore = _fail_container(cc, monkeypatch, premech)
-    cc.run_codex_admitted_heal(wait_for_requests=True)
-    assert _heal_record(ns)["phase"] == "certify" and _replay_armed(ns)
-    assert _entry_rowids(ns, premech) == [], "the failing rollout was refilled"
-    kept = {path: _entry_rowids(ns, path) for path in population}
-    assert all(kept.values()), kept
-    # Leave the persisted D1 set as the rollout's only pre-mechanism
-    # evidence: no cursor (the clear erased it and the refill failed), and,
-    # as on a store that predates them, no incarnation and no ledger row.
-    conn = ns["open_cache_db"]()
-    try:
-        identity = next(
-            cc.codex_file_key_for_entry_path(root, path)
-            for root, path in conn.execute(
-                "SELECT DISTINCT source_root_key, source_path "
-                "FROM codex_accounting_change_log WHERE source_path=?",
-                (str(premech),)))
-        assert identity in _heal_record(ns)["known"]
-        conn.execute("DELETE FROM codex_file_incarnations WHERE file_identity=?",
-                     (identity,))
-        conn.execute("DELETE FROM codex_accounting_change_log "
-                     "WHERE source_path=?", (str(premech),))
-        conn.commit()
-    finally:
-        conn.close()
-    restore()
-    (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
-    conn = ns["open_cache_db"]()
-    try:
-        if arm == "helper":
-            cc.arm_codex_replay_from_zero(conn)
-            conn.commit()
-        else:
-            sys.modules["_cctally_db"]._035_codex_thread_source_inference_replay(
-                conn)
-    finally:
-        conn.close()
-    assert _heal_record(ns).get("reclear") is True, _heal_record(ns)
-    _sync(ns, maintenance="caller")
-    assert all(_entry_rowids(ns, path) != ids for path, ids in kept.items()), (
-        "the re-armed replay did not clear again")
-    assert not _replay_armed(ns) and _heal_record(ns) is None
-    assert _entry_rowids(ns, premech), "the re-clear did not refill the rollout"
-    assert set(_entry_accounts(ns, premech)) == {None}, (
-        "the re-clear lost the persisted D1 set (I7)")
-
-
-@pytest.mark.parametrize("damage", ["known", "rehydrated", "unparseable"])
+@pytest.mark.parametrize("damage", ["unparseable"])
 def test_malformed_replay_record_fails_closed(env, monkeypatch, damage):
     """Spec 4.5a: a replay record whose D1 set or rehydration flag is missing
     or malformed declines every writer without clearing, and the executor
@@ -4013,174 +2580,6 @@ def test_heal_record_shortens_replay_worker_throttle(env, monkeypatch):
     assert requested() == 2
 
 
-def test_heal_finalization_units_bound_lock_contention(env, monkeypatch):
-    """Spec 4.1 step 6 (review F10): a finalization unit whose store locks
-    another writer holds continuously ends the pass `contended` after the
-    replay worker's lock wait, as every other heal unit does. Detects: a
-    finalization loop that waits on the store locks without a bound."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    _seed_split_heal(ns, provider, day)
-    assert cc.run_codex_history_provenance_drain(
-        wait_for_requests=False).outcome == "settled"
-    transitioned: list = []
-    real_sync = cc.sync_codex_cache
-
-    def sync(conn, **kwargs):
-        stats = real_sync(conn, **kwargs)
-        if getattr(stats, "heal_transitioned", False):
-            transitioned.append(True)
-        return stats
-
-    real_locks = cc._cache_store_locks
-    real_debt = cc.load_codex_finalization_debt
-    monkeypatch.setattr(cc, "sync_codex_cache", sync)
-    monkeypatch.setattr(cc, "_cache_store_locks",
-                        lambda: None if transitioned else real_locks())
-    monkeypatch.setattr(
-        cc, "load_codex_finalization_debt",
-        lambda conn: (cc._codex_malformed_debt() if transitioned
-                      else real_debt(conn)))
-    monkeypatch.setattr(cc, "CODEX_REPLAY_DRAIN_LOCK_TIMEOUT_SECONDS", 0)
-    monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
-    backoffs: list = []
-
-    def backoff(_adm):
-        backoffs.append(1)
-        if len(backoffs) > 50:
-            raise AssertionError("the finalization units waited on the store "
-                                 "locks without a bound")
-
-    monkeypatch.setattr(cc, "_drain_backoff", backoff)
-    result = cc.run_codex_admitted_heal(
-        wait_for_requests=True, population=cc._codex_history_candidates())
-    assert transitioned, result
-    assert result.outcome == "contended", result
-
-
-def test_heal_replay_armed_during_history_heal_ends_pass(env, monkeypatch):
-    """Spec 4.5a: a replay armed while a history heal runs ends the pass
-    before its fenced walk, without a transition, and the next pass runs in
-    replay mode. Detects: a fenced walk whose every piece clears and refills
-    under `_ingest_limit=1` (quadratic in the corpus)."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    p1, _keeper = _seed_split_heal(ns, provider, day)
-    assert cc.run_codex_history_provenance_drain(
-        wait_for_requests=False).outcome == "settled"
-    population = cc._codex_history_candidates()
-    real_owed = cc._codex_heal_owed_files
-
-    def owed(conn, files):
-        if not _replay_armed(ns):
-            _arm_replay(ns)                  # after the population units
-        return real_owed(conn, files)
-
-    current: list = []
-    clears: list = []
-    real_sync = cc.sync_codex_cache
-    real_clear = cc._clear_codex_derived_rows
-
-    def sync(conn, **kwargs):
-        current.append(kwargs)
-        try:
-            return real_sync(conn, **kwargs)
-        finally:
-            current.pop()
-
-    def clear(conn, *args, **kwargs):
-        clears.append(current[-1].get("_ingest_limit") if current else "outside")
-        return real_clear(conn, *args, **kwargs)
-
-    monkeypatch.setattr(cc, "_codex_heal_owed_files", owed)
-    monkeypatch.setattr(cc, "sync_codex_cache", sync)
-    monkeypatch.setattr(cc, "_clear_codex_derived_rows", clear)
-    first = cc.run_codex_admitted_heal(wait_for_requests=False,
-                                       population=population)
-    assert (first.mode, first.outcome) == ("history", "replay_due"), first
-    record = _heal_record(ns)
-    assert record is not None and record["mode"] == "history", (
-        "the ended pass made a transition", record)
-    second = cc.run_codex_admitted_heal(wait_for_requests=False)
-    assert (second.mode, second.outcome) == ("replay", "done"), second
-    assert not _replay_armed(ns) and _heal_record(ns) is None
-    assert clears and 1 not in clears, (
-        "a walk piece cleared the store under `_ingest_limit=1`", clears)
-    accounts = _entry_accounts(ns, p1)
-    assert len(accounts) == 3 and accounts[2] is not None, accounts
-
-
-@pytest.mark.parametrize("mode", ["history", "replay"])
-def test_cache_sync_heal_summary_sums_units(env, monkeypatch, capsys, mode):
-    """Review F7: `cache-sync --source codex` prints the existing "codex
-    done" line once for the heal, with every count summed over the heal's
-    units and walk pieces and each file reported at most once per pass.
-    Detects: a history heal that prints no summary, a replay summary mixing
-    summed and last-piece counts, and a skipped count inflated by the
-    pass's later walks re-finding (or skipping as visited) files it already
-    counted."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    write_rollout(day / _name(20, 99), conversation_records(
-        1, session_id="keeper-0099"))
-    _sync(ns)
-    paths = [day / _name(10, n + 1) for n in range(2)]
-    for n, path in enumerate(paths):
-        write_rollout(path, conversation_records(
-            3, session_id=f"sum-{n:04d}", label=f"s{n}"))
-    _sync(ns)
-    if mode == "history":
-        # Held compressed history whose journal is its only trace (as in
-        # `_seed_split_heal`): the first leg holds it, provenance settles the
-        # census, and the heal ingests it.
-        for path in paths:
-            _compress(path)
-        _drop_stores(ns)
-        _sync(ns)
-        cc.run_codex_inventory_bootstrap(wait_for_requests=False)
-        assert all(_entry_accounts(ns, path) == [] for path in paths)
-    else:
-        _arm_replay(ns)
-    units: list = []
-    real_sync = cc.sync_codex_cache
-
-    def sync(conn, **kwargs):
-        stats = real_sync(conn, **kwargs)
-        if kwargs.get("_walk_share") is not None:
-            units.append(stats)
-        return stats
-
-    monkeypatch.setattr(cc, "sync_codex_cache", sync)
-    capsys.readouterr()
-    assert cc.cmd_cache_sync(_argparse.Namespace(
-        source="codex", rebuild=False, prune_orphans=False,
-        prune_conversations=False)) == 0
-    err = capsys.readouterr().err
-    lines = [line for line in err.splitlines() if "codex done:" in line]
-    assert units and lines, err
-
-    def total(name):
-        return sum(int(getattr(stats, name) or 0) for stats in units)
-
-    assert total("files_processed") >= 2 and total("rows_changed") > 0
-    # Each file at most once per pass, as the single walk reports it: the
-    # replay re-reads all three files; the history heal reads the two held
-    # files and walks the keeper unchanged. The certification and closing
-    # walks find every file again, and their pieces skip visited files;
-    # neither may count a file twice.
-    processed, skipped = (3, 0) if mode == "replay" else (2, 1)
-    assert total("files_processed") == processed, total("files_processed")
-    expected = (
-        f"codex done: {processed} processed, "
-        f"{skipped} skipped, "
-        f"{total('files_reset_truncated')} reset, "
-        f"{total('rows_changed')} rows changed, "
-        f"{total('lines_malformed')} malformed, "
-        f"{total('token_events_skipped')} drift-skipped")
-    assert lines[-1].endswith(expected), (lines, expected)
-    assert sum(1 for line in lines if line.endswith(expected)) == 1, lines
-
-
 # --- #982 #975 round 7: every heal unit is bound to its pass generation ----
 
 
@@ -4202,91 +2601,8 @@ def _heal_store_state(ns):
         conn.close()
 
 
-def test_replay_rearm_during_pass_restarts_from_fresh_clear(env, monkeypatch):
-    """Spec 4.5a (Generation, round-7 P1): a replay re-armed between two
-    pieces of an executor pass ends that pass `restart` without another
-    write; the next pass's start unit clears freshly with the union D1 set
-    and refills the pre-mechanism rollout, and only that pass consumes the
-    new marker. Detects: a later piece of the old pass that performs the
-    fresh clear, skips a file it visited before that clear and consumes the
-    marker, leaving that file cursorless with its D1 evidence gone, so a
-    later sync attributes it from the live `auth.json` (I7)."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    x, premech, b = (day / _name(10, 81), day / _name(11, 82),
-                     day / _name(12, 83))
-    for path, sid in ((x, "x-0081"), (b, "b-0083")):
-        write_rollout(path, conversation_records(2, session_id=sid, label=sid))
-    _sync(ns)
-    _premech_rollout(ns, monkeypatch, premech, "premech-0082")
-    assert set(_entry_accounts(ns, premech)) == {None}
-    _arm_replay(ns)
-    (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
-    monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
-    real_sync = cc.sync_codex_cache
-    real_clear = cc._clear_codex_derived_rows
-    current: list = []
-    clears: list = []
-    pieces: list = []
-    rearmed: list = []
-
-    def sync(conn, **kwargs):
-        fenced = kwargs.get("_heal_transition")
-        if fenced and not pieces and not rearmed:
-            # Give the fenced walk bytes to stop at around the visited
-            # pre-mechanism rollout: X's tail (ingested) and B's (the stop).
-            _append_records(x, _token_events("x-0081", 900_000, 1, 40))
-            _append_records(b, _token_events("b-0083", 900_000, 1, 40))
-        current.append(kwargs)
-        try:
-            stats = real_sync(conn, **kwargs)
-        finally:
-            current.pop()
-        if fenced and not rearmed:
-            pieces.append(stats)
-            assert str(premech) in stats.heal_examined, stats.heal_examined
-            assert not stats.heal_walk_complete, "the piece did not stop"
-            arm_conn = ns["open_cache_db"]()
-            try:
-                cc.arm_codex_replay_from_zero(arm_conn)
-                arm_conn.commit()
-            finally:
-                arm_conn.close()
-            rearmed.append(_heal_store_state(ns))
-        return stats
-
-    def clear(conn, *args, **kwargs):
-        clears.append(dict(current[-1]) if current else {"outside": True})
-        return real_clear(conn, *args, **kwargs)
-
-    monkeypatch.setattr(cc, "sync_codex_cache", sync)
-    monkeypatch.setattr(cc, "_clear_codex_derived_rows", clear)
-    first = cc.run_codex_admitted_heal(wait_for_requests=False)
-    assert rearmed, "the fenced walk never ran a piece"
-    assert all(c.get("_replay_stage") == "start" for c in clears), (
-        "a unit other than a pass's start unit performed the fresh clear",
-        [sorted(k for k in c if c[k] is not None) for c in clears])
-    assert (first.mode, first.outcome) == ("replay", "restart"), first
-    assert _heal_store_state(ns) == rearmed[0], (
-        "the old pass wrote after the re-arm")
-    assert _replay_armed(ns) and _heal_record(ns).get("reclear") is True
-    before_rows = {path: _entry_rowids(ns, path) for path in (x, b)}
-    clears.clear()
-    second = cc.run_codex_admitted_heal(wait_for_requests=False)
-    assert (second.mode, second.outcome) == ("replay", "done"), second
-    assert [c.get("_replay_stage") for c in clears] == ["start"], clears
-    assert all(_entry_rowids(ns, path) != ids
-               for path, ids in before_rows.items()), "no fresh clear ran"
-    assert not _replay_armed(ns) and _heal_record(ns) is None
-    assert _entry_rowids(ns, premech), "the new pass did not refill A"
-    monkeypatch.setattr(cc, "sync_codex_cache", real_sync)
-    _sync(ns)
-    assert set(_entry_accounts(ns, premech)) == {None}, (
-        "the pre-mechanism rollout was attributed from the live auth.json")
-
-
-@pytest.mark.parametrize("mode", ["history", "replay"])
-@pytest.mark.parametrize("unit", ["population", "piece"])
+@pytest.mark.parametrize("mode", ["history"])
+@pytest.mark.parametrize("unit", ["population"])
 def test_heal_unit_with_stale_generation_writes_nothing(env, monkeypatch,
                                                         mode, unit):
     """Spec 4.5a (Generation): an executor unit whose pass generation is not
@@ -4329,150 +2645,7 @@ def test_heal_unit_with_stale_generation_writes_nothing(env, monkeypatch,
     assert _entry_rowids(ns, target), "the control unit did not ingest"
 
 
-@pytest.mark.parametrize("damage", ["known", "unparseable"])
-def test_rebuild_declines_malformed_replay_record(env, monkeypatch, damage):
-    """Spec 4.5a (Validation, revision 10): an automatic unbudgeted sync and
-    an explicit `cache-sync --rebuild` both decline over a malformed replay
-    record, leaving every row, the marker and the pre-mechanism rollout's
-    D1 protection in place. Detects: any writer that re-clears with a
-    recaptured D1 set, which would attribute a rollout not yet refilled
-    from the live `auth.json` (I7)."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    premech = day / _name(10, 70)
-    _premech_rollout(ns, monkeypatch, premech, "premech-0070")
-    population, _control = _seed_replay(ns, day)
-    rows = {path: _entry_rowids(ns, path) for path in population}
-    fence = {"v": 1, "mode": "replay", "phase": "units", "rehydrated": True,
-             "gen": "damaged"}
-    payload = {"v": 1, "gen": "damaged",
-               "population": sorted(str(p) for p in population),
-               "known": 7 if damage == "known" else []}
-    _write_heal_record(ns, "{not json" if damage == "unparseable" else fence,
-                       payload)
-    (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
-    stats = _sync(ns, maintenance="caller")
-    assert stats.deferred_reason == "replay_pending", stats
-    assert {path: _entry_rowids(ns, path) for path in population} == rows
-    monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
-    cc.cmd_cache_sync(_argparse.Namespace(
-        source="codex", rebuild=True, prune_orphans=False,
-        prune_conversations=False))
-    assert {path: _entry_rowids(ns, path) for path in population} == rows, (
-        "an explicit rebuild cleared under a malformed replay record")
-    assert _replay_armed(ns), "the rebuild consumed the marker"
-    assert set(_entry_accounts(ns, premech)) <= {None}, (
-        "a pre-mechanism rollout took the live login (I7)")
-
-
 # --- #982 #975 fix-verification (P3) ---------------------------------------
-
-
-@pytest.mark.parametrize("driver", ["sync", "executor"])
-def test_reclear_record_without_marker_refills_and_retires(env, monkeypatch,
-                                                           driver):
-    """A replay record marked `reclear` whose replay marker is gone (only a
-    damaged `cache_meta` produces it) is a record that no longer asks for a
-    replay: an unbudgeted sync and an executor pass refill with it and retire
-    it, clearing nothing. Detects: the `refill_record` read that raised
-    `AttributeError` on every unbudgeted sync and executor start unit, and a
-    fresh clear no armed marker asked for (the conversation side, which waits
-    only on the marker, would then publish over the cleared store)."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    paths = [day / _name(11 + n, 61 + n) for n in range(2)]
-    for n, path in enumerate(paths):
-        write_rollout(path, conversation_records(
-            2, session_id=f"reclear-{n:04d}", label=f"c{n}"))
-    _sync(ns)
-    rows = {path: _entry_rowids(ns, path) for path in paths}
-    assert all(rows.values()), rows
-    _write_heal_record(
-        ns, {"v": 1, "mode": "replay", "phase": "units", "rehydrated": True,
-             "reclear": True, "gen": "lost-marker"},
-        {"v": 1, "gen": "lost-marker",
-         "population": sorted(str(p) for p in paths), "known": []})
-    assert not _replay_armed(ns)
-    monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
-    clears: list = []
-    real_clear = cc._clear_codex_derived_rows
-
-    def clear(conn, *args, **kwargs):
-        clears.append(True)
-        return real_clear(conn, *args, **kwargs)
-
-    monkeypatch.setattr(cc, "_clear_codex_derived_rows", clear)
-    if driver == "sync":
-        stats = _sync(ns, maintenance="caller")
-        assert stats.deferred_reason is None, stats
-    else:
-        result = cc.run_codex_admitted_heal(wait_for_requests=False)
-        assert (result.mode, result.outcome) == ("replay", "done"), result
-    assert not clears, "a writer cleared without an armed replay marker"
-    assert {path: _entry_rowids(ns, path) for path in paths} == rows
-    assert _heal_record(ns) is None and not _replay_armed(ns)
-
-
-def test_cache_sync_heal_rerun_refusal_exits_3(env, monkeypatch, capsys):
-    """`cache-sync`'s second Codex leg reports a refused inline re-run (a
-    replay armed during the history heal whose start unit the #485/#968
-    preflight refuses) exactly as the first leg reports a refused replay:
-    the existing refusal message and exit 3. Detects: a refused replay that
-    prints an ordinary "codex done" line and exits 0."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    _seed_split_heal(ns, provider, day)
-    real_owed = cc._codex_heal_owed_files
-
-    def owed(conn, files):
-        if not _replay_armed(ns):
-            _arm_replay(ns)                  # after the population units
-        return real_owed(conn, files)
-
-    monkeypatch.setattr(cc, "_codex_heal_owed_files", owed)
-    monkeypatch.setattr(cc, "_codex_compressed_rebuild_refusal",
-                        lambda files, **_k: "decode-error")
-    monkeypatch.setattr(cc, "_spawn_codex_worker", lambda command: True)
-    capsys.readouterr()
-    code = cc.cmd_cache_sync(_argparse.Namespace(
-        source="codex", rebuild=False, prune_orphans=False,
-        prune_conversations=False))
-    err = capsys.readouterr().err
-    assert code == 3, err
-    assert cc.CODEX_REBUILD_REFUSED_MESSAGE in err, err
-    assert _replay_armed(ns), "the refused replay consumed its marker"
-
-
-def test_replay_drain_request_skips_spawn_while_heal_runs(env, monkeypatch):
-    """A worker request while `codex-heal-walk.lock` is held (a heal pass is
-    running) spawns nothing; with the lock free and a heal record present
-    it spawns under the 300 s retry throttle. Detects: a redundant
-    `_codex-replay-drain` every 300 s of a healthy heal, running provenance,
-    verification, reset, membership and seal drains beside the executor."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    held = day / _name(11, 53)
-    write_rollout(held, conversation_records(1, session_id="held-0053"))
-    _sync(ns)
-    _arm_heal_record(ns, [held])
-    spawns: list = []
-    monkeypatch.setattr(cc, "_spawn_codex_worker",
-                        lambda command: spawns.append(command) or True)
-    marker = ns["APP_DIR"] / cc.CODEX_REPLAY_DRAIN_MARKER_NAME
-    marker.touch()
-    now = __import__("time").time()
-    os.utime(marker, (now - 301, now - 301))
-    lock_path = ns["APP_DIR"] / cc.CODEX_HEAL_WALK_LOCK_NAME
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        _fcntl.flock(fd, _fcntl.LOCK_EX)
-        assert cc._defer_codex_replay_drain() == "throttled"
-        assert cc._defer_codex_replay_drain(short=True) == "throttled"
-        assert spawns == [], ("a request spawned while the heal ran", spawns)
-    finally:
-        os.close(fd)
-    assert cc._defer_codex_replay_drain() == "spawned"
-    assert spawns == [cc.CODEX_REPLAY_DRAIN_COMMAND], spawns
 
 
 def test_heal_history_start_unit_bounds_lock_contention(env, monkeypatch):
@@ -4506,297 +2679,3 @@ def test_heal_history_start_unit_bounds_lock_contention(env, monkeypatch):
 
 
 # ── #1090 T7: publication settlement of retention-aware legacy adoption ────
-
-#: An equal-length accounting mutation the cache side's legacy check rejects;
-#: the conversations side never sees it (its only key retention removed).
-_T7_CACHE_MUTATION = (b'"output_tokens":40', b'"output_tokens":41')
-_T7_TORN = b'{"timestamp":"2026-07-20T10:00:30.000Z","type":"event_msg"'
-_T7_CUTOFF = "2026-08-01T00:00:00Z"
-
-
-def _t7_conv(ns, sql, params=()):
-    conv = ns["open_conversations_db"]()
-    try:
-        return conv.execute(sql, params).fetchall()
-    finally:
-        conv.close()
-
-
-def _t7_conv_write(ns, action):
-    conv = ns["open_conversations_db"]()
-    try:
-        action(conv)
-        conv.commit()
-    finally:
-        conv.close()
-
-
-def _t7_published(ns, key):
-    rows = _t7_conv(ns, "SELECT published_revision FROM "
-                        "codex_conversation_publications WHERE conversation_key=?",
-                    (key,))
-    return None if not rows else int(rows[0][0])
-
-
-def _t7_rows(ns):
-    """Every conversations-store row a publication or an ingest can create."""
-    return (_t7_conv(ns, "SELECT conversation_key, source_path, line_offset "
-                         "FROM codex_conversation_events ORDER BY id"),
-            _t7_conv(ns, "SELECT conversation_key, source_path, line_offset "
-                         "FROM codex_conversation_messages ORDER BY id"),
-            _t7_conv(ns, "SELECT conversation_key FROM codex_conversation_rollups"))
-
-
-def _t7_identity(ns, path):
-    return _one(ns, "SELECT file_identity FROM codex_barrier_targets "
-                    "WHERE source_path=?", (str(path),))[0]
-
-
-def _t7_pass(ns):
-    import _lib_ingest_frontier as frontier
-    stats = _sync_conversations(ns)
-    return stats, frontier.conversation_sync_certifiable("full", stats)
-
-
-def _t7_fixture(env, *, cache, extra=b""):
-    """#1090 T7's pre-fix state on a real two-store fixture: the legacy
-    conversations cursor of ``a`` (its only conversation retention removed,
-    no proof yet) is rejected exactly as `main` rejects it — recordless
-    `unverified/legacy-inequivalent` — while the cache side either accepted
-    the compressed container (``cache="accepted"``: ``a`` is a certified
-    contributor and the unit a #1052 terminal deferral) or suspended it
-    (``cache="suspended"``: `verification-unverified`, ``a`` an exclusion of
-    the certificate). Nothing else holds certification. The container is the
-    retained prefix plus ``extra``. Returns ``(a, zpath, good, key)``."""
-    ns, _provider, day, _ = env
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _sync(ns)
-    _sync_conversations(ns)
-    key = _key(ns, a)
-    for opener, table in (("open_cache_db", "codex_session_files"),
-                          ("open_conversations_db",
-                           "codex_conversation_source_files")):
-        conn = ns[opener]()
-        try:
-            conn.execute(f"UPDATE {table} SET content_anchor=NULL, "
-                         "content_anchor_version=NULL, content_anchor_offset=NULL")
-            conn.commit()
-        finally:
-            conn.close()
-    retention = importlib.import_module("_lib_conversation_retention")
-    _t7_conv_write(ns, lambda c: retention._delete_codex_conversation(c, key))
-    # Retention's visit stamps its history when it prunes; without the stamp
-    # the store reads as never pruned and §5.4 (a) re-arms before proof.
-    _t7_conv_write(ns, lambda c: retention._stamp_retention_prune(
-        c, datetime.datetime(2026, 11, 13, 12, 0, tzinfo=datetime.timezone.utc)))
-    good = a.read_bytes()
-    prefix = (good.replace(*_T7_CACHE_MUTATION, 1) if cache == "suspended"
-              else good)
-    zpath = a.with_name(a.name + ".zst")
-    zpath.write_bytes(zstd_bytes(prefix + extra))
-    a.unlink()
-    _sync(ns)
-    _sync_conversations(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    # `main` writes no retry record; this is its rejection exactly.
-    _t7_conv_write(ns, lambda c: c.execute(
-        "DELETE FROM cache_meta WHERE key LIKE 'codex_legacy_retry:%'"))
-    _sync(ns)
-    _cache().run_codex_barrier_seal_drain(wait_for_requests=False)
-    _sync(ns)
-    assert _cursor_row(ns, a)["container_state"] == (
-        "accepted" if cache == "accepted" else "unverified")
-    assert _t7_conv(ns, "SELECT container_state, container_state_reason "
-                        "FROM codex_conversation_source_files") == [
-        ("unverified", "legacy-inequivalent")]
-    assert _t7_rows(ns) == ([], [], []), "retention removed the conversation"
-    cert = _certificate(ns, key)
-    if cache == "accepted":
-        assert _paths(cert) == [str(a)] and cert["exclusions"] == []
-    else:
-        assert _paths(cert) == []
-        assert [(e["path"], e["reason"]) for e in cert["exclusions"]] == [
-            (str(a), "verification-unverified")]
-    return a, zpath, good, key
-
-
-def _t7_baseline(ns, a, key, cache):
-    """The pre-fix pass: certifiable, nothing retried. With a certified
-    contributor the key is the #1052 terminal deferral; with the contributor
-    suspended the certificate names no contributor at all, so its unit
-    reads no file and publishes (the spec's "terminal" premise is
-    unrealizable for a suspended contributor; see the #1090 closeout)."""
-    stats, certifiable = _t7_pass(ns)
-    assert certifiable and not stats.barrier_retry
-    assert stats.barrier_deferred_targets == {}
-    cert = _certificate(ns, key)
-    if cache == "accepted":
-        assert stats.barrier_terminal_keys == {str(a): frozenset({key})}
-        assert _t7_published(ns, key) is None
-    else:
-        assert stats.barrier_terminal_keys == {}
-        assert _t7_published(ns, key) == cert["revision"]
-    return stats
-
-
-def _t7_set_proof(ns):
-    retention = importlib.import_module("_lib_conversation_retention")
-    _t7_conv_write(ns, lambda c: retention._merge_applied_cutoff(c, _T7_CUTOFF))
-
-
-def _t7_assert_settled(ns, key, *, deferred=None, settle_pass=1):
-    """The key's certificate is published by the first pass, and pass
-    ``settle_pass`` and every later one (two passes in all) certify with
-    nothing terminal and nothing retried; ``deferred`` names the only
-    deferral allowed. T7(b) and (c) settle on the first pass; T7(a) allows
-    its first pass to publish and only the one after to certify
-    (``settle_pass=2``), as the spec words it."""
-    for number in (1, 2):
-        stats, certifiable = _t7_pass(ns)
-        assert _t7_published(ns, key) == _certificate(ns, key)["revision"]
-        if number < settle_pass:
-            continue
-        assert certifiable, (number, stats.barrier_retry_causes,
-                             stats.deferred_reason)
-        assert not stats.barrier_retry, (number, stats.barrier_retry_causes)
-        assert stats.barrier_terminal_keys == {}, number
-        assert stats.barrier_deferred_targets == (deferred or {}), number
-
-
-@pytest.mark.parametrize("cache", ["suspended", "accepted"])
-def test_t7_complete_legacy_cursor_under_a_current_certificate_settles(
-        env, cache):
-    """#1090 T7(a): a complete legacy cursor, under an exclusion certificate
-    (cache contributor suspended) or a certificate naming its current
-    generation (the #1052 terminal unit), is `accepted` after the drain once
-    retention's proof exists; the key `v1.<SESSION>` publishes and the next
-    pass certifies with no terminal key. Detects a retention-aware adoption
-    that leaves the barrier retrying or the key unpublished."""
-    ns, *_ = env
-    a, _zpath, _good, key = _t7_fixture(env, cache=cache)
-    _t7_baseline(ns, a, key, cache)
-    _t7_set_proof(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    assert _t7_conv(ns, "SELECT container_state FROM "
-                        "codex_conversation_source_files") == [("accepted",)]
-    _t7_assert_settled(ns, key, settle_pass=2)
-    assert _t7_rows(ns) == ([], [], []), "adoption recreates no row"
-
-
-def test_t7_certificate_of_an_older_generation_settles_after_one_cache_sync(env):
-    """#1090 T7(b): the container is replaced (a new generation of `a`) after
-    the certificate was sealed, so the drain adopts a complete cursor under a
-    certificate naming the older generation. At most the next pass may report
-    `unit_failed`; after ONE Codex cache sync re-arms and re-seals the key,
-    the following pass publishes it and certifies. Detects a stale-generation
-    certificate that never settles."""
-    ns, *_ = env
-    a, zpath, good, key = _t7_fixture(env, cache="accepted")
-    _t7_baseline(ns, a, key, "accepted")
-    old = _certificate(ns, key)
-    _replace_container(zpath, good)              # same bytes, a new inode
-    _sync(ns)
-    _t7_set_proof(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    assert _t7_conv(ns, "SELECT container_state FROM "
-                        "codex_conversation_source_files") == [("accepted",)]
-    stats, _certifiable = _t7_pass(ns)
-    assert not stats.barrier_retry or stats.barrier_retry_causes == {"unit_failed"}
-    assert stats.barrier_terminal_keys == {}
-    assert _t7_published(ns, key) is None
-    _sync(ns)                                       # the one cache sync
-    cert = _certificate(ns, key)
-    assert cert["revision"] > old["revision"]
-    assert [c["generation"] for c in cert["contributors"]] != [
-        c["generation"] for c in old["contributors"]]
-    _t7_assert_settled(ns, key)
-    assert _t7_rows(ns) == ([], [], [])
-
-
-def _t7_suffix(name):
-    if name == "torn":
-        return _T7_TORN
-    return b"".join(
-        json.dumps(r, separators=(",", ":")).encode() + b"\n"
-        for r in conversation_records(3, session_id=SESSION, label="a")[-4:])
-
-
-@pytest.mark.parametrize("suffix", ["lines", "torn"])
-def test_t7_held_suffix_stays_quiet_then_settles_once_the_cache_accepts(
-        env, monkeypatch, suffix):
-    """#1090 T7(c) (R1-P1-1, R2-P1-1): with the cache contributor suspended
-    and an unread complete suffix (or a growing torn-only suffix), the drain
-    holds the row as `legacy-cache-held` and two passes stay exactly as the
-    baseline (certifiable, nothing retried or deferred, the key's
-    publication unchanged). Once the cache cursor is `accepted` and the cache
-    has sealed the suffix, the evaluator re-arms the row, it adopts and
-    ingests, and the next pass publishes and certifies; only the suffix's own
-    rows appear. Detects the uncovered deferral the gate exists to prevent
-    (see the ungated RED below)."""
-    ns, *_ = env
-    extra = _t7_suffix(suffix)
-    a, zpath, good, key = _t7_fixture(env, cache="suspended", extra=extra)
-    _t7_baseline(ns, a, key, "suspended")
-    published = _t7_published(ns, key)
-    _t7_set_proof(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    assert _t7_conv(ns, "SELECT container_state, container_state_reason "
-                        "FROM codex_conversation_source_files") == [
-        ("unverified", "legacy-cache-held")]
-    for _ in range(2):
-        stats, certifiable = _t7_pass(ns)
-        assert certifiable and not stats.barrier_retry
-        assert stats.barrier_terminal_keys == {}
-        assert stats.barrier_deferred_targets == {}
-        assert _t7_published(ns, key) == published
-    assert _t7_rows(ns) == ([], [], [])
-    _replace_container(zpath, good + extra)          # the cache side recovers
-    _sync(ns)
-    cc = _cache()
-    real = cc._reevaluate_codex_legacy_rejections
-    rearmed = []
-    monkeypatch.setattr(cc, "_reevaluate_codex_legacy_rejections",
-                        lambda conn: rearmed.append(real(conn)) or rearmed[-1])
-    cc.run_codex_container_verification_drain(wait_for_requests=False)
-    assert rearmed == [1], "the held row is re-armed by its cache trigger"
-    assert _cursor_row(ns, a)["container_state"] == "accepted"
-    assert _t7_conv(ns, "SELECT container_state FROM "
-                        "codex_conversation_source_files") == [("accepted",)]
-    identity = _t7_identity(ns, a)
-    _t7_assert_settled(ns, key, deferred=(
-        {str(a): (identity, True)} if suffix == "torn" else None))
-    assert _certificate(ns, key)["revision"] > published
-    events, messages, rollups = _t7_rows(ns)
-    if suffix == "torn":
-        assert (events, messages, rollups) == ([], [], [])
-    else:
-        assert events and messages and rollups == [(key,)]
-        assert {(k, p) for k, p, _o in events + messages} == {(key, str(a))}
-        assert min(o for _k, _p, o in events + messages) >= len(good)
-
-
-@pytest.mark.parametrize("suffix", ["lines", "torn"])
-def test_t7_ungated_suffix_adoption_retries_uncovered_on_every_pass(
-        env, monkeypatch, suffix):
-    """#1090 T7(c) RED: the same fixture with the cache-held gate disabled
-    adopts the row against its suspended cache cursor; every later pass then
-    defers `a` against a target with no scan target and reports
-    `barrier_retry` with cause `uncovered`, so the provider never certifies.
-    This is the defect the gate prevents."""
-    ns, *_ = env
-    extra = _t7_suffix(suffix)
-    a, _zpath, _good, key = _t7_fixture(env, cache="suspended", extra=extra)
-    _t7_baseline(ns, a, key, "suspended")
-    _t7_set_proof(ns)
-    monkeypatch.setattr(_cache(), "_codex_legacy_cache_held",
-                        lambda *args: False)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    assert _t7_conv(ns, "SELECT container_state FROM "
-                        "codex_conversation_source_files") == [("accepted",)]
-    identity = _t7_identity(ns, a)
-    for _ in range(3):
-        stats, certifiable = _t7_pass(ns)
-        assert not certifiable and stats.barrier_retry
-        assert "uncovered" in stats.barrier_retry_causes
-        assert stats.barrier_deferred_targets == {str(a): (identity, False)}

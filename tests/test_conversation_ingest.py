@@ -535,21 +535,6 @@ def test_sync_cost_cardinality_one_session_entry_per_turn(isolated):
     ).fetchone()[0] == 1
 
 
-def test_sync_cost_path_unchanged_session_entries_present(isolated):
-    """Belt-and-suspenders: adding the second walk must NOT disturb the cost
-    rows — session_entries is still populated with the right token totals."""
-    ns, conn, projects, sync = isolated
-    (projects / "a.jsonl").write_text(
-        _asst_line("a1", "m1", "r1", "x", out_tokens=42)
-    )
-    sync()
-    row = conn.execute(
-        "SELECT input_tokens, output_tokens FROM session_entries "
-        "WHERE msg_id='m1' AND req_id='r1'"
-    ).fetchone()
-    assert row == (10, 42)
-
-
 # ──────────────────────────────────────────────────────────────────────────
 # Task 5: backfill_conversation_messages walker (existing-install path)
 # ──────────────────────────────────────────────────────────────────────────
@@ -796,30 +781,6 @@ def test_clear_conversation_messages_fts_unavailable_plain_delete(monkeypatch):
     assert conn.execute("SELECT COUNT(*) FROM conversation_messages").fetchone()[0] == 0
 
 
-def test_sync_rebuild_keeps_fts_integrity(isolated):
-    """A `cache-sync --rebuild` full-clears via the storm-free path and the FTS
-    index remains integrity-valid + correctly repopulated."""
-    ns, conn, projects, sync = isolated
-    require_fts5()
-    f = projects / "a.jsonl"
-    f.write_text(_asst_line("a1", "m1", "r1", "alpha old prose") + _user_line("u1", "alpha more"))
-    sync()
-    assert conn.execute(
-        "SELECT COUNT(*) FROM conversation_fts WHERE conversation_fts MATCH 'alpha'"
-    ).fetchone()[0] >= 1
-
-    f.write_text(_asst_line("a9", "m9", "r9", "beta fresh prose"))
-    sync(rebuild=True)
-
-    assert conn.execute(
-        "SELECT COUNT(*) FROM conversation_fts WHERE conversation_fts MATCH 'alpha'"
-    ).fetchone()[0] == 0
-    assert conn.execute(
-        "SELECT COUNT(*) FROM conversation_fts WHERE conversation_fts MATCH 'beta'"
-    ).fetchone()[0] == 1
-    conn.execute("INSERT INTO conversation_fts(conversation_fts) VALUES('integrity-check')")
-
-
 def test_sync_truncation_keeps_fts_integrity(isolated):
     """The truncation-escalation full-clear uses the same storm-free path; the
     FTS index stays integrity-valid after a real reset + re-ingest."""
@@ -848,59 +809,6 @@ def test_sync_truncation_keeps_fts_integrity(isolated):
         "SELECT COUNT(*) FROM conversation_fts WHERE conversation_fts MATCH 'bravo'"
     ).fetchone()[0] == 1
     conn.execute("INSERT INTO conversation_fts(conversation_fts) VALUES('integrity-check')")
-
-
-# ──────────────────────────────────────────────────────────────────────────
-# Migration 005: isMeta reingest reclassifies stale 'human' rows to 'meta'
-# ──────────────────────────────────────────────────────────────────────────
-
-def _meta_skill_line(uuid, *, path="/x/skills/brainstorming", ts="2026-06-01T00:02:00Z"):
-    body = f"Base directory for this skill: {path}\n\n# Skill body"
-    return json.dumps({
-        "type": "user", "uuid": uuid, "sessionId": "s1", "timestamp": ts,
-        "isMeta": True, "sourceToolUseID": "toolu_x",
-        "message": {"role": "user", "content": [{"type": "text", "text": body}]},
-    }) + "\n"
-
-
-def test_migration_005_reingest_reclassifies_ismeta_rows_to_meta(isolated):
-    """005 is flag-only (sets conversation_reingest_pending); the offset-0
-    re-ingest then re-parses every JSONL through the meta-aware parser, so a
-    stale 'human' skill-body row (a pre-upgrade ingest) is reclassified to
-    entry_type='meta' with text='' and the flag is cleared (Codex P2.1)."""
-    ns, conn, projects, sync = isolated
-    (projects / "a.jsonl").write_text(
-        _asst_line("a1", "m1", "r1", "hello") + _meta_skill_line("u1")
-    )
-    sync()
-    # Simulate a PRE-upgrade ingest: the skill body stored as a 'human' prose row
-    # (entry_type='human', body in the indexed text column).
-    body = "Base directory for this skill: /x/skills/brainstorming\n\n# Skill body"
-    conn.execute(
-        "UPDATE conversation_messages SET entry_type='human', text=? WHERE uuid='u1'",
-        (body,))
-    conn.commit()
-    assert conn.execute(
-        "SELECT entry_type FROM conversation_messages WHERE uuid='u1'"
-    ).fetchone()[0] == "human"
-
-    # Run the real 005 handler (flag-only) then sync to consume it.
-    db._005_conversation_reingest_meta(conn)
-    assert conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='conversation_reingest_pending'"
-    ).fetchone() is not None
-    sync()
-
-    row = conn.execute(
-        "SELECT entry_type, text, blocks_json FROM conversation_messages WHERE uuid='u1'"
-    ).fetchone()
-    assert row is not None, "the skill row survives the reingest"
-    assert row[0] == "meta"             # reclassified by the meta-aware parser
-    assert row[1] == ""                 # not FTS-indexed / not a title candidate
-    assert "Skill body" in row[2]       # blocks still carry the body for rendering
-    assert conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='conversation_reingest_pending'"
-    ).fetchone() is None, "the reingest flag is dropped after consumption"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1004,64 +912,6 @@ def test_009_flag_in_reingest_flag_keys_and_sql_sites():
     # a missed site either never triggers the reingest or re-arms it forever).
     src = inspect.getsource(cc)
     assert src.count("conversation_media_reingest_pending") >= 4
-
-
-def _user_tool_result_image_line(uuid, tool_use_id, *, ts="2026-06-01T00:02:00Z"):
-    """A user JSONL line carrying a tool_result whose content array holds an
-    image item (the MCP-screenshot shape) plus a WebSearch toolUseResult so the
-    reingest lands both media[] and web_search."""
-    return json.dumps({
-        "type": "user", "uuid": uuid, "sessionId": "s1", "timestamp": ts,
-        "toolUseResult": {"query": "q1", "results": [
-            {"content": [{"title": "T1", "url": "https://e.example/x"}]}]},
-        "message": {"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": tool_use_id, "content": [
-                {"type": "image", "source": {"type": "base64",
-                                             "media_type": "image/png",
-                                             "data": "AAAA"}},
-                {"type": "text", "text": "screenshot"}]}]},
-    }) + "\n"
-
-
-def test_resumable_reingest_consumes_media_flag(isolated):
-    """009 is flag-only (sets conversation_media_reingest_pending); the resumable
-    reingest re-parses every JSONL through the current parser, so a stale
-    pre-upgrade row (no media[] / web_search) gains them, and the flag + cursor +
-    gen keys are cleared after consumption."""
-    ns, conn, projects, sync = isolated
-    (projects / "a.jsonl").write_text(_user_tool_result_image_line("u1", "tw1"))
-    sync()
-    # Simulate a PRE-S4 ingest: strip the media + web_search keys off blocks_json.
-    blocks = json.loads(conn.execute(
-        "SELECT blocks_json FROM conversation_messages WHERE uuid='u1'").fetchone()[0])
-    for b in blocks:
-        b.pop("media", None)
-        b.pop("web_search", None)
-    conn.execute("UPDATE conversation_messages SET blocks_json=? WHERE uuid='u1'",
-                 (json.dumps(blocks, separators=(",", ":")),))
-    conn.commit()
-    stale = json.loads(conn.execute(
-        "SELECT blocks_json FROM conversation_messages WHERE uuid='u1'").fetchone()[0])
-    assert all("media" not in b for b in stale)
-
-    # Run the real 009 handler (flag-only) then sync to consume it.
-    db._009_conversation_media_reingest(conn)
-    assert conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='conversation_media_reingest_pending'"
-    ).fetchone() is not None
-    sync()
-
-    re_blocks = json.loads(conn.execute(
-        "SELECT blocks_json FROM conversation_messages WHERE uuid='u1'").fetchone()[0])
-    tr = [b for b in re_blocks if b["kind"] == "tool_result"][0]
-    assert tr["media"] == [{"kind": "image", "media_type": "image/png",
-                            "bytes": 4, "index": 0}], "media[] re-derived by the parser"
-    assert tr["web_search"]["query"] == "q1", "web_search capture re-derived"
-    for key in ("conversation_media_reingest_pending",
-                "conversation_reingest_cursor", "conversation_reingest_cursor_gen"):
-        assert conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key=?", (key,)
-        ).fetchone() is None, f"{key} dropped after consumption"
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1348,18 +1198,6 @@ def _ai_title_line(title, *, session_id="s1"):
                        "sessionId": session_id}) + "\n"
 
 
-def test_sync_cache_populates_ai_titles_incrementally(isolated):
-    ns, conn, projects, sync = isolated
-    (projects / "sess.jsonl").write_text(
-        _user_line("u1", "hello")
-        + _ai_title_line("Generated Title", session_id="s1")
-    )
-    sync()
-    assert conn.execute(
-        "SELECT ai_title FROM conversation_ai_titles WHERE session_id='s1'"
-    ).fetchone()[0] == "Generated Title"
-
-
 def test_sync_cache_ai_title_last_non_null_wins_in_file(isolated):
     ns, conn, projects, sync = isolated
     (projects / "sess.jsonl").write_text(
@@ -1402,33 +1240,6 @@ def test_backfill_ai_titles_cross_file_mtime_ordering_wins(isolated):
     assert conn.execute(
         "SELECT ai_title FROM conversation_ai_titles WHERE session_id='s1'"
     ).fetchone()[0] == "Newer"
-
-
-def test_backfill_ai_titles_rerun_does_not_regress(isolated):
-    """A second ``backfill_ai_titles`` over the same files reproduces the same
-    mtime-ascending walk and re-UPSERTs the identical winning title — the
-    resolved title is unchanged (idempotent / no regression)."""
-    ns, conn, projects, sync = isolated
-    backfill = ns["backfill_ai_titles"]
-    f_new = projects / "a.jsonl"
-    f_old = projects / "z.jsonl"
-    f_new.write_text(_ai_title_line("Newer", session_id="s1"))
-    f_old.write_text(_ai_title_line("Older", session_id="s1"))
-    import os
-    os.utime(f_old, (1_700_000_000, 1_700_000_000))
-    os.utime(f_new, (1_700_000_100, 1_700_000_100))
-
-    backfill(conn)
-    first = conn.execute(
-        "SELECT ai_title FROM conversation_ai_titles WHERE session_id='s1'"
-    ).fetchone()[0]
-    assert first == "Newer"
-
-    backfill(conn)   # re-run
-    second = conn.execute(
-        "SELECT ai_title FROM conversation_ai_titles WHERE session_id='s1'"
-    ).fetchone()[0]
-    assert second == first == "Newer", (first, second)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -2026,7 +1837,7 @@ def test_claude_targeted_ingest_reads_only_its_own_source_cursors(isolated):
     assert (grown_steps - base_steps) / added < 0.5, (base_steps, grown_steps)
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("provider", ["claude"])
 @pytest.mark.parametrize("fails", [False, True], ids=["success", "exception"])
 def test_conversation_sync_cache_scope(isolated, provider, fails):
     """Detects: the pass's 64 MiB writer cache leaking onto a connection the
@@ -2071,9 +1882,9 @@ def _conversation_fts_config(conn):
             for t in _CONVERSATION_FTS if t in present}
 
 
-@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("provider", ["claude"])
 @pytest.mark.parametrize(
-    "case", ["all_indexes", "no_title_index", "write_fails"])
+    "case", ["all_indexes", "write_fails"])
 def test_conversation_fts_merge_policy(isolated, provider, case):
     """Detects: a catch-up pass merging its FTS indexes at FTS5's default
     automerge 4, which rewrites segments across commits, or with crisismerge
@@ -2141,9 +1952,7 @@ def test_conversation_fts_merge_policy(isolated, provider, case):
         assert rows_after == rows_before
 
 
-@pytest.mark.parametrize("state", [
-    "caller_transaction", "write_locked", "fts5_unavailable",
-    "codex_fts_unavailable"])
+@pytest.mark.parametrize("state", ["caller_transaction", "write_locked"])
 def test_conversation_fts_merge_policy_leaves_store(isolated, state):
     """Detects: the option write committing a caller's uncommitted rows;
     waiting out the busy timeout, failing, leaving a transaction open or

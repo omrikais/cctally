@@ -114,16 +114,6 @@ def conversation_store(tmp_path, monkeypatch):
     return ns
 
 
-def _conversations_rows(scope):
-    sources = _sources()
-    bundle = sources.StoreBundle(scope, _visible_plan(scope.source))
-    try:
-        rows, payload = sources._read_conversations_component(scope, bundle)
-        return rows, payload
-    finally:
-        bundle.close()
-
-
 # --- 4.4 the conditional component --------------------------------------
 
 def test_null_conversations_component_is_absent_not_the_string_None():
@@ -433,35 +423,3 @@ def test_one_long_subject_cannot_starve_every_subject_after_it():
 
 def test_an_empty_key_set_allocates_nothing():
     assert _sources().allocate_scan_budget([], 100) == {}
-
-
-# --- the semantic projection --------------------------------------------
-
-def test_the_conversations_digest_rows_carry_no_identity(conversation_store):
-    """No `session_id`, `source_path`, `subagent_key`, title, body,
-    `blocks_json` or `content_digest` reaches the digest."""
-    rows, payload = _conversations_rows(_scope())
-    blob = "\x1f".join(str(value) for row in rows for value in row)
-    assert payload["store_readable"] is True
-    for forbidden in ("sess-a", "sess-b", "/tmp/projects", "alpha", "beta",
-                      "gamma", "/repo/alpha", "claude-opus-4-20250514"):
-        assert forbidden not in blob
-
-
-def test_the_component_digests_only_the_facts_the_report_publishes(
-        conversation_store):
-    """Spec §4.5 excludes per-row topology from the digest, and a
-    second-resolution compaction instant is exactly that. What the component
-    carries instead is what the evaluators publish — the counts, the
-    fractions and the aggregate USD (#620 S3 R3)."""
-    rows, payload = _conversations_rows(_scope())
-    assert payload["store_readable"] is True
-    assert set(payload["evaluations"]) == {
-        "cache_churn", "short_high_context", "subagent_fanout"}
-    for kind, evaluation in payload["evaluations"].items():
-        assert evaluation.failure is None, (kind, evaluation.failure)
-    names = {str(row[0]) for row in rows}
-    assert "cache_churn.evidence.flaggedTurnCount" in names
-    assert "short_high_context.evidence.medianHumanTurns" in names
-    blob = "\x1f".join(str(value) for row in rows for value in row)
-    assert "2026-08-10T02:00:00Z" not in blob

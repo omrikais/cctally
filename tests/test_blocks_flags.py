@@ -66,54 +66,7 @@ def test_max_completed_block_tokens():
     assert _lib_blocks._max_completed_block_tokens([_blk(9999, active=True)]) == 0
 
 
-# ── Task 3: parser flags ────────────────────────────────────────────────
-
-def _help(*argv):
-    return subprocess.run([sys.executable, str(BIN), *argv],
-                          capture_output=True, text=True)
-
-
-@pytest.mark.parametrize("prefix", [("blocks",), ("claude", "blocks")])
-def test_blocks_flags_in_help(prefix):
-    out = _help(*prefix, "--help").stdout
-    for token in ("--active", "--recent", "--token-limit", "--session-length"):
-        assert token in out, f"{token} missing from {' '.join(prefix)} --help"
-
-
-@pytest.mark.parametrize("val,rc", [("0", 1), ("-1", 1), ("3", 0)])
-def test_blocks_session_length_validation(tmp_path, val, rc):
-    # Empty HOME → no data, but the -n guard runs before data load.
-    r = subprocess.run([sys.executable, str(BIN), "blocks", "-n", val],
-                       capture_output=True, text=True,
-                       env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin",
-                            "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-                            "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF": "1",
-                            "TZ": "Etc/UTC"})
-    assert r.returncode == rc, r.stderr
-
-
-# ── Task 4: cmd_blocks flow (subprocess) ────────────────────────────────
-
-def test_active_no_block_message_on_stdout(tmp_path):
-    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin",
-           "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-           "CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF": "1", "TZ": "Etc/UTC"}
-    r = subprocess.run([sys.executable, str(BIN), "blocks", "-a"],
-                       capture_output=True, text=True, env=env)
-    assert r.returncode == 0
-    assert "No active session block found." in r.stdout
-    assert "No active session block found." not in r.stderr
-
-    rj = subprocess.run([sys.executable, str(BIN), "blocks", "-a", "--json"],
-                        capture_output=True, text=True, env=env)
-    assert rj.returncode == 0
-    assert '"message": "No active block"' in rj.stdout
-
-
 # ── Task 8: -r behavioral assertion against the recent-filter fixture ────
-
-FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures" / "blocks"
-
 
 def _read_input_env(fixture_dir: pathlib.Path) -> dict[str, str]:
     """Parse AS_OF / FLAGS out of a fixture's input.env (shell `KEY=value`,

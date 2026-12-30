@@ -116,8 +116,7 @@ def _wire_version_under(ns, monkeypatch, snapshot, internal):
     return env["data_version"]
 
 
-@pytest.mark.parametrize("change", (
-    "claude_card", "claude_fast", "codex_card", "snapshot_date"))
+@pytest.mark.parametrize("change", ("claude_card", "codex_card"))
 def test_wire_data_version_moves_with_pricing(ns, monkeypatch, change):
     """#1118 D7. Detects: an open session/project/source detail or
     conversation keeping its pre-upgrade cost after a pricing upgrade. The

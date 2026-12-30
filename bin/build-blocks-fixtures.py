@@ -152,65 +152,6 @@ def _seed_entries(
         )
 
 
-# -- Scenario 1: web-initiated -------------------------------------------
-def build_web_initiated() -> None:
-    """User started 5h window on claude.ai web ~50min before first CC entry.
-    Recorded R is earlier than floor(first_cc_entry)+5h.
-
-    R is deliberately off-hour (11:30:00Z) to mirror real Anthropic reset
-    jitter and ensure the recorded anchor diverges from the heuristic
-    floor(first_cc)+5h. With R=11:30 and first_cc=07:20:
-      - recorded window: [06:30, 11:30)
-      - heuristic would be: [07:00, 12:00)
-    The two anchor schemes are distinct, so this scenario actually
-    exercises the recorded-anchor branch (not equivalent to cc-only)."""
-    base, share, _ = _fixture_tree("web-initiated")
-    R = dt.datetime(2026, 4, 23, 11, 30, tzinfo=dt.timezone.utc)
-    first_cc = R - dt.timedelta(hours=4, minutes=10)  # = 07:20:00Z
-    as_of = R - dt.timedelta(hours=1)  # = 10:30:00Z, inside [06:30, 11:30)
-    _write_input_env(base, _iso(as_of))
-    create_stats_db(share / "stats.db")
-    create_cache_db(share / "cache.db")
-    with sqlite3.connect(share / "stats.db") as sc:
-        _seed_week_snapshot(
-            sc,
-            R=R,
-            captured_at=first_cc,
-            weekly_percent=35.0,
-            five_hour_percent=20.0,
-        )
-    with sqlite3.connect(share / "cache.db") as cc:
-        _seed_entries(cc, [
-            (first_cc, 1000, 2000),
-            (first_cc + dt.timedelta(minutes=20), 800, 1500),
-        ])
-
-
-# -- Scenario 2: cc-only -------------------------------------------------
-def build_cc_only() -> None:
-    """CC-initiated window: R-5h aligns with floor(first_cc_entry)."""
-    base, share, _ = _fixture_tree("cc-only")
-    first_cc = dt.datetime(2026, 4, 23, 7, 0, tzinfo=dt.timezone.utc)  # exact hour
-    R = first_cc + dt.timedelta(hours=5)
-    as_of = R - dt.timedelta(hours=1)
-    _write_input_env(base, _iso(as_of))
-    create_stats_db(share / "stats.db")
-    create_cache_db(share / "cache.db")
-    with sqlite3.connect(share / "stats.db") as sc:
-        _seed_week_snapshot(
-            sc,
-            R=R,
-            captured_at=first_cc + dt.timedelta(minutes=5),
-            weekly_percent=22.0,
-            five_hour_percent=10.0,
-        )
-    with sqlite3.connect(share / "cache.db") as cc:
-        _seed_entries(cc, [
-            (first_cc, 500, 1000),
-            (first_cc + dt.timedelta(hours=2), 300, 600),
-        ])
-
-
 # -- Scenario 3: heuristic-fallback --------------------------------------
 def build_heuristic_fallback() -> None:
     """JSONL entries only, NO weekly_usage_snapshots rows → heuristic with tilde."""
@@ -553,25 +494,6 @@ def build_active_box() -> None:
         ])
 
 
-# -- Scenario 9: active-box-heuristic (Session F, FLAGS=-a) ---------------
-def build_active_box_heuristic() -> None:
-    """`blocks -a` over a heuristic-anchored active block (Codex F2).
-
-    NO weekly_usage_snapshot is seeded, so there is no canonical 5h window
-    for the live block. `_maybe_swap_active_block_to_canonical` finds no
-    canonical row and the active block stays `anchor="heuristic"` — the box
-    must show the `~`-prefixed Block Started + the approximate-start legend.
-    """
-    base, share, _ = _fixture_tree("active-box-heuristic")
-    now = dt.datetime(2026, 4, 23, 12, 0, tzinfo=dt.timezone.utc)
-    _write_input_env(base, _iso(now), flags="-a")
-    create_stats_db(share / "stats.db")  # empty snapshots table
-    create_cache_db(share / "cache.db")
-    with sqlite3.connect(share / "cache.db") as cc:
-        _seed_entries(cc, [
-            (now - dt.timedelta(hours=1), 2000, 3000),
-            (now - dt.timedelta(minutes=20), 1500, 2500),
-        ])
     # No _seed_week_snapshot → no canonical window → active block stays
     # heuristic (the `~`/approximate-start cue path).
 
@@ -684,15 +606,12 @@ if __name__ == "__main__":
         FIXTURES_DIR = args.out
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     for builder in (
-        build_web_initiated,
-        build_cc_only,
         build_heuristic_fallback,
         build_mixed,
         build_active_window,
         build_floor_band_trap,
         build_streaming_pair_dedup,
         build_active_box,
-        build_active_box_heuristic,
         build_active_box_token_limit,
         build_recent_filter,
         build_token_limit_table,

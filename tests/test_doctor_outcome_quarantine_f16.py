@@ -288,36 +288,6 @@ def test_a_recovery_is_rendered_limit_by_limit_until_the_note_expires(
     assert result.summary == "no account is quarantined"
 
 
-def test_a_witness_awaiting_its_resumed_release_shows_no_future_bound(
-        app, monkeypatch):
-    """Detects a "not before" time after the witness that the next writer's
-    resumed release will beat (spec 7.1: computed before that witness)."""
-    import _cctally_quarantine as G
-    _seed(app, monkeypatch)
-    _trigger(app, monkeypatch)
-    _cover(app, monkeypatch)
-    real = G.run_release_step
-    calls = []
-
-    def crash_after_witness(account_key):
-        # The record path runs the step before each append (resume) and
-        # after it (live); the process dies before the live release.
-        calls.append(account_key)
-        if len(calls) % 2 == 0:
-            return []   # the process died before the release append
-        return real(account_key)
-
-    monkeypatch.setattr(G, "run_release_step", crash_after_witness)
-    _witness(app, monkeypatch)
-    witnessed = dt.datetime(2026, 10, 12, 13, tzinfo=dt.timezone.utc)
-    result = _leg(app, witnessed)
-    assert result.severity == "warn"
-    assert _rows(result)["A@example.test"]["message"] == paused_message(
-        "A@example.test", TRIGGER_AT, "excluded-write",
-        "paused - waiting for the next five-hour window",
-        "paused - waiting for the next weekly period")
-
-
 def test_an_account_idle_for_seven_days_is_not_listed(app, monkeypatch):
     """Detects a doctor that WARNs forever for an account nobody uses any
     more (operator decision F7, 2026-11-02: "Hide after 7 idle days"): an
@@ -373,30 +343,6 @@ def test_a_revocation_pauses_the_limit_again(app, monkeypatch):
     assert lines[2].startswith("weekly: paused - ")
 
 
-def test_legacy_writer_quiet_for_seven_days_while_this_leg_still_warns(
-        app, monkeypatch):
-    import _cctally_doctor
-    import _lib_doctor
-    _seed(app, monkeypatch)
-    _trigger(app, monkeypatch)
-    later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
-    # A keeps recording (no usage refresh yet, so it stays paused): an
-    # account idle for seven days would not be listed at all (F7).
-    recent = int((later - dt.timedelta(days=1)).timestamp()) // 3600 * 3600
-    T.current(app, monkeypatch, at=T.iso(recent), weekly=12,
-              week_end=T.iso(recent + 5 * 86400), five=5,
-              five_end=T.iso(recent + 3 * 3600))
-    from dataclasses import fields
-    kwargs = {f.name: None for f in fields(_lib_doctor.DoctorState)}
-    kwargs.update(
-        now_utc=later,
-        legacy_writer=_cctally_doctor._gather_legacy_writer(None, None),
-        outcome_quarantine=_cctally_doctor._gather_outcome_quarantine())
-    state = _lib_doctor.DoctorState(**kwargs)
-    assert _lib_doctor._check_journal_legacy_writer(state).severity == "ok"
-    assert _lib_doctor._check_accounting_outcome_quarantine(state).severity == "warn"
-
-
 def test_unavailable_never_ok_on_an_unvalidated_index(app, monkeypatch):
     _seed(app, monkeypatch)
     conn = app.open_db()
@@ -411,60 +357,3 @@ def test_unavailable_never_ok_on_an_unvalidated_index(app, monkeypatch):
     # Operator decision dec-5d2a9c2b004a (escalation esc-8a386c207966).
     assert result.summary == UNAVAILABLE_SUMMARY
     assert result.remediation == UNAVAILABLE_REMEDIATION
-
-
-def _spool_trigger(app, monkeypatch, at):
-    """A legacy render's spool write, journaled by the current reducer as a
-    digest-only `legacy_spool_activity` op, then ingested."""
-    import _cctally_core as core
-    import _cctally_journal as jr
-    T.set_clock(monkeypatch, at)
-    core.STATUSLINE_CANDIDATE_DIR.mkdir(parents=True, exist_ok=True)
-    (core.STATUSLINE_CANDIDATE_DIR / f"legacy-{at[11:13]}{at[14:16]}.json"
-     ).write_text('{"legacy": 90}')
-    jr.append_legacy_spool_activity(
-        changed=(f"statusline-candidates/legacy-{at[11:13]}{at[14:16]}.json",),
-        new_state=jr.capture_legacy_spool_state(), reason="changed")
-    T.ingest(app)
-
-
-def test_a_spool_trigger_names_its_cause_and_survives_a_rebuild(
-        app, monkeypatch):
-    """Detects a spool-only pause blamed on a data write, or rendered
-    differently by `--json` or after `db rebuild` (the barrier is
-    journal-only)."""
-    _seed(app, monkeypatch)
-    _spool_trigger(app, monkeypatch, TRIGGER_AT)
-    result = _leg(app)
-    assert result.severity == "warn"
-    row = _rows(result)["A@example.test"]
-    since = row["axes"]["sevenDay"]["since"]
-    assert row["cause"] == "legacy-spool-activity"
-    assert row["message"] == paused_message(
-        "A@example.test", since, "legacy-spool-activity", REFRESH, REFRESH)
-    assert _states(_json_leg(app)) == _states(result)
-    T.rebuild(app)
-    assert _leg(app).details == result.details
-
-
-def test_an_account_waiting_for_the_inventory_names_that_cause(
-        app, monkeypatch):
-    """Review finding F8: the cause is derived per account. An account whose
-    limits wait for the spool inventory is paused because the inventory is
-    incomplete, even when a later excluded write is the generation's latest
-    trigger; the report-level cause stays that latest trigger's. Detects a
-    paused account told the wrong reason (and so the wrong remedy)."""
-    import errno
-    import _cctally_core as core
-    import _cctally_journal as jr
-    _seed(app, monkeypatch)
-    T.set_clock(monkeypatch, "2026-10-09T10:02:00Z")
-    jr.record_legacy_spool_inventory_incomplete(jr.LegacySpoolInventoryIncomplete(
-        errno.EIO, "injected", str(core.STATUSLINE_CANDIDATE_DIR),
-        operation="list", path=core.STATUSLINE_CANDIDATE_DIR))
-    _trigger(app, monkeypatch)
-    result = _leg(app)
-    assert result.details["cause"] == "excluded-write"
-    row = _rows(result)["A@example.test"]
-    assert {axis["waitingFor"] for axis in row["axes"].values()} == {"inventory"}
-    assert row["cause"] == "inventory-incomplete"

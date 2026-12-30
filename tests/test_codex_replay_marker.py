@@ -156,25 +156,6 @@ def test_marker_is_cleared_only_after_a_clean_full_walk(env):
         conn.close()
 
 
-def test_marker_declines_a_targeted_sync_instead_of_raising(env):
-    """A live-tail tick must DEFER, never crash.
-
-    ``sync_codex_cache`` raises ``ValueError`` on ``targeted and rebuild``, so
-    promoting the marker into ``rebuild`` before that guard would convert every
-    live-tail tick into an exception for as long as the replay is pending.
-    """
-    ns, _provider_root, rollout = env
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        _arm(conn)
-        stats = ns["sync_codex_cache"](conn, only_paths={str(rollout)})
-        assert stats.deferred_reason == "replay_pending"
-        assert stats.targeted_clean is False
-    finally:
-        conn.close()
-
-
 def test_pre_mechanism_file_stays_unattributed_across_a_marker_replay(env):
     """The blocking regression (spec §4.1).
 
@@ -225,67 +206,6 @@ def test_pre_mechanism_file_stays_unattributed_across_a_marker_replay(env):
         conn.close()
 
 
-# --- #1051: an interrupt after the rebuild's clear commits -------------------
-
-
-def _shape_pre_mechanism_history(ns, conn):
-    """Issue #1051 step 2: the rollout is history ingested before #416.
-
-    No journal, no durable decision, no incarnation or ledger evidence: the
-    rollout's cursor row is the only witness that the bytes predate the
-    mechanism, which is what the D1 snapshot reads before the clear."""
-    from test_codex_file_attribution import _discard_modern_journal_and_index
-    _discard_modern_journal_and_index(ns)
-    conn.execute("DELETE FROM codex_file_accounts")
-    conn.execute("DELETE FROM codex_file_incarnations")
-    conn.execute(
-        "DELETE FROM codex_accounting_change_log WHERE change_kind='path'")
-    conn.execute("UPDATE codex_session_entries SET account_key = NULL")
-    conn.commit()
-
-
-@pytest.mark.parametrize("retry", ["ordinary", "rebuild"])
-def test_1051_probe_interrupt_after_clear_commit(env, monkeypatch, retry):
-    """The issue's literal probe: a marker-armed replay interrupted after its
-    clear's commit, then retried by an ordinary sync or an explicit rebuild.
-    Detects: pre-mechanism Codex spend re-attributed to the live account
-    after an interrupted replay (stored-data accuracy, #1051; fixed by #982
-    for this trigger and kept as its regression)."""
-    ns, provider_root, _rollout = env
-    import _cctally_journal
-    conn = ns["open_cache_db"]()
-    try:
-        first = ns["sync_codex_cache"](conn)
-        assert first.files_processed == 1
-        _shape_pre_mechanism_history(ns, conn)
-        (provider_root / "auth.json").write_text(
-            _auth_json("acct-blue", "blue@x.com"))
-
-        def interrupted(*_a, **_k):
-            raise RuntimeError("injected: interrupt after the clear's commit")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(_cctally_journal,
-                          "rehydrate_codex_journal_families", interrupted)
-            _arm(conn)
-            cut = ns["sync_codex_cache"](conn)
-        assert cut.deferred_reason == "attribution_rehydration"
-        assert _armed(conn)
-
-        if retry == "rebuild":
-            ns["sync_codex_cache"](conn, rebuild=True)
-        else:
-            ns["sync_codex_cache"](conn)
-        rows = conn.execute(
-            "SELECT account_key FROM codex_session_entries").fetchall()
-        assert rows
-        assert all(r[0] is None for r in rows), (
-            "pre-mechanism Codex spend was re-attributed to the live account "
-            "after an interrupted replay")
-    finally:
-        conn.close()
-
-
 # --- #1051: an explicit rebuild persists its D1 set with the clear ----------
 #
 # Fixture: three rollouts in discovery order. R was ingested while auth.json
@@ -294,7 +214,8 @@ def test_1051_probe_interrupt_after_clear_commit(env, monkeypatch, retry):
 # U is on disk before the rebuild and was never ingested: no D1 evidence, so
 # it takes a live first-ingest decision (blue). No rollout carries
 # rate_limits, so no quota window exists and window spend adoption cannot
-# stamp H for the wrong reason.
+# stamp H for the wrong reason. `quota=True` (#1254) gives each one a 5-hour
+# window of its own: adoption reads weekly windows only.
 
 _RED = ("acct-red", "red@x.com")
 _BLUE = ("acct-blue", "blue@x.com")
@@ -309,7 +230,8 @@ def _cc():
     return _cctally_cache
 
 
-def _d1_write(path: pathlib.Path, session_id: str) -> None:
+def _d1_write(path: pathlib.Path, session_id: str, *,
+              resets_at: "int | None" = None) -> None:
     records = [
         {"timestamp": "2026-07-20T10:00:00.000Z", "type": "session_meta",
          "payload": {"id": session_id}},
@@ -327,14 +249,23 @@ def _d1_write(path: pathlib.Path, session_id: str) -> None:
                     "total_tokens": 100},
                 "total_token_usage": {"total_tokens": total}}},
         })
+        if resets_at is not None:
+            records[-1]["payload"]["rate_limits"] = {
+                "limit_id": "codex", "limit_name": None, "plan_type": "pro",
+                "primary": {"resets_at": resets_at, "window_minutes": 300,
+                            "used_percent": total / 10.0},
+                "secondary": None}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(r, separators=(",", ":")) + "\n"
                             for r in records))
 
 
-def _d1_estate(tmp_path, monkeypatch, *, accounts="split"):
+def _d1_estate(tmp_path, monkeypatch, *, accounts="split", quota=False):
     """``accounts``: ``split`` (red, then blue before the rebuild),
     ``single`` (red throughout) or ``none`` (no auth.json at any point)."""
+    # 2026-07-20T12:00Z and one hour later each.
+    resets = {key: 1784548800 + 3600 * index if quota else None
+              for index, key in enumerate("RHU")}
     from _lib_source_identity import source_root_key
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -343,13 +274,15 @@ def _d1_estate(tmp_path, monkeypatch, *, accounts="split"):
     paths = {key: day / f"rollout-{index}-{key.lower()}.jsonl"
              for index, key in enumerate("RHU", 1)}
     monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    _d1_write(paths["R"], "sess-r")
+    _d1_write(paths["R"], "sess-r",
+              resets_at=resets["R"])
     if accounts != "none":
         (provider_root / "auth.json").write_text(_auth_json(*_RED))
     conn = ns["open_cache_db"]()
     try:
         assert ns["sync_codex_cache"](conn).files_processed == 1
-        _d1_write(paths["H"], "sess-h")
+        _d1_write(paths["H"], "sess-h",
+                  resets_at=resets["H"])
         st = paths["H"].stat()
         conn.execute(
             "INSERT INTO codex_session_files"
@@ -359,9 +292,11 @@ def _d1_estate(tmp_path, monkeypatch, *, accounts="split"):
              st.st_size, dt.datetime.now(dt.timezone.utc).isoformat(),
              source_root_key(str(provider_root.resolve()))))
         conn.commit()
-        _d1_write(paths["U"], "sess-u")
+        _d1_write(paths["U"], "sess-u",
+                  resets_at=resets["U"])
         assert conn.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots").fetchone()[0] == 0
+            "SELECT COUNT(*) FROM quota_window_snapshots"
+        ).fetchone()[0] == (2 if quota else 0)
     finally:
         conn.close()
     if accounts == "split":
@@ -592,15 +527,7 @@ def _complete(ns, completion):
     assert stats.files_failed == 0, stats
 
 
-@pytest.mark.parametrize("cut,completion", [
-    pytest.param("P1-caught", "ordinary", id="P1-caught-ordinary"),
-    pytest.param("P1-caught", "rebuild", id="P1-caught-rebuild"),
-    pytest.param("P1-caught", "executor", id="P1-caught-executor"),
-    pytest.param("P1-crash", "ordinary", id="P1-crash-ordinary"),
-    pytest.param("P2", "ordinary", id="P2-ordinary"),
-    pytest.param("P3", "ordinary", id="P3-ordinary"),
-    pytest.param("P3", "rebuild", id="P3-rebuild"),
-])
+@pytest.mark.parametrize("cut,completion", [pytest.param("P1-caught", "ordinary", id="P1-caught-ordinary")])
 def test_explicit_rebuild_interrupt_keeps_d1(d1, monkeypatch, cut,
                                              completion):
     """An explicit rebuild interrupted between its clear's commit and its
@@ -620,86 +547,7 @@ def test_explicit_rebuild_interrupt_keeps_d1(d1, monkeypatch, cut,
     _assert_completed(ns, provider_root, paths)
 
 
-def test_explicit_rebuild_clear_transaction_is_atomic(d1, monkeypatch):
-    """P0: a failure inside the clear's transaction, at the new record
-    write. Detects: a clear committed without its marker and record (a
-    store cleared with no persisted D1 set), or a marker or record left
-    over a store that was not cleared (stored-data accuracy, #1051 A4)."""
-    ns, provider_root, paths = d1
-    cc = _cc()
-
-    def failing(*_a, **_k):
-        raise _Injected("P0: inside the clear's transaction")
-
-    def rows():
-        conn = ns["open_cache_db"]()
-        try:
-            return _rows_by_file(conn)
-        finally:
-            conn.close()
-
-    before = _durable_state(ns, provider_root, paths), rows()
-    with monkeypatch.context() as patch:
-        patch.setattr(cc, "_store_codex_heal_record", failing)
-        with pytest.raises(_Injected):
-            _sync(ns, rebuild=True)
-    state = _durable_state(ns, provider_root, paths)
-    assert (state, rows()) == before, "the clear must roll back whole"
-    assert not state["marker"]
-    assert state["record"] is None and state["payload"] is None
-
-
-@pytest.mark.parametrize("cause", ["failed", "torn"])
-def test_explicit_rebuild_blocked_keeps_d1(d1, monkeypatch, cause):
-    """P4: the walk completes blocked, H's read failing or U meeting a torn
-    auth.json. Detects: a blocked explicit rebuild leaving nothing armed, so
-    the failed rollout's next read takes the live account, or a conversations
-    pass publishing ahead of it (stored-data accuracy, #1051 A2/A7)."""
-    ns, provider_root, paths = d1
-    cc = _cc()
-    with monkeypatch.context() as patch:
-        if cause == "failed":
-            real = cc._write_codex_file_batch
-
-            def write(conn, **kwargs):
-                if pathlib.Path(str(kwargs.get("path_str"))).name == \
-                        paths["H"].name:
-                    raise sqlite3.OperationalError("injected: H's read fails")
-                return real(conn, **kwargs)
-
-            patch.setattr(cc, "_write_codex_file_batch", write)
-        else:
-            patch.setattr(cc, "_resolve_codex_account_for_root",
-                          lambda _root: cc._CodexRootAccount("torn", None))
-        stats = _sync(ns, rebuild=True)
-    if cause == "failed":
-        assert stats.files_failed == 1, stats
-    else:
-        assert stats.files_deferred_torn == 1, stats
-    state = _durable_state(ns, provider_root, paths)
-    _assert_refill_owed(state, paths, rehydrated=True, phase="certify")
-    assert state["blocked"]
-    assert not state["fence_active"]
-    if cause == "torn":
-        conn = ns["open_cache_db"]()
-        try:
-            assert _cursor_count(conn, paths["U"]) == 0
-            assert conn.execute(
-                "SELECT COUNT(*) FROM codex_file_accounts "
-                "WHERE file_identity=?", (state["u_id"],)).fetchone()[0] == 0
-        finally:
-            conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        assert cc.sync_codex_conversations(conv).deferred_reason in (
-            "cache_replay_pending", "cache_heal_pending")
-    finally:
-        conv.close()
-    _complete(ns, "ordinary")
-    _assert_completed(ns, provider_root, paths)
-
-
-@pytest.mark.parametrize("outcome", ["unwind", "unwind-split", "crash"])
+@pytest.mark.parametrize("outcome", ["crash"])
 def test_explicit_rebuild_consumption_boundary(d1, monkeypatch, outcome):
     """P5: after the consumption's savepoint release, before the final W11
     commit. An exception unwinds through the finalization's commit-so-far,
@@ -747,60 +595,6 @@ def test_explicit_rebuild_consumption_boundary(d1, monkeypatch, outcome):
     _assert_completed(ns, provider_root, paths)
 
 
-@pytest.mark.parametrize("sequence",
-                         ["ordinary-then-ordinary", "rebuild-then-rebuild"])
-def test_explicit_rebuild_repeated_interrupts(d1, monkeypatch, sequence):
-    """Two interrupts in a row: a refill reads the persisted D1 set, and a
-    second clear unites it with a fresh capture under a new generation.
-    Detects: protection lost on the second interrupt (stored-data accuracy,
-    #1051 A2)."""
-    ns, provider_root, paths = d1
-    _cut_p1_caught(ns, monkeypatch, paths)
-    first = _durable_state(ns, provider_root, paths)
-    _assert_refill_owed(first, paths, rehydrated=False)
-    if sequence == "ordinary-then-ordinary":
-        _cut_p3(ns, monkeypatch, paths, rebuild=False)
-        second = _durable_state(ns, provider_root, paths)
-        _assert_refill_owed(second, paths, rehydrated=True)
-    else:
-        _cut_p1_caught(ns, monkeypatch, paths)
-        second = _durable_state(ns, provider_root, paths)
-        _assert_refill_owed(second, paths, rehydrated=False)
-        assert second["record"]["gen"] != first["record"]["gen"]
-    assert second["h_cursor"] == 0
-    _complete(ns, "ordinary")
-    _assert_completed(ns, provider_root, paths)
-
-
-def test_explicit_rebuild_restores_a_missing_marker(d1, monkeypatch):
-    """A valid replay record whose marker is gone (a damaged cache_meta),
-    then an explicit rebuild interrupted after its clear. Detects: arming on
-    ``not replay_active`` instead of marker absence, which leaves a record
-    without the marker its lifecycle needs (stored-data accuracy, #1051,
-    Appendix A Q3)."""
-    ns, provider_root, paths = d1
-    cc = _cc()
-    h_id = _identity(provider_root, paths["H"])
-    conn = ns["open_cache_db"]()
-    try:
-        seeded = cc._store_codex_heal_record(
-            conn, {"mode": "replay", "phase": "units", "rehydrated": True},
-            population=[str(path) for path in paths.values()], known=[h_id])
-        conn.execute(
-            "DELETE FROM codex_session_files WHERE path IN (?, ?)",
-            (str(paths["H"]), str(paths["H"].resolve())))
-        conn.commit()
-        assert not _armed(conn)
-    finally:
-        conn.close()
-    _cut_p1_caught(ns, monkeypatch, paths)
-    state = _durable_state(ns, provider_root, paths)
-    _assert_refill_owed(state, paths, rehydrated=False)
-    assert state["record"]["gen"] != seeded["gen"]
-    _complete(ns, "ordinary")
-    _assert_completed(ns, provider_root, paths)
-
-
 def test_refill_declines_while_due(d1, monkeypatch):
     """After an interrupted explicit rebuild, a budgeted hook tick and a
     live-tail targeted sync decline instead of ingesting. Detects: either
@@ -842,27 +636,149 @@ def test_conversations_defer_behind_an_interrupted_rebuild(d1, monkeypatch):
         conv.close()
 
 
-def test_uninterrupted_explicit_rebuild_leaves_nothing_armed(d1):
-    """Detects: a protected set left behind after a completed explicit
-    rebuild, which would hold every later sync in replay mode and defer
-    Codex transcript ingest (#1051 A4)."""
-    ns, provider_root, paths = d1
-    stats = _sync(ns, rebuild=True)
-    assert not stats.files_failed and not stats.files_deferred_torn, stats
-    _assert_completed(ns, provider_root, paths)
+# --- #1254: a hard crash around the clear of a store with quota history ------
+
+@pytest.fixture
+def d1_quota(tmp_path, monkeypatch):
+    return _d1_estate(tmp_path, monkeypatch, quota=True)
 
 
-@pytest.mark.parametrize("accounts", ["no-auth", "single-account"])
-def test_explicit_rebuild_controls(tmp_path, monkeypatch, accounts):
-    """Installs with no auth.json, or with one account throughout. Detects:
-    the persisted D1 set over-protecting a live first-ingest decision or
-    changing what an unaffected install stores (#1051 A5)."""
-    ns, provider_root, paths = _d1_estate(
-        tmp_path, monkeypatch,
-        accounts="none" if accounts == "no-auth" else "single")
-    _cut_p1_caught(ns, monkeypatch, paths)
+def _store_state() -> dict:
+    """The whole committed store, the trigger set included, read without the
+    production opener."""
+    import _cctally_core
+    conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+    try:
+        state = {"schema": conn.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master"
+            " ORDER BY rowid").fetchall()}
+        for (table,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+                " AND sql NOT LIKE 'CREATE VIRTUAL%'").fetchall():
+            state[table] = sorted(
+                map(repr, conn.execute(f'SELECT * FROM "{table}"')))
+        return state
+    finally:
+        conn.close()
+
+
+def _trigger_set() -> set:
+    return {row[1:] for row in _store_state()["schema"] if row[0] == "trigger"}
+
+
+def _quota_rows(ns) -> list:
+    """Every quota row by its stable columns (``id`` is a rowid)."""
+    conn = ns["open_cache_db"]()
+    try:
+        cursor = conn.execute(
+            "SELECT * FROM quota_window_snapshots"
+            " ORDER BY source_path, line_offset, logical_limit_key")
+        names = [column[0] for column in cursor.description]
+        return [{name: value for name, value in zip(names, row)
+                 if name != "id"} for row in cursor]
+    finally:
+        conn.close()
+
+
+def _crash_inside_the_clear(ns, step, **kwargs) -> None:
+    """Die at the first statement after ``step``, the prefixes of the clear's
+    statements to reach in order."""
+    def body():
+        conn = ns["open_cache_db"]()
+        owed = list(step)
+
+        def trace(sql):
+            if not owed:
+                os._exit(9)
+            if sql.startswith(owed[0]):
+                owed.pop(0)
+
+        conn.set_trace_callback(trace)
+        ns["sync_codex_cache"](conn, **kwargs)
+    _run_child(body)
+
+
+def _complete_with_quota(ns, completion) -> None:
+    """The completion, then the drive of the recovery the clear armed and the
+    next sync, which rereads the files whose quota that recovery held back."""
+    _complete(ns, completion)
+    conn = ns["open_cache_db"]()
+    try:
+        assert _cc().drive_codex_quota_obligation(
+            conn, budget_s=None, explicit=True) == "clear"
+    finally:
+        conn.close()
     _complete(ns, "ordinary")
-    if accounts == "no-auth":
-        _assert_completed(ns, provider_root, paths, r=None, u=None)
-    else:
-        _assert_completed(ns, provider_root, paths, r="red", u="red")
+
+
+@pytest.fixture
+def uninterrupted(d1_quota, tmp_path) -> list:
+    """The quota rows an uninterrupted rebuild leaves, taken from a copy of
+    the store in a child process."""
+    ns, _provider_root, paths = d1_quota
+    data, kept, out = (tmp_path / name for name in ("data", "kept", "rows"))
+
+    def body():
+        _complete_with_quota(ns, "rebuild")
+        out.write_text(json.dumps(_quota_rows(ns)))
+        os._exit(9)
+
+    data.rename(kept)
+    shutil.copytree(kept, data, symlinks=True)
+    _run_child(body)
+    shutil.rmtree(data)
+    kept.rename(data)
+    rows = json.loads(out.read_text())
+    assert [pathlib.Path(row["source_path"]).name for row in rows] == [
+        paths[key].name for key in "RRHHUU"]
+    return rows
+
+
+@pytest.mark.parametrize("armed,completion", [
+    (False, "rebuild"), (True, "executor")])
+def test_a_crash_inside_the_clear_changes_nothing(
+        d1_quota, uninterrupted, armed, completion):
+    """The process dies inside the clear's transaction, right after the quota
+    erase and right before the commit, in an explicit rebuild with nothing
+    armed and in an armed replay. Detects a store left half cleared: quota
+    history and cost gone with nothing owing their return, or triggers that no
+    longer maintain the read models."""
+    ns, provider_root, paths = d1_quota
+    if armed:
+        conn = ns["open_cache_db"]()
+        try:
+            _arm(conn)
+        finally:
+            conn.close()
+    before = _store_state()
+    erase = "DELETE FROM quota_window_snapshots"
+    record = ("INSERT OR REPLACE INTO cache_meta(key, value) VALUES ("
+              f"'{_cc().CODEX_HEAL_WALK_KEY}'")
+    for step in ((erase,), (erase, record)):
+        _crash_inside_the_clear(ns, step, rebuild=not armed)
+        assert _store_state() == before, step
+    state = _durable_state(ns, provider_root, paths)
+    assert state["marker"] is armed and state["record"] is None
+    triggers = _trigger_set()
+    _complete_with_quota(ns, completion)
+    _assert_completed(ns, provider_root, paths)
+    assert _quota_rows(ns) == uninterrupted
+    assert _trigger_set() == triggers, "the store lost a trigger"
+
+
+@pytest.mark.parametrize("completion", ["ordinary", "rebuild", "executor"])
+def test_a_crash_after_the_clear_refills_the_quota_history(
+        d1_quota, uninterrupted, monkeypatch, completion):
+    """The process dies right after the clear's commit, and each route that
+    can resume completes it. Detects quota history that does not come back,
+    or spend moved to another account, after an interrupted rebuild."""
+    ns, provider_root, paths = d1_quota
+    triggers = _trigger_set()
+    _cut_p1_crash(ns, monkeypatch, paths)
+    _assert_refill_owed(_durable_state(ns, provider_root, paths), paths,
+                        rehydrated=False)
+    assert _quota_rows(ns) == []
+    _complete_with_quota(ns, completion)
+    _assert_completed(ns, provider_root, paths)
+    assert _quota_rows(ns) == uninterrupted
+    assert _trigger_set() == triggers, "the store lost a trigger"

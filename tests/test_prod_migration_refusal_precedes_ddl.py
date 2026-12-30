@@ -140,11 +140,24 @@ def test_the_fixture_actually_reaches_the_guard(prod_shaped_store):
     assert not _index_present(prod_shaped_store)
 
 
+@pytest.mark.parametrize("place", ["default", "moved, and its link is lost"])
 def test_refused_prod_open_leaves_schema_and_version_untouched(
-    prod_shaped_store,
+    prod_shaped_store, monkeypatch, tmp_path, place,
 ):
     import _cctally_cache
     import _cctally_db
+
+    if place != "default":    # #1001: only the record names the folder now.
+        import _cctally_core
+        import _lib_data_dir
+
+        _lib_data_dir.write_record(tmp_path / "owner", {
+            "active": {"path": str(prod_shaped_store.parent), "folderId": "a",
+                       "since": "2026-12-29T00:00:00Z"},
+            "move": None, "retained": []})
+        monkeypatch.setattr(
+            _cctally_core, "_real_prod_data_dir",
+            lambda: _lib_data_dir.default_data_dir(tmp_path / "owner"))
 
     before_schema = _schema_fingerprint(prod_shaped_store)
     before_version = _user_version(prod_shaped_store)

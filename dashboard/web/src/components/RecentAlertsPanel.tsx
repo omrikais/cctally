@@ -15,7 +15,6 @@ import {
   VENDOR_WIDE_ACCOUNT,
   type AccountCard,
   type SourceAlertRow,
-  type SourceName,
 } from '../types/envelope';
 import { resolveSourceView } from '../store/sourceView';
 import { selectClaudeWeek } from '../store/claudeWeek';
@@ -30,6 +29,9 @@ import { PanelReadFailures } from './PanelReadFailure';
 import { PanelSkeleton } from './PanelSkeleton';
 import { failedSources, panelReadState } from '../lib/dashboardPresentation';
 import { ZoneTag } from './ZoneTag';
+import { allProviders } from '../lib/allComposition';
+import { budgetAlertsCopy, QUOTA_ALERTS_NOTE, unreadCopy } from '../lib/antigravity';
+import { PROVIDER_LABEL } from '../lib/providers';
 
 // Recent alerts panel — compact, last-10, severity color, collapsible.
 // Click anywhere on the panel body to open the full-history modal
@@ -87,7 +89,7 @@ export function RecentAlertsPanel(): JSX.Element {
     codex: resolveViewAccountFocus(env, activeSource, 'codex', focusState),
   };
   const rowsCarryAccounts = allRows.some((row) => alertAccount(row) != null);
-  const focusedProviders = (['claude', 'codex'] as SourceName[])
+  const focusedProviders = (['claude', 'codex'] as const)
     .filter((provider) => alertFocus[provider] != null);
   // The two badges answer one question between them: did focusing narrow this
   // list? Evidence is either that the rows carry accounts (so the per-provider
@@ -121,8 +123,10 @@ export function RecentAlertsPanel(): JSX.Element {
   // there and that markup is unchanged.
   const soleFocusedProvider = focusedProviders.length === 1 ? focusedProviders[0] : null;
   const qualifyByProvider = activeSource === 'all' && soleFocusedProvider != null;
-  const focusedProviderLabel = soleFocusedProvider === 'codex' ? 'Codex' : 'Claude';
-  const otherProviderLabel = soleFocusedProvider === 'codex' ? 'Claude' : 'Codex';
+  const focusedProviderLabel = PROVIDER_LABEL[soleFocusedProvider ?? 'claude'];
+  const otherProviderLabel = allProviders(env)
+    .filter((provider) => provider !== (soleFocusedProvider ?? 'claude'))
+    .map((provider) => PROVIDER_LABEL[provider]).join(' and ');
   const focusNoteLabel = focusedProviders.length > 1
     ? 'focused accounts'
     : `${qualifyByProvider ? `${focusedProviderLabel}: ` : ''}${
@@ -134,6 +138,7 @@ export function RecentAlertsPanel(): JSX.Element {
   // states can't drift; never hardcode 90/95. The gauge routes per active source.
   const alertsConfig = useSyncExternalStore(subscribeStore, () => getState().alertsConfig);
   const codexQuota = env?.sources?.codex?.data?.quota.summary;
+  const antigravity = env?.sources?.antigravity?.data;
   const claudeThresholds = alertsConfig.weekly_thresholds?.length
     ? alertsConfig.weekly_thresholds
     : [90, 95];
@@ -158,12 +163,19 @@ export function RecentAlertsPanel(): JSX.Element {
       ? (scope.scopesSupported && scope.accountKey == null
         ? null
         : codexQuota?.latest_percent ?? null)
-      : null;
+      : activeSource === 'antigravity'
+        // Its dashboard alerts are about its budget, so the gauge is too.
+        ? antigravity?.budget.status?.consumption_pct ?? null
+        : null;
   const gaugeThresholds = activeSource === 'claude'
     ? claudeThresholds
     : activeSource === 'codex'
       ? codexThresholds
-      : [...new Set([...claudeThresholds, ...codexThresholds])].sort((a, b) => a - b);
+      : activeSource === 'antigravity'
+        ? antigravity?.alerts.actual_thresholds ?? []
+        : [...new Set([
+            ...claudeThresholds, ...codexThresholds, ...(antigravity?.alerts.actual_thresholds ?? []),
+          ])].sort((a, b) => a - b);
   const display = useDisplayTz();
   const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
   // Slice newest-first to last 10 for the panel; the modal renders the
@@ -267,17 +279,27 @@ export function RecentAlertsPanel(): JSX.Element {
           'all'` EXPLICITLY rather than on a negated Claude check, because S2
           shipped a bug where the else-branch also caught Codex. */}
       {activeSource === 'all' && (
-        <div className="panel-range-note">Both providers, newest first</div>
+        <div className="panel-range-note">
+          {allProviders(env).length > 2 ? 'All providers' : 'Both providers'}, newest first
+        </div>
+      )}
+      {activeSource === 'antigravity' && (
+        <div className="panel-range-note">{QUOTA_ALERTS_NOTE}</div>
       )}
       <div className="panel-body" id="panel-alerts-body">
         <PanelReadFailures reads={reads} noun="alerts" rows={allRows} />
-        {alerts.length === 0 ? failedSources(reads).length > 0 ? null
+        {activeSource === 'antigravity' && antigravity == null
+          ? <div className="panel-empty">{unreadCopy(env?.sources?.antigravity)}</div>
+          : alerts.length === 0 ? failedSources(reads).length > 0 ? null
           : reads.some((read) => read.status === 'loading') ? <PanelSkeleton /> : (
           <AlertsEmptyGauge
             source={activeSource}
             usedPct={usedPct}
             thresholds={gaugeThresholds}
             compact
+            withAntigravity={allProviders(env).includes('antigravity')}
+            claudeAlertsOn={alertsConfig.enabled}
+            antigravityCopy={budgetAlertsCopy(antigravity?.budget)}
           />
         ) : (
           <ul className="alerts-list">

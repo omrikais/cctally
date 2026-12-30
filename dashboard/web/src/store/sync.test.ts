@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { triggerSync } from './sync';
-import { getState, updateSnapshot, _resetForTests } from './store';
+import { dispatch, getState, updateSnapshot, _resetForTests } from './store';
 import type { Envelope, SyncActivity } from '../types/envelope';
 import envelopeFixture from '../../__tests__/fixtures/envelope.json';
 
@@ -68,6 +68,10 @@ beforeEach(() => {
   localStorage.clear();
   _resetForTests();
   vi.restoreAllMocks();
+  // Every triggerSync holds the spinner for 300 ms. No case here asserts that
+  // wait except the one that installs fake timers, so the rest skip it.
+  const realSetTimeout = globalThis.setTimeout;
+  vi.stubGlobal('setTimeout', (fn: () => void) => realSetTimeout(fn, 0));
 });
 
 // #583 S2 Task 13 — the committed web fixture must carry the same
@@ -645,5 +649,104 @@ describe('triggerSync minimum-spinner timing', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// #1146 §6.10 — a click on the Antigravity tab reads this Mac's own store. The
+// worker's answer arrives in `sources.antigravity.sync`, whose number counts
+// checks; a click is answered once that number reaches its own.
+describe('Antigravity sync', () => {
+  const accepted = (request_id: number, server_epoch = EPOCH) =>
+    queuedResponse({ source: 'antigravity', request_id, server_epoch });
+  const checked = (
+    finished_id: number, status: string | null, activity: Partial<SyncActivity> = {},
+  ): Envelope => ({
+    ...frame(activity),
+    sources: { antigravity: { sync: { finished_id, status, warnings: [] } } },
+  } as unknown as Envelope);
+  const click = async (response: Response, source: 'antigravity' | 'all' = 'antigravity') => {
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    const post = vi.fn().mockResolvedValue(response);
+    vi.stubGlobal('fetch', post);
+    await triggerSync();
+    return post.mock.calls[0][0] as string;
+  };
+
+  it.each(['ok', 'incomplete', 'failed'] as const)(
+    'waits for its own number and then reports %s, never earlier', async (status) => {
+      updateSnapshot(checked(2, 'ok'));
+      expect(await click(accepted(3))).toBe('/api/sync?source=antigravity');
+      expect(getState().antigravitySync).toEqual({ id: 3, epoch: EPOCH });
+      expect(getState().antigravitySyncResult).toBeNull();
+      updateSnapshot(checked(2, 'ok'));
+      expect(getState().antigravitySyncResult).toBeNull();
+      updateSnapshot(checked(3, status));
+      expect(getState().antigravitySync).toBeNull();
+      expect(getState().antigravitySyncResult?.status).toBe(status);
+      // The shared flash says that Claude and Codex were rebuilt.
+      expect(getState().syncSuccessFlashUntil).toBe(0);
+    });
+
+  it('an older result does not settle a newer click', async () => {
+    updateSnapshot(checked(0, null));
+    await click(accepted(3));
+    await click(accepted(4));
+    updateSnapshot(checked(3, 'ok'));
+    expect(getState().antigravitySync?.id).toBe(4);
+    expect(getState().antigravitySyncResult).toBeNull();
+    updateSnapshot(checked(5, 'ok'));   // a later check covers it
+    expect(getState().antigravitySyncResult?.status).toBe('ok');
+  });
+
+  it('settles from a result that arrived before the answer to the click', async () => {
+    updateSnapshot(checked(3, 'ok'));
+    await click(accepted(3));
+    expect(getState().antigravitySync).toBeNull();
+    expect(getState().antigravitySyncResult?.status).toBe('ok');
+  });
+
+  it('a restarted server discards the click without calling it done', async () => {
+    updateSnapshot(checked(0, null));
+    await click(accepted(1));
+    updateSnapshot(checked(9, 'ok', { server_epoch: OTHER_EPOCH }));
+    expect(getState().antigravitySync).toBeNull();
+    expect(getState().antigravitySyncResult).toBeNull();
+  });
+
+  it('under All it follows Antigravity beside the unchanged Claude and Codex settlement', async () => {
+    updateSnapshot(checked(0, null));
+    expect(await click(queuedResponse({
+      status: 'queued', request_id: 7, server_epoch: EPOCH, antigravity_request_id: 1,
+    }), 'all')).toBe('/api/sync?source=all');
+    expect(getState().outstandingSyncId).toBe(7);
+    updateSnapshot(checked(1, 'incomplete'));
+    expect(getState().antigravitySyncResult?.status).toBe('incomplete');
+    expect(getState().outstandingSyncId).toBe(7);
+    updateSnapshot(checked(1, 'incomplete', { settled_id: 7, settled_status: 'ok' }));
+    expect(getState().outstandingSyncId).toBeNull();
+    expect(getState().syncSuccessFlashUntil).toBeGreaterThan(Date.now());
+  });
+
+  it('under All a synchronous answer still leaves the Antigravity check running', async () => {
+    updateSnapshot(checked(0, null));
+    await click(new Response(JSON.stringify({ status: 'ok', antigravity_request_id: 1 })), 'all');
+    expect(getState().syncSuccessFlashUntil).toBeGreaterThan(Date.now());
+    expect(getState().antigravitySync).toEqual({ id: 1, epoch: EPOCH });
+  });
+
+  it('a dashboard that reads nothing says so instead of claiming an update', async () => {
+    updateSnapshot(checked(0, null));
+    await click(okResponse([{ code: 'antigravity_sync_skipped_no_sync' }]));
+    expect(getState().antigravitySyncResult?.status).toBe('skipped');
+    expect(getState().syncErrorFloorUntil).toBe(0);
+    expect(getState().syncSuccessFlashUntil).toBe(0);
+  });
+
+  it.each(['claude', 'codex'] as const)('a click on %s asks for nothing new', async (source) => {
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    const post = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', post);
+    await triggerSync();
+    expect(post.mock.calls[0][0]).toBe('/api/sync');
   });
 });

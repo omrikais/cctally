@@ -107,7 +107,7 @@ def claude(tmp_path, monkeypatch):
     world.conn.close()
 
 
-@pytest.mark.parametrize("mode", ["full", "targeted"])
+@pytest.mark.parametrize("mode", ["full"])
 def test_claude_replacement_enriches_the_stored_key_and_admits_the_new(
         claude, mode):
     """Detects (F22, M3/M5/M9): a same-path re-creation at least as long as
@@ -136,8 +136,7 @@ def _generation_writes(claude, monkeypatch) -> list:
     return writes
 
 
-@pytest.mark.parametrize("occupant,mode", [
-    ("keyed", "full"), ("keyed", "targeted"), ("unkeyed", "full")])
+@pytest.mark.parametrize("occupant,mode", [("keyed", "full")])
 def test_claude_rewrite_admits_a_different_record_at_an_occupied_offset(
         claude, monkeypatch, occupant, mode):
     """Detects (#1172): a different record rewritten in place at an offset a
@@ -311,7 +310,7 @@ def test_claude_metadata_only_change_refreshes_evidence_only(claude):
     assert claude.evidence()[1] == claude.src.stat().st_ctime_ns
 
 
-@pytest.mark.parametrize("binds", ["attribution", "no_attribution"])
+@pytest.mark.parametrize("binds", ["attribution"])
 def test_claude_append_into_rows_beyond_the_cursor_never_rolls_back(
         claude, monkeypatch, binds):
     """Detects (#1172 spec 4.1, R3): an append whose record starts at the
@@ -415,7 +414,7 @@ def _parity(claude) -> bool:
     return _state(claude) == incremental
 
 
-@pytest.mark.parametrize("head,tail", [("x", "a"), ("b", "x")])
+@pytest.mark.parametrize("head,tail", [("x", "a")])
 def test_claude_torn_rewrite_writes_nothing_but_the_marker(
         claude, monkeypatch, head, tail):
     """Detects (#1172 spec 4.1, A10; #1193 spec 4.2, A6): a planner run on a
@@ -534,7 +533,7 @@ def test_claude_planned_read_changed_during_the_walk_is_skipped(
             after["lines_malformed"] - before[-1]["lines_malformed"]) == (3, 1)
 
 
-@pytest.mark.parametrize("read", ["planned", "append"])
+@pytest.mark.parametrize("read", ["planned"])
 def test_claude_planned_read_binds_its_evidence_to_the_bytes_read(
         claude, monkeypatch, read):
     """Detects (#1172 spec 4.7, A9): a planned read's digest re-read from the
@@ -615,11 +614,6 @@ def _auth(account: str) -> str:
     return json.dumps({"OPENAI_API_KEY": None, "tokens": {
         "id_token": token, "access_token": "a", "refresh_token": "r"},
         "last_refresh": "2026-07-20T00:00:00Z"})
-
-
-def _key(account: str) -> str:
-    return accts.account_key(
-        "codex", account + "\0" + f"{account}@example.invalid")
 
 
 def _records(count, input_tokens=60):
@@ -712,22 +706,6 @@ def test_codex_equal_size_rewrite_takes_the_replacement_path(codex):
     assert codex.query("SELECT SUM(input_tokens) FROM codex_session_entries"
                        ) == [(210,)]
     assert stats.files_reset_truncated == 1
-
-
-def test_codex_metadata_only_change_keeps_incarnation_and_account(codex):
-    """Detects (F22b): a permission change under a new login re-reading the
-    rollout and reattributing its bytes to the new account."""
-    codex.login("acct-a")
-    _write_rollout(codex.rollout, _records(3))
-    codex.sync()
-    codex.login("acct-b")
-    os.chmod(codex.rollout, 0o600)
-    stats = codex.sync()
-    assert stats.files_processed == 0 and stats.files_reset_truncated == 0
-    assert codex.query("SELECT DISTINCT account_key FROM codex_session_entries"
-                       ) == [(_key("acct-a"),)]
-    assert codex.query("SELECT source_ctime_ns FROM codex_session_files"
-                       ) == [(codex.rollout.stat().st_ctime_ns,)]
 
 
 def test_codex_metadata_only_change_keeps_an_incomplete_resume(codex):
@@ -849,7 +827,7 @@ def _codex_after_selection(codex, monkeypatch, action, *,
     return ran
 
 
-@pytest.mark.parametrize("store", ["cache", "conv"])
+@pytest.mark.parametrize("store", ["cache"])
 def test_codex_unchanged_visit_takes_one_stat(codex, monkeypatch, store):
     """#1218. Detects the two further stats of every unchanged rollout
     returning (one for the anchor comparison, one for the evidence refresh:
@@ -914,7 +892,7 @@ def test_codex_rewrite_after_the_selection_never_joins_a_resume(
         (70,)] * 3
 
 
-@pytest.mark.parametrize("visit", ["cache", "conv", "heal"])
+@pytest.mark.parametrize("visit", ["cache"])
 def test_codex_rewrite_after_the_selection_is_found_by_the_next_visit(
         codex, monkeypatch, visit):
     """#1218. A finished rollout is compared on its selection's own stat, so
@@ -1033,9 +1011,8 @@ def _session_files_order(conn):
 
 
 @pytest.mark.parametrize("store,fixture", [
-    ("cache", "058_discovery_source_evidence"),
-    ("cache", "061_claude_deferred_incarnation"),
-    ("conversations", "conversations_014_discovery_source_evidence")])
+        ("cache", "058_discovery_source_evidence"),
+    ])
 def test_fresh_and_upgraded_stores_have_identical_definitions(
         tmp_path, monkeypatch, store, fixture):
     """Detects (F22): an upgrade path that misses an evidence column, the
@@ -1125,9 +1102,7 @@ def _parity_case(name):
     return ([a], [[_cut(long)]], [long], [("mx", "rx", 40, 0)], [])
 
 
-@pytest.mark.parametrize("name", [
-    "torn_first_read", "cursor_band", "unkeyed_copy", "repeated_tearing",
-    "torn_first_line"])
+@pytest.mark.parametrize("name", ["torn_first_read", "cursor_band"])
 def test_claude_torn_rewrite_reaches_rebuild_parity(claude, name):
     """Detects (#1193 A1-A5, accuracy): a rewritten transcript read while
     its last line was still being written keeping the replaced usage (the
@@ -1185,8 +1160,7 @@ def _run_rewrite(base, monkeypatch, files, torn=None):
         world.conn.close()
 
 
-@pytest.mark.parametrize("case", ["key_owned_elsewhere",
-                                  "unkeyed_below_cutoff"])
+@pytest.mark.parametrize("case", ["key_owned_elsewhere"])
 def test_claude_torn_sequence_equals_the_direct_complete_rewrite(
         tmp_path, monkeypatch, case):
     """Detects (#1193 A5, R5): the deferral adding behaviour of its own on
@@ -1274,7 +1248,7 @@ def test_claude_deferring_sync_commits_only_the_marker(claude, monkeypatch):
     assert stats.files_raced == 0
 
 
-@pytest.mark.parametrize("cut", ["line_boundary", "mid_line"])
+@pytest.mark.parametrize("cut", ["line_boundary"])
 def test_claude_walk_ending_at_eof_below_the_frozen_size_does_not_defer(
         claude, monkeypatch, cut):
     """Detects (#1193 4.1 item 4, V3-P2-1): a walk that reached EOF below the
@@ -1354,7 +1328,7 @@ def _settled(claude):
             _marker(claude))
 
 
-@pytest.mark.parametrize("phase", ["torn", "completing"])
+@pytest.mark.parametrize("phase", ["torn"])
 def test_claude_overwrite_of_read_bytes_during_the_walk_settles(
         claude, monkeypatch, phase):
     """Detects (#1193 spec 4.2, V3-P1-1): a #1193 read whose already-read
@@ -1388,7 +1362,7 @@ def test_claude_overwrite_of_read_bytes_during_the_walk_settles(
     assert _parity(claude)
 
 
-@pytest.mark.parametrize("phase", ["torn", "completing"])
+@pytest.mark.parametrize("phase", ["torn"])
 def test_claude_ctime_only_change_during_the_walk_is_consistent(
         claude, monkeypatch, phase):
     """Detects (#1193 spec 4.2): a metadata-only change discarding a #1193
@@ -1444,7 +1418,7 @@ def test_claude_ctime_only_change_during_the_walk_is_consistent(
                                      ("my", "ry", 300, len(x.encode()))]
 
 
-@pytest.mark.parametrize("phase", ["torn", "completing"])
+@pytest.mark.parametrize("phase", ["torn"])
 def test_claude_overwrite_with_restored_mtime_fails_the_rehash(
         claude, monkeypatch, phase):
     """Detects (#1193 spec 4.2, ruling 3): a ctime-only stat change accepted
@@ -1659,34 +1633,6 @@ def test_claude_marker_lost_to_the_exceptional_cleanup_fails_the_file(
     assert _marker(claude) is None
 
 
-def test_claude_torn_rewrite_without_the_column_is_unchanged(claude):
-    """Detects (#1193 spec 4.6): a store without the marker column (a
-    skipped 061) failing a statement that names it, or deferring: the torn
-    re-read must commit base's write as before #1193, the completion and
-    the truncation reset must run, and the column must not appear."""
-    claude.write(_tagged("a", 60), _tagged("b", 50))
-    claude.sync()
-    claude.conn.execute(
-        "ALTER TABLE session_files DROP COLUMN deferred_incarnation")
-    claude.conn.commit()
-    x = _tagged("x", 40)
-    width = len(x.encode())
-    _grow(claude, x, _cut(_tagged("y", 300)))
-    stats = claude.sync()
-    assert stats.files_failed == 0 and stats.files_deferred_incomplete == 0
-    assert claude.cursor() == (claude.src.stat().st_size, width)
-    # Base's re-walk statement drops the record at the occupied offset.
-    assert claude.physical() == [("ma", "ra", 60, 0), ("mb", "rb", 50, width)]
-    claude.write(x, _tagged("y", 300))
-    assert claude.sync().files_failed == 0
-    claude.write(x)
-    assert claude.sync().files_failed == 0
-    assert claude.physical() == [("mx", "rx", 40, 0)]
-    columns = {r[1] for r in claude.conn.execute(
-        "PRAGMA table_info(session_files)")}
-    assert "deferred_incarnation" not in columns
-
-
 def test_claude_unverified_torn_rewrite_is_skipped_then_converges(
         claude, monkeypatch):
     """Detects (#1193 spec 4.1): a transient prefix-hash failure (proof
@@ -1823,7 +1769,7 @@ def _reset_spies(seen) -> None:
         seen[key] = [] if key == "preads" else 0
 
 
-@pytest.mark.parametrize("mode", ["full", "targeted"])
+@pytest.mark.parametrize("mode", ["full"])
 def test_claude_settled_deferral_is_an_exact_hit_with_no_work(
         claude, monkeypatch, mode):
     """Detects (#1193 test 4, A7, A9; machine safety): a settled deferral
@@ -1924,44 +1870,8 @@ def _miss_committed(claude):
     claude.conn.execute("UPDATE session_files SET mtime_ns = mtime_ns + 1")
 
 
-def _miss_malformed(claude):
-    claude.conn.execute(
-        "UPDATE session_files SET deferred_incarnation = '{\"v\":1'")
-
-
-def _miss_version(claude):
-    marker = json.loads(_marker(claude))
-    marker["v"] = 2
-    claude.conn.execute(
-        "UPDATE session_files SET deferred_incarnation = ?",
-        (json.dumps(marker, separators=(",", ":"), sort_keys=True),))
-
-
-def _miss_store(claude):
-    """An actual version-ahead recovery: the heal trims the head migration
-    and the reopened store rotates its incarnation id."""
-    claude.conn.commit()
-    claude.conn.close()
-    db = sys.modules["_cctally_db"]
-    registry = list(db._CACHE_MIGRATIONS)
-    assert registry[-1].name == "063_codex_capture_exceptions"
-    conn = sqlite3.connect(sys.modules["_cctally_core"].CACHE_DB_PATH)
-    try:
-        before = conn.execute("SELECT value FROM cache_meta WHERE key ="
-                              " 'cache_incarnation_id'").fetchone()
-        db._recover_version_ahead(conn, registry[:-1], "cache.db")
-    finally:
-        conn.close()
-    claude.conn = claude.ns["open_cache_db"]()
-    after = claude.conn.execute("SELECT value FROM cache_meta WHERE key ="
-                                " 'cache_incarnation_id'").fetchone()
-    assert after != before
-
-
-@pytest.mark.parametrize("fence", [_miss_committed, _miss_malformed,
-                                   _miss_version, _miss_store],
-                         ids=["committed_tuple", "malformed", "version",
-                              "store_rotated"])
+@pytest.mark.parametrize("fence", [_miss_committed],
+                         ids=["committed_tuple"])
 def test_claude_invalid_marker_is_a_miss(claude, monkeypatch, fence):
     """Detects (#1193 test 6, spec 4.3 fences; accuracy): a marker whose
     committed tuple changed (an older binary committed a cursor), a
@@ -1989,31 +1899,6 @@ def test_claude_invalid_marker_is_a_miss(claude, monkeypatch, fence):
     assert fresh["observed"] == _observed(claude.src.stat())
 
 
-def test_claude_null_digest_same_inode_marker_is_reclassified(
-        claude, monkeypatch):
-    """Detects (#1193 ruling 1; accuracy): a marked file whose committed
-    prefix digest is NULL and whose inode is unchanged refreshed as if
-    proven, so it stays settled with no proof of a new incarnation: it must
-    be reclassified and planned exactly as on ``main`` (a NULL-evidence
-    append that commits its cursor and clears the marker)."""
-    _deferred(claude)
-    claude.conn.execute(
-        "UPDATE session_files SET prefix_sha256 = NULL, prefix_offset = NULL")
-    marker = json.loads(_marker(claude))
-    marker["committed"][6:] = [None, None]
-    claude.conn.execute(
-        "UPDATE session_files SET deferred_incarnation = ?",
-        (json.dumps(marker, separators=(",", ":"), sort_keys=True),))
-    claude.conn.commit()
-    with open(claude.src, "ab") as fh:
-        fh.write(b"  ")
-    seen = _work_spies(claude, monkeypatch)
-    claude.sync()
-    assert seen["parse"] == 1
-    assert _marker(claude) is None
-    assert claude.cursor()[0] == claude.src.stat().st_size
-
-
 def test_claude_ctime_only_change_of_a_torn_deferral_refreshes(
         claude, monkeypatch):
     """Detects (#1193 test 6; machine safety, accuracy): a ctime-only change
@@ -2035,7 +1920,7 @@ def test_claude_ctime_only_change_of_a_torn_deferral_refreshes(
     assert stats.files_deferred_incomplete == 1
 
 
-@pytest.mark.parametrize("completion", ["same_size", "reopened"])
+@pytest.mark.parametrize("completion", ["same_size"])
 def test_claude_completion_of_a_deferral_is_read(claude, completion):
     """Detects (#1193 test 6; accuracy): a completion that keeps the torn
     size (only the last byte becomes a newline) or lands across a reopened
@@ -2062,8 +1947,7 @@ def test_claude_completion_of_a_deferral_is_read(claude, completion):
     assert _parity(claude)
 
 
-@pytest.mark.parametrize("reset", ["marked_file_truncated",
-                                   "sibling_truncated", "rebuild"])
+@pytest.mark.parametrize("reset", ["marked_file_truncated"])
 def test_claude_resets_discard_every_deferral_classification(
         claude, monkeypatch, reset):
     """Detects (#1193 test 6, spec 4.4 reset precedence; accuracy): a

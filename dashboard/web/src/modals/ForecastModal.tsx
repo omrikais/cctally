@@ -22,6 +22,11 @@ import {
   type ProviderPresentationSection,
   type ProviderReadState,
 } from '../lib/dashboardPresentation';
+import { AntigravityBudget } from '../components/AntigravityBudget';
+import { AntigravitySection } from '../components/AntigravityPanel';
+import { ForecastTable } from '../components/AntigravityQuota';
+import { allProviders } from '../lib/allComposition';
+import { quotaNote, unreadCopy } from '../lib/antigravity';
 import type { Envelope, ForecastEnvelope, SourceName } from '../types/envelope';
 import { SourceChip } from '../panels/sourcePanel';
 import { providerAccentClass } from '../lib/providerAccent';
@@ -29,7 +34,8 @@ import { dollarsPerPercentQualification, dollarsPerPercentReason } from '../lib/
 import { basisLong, causeLong, rateChangeSummary } from '../lib/quotaCopy';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { useDisplayedClaudeWeek, useForecastView } from '../hooks/useClaudeWeek';
-import { forecastNavigation } from '../lib/alertScope';
+import { envelopeNow, forecastNavigation } from '../lib/alertScope';
+import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { followAlertTarget } from '../store/followAlertTarget';
 
 
@@ -667,8 +673,48 @@ function AllForecastSection({
   );
 }
 
+function AntigravityForecastDetail({ env }: { env: Envelope | null }) {
+  const entry = env?.sources?.antigravity;
+  const quota = entry?.data?.quota;
+  if (quota == null) return <p className="ag-note">{unreadCopy(entry)}</p>;
+  const nowMs = envelopeNow(env).getTime();
+  const note = quotaNote(quota, nowMs);
+  return (
+    <>
+      {note != null && <p className="provider-section-reason">{note}</p>}
+      <ForecastTable quota={quota} nowMs={nowMs} />
+      <p className="ag-note">Each pool and window is projected on its own. They are never added up.</p>
+    </>
+  );
+}
+
+function AntigravityForecastModal() {
+  const env = useScopedSnapshot('antigravity');
+  return (
+    <Modal
+      title="Forecast"
+      accentClass="accent-purple"
+      dataSource="antigravity"
+      headerExtras={(
+        <ShareIcon
+          panel="forecast"
+          placement="modal"
+          triggerId="forecast-modal"
+          onClick={() => dispatch(openShareModal('forecast', 'forecast-modal'))}
+        />
+      )}
+    >
+      <div className="ag-modal">
+        <AntigravityForecastDetail env={env} />
+        <AntigravityBudget env={env} detailed />
+      </div>
+    </Modal>
+  );
+}
+
 function AllForecastModal() {
   const { env, composition, scope, reads, canShare, focused } = useForecastView('all');
+  const antigravity = allProviders(env).includes('antigravity');
   // #556 S5 §5.8 — All DOES have a Codex account chip now, so the gate is the
   // same one the Codex tab uses: decorated AND unfocused. Under a focus the
   // per-account table gives way to that account's own canonical detail, which
@@ -688,7 +734,7 @@ function AllForecastModal() {
           the two budget cards are adjacent. The modal body stays a plain block
           scroller: it renders no `.period-two-pane`, so it must NOT start
           passing `paneScroll`. */}
-      <div className="provider-composition provider-composition--modal" aria-label="Claude and Codex forecast reports">
+      <div className="provider-composition provider-composition--modal" aria-label={`${antigravity ? 'Claude, Codex and Antigravity' : 'Claude and Codex'} forecast reports`}>
         {composition.sections.map((section) => (
           <AllForecastSection
             key={section.source}
@@ -700,6 +746,12 @@ function AllForecastModal() {
           />
         ))}
         <BudgetComposition env={env} selection="all" surface="modal" />
+        {antigravity && (
+          <>
+            <AntigravitySection id="forecast-modal" title="forecast" modal><AntigravityForecastDetail env={env} /></AntigravitySection>
+            <AntigravityBudget env={env} detailed />
+          </>
+        )}
       </div>
     </Modal>
   );
@@ -804,7 +856,7 @@ export function QuotaSection({ env, embedded }: {
   );
 }
 
-function CanonicalForecastModal({ source }: { source: SourceName }) {
+function CanonicalForecastModal({ source }: { source: 'claude' | 'codex' }) {
   // #416 — the expansion of a scoped panel stays scoped (see `useScopedSnapshot`).
   const { env, focused, composition, scope, reads: [read], canShare } = useForecastView(source);
   const isClaude = source === 'claude';
@@ -1178,7 +1230,7 @@ export function ForecastModal() {
     subscribeStore,
     () => getState().openModalSource ?? getState().activeSource,
   );
-  return source === 'all'
-    ? <AllForecastModal />
-    : <CanonicalForecastModal source={source} />;
+  if (source === 'all') return <AllForecastModal />;
+  if (source === 'antigravity') return <AntigravityForecastModal />;
+  return <CanonicalForecastModal source={source} />;
 }

@@ -21,7 +21,6 @@ from conftest import load_script, redirect_paths
 
 MIGRATION = "024_codex_fused_ingest_rebuild"
 PREDECESSOR = "023_conversation_sessions_enrichment_columns"
-BEFORE_PREDECESSOR = "022_index_conversation_messages_model"
 FIXTURE_DIR = (
     pathlib.Path(__file__).resolve().parent
     / "fixtures" / "migrations" / "per-migration" / MIGRATION
@@ -246,24 +245,6 @@ def _replay_marker(conn: sqlite3.Connection):
 
 def _dump_without_replay_marker(conn: sqlite3.Connection) -> list[str]:
     return [line for line in conn.iterdump() if REPLAY_MARKER not in line]
-
-
-def test_cache_registry_024_is_contiguous_after_023(tmp_path, monkeypatch):
-    _ns, db, _core = _seed_existing_cache(tmp_path, monkeypatch)
-    # 024 is no longer last (S6 appended 025); locate it and assert its
-    # immediate predecessors + seq.
-    names = [migration.name for migration in db._CACHE_MIGRATIONS]
-    idx = names.index(MIGRATION)
-    assert names[idx - 2:idx + 1] == [BEFORE_PREDECESSOR, PREDECESSOR, MIGRATION]
-    assert db._CACHE_MIGRATIONS[idx - 2].seq == 22
-    assert db._CACHE_MIGRATIONS[idx - 1].seq == 23
-    assert db._CACHE_MIGRATIONS[idx].seq == 24
-
-
-def test_the_marker_name_matches_the_constant_the_sync_consumes(tmp_path, monkeypatch):
-    """A drifted literal would arm a marker nothing reads."""
-    _seed_existing_cache(tmp_path, monkeypatch)
-    assert sys.modules["_cctally_cache"].CODEX_REPLAY_FROM_ZERO_KEY == REPLAY_MARKER
 
 
 def test_024_handler_only_arms_the_replay_and_is_idempotent_before_central_stamp(

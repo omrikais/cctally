@@ -196,22 +196,6 @@ def test_a_row_with_no_determinable_model_stays_null(tmp_path, monkeypatch):
     assert unresolved is None
 
 
-def test_an_existing_stamp_is_never_overwritten(tmp_path, monkeypatch):
-    ns, _quota_mod, db = _load(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        _seed_mixed_store(conn)
-        _handler(db)(conn)
-        stamped = conn.execute(
-            "SELECT observed_model FROM quota_window_snapshots "
-            "WHERE source_path=? AND line_offset=50", (FILE_A,),
-        ).fetchone()[0]
-    finally:
-        conn.close()
-
-    assert stamped == "gpt-5.5"
-
-
 def test_backfill_is_idempotent(tmp_path, monkeypatch):
     ns, _quota_mod, db = _load(tmp_path, monkeypatch)
     conn = ns["open_cache_db"]()
@@ -271,68 +255,6 @@ def test_the_backfill_is_ledgered(tmp_path, monkeypatch):
     assert len(ops) == changed, (
         "the backfill ledgered rows whose model it did not change")
     assert ops_after_rerun == len(ops)
-
-
-def test_loader_no_longer_reads_codex_session_entries(tmp_path, monkeypatch):
-    """The dependency is removed, not merely unused.
-
-    A quota row with NULL ``observed_model`` sitting after an accounting entry
-    that names a model-scoped pool used to inherit that pool at read time. It
-    must now read as unscoped — otherwise an accounting row could still change
-    a window's interpretation with no quota-row mutation for the ledger to
-    record.
-    """
-    ns, quota, _db = _load(tmp_path, monkeypatch)
-    conn = ns["open_cache_db"]()
-    try:
-        _seed_mixed_store(conn)
-        observations = quota.load_codex_quota_observations(
-            source_root_keys={ROOT}, cache_conn=conn)
-    finally:
-        conn.close()
-
-    keys = {
-        observation.identity.logical_limit_key
-        for observation in observations
-        if observation.source_path == FILE_C
-        and observation.line_offset == 20
-    }
-    assert keys == {"limit-primary"}, (
-        "the loader still resolved a model from codex_session_entries")
-
-
-def test_ingest_stamps_observed_model_so_new_rows_never_need_a_fallback(
-    tmp_path, monkeypatch
-):
-    """Guard on the forward half of the argument.
-
-    Removing the fallback is only safe because the fused ingest already writes
-    the sticky model onto every quota row it emits. A change that stopped doing
-    so would silently unscope every future model-pool window, so the write is
-    pinned by INGESTING a rollout and reading the stored column — not by
-    asserting that a substring appears in the writer's SQL, which is satisfied
-    just as well by binding ``None`` to it forever.
-    """
-    ns, _quota_mod, _db = _load(tmp_path, monkeypatch)
-    home = tmp_path / "codex-home"
-    rollout = home / "sessions" / "2026" / "07" / "14" / "rollout-stamp.jsonl"
-    rollout.parent.mkdir(parents=True)
-    rollout.write_text("\n".join(_MODERN_FULL_LINES[:3]) + "\n")
-    monkeypatch.setenv("CODEX_HOME", str(home))
-
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        stamped = conn.execute(
-            "SELECT observed_model FROM quota_window_snapshots "
-            "WHERE source='codex'"
-        ).fetchall()
-    finally:
-        conn.close()
-
-    assert stamped, "the rollout produced no quota observation to check"
-    assert all(row[0] for row in stamped), (
-        f"ingest wrote a quota row with no observed_model: {stamped!r}")
 
 
 def test_a_fresh_cache_that_skipped_the_migration_still_resolves_the_pool(

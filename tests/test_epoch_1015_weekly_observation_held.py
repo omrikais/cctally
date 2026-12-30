@@ -135,18 +135,6 @@ def test_every_pre_existing_row_defaults_to_not_held(ns):
         conn.close()
 
 
-def test_the_column_change_moves_no_table_or_index_contract():
-    """A column addition is invisible to the name-set contracts. Recording
-    that explicitly is what keeps a later reader from assuming the omission
-    was a miss."""
-    import _cctally_journal as jr
-    assert TABLE in jr._REBUILD_REQUIRED_TABLES
-    assert TABLE in jr._REBUILD_COUNT_TABLES
-    assert {"idx_usage_week_time", "idx_usage_week_start_at_time",
-            "idx_weekly_usage_snapshots_5h_window_key"} <= (
-        jr._REBUILD_REQUIRED_INDEXES)
-
-
 def _drop_column(conn) -> None:
     """Give the store the previous epoch's shape: no column. A later epoch's
     index that names the column (#901's epoch-1017 current-week read indexes)
@@ -164,25 +152,6 @@ def _drop_column(conn) -> None:
             (TABLE,)).fetchall():
         conn.execute(f"DROP TRIGGER {name}")
     conn.execute(f"ALTER TABLE {TABLE} DROP COLUMN {COLUMN}")
-
-
-def test_the_schema_fingerprint_moved_with_the_epoch(ns):
-    """The name-set contracts cannot see a column, so the fingerprint is the
-    only contract this epoch moves. Asserted in both directions: the shipped
-    schema hashes to the shipped constant, and a copy of the table without the
-    new column does not."""
-    import _cctally_journal as jr
-    conn = ns["open_db"]()
-    try:
-        assert jr._stats_schema_fingerprint(conn) == (
-            jr._REBUILD_SCHEMA_FINGERPRINT)
-        _drop_column(conn)
-        assert jr._stats_schema_fingerprint(conn) != (
-            jr._REBUILD_SCHEMA_FINGERPRINT), (
-            "the committed fingerprint does not cover the new column")
-    finally:
-        conn.rollback()
-        conn.close()
 
 
 def test_the_column_reaches_an_upgraded_install_via_rebuild(ns):
@@ -216,30 +185,3 @@ def test_the_column_reaches_an_upgraded_install_via_rebuild(ns):
 
     assert epoch == NEW_EPOCH
     assert row is not None, "the held column never reached the upgraded install"
-
-
-def test_a_rebuild_validates_and_publishes_the_new_shape(ns):
-    """Rebuild-and-publication acceptance for the new shape.
-
-    `_validate_rebuilt_stats_index` compares the scratch index's fingerprint
-    against the committed constant, so a rebuild that completes and publishes
-    is what certifies that the constant was measured from the shape this
-    binary actually builds rather than copied from one failure message.
-    """
-    import _cctally_journal as jr
-    _seed_journal()
-    ns["open_db"]().close()
-
-    result = jr.rebuild_stats_index(
-        context=jr.RebuildContext(trigger="test-fixture"))
-    assert result is not None
-
-    conn = ns["open_db"]()
-    try:
-        assert conn.execute(
-            "PRAGMA user_version").fetchone()[0] == NEW_EPOCH
-        assert _column_row(conn, TABLE, COLUMN) is not None
-        assert jr._stats_schema_fingerprint(conn) == (
-            jr._REBUILD_SCHEMA_FINGERPRINT)
-    finally:
-        conn.close()

@@ -945,7 +945,8 @@ def reset_week_index_memo() -> None:
 # ── Claude week detail (spec §1b) ──────────────────────────────────────
 
 
-def _shape_weekly_milestone(row, *, withheld: bool = False) -> dict:
+def _shape_weekly_milestone(row, *, withheld: bool = False,
+                            retired=None) -> dict:
     """Reshape a ``percent_milestones`` row to the envelope
     ``current_week.milestones`` wire shape (byte-parallel with
     ``_cctally_dashboard_envelope.snapshot_to_envelope``).
@@ -960,6 +961,8 @@ def _shape_weekly_milestone(row, *, withheld: bool = False) -> dict:
 
     The field appears ONLY on a withheld row, so every existing payload byte
     is unchanged.
+
+    ``retired`` (#961) is the row's `RetiredFiveHourCrossing`, or None.
     """
     marginal = row["marginal_cost_usd"]
     fh = row["five_hour_percent_at_crossing"]
@@ -969,6 +972,9 @@ def _shape_weekly_milestone(row, *, withheld: bool = False) -> dict:
         "cumulative_usd": round(float(row["cumulative_cost_usd"]), 4),
         "marginal_usd": None if marginal is None else round(float(marginal), 4),
         "five_hour_pct_at_cross": None if fh is None else float(fh),
+        **_cctally().retired_crossing_wire(
+            retired is not None,
+            None if retired is None else retired.effective_percent),
     }
     if withheld and marginal is None:
         shaped["marginal_usd_withheld_cause"] = OBSERVATION_GAP_CAUSE
@@ -1129,10 +1135,12 @@ def build_claude_week_detail(conn: sqlite3.Connection, key: str, *,
     # #750 S4 §5.1: classify BEFORE shaping, through the existing pure kernel,
     # so the shaper can name a null marginal's cause instead of dropping it.
     disclosure = classify_observation_gaps(rows)
+    retired = _cctally().retired_five_hour_crossings(conn, rows)
     segments = ([{"key": segment_key,
                   "milestones": [
                       _shape_weekly_milestone(
-                          r, withheld=i in disclosure.withheld_indexes)
+                          r, withheld=i in disclosure.withheld_indexes,
+                          retired=retired.get(r["id"]))
                       for i, r in enumerate(rows)
                   ]}]
                 if rows else [])
@@ -1194,6 +1202,10 @@ class _CodexCycle:
     per-observation ``_CodexCycle`` rows the cluster collapsed (used to union
     milestones/counts across every jittered reset). ``members`` is ``None`` for
     a not-yet-clustered per-row cycle (equivalent to a single-member cluster).
+    The representative is one of its own members; ``members`` holds ``None`` in
+    its place, because a cycle that names itself is freed only by a full
+    collection, and the dashboard's never frees what it froze (#1104). Read
+    ``cluster_members``.
     """
 
     __slots__ = (
@@ -1228,7 +1240,8 @@ class _CodexCycle:
     def cluster_members(self) -> list:
         """The raw member cycles this representative collapsed (``[self]`` when
         unclustered) — the resets to union milestones/counts over."""
-        return self.members if self.members else [self]
+        return [self if member is None else member
+                for member in self.members or (None,)]
 
     @property
     def member_reset_isos(self) -> list:
@@ -1468,7 +1481,7 @@ def _canonicalize_codex_cluster(members: list) -> "_CodexCycle":
     rep.start = min(m.start for m in members)
     rep.reset = max(m.reset for m in members)
     rep.end = rep.reset
-    rep.members = list(members)
+    rep.members = [None if member is rep else member for member in members]
     return rep
 
 

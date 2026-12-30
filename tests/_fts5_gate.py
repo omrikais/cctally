@@ -3,8 +3,8 @@
 Fifty-seven capability-skip decisions across seven test modules each decided,
 independently, whether this SQLite build can create an FTS5 table. Fifty-five
 were an inline `if not db._fts5_available(conn): pytest.skip(...)`, two were a
-`@pytest.mark.skipif` over a file-local reimplementation of the probe in
-`tests/test_fixture_builder_contract.py`. Fifty-seven copies of one decision is
+`@pytest.mark.skipif` over a file-local reimplementation of the probe in a
+fixture-contract test since deleted. Fifty-seven copies of one decision is
 fifty-seven places for it to drift, and the file-local reimplementation had
 already drifted into a second probe with its own reason string.
 

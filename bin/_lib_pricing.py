@@ -18,6 +18,7 @@ Spec: docs/superpowers/specs/2026-05-13-bin-cctally-split-design.md
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import json
 import datetime as dt
@@ -44,6 +45,17 @@ TIERED_THRESHOLD = 200_000
 # the card must hold all four of them and no field of the other tier. A flat
 # card holds only the four base rates.
 CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY = "whole_request_prompt_threshold_tokens"
+# #1231: a tier the vendor has ended also declares when, as ISO text with an
+# offset. Only a request made strictly before that instant can bill at the
+# premium rates; a card without this field has a tier that still applies.
+CLAUDE_WHOLE_REQUEST_ENDS_KEY = "whole_request_premium_ends_at"
+# The end of the 200K premium of Claude Opus 4.6 and Sonnet 4.6. Anthropic's
+# announcement gives the date 13 March 2026 and no time of day. This is the
+# earliest time the announcement is known to have been public, and the operator
+# chose it as the cutover (#1231, comment 8176181532). LIMITATION: a request
+# sent between 04:52Z and 17:19Z that day could be priced wrongly, because the
+# change may have applied earlier.
+CLAUDE_46_LONG_CONTEXT_PREMIUM_ENDS_AT = "2026-03-13T17:19:01Z"
 _CLAUDE_BASE_RATE_FIELDS = (
     "input_cost_per_token",
     "output_cost_per_token",
@@ -57,7 +69,8 @@ CLAUDE_WHOLE_REQUEST_TIERS: dict[int, tuple[str, tuple[tuple[str, str], ...]]] =
         (base, base + suffix) for base in _CLAUDE_BASE_RATE_FIELDS))
     for threshold, suffix in (
         (100_000, "_above_100k_tokens"),    # Claude Haiku 5.5
-        (200_000, "_above_200k_tokens"),    # Claude Sonnet 4 and 4.5
+        # Claude Sonnet 4 and 4.5; Opus 4.6 and Sonnet 4.6 until March 2026
+        (200_000, "_above_200k_tokens"),
     )
 }
 _CLAUDE_TIER_FIELD_MARK = "_above_"
@@ -104,11 +117,7 @@ def _chip_for_model(name: str) -> str:
 # comparison is day-granular by construction, so two revisions sharing a date
 # compare equal and the older process is authorized to write.
 #
-# A sync of this date or of either table also changes the dynamic-SQL shape
-# pinned in `bin/_lib_detector_access_registry.py`, so its registry test fails
-# until the affected pins are re-pinned through the reviewed procedure in that
-# module's docstring. Bulk regeneration of the pins alone is not acceptance.
-PRICING_SNAPSHOT_DATE = "2026-12-26"
+PRICING_SNAPSHOT_DATE = "2026-12-29"
 PRICING_STALENESS_DAYS = 60  # release pre-flight WARNs past this age
 
 
@@ -473,6 +482,13 @@ PRICING_DRIFT_ALLOWLIST: list[dict] = [
 #   per MTok, $7.50 five-minute cache write, $0.60 cache read, derived $12 1h
 #   write) once its prompt passed 200,000 tokens, where each token class used
 #   to be split at 200,000 on its own.
+#   2026-12-29 (#1231): no current rate changed. claude-opus-4-6,
+#   claude-opus-4-6-20260205 and claude-sonnet-4-6 now declare the 200K
+#   whole-request tier Anthropic charged them until 13 March 2026: Opus
+#   $10/$37.50 per MTok, $12.50 five-minute cache write, $1 cache read; Sonnet
+#   $6/$22.50, $7.50 and $0.60; derived 1h writes $20 and $12. The tier ends at
+#   CLAUDE_46_LONG_CONTEXT_PREMIUM_ENDS_AT and never applied to fast mode, so
+#   every later, shorter or fast request keeps its amount.
 # Anthropic prices a cache WRITE by TTL: 1.25x base input for a 5-minute write,
 # 2x for a 1-hour write. Both WRITE multipliers are documented as applying
 # consistently across all supported models, so the 1h rate is DERIVED from
@@ -674,12 +690,24 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "output_cost_per_token": 2.5e-05,
         "cache_creation_input_token_cost": 6.25e-06,
         "cache_read_input_token_cost": 5e-07,
+        "input_cost_per_token_above_200k_tokens": 1e-05,
+        "output_cost_per_token_above_200k_tokens": 3.75e-05,
+        "cache_creation_input_token_cost_above_200k_tokens": 1.25e-05,
+        "cache_read_input_token_cost_above_200k_tokens": 1e-06,
+        "whole_request_prompt_threshold_tokens": 200_000,
+        "whole_request_premium_ends_at": CLAUDE_46_LONG_CONTEXT_PREMIUM_ENDS_AT,
     },
     "claude-opus-4-6-20260205": {
         "input_cost_per_token": 5e-06,
         "output_cost_per_token": 2.5e-05,
         "cache_creation_input_token_cost": 6.25e-06,
         "cache_read_input_token_cost": 5e-07,
+        "input_cost_per_token_above_200k_tokens": 1e-05,
+        "output_cost_per_token_above_200k_tokens": 3.75e-05,
+        "cache_creation_input_token_cost_above_200k_tokens": 1.25e-05,
+        "cache_read_input_token_cost_above_200k_tokens": 1e-06,
+        "whole_request_prompt_threshold_tokens": 200_000,
+        "whole_request_premium_ends_at": CLAUDE_46_LONG_CONTEXT_PREMIUM_ENDS_AT,
     },
     "claude-opus-4-7": {
         "input_cost_per_token": 5e-06,
@@ -757,6 +785,12 @@ CLAUDE_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "output_cost_per_token": 1.5e-05,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_read_input_token_cost": 3e-07,
+        "input_cost_per_token_above_200k_tokens": 6e-06,
+        "output_cost_per_token_above_200k_tokens": 2.25e-05,
+        "cache_creation_input_token_cost_above_200k_tokens": 7.5e-06,
+        "cache_read_input_token_cost_above_200k_tokens": 6e-07,
+        "whole_request_prompt_threshold_tokens": 200_000,
+        "whole_request_premium_ends_at": CLAUDE_46_LONG_CONTEXT_PREMIUM_ENDS_AT,
     },
     "claude-sonnet-5": {
         "input_cost_per_token": 2e-06,
@@ -1641,14 +1675,56 @@ def _finite_positive_rate(value) -> bool:
             and math.isfinite(value) and value > 0)
 
 
+def _utc_instant(value) -> "dt.datetime | None":
+    """The instant of a request time: a ``datetime`` or the ISO text the stores
+    hold, naive meaning UTC. None when it is missing or cannot be read."""
+    if isinstance(value, str):
+        try:
+            value = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, dt.datetime):
+        return None
+    if value.utcoffset() is None:
+        return value.replace(tzinfo=dt.timezone.utc)
+    return value
+
+
+@functools.lru_cache(maxsize=8)
+def _parse_premium_end(text: str) -> "dt.datetime | None":
+    """The instant a card's end names, or None when it is not a time with an
+    offset. Cached: this is on the pricing path of every request on a dated
+    card."""
+    try:
+        end = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return None if end.utcoffset() is None else end
+
+
+def _whole_request_end_problem(card, tier) -> "str | None":
+    """Why the card's end is malformed, or None: it must be ISO text with an
+    offset, and it must end a tier (#1231)."""
+    key = CLAUDE_WHOLE_REQUEST_ENDS_KEY
+    if key not in card:
+        return None
+    end = card[key]
+    if not isinstance(end, str) or _parse_premium_end(end) is None:
+        return f"{key} must be an ISO time with an offset (got {end!r})"
+    if tier is None:
+        return f"{key} needs a whole-request tier to end"
+    return None
+
+
 def _is_whole_request_card(card) -> bool:
     """True when ``card`` declares (or half-declares) a whole-request tier: it
-    carries the marker or any ``_above_`` field, recognised or not. This is on
-    every Claude request's pricing path, so a flat card costs one set
-    operation and only a card that fails it is scanned."""
+    carries the marker, an end or any ``_above_`` field, recognised or not.
+    This is on every Claude request's pricing path, so a flat card costs one
+    set operation and only a card that fails it is scanned."""
     if CLAUDE_FLAT_CARD_FIELDS.issuperset(card):
         return False
     return (CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY in card
+            or CLAUDE_WHOLE_REQUEST_ENDS_KEY in card
             or any(_CLAUDE_TIER_FIELD_MARK in k for k in card))
 
 
@@ -1699,12 +1775,13 @@ def _mixed_whole_request_fields(card, tier) -> list:
 def claude_whole_request_declaration_problems(card) -> list:
     """Every reason ``card``'s whole-request declaration is malformed (#929).
 
-    ``[]`` for a card with neither the marker nor any ``_above_`` field and for
-    a well-formed declaration. Shared by the selector and
+    ``[]`` for a flat card (`_is_whole_request_card` is false) and for a
+    well-formed declaration. Shared by the selector and
     ``check_table_shapes`` so the two can never disagree about what is well
     formed: an integer marker that names a tier, the four base rates, that
-    tier's four premium rates, each finite and positive, and no other
-    ``_above_`` field. A base rate that is present but zero is not a problem
+    tier's four premium rates, each finite and positive, no other ``_above_``
+    field, and, when the tier has an end, a readable one (#1231). A base rate
+    that is present but zero is not a problem
     here; provenance judges it per entry.
     """
     if not _is_whole_request_card(card):
@@ -1740,21 +1817,33 @@ def claude_whole_request_declaration_problems(card) -> list:
     if unrecognised:
         problems.append("unrecognised tier fields: "
                         + ", ".join(unrecognised))
+    end_problem = _whole_request_end_problem(card, tier)
+    if end_problem:
+        problems.append(end_problem)
     return problems
 
 
 def _select_claude_request_card(card, *, input_tokens, cache_creation_tokens,
-                                cache_read_tokens, prompt_tokens_for_tier=None):
+                                cache_read_tokens, prompt_tokens_for_tier=None,
+                                request_at, speed):
     """The card that prices ONE request (#929). Pure: never writes ``card``.
 
-    A flat card (neither the marker nor any ``_above_`` field) is returned
-    unchanged (the same object) without reading a count. Any other card must be
-    a well-formed declaration, or this raises ``ValueError``. Its prompt is
+    A flat card (`_is_whole_request_card` is false) is returned unchanged (the
+    same object) without reading a count. Any other card must be a well-formed
+    declaration, or this raises ``ValueError``. Its prompt is
     ``prompt_tokens_for_tier`` when given (a caller pricing a synthetic subset
     of a real request), else input + FLAT cache creation + cache read; output
     and the 1h sub-split never count. At or under the threshold the stored card
     itself is returned; over it, a NEW dict whose four base slots hold the
-    premium rates and which carries neither the marker nor any tier field.
+    premium rates and which carries neither the marker, an end nor any tier
+    field.
+
+    A tier with an end (Claude 4.6, #1231) applies only to a request made
+    strictly before it, and never to fast mode, which had no long-context
+    premium; any other long request gets the stored card. ``request_at`` is the
+    accounting row's own time, a ``datetime`` or ISO text, or None for a time
+    that is unknown, which selects the stored card. It is required, so that a
+    caller cannot forget it silently. A card without an end ignores both.
     """
     if not _is_whole_request_card(card):
         return card
@@ -1770,8 +1859,14 @@ def _select_claude_request_card(card, *, input_tokens, cache_creation_tokens,
     threshold = card[CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY]
     if prompt <= threshold:
         return card
+    ends_at = card.get(CLAUDE_WHOLE_REQUEST_ENDS_KEY)
+    if ends_at is not None:
+        at = None if speed == "fast" else _utc_instant(request_at)
+        if at is None or at >= _parse_premium_end(ends_at):
+            return card
     selected = {k: v for k, v in card.items()
-                if k != CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY
+                if k not in (CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY,
+                             CLAUDE_WHOLE_REQUEST_ENDS_KEY)
                 and _CLAUDE_TIER_FIELD_MARK not in k}
     for base, premium in CLAUDE_WHOLE_REQUEST_TIERS[threshold][1]:
         selected[base] = card[premium]
@@ -1836,12 +1931,18 @@ def _calculate_entry_cost(
     cost_usd: float | None = None,
     *,
     prompt_tokens_for_tier: int | None = None,
+    request_at: "dt.datetime | str | None",
 ) -> float:
     """Calculate USD cost for a single API call entry.
 
     ``prompt_tokens_for_tier`` only feeds whole-request card selection (#929):
     a caller pricing a synthetic subset of a real request passes that
     request's real prompt total so the subset bills at the request's card.
+
+    ``request_at`` is REQUIRED (#1231): the time of the accounting row being
+    priced, which decides whether a retired Claude 4.6 tier applied. It is a
+    keyword of its own, never a key of ``usage``, which `--debug` prints. An
+    explicit None declares the time unknown and prices at the stored card.
     """
     if mode == "display":
         return cost_usd if cost_usd is not None else 0.0
@@ -1863,10 +1964,13 @@ def _calculate_entry_cost(
             cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
             cache_read_tokens=usage.get("cache_read_input_tokens", 0),
             prompt_tokens_for_tier=prompt_tokens_for_tier,
+            request_at=request_at,
+            speed=usage.get("speed"),
         )
         # The two cache-creation forms can differ by an ULP or two. A premium
-        # card and Haiku 5.5's base card take the direct one; a request on a
-        # Sonnet 4/4.5 base card keeps the form its reported amounts came from.
+        # card and Haiku 5.5's base card take the direct one; a request on the
+        # base card of a 200K tier (Sonnet 4/4.5, Claude 4.6) keeps the form its
+        # reported amounts came from.
         direct_creation = (
             pricing is not stored
             or stored[CLAUDE_WHOLE_REQUEST_THRESHOLD_KEY]
@@ -2057,14 +2161,33 @@ def _short_model_name(model: str) -> str:
 from decimal import Decimal
 from typing import NamedTuple
 
-ANTIGRAVITY_PRICING_SNAPSHOT_DATE = "2026-12-06"
+ANTIGRAVITY_PRICING_SNAPSHOT_DATE = "2026-12-30"
 #: Open-ended cards are admitted strictly before this instant:
 #: ANTIGRAVITY_PRICING_SNAPSHOT_DATE at 00:00Z plus 45 days (§6.9.1).
 ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF = dt.datetime(
-    2027, 1, 20, tzinfo=dt.timezone.utc)
+    2027, 2, 13, tzinfo=dt.timezone.utc)
 #: One trailing effort suffix is stripped only when the remainder is a card
 #: model (§6.9.1 step 2).
 ANTIGRAVITY_EFFORT_SUFFIXES = ("-minimal", "-low", "-medium", "-high", "-xhigh")
+#: Models whose native token relation (output = thinking + visible; input
+#: exclusive of cache read) is verified (§6.8). An explicit name list,
+#: independent of the price table: adding or expiring a card never changes
+#: verification, and no ``gemini-`` prefix test decides it. It lives here
+#: because a pricing pack carries it (#1185); `_lib_antigravity_report` names
+#: the same list object, which `install_pricing` changes in place.
+ANTIGRAVITY_VERIFIED_RELATION_MODELS = [
+    "gemini-helium",
+    "gemini-4-helium",
+    "gemini-4-hydrogen",
+    "gemini-4-hydrogen-tiered",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+    "gemini-3.1-pro-preview",
+]
 
 AG_REASON_UNRESOLVED = "unresolved_model"
 AG_REASON_THIRD_PARTY = "third_party_token_relation_unverified"
@@ -2159,13 +2282,34 @@ def _ag_redirect(start, until, target, source):
 _AG_CHANGELOG = "aistudio.google.com/docs/changelog snapshot 20261206173217"
 _AG_PRO_TIER = ("4.00", "18.00", "0.40")
 
-#: Spec §6.9.2, card by card. Rates are input / output / cache read in USD
-#: per 1M tokens; no card has a cache-write rate.
+#: Spec §6.9.2, card by card, synced 2026-12-30 against
+#: ai.google.dev/gemini-api/docs/{pricing,changelog}.md.txt and LiteLLM.
+#: Rates are input / output / cache read in USD per 1M tokens; no
+#: card has a cache-write rate (Google announced 1.25x Gemini 4 cache writes
+#: starting 2027-01-12, kept fail-closed via `cache_write=None` until nonzero
+#: Antigravity wire cache-write counters and their token relation are observed).
 ANTIGRAVITY_MODEL_PRICING: dict = {
+    "gemini-helium": (
+        _ag_card("2026-12-18T12:00Z", None, ("1.50", "7.50", "0.075"),
+                 "ai.google.dev/gemini-api/docs/changelog (2026-12-18 GA); "
+                 "pricing page 2026-12-28; LiteLLM f64e6ff320 / 14420b96bf"),
+    ),
+    "gemini-4-helium": (
+        _ag_redirect("2026-12-18T12:00Z", None, "gemini-helium",
+                     "Antigravity wire response-model ID for Gemini Helium "
+                     "(observed 2026-12-28); routes to gemini-helium"),
+    ),
     "gemini-4-hydrogen": (
         _ag_card("2026-11-12T12:00Z", None, ("1.50", "7.50", "0.075"),
                  f"{_AG_CHANGELOG} (2026-11-12 GA); pricing snapshots "
                  "20261114101224, 20261118203248, 20261205115020; LiteLLM 8ba416ab2e"),
+    ),
+    "gemini-4-hydrogen-tiered": (
+        _ag_redirect("2026-11-12T12:00Z", None, "gemini-4-hydrogen",
+                     "Antigravity wire response-model ID for tiered Gemini 4 "
+                     "Hydrogen (observed 2026-12-30 as "
+                     "gemini-4-hydrogen-tiered-high); routes to "
+                     "gemini-4-hydrogen"),
     ),
     "gemini-4-neon": (
         _ag_card("2026-11-18T12:00Z", None, ("3.00", "15.00", "0.15"),
@@ -2236,7 +2380,10 @@ def _ag_amb(start, until, reason=AG_DETAIL_AMBIGUOUS):
 #: Spec §6.9.2's ambiguity intervals ``(from, until, detail)``, ``[from,
 #: until)`` in UTC. A call inside one is ``no_dated_price``.
 ANTIGRAVITY_PRICING_AMBIGUITY: dict = {
+    "gemini-helium": (_ag_amb("2026-12-17T10:00Z", "2026-12-18T12:00Z"),),
+    "gemini-4-helium": (_ag_amb("2026-12-17T10:00Z", "2026-12-18T12:00Z"),),
     "gemini-4-hydrogen": (_ag_amb("2026-11-11T10:00Z", "2026-11-12T12:00Z"),),
+    "gemini-4-hydrogen-tiered": (_ag_amb("2026-11-11T10:00Z", "2026-11-12T12:00Z"),),
     "gemini-4-neon": (_ag_amb("2026-11-17T10:00Z", "2026-11-18T12:00Z"),),
     "gemini-4-carbon": (
         _ag_amb("2026-11-09T10:00Z", "2026-11-10T12:00Z"),
@@ -2271,9 +2418,9 @@ ANTIGRAVITY_PRICING_AMBIGUITY: dict = {
 
 
 def _ag_verified_models() -> "frozenset[str]":
-    # The relation allowlist lives in `_lib_antigravity_report` (spec §6.8),
-    # independent of this table; imported lazily so the two pure layers carry
-    # no import-time cycle.
+    # Read under its `_lib_antigravity_report` name (spec §6.8), the seam the
+    # reports share; imported lazily so the two pure layers carry no
+    # import-time cycle.
     import _lib_antigravity_report
     return frozenset(_lib_antigravity_report.ANTIGRAVITY_VERIFIED_RELATION_MODELS)
 
@@ -2475,14 +2622,15 @@ def _ag_spans_cover(cards, start, until) -> bool:
     return cursor is None or cursor >= until
 
 
-def check_antigravity_table_shapes(pricing=None, ambiguity=None,
-                                   verified=None) -> "list[ShapeFinding]":
+def check_antigravity_table_shapes(pricing=None, ambiguity=None, verified=None,
+                                   cutoff=None) -> "list[ShapeFinding]":
     """The Antigravity table's shape check (§6.9.3), called by
-    `pricing-check`. Empty when the table is well formed."""
+    `pricing-check` and, with a pack's own verified models and ``cutoff``, by
+    `_lib_pricing_pack` (#1185). Empty when the table is well formed."""
     pricing = ANTIGRAVITY_MODEL_PRICING if pricing is None else pricing
     ambiguity = ANTIGRAVITY_PRICING_AMBIGUITY if ambiguity is None else ambiguity
     verified = _ag_verified_models() if verified is None else verified
-    cutoff = ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF
+    cutoff = ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF if cutoff is None else cutoff
     out: "list[ShapeFinding]" = []
 
     def bad(model, problem):
@@ -2553,10 +2701,11 @@ def check_antigravity_table_shapes(pricing=None, ambiguity=None,
 # ---------------------------------------------------------------------------
 # The pricing snapshot every cost kernel reads.
 #
-# Built once at import from the module globals above and never replaced. A
-# long-lived dashboard does not reload pricing in process: after a proven
-# install of a newer version it restarts itself (#868), and after a manual
-# install it keeps these tables until the user restarts it.
+# Built at import from the module globals above. `install_pricing` rebuilds it
+# at most once, at process start, before anything is priced (#1185). A
+# long-lived dashboard does not reload pricing in process: for a newer version
+# (#868) or a newer pricing pack it restarts itself, and after a manual install
+# it keeps these tables until the user restarts it.
 
 
 class PricingSnapshot:
@@ -2648,9 +2797,109 @@ _LIVE_PRICING_SNAPSHOT = _snapshot_from_module_globals()
 
 
 def current_pricing_snapshot() -> PricingSnapshot:
-    """The snapshot every cost kernel prices from; it never changes after
-    import."""
+    """The snapshot every cost kernel prices from; it never changes once the
+    process has started its work (see `install_pricing`)."""
     return _LIVE_PRICING_SNAPSHOT
+
+
+# ---------------------------------------------------------------------------
+# Prices as data (#1185). A pricing pack replaces every value above that is
+# data; the thresholds, the Codex fallback model and the whole-request tiers
+# are mechanism and stay. This layer does no I/O: `_lib_pricing_pack` encodes
+# and validates a pack, `_cctally_pricing_pack` chooses one, and a program that
+# loads only this module prices from the embedded tables.
+
+#: Open-ended Antigravity cards are admitted for this long after their sync.
+ANTIGRAVITY_OPEN_CARD_DAYS = 45
+#: field name -> the table object that holds it, replaced in place so every
+#: module that imported the table by name sees the change.
+_PRICING_TABLE_FIELDS = {
+    "claude": CLAUDE_MODEL_PRICING,
+    "codex": CODEX_MODEL_PRICING,
+    "codex_aliases": CODEX_MODEL_ALIASES,
+    "claude_fast": CLAUDE_FAST_MULTIPLIER_OVERRIDES,
+    "codex_fast": CODEX_FAST_MULTIPLIER_OVERRIDES,
+    "antigravity": ANTIGRAVITY_MODEL_PRICING,
+    "antigravity_ambiguity": ANTIGRAVITY_PRICING_AMBIGUITY,
+}
+_PRICING_LIST_FIELDS = {
+    "verified_relation_models": ANTIGRAVITY_VERIFIED_RELATION_MODELS,
+    "drift_allowlist": PRICING_DRIFT_ALLOWLIST,
+}
+#: The built-in values, kept by the first `install_pricing`.
+_EMBEDDED_PRICING: "dict[str, Any] | None" = None
+
+
+def antigravity_open_card_cutoff(snapshot_date: str) -> dt.datetime:
+    """The open-card cutoff of a sync date: that date at 00:00Z plus 45 days."""
+    return (dt.datetime.fromisoformat(snapshot_date).replace(
+        tzinfo=dt.timezone.utc) + dt.timedelta(days=ANTIGRAVITY_OPEN_CARD_DAYS))
+
+
+def _live_pricing_values() -> dict[str, Any]:
+    # New containers around shared cards: installing replaces a table's
+    # contents and never changes a card.
+    values: dict[str, Any] = {
+        name: dict(table) for name, table in _PRICING_TABLE_FIELDS.items()}
+    values.update(
+        (name, tuple(items)) for name, items in _PRICING_LIST_FIELDS.items())
+    values.update(
+        claude_codex_date=PRICING_SNAPSHOT_DATE,
+        antigravity_date=ANTIGRAVITY_PRICING_SNAPSHOT_DATE,
+        codex_fast_fallback=CODEX_FAST_MULTIPLIER_FALLBACK,
+        cache_write_1h_multiplier=CACHE_WRITE_1H_MULTIPLIER,
+        effort_suffixes=tuple(ANTIGRAVITY_EFFORT_SUFFIXES),
+    )
+    return values
+
+
+def embedded_pricing() -> dict[str, Any]:
+    """The prices built into this version, also after another set was
+    installed. The containers are the caller's own."""
+    if _EMBEDDED_PRICING is None:
+        return _live_pricing_values()
+    return {name: dict(value) if isinstance(value, dict) else value
+            for name, value in _EMBEDDED_PRICING.items()}
+
+
+def installed_revision() -> tuple[str, str]:
+    """``(Claude and Codex date, Antigravity date)`` of the prices in use."""
+    return PRICING_SNAPSHOT_DATE, ANTIGRAVITY_PRICING_SNAPSHOT_DATE
+
+
+def install_pricing(pack) -> None:
+    """Price from ``pack``, any object with the field names of
+    `embedded_pricing` as attributes, already validated.
+
+    Call it before the process starts a thread or prices anything. A plain
+    value that another module copied at import is that caller's to refresh.
+    """
+    global _EMBEDDED_PRICING, _LIVE_PRICING_SNAPSHOT
+    global _LIVE_CODEX_PRICING_IDENTITY, _LIVE_PRICING_REVISION_IDENTITY
+    global PRICING_SNAPSHOT_DATE, ANTIGRAVITY_PRICING_SNAPSHOT_DATE
+    global ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF, ANTIGRAVITY_EFFORT_SUFFIXES
+    global CODEX_FAST_MULTIPLIER_FALLBACK, CACHE_WRITE_1H_MULTIPLIER
+    if _EMBEDDED_PRICING is None:
+        _EMBEDDED_PRICING = _live_pricing_values()
+    for name, table in _PRICING_TABLE_FIELDS.items():
+        contents = dict(getattr(pack, name))
+        table.clear()
+        table.update(contents)
+    for name, items in _PRICING_LIST_FIELDS.items():
+        items[:] = getattr(pack, name)
+    PRICING_SNAPSHOT_DATE = pack.claude_codex_date
+    ANTIGRAVITY_PRICING_SNAPSHOT_DATE = pack.antigravity_date
+    ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF = antigravity_open_card_cutoff(
+        pack.antigravity_date)
+    ANTIGRAVITY_EFFORT_SUFFIXES = tuple(pack.effort_suffixes)
+    CODEX_FAST_MULTIPLIER_FALLBACK = pack.codex_fast_fallback
+    CACHE_WRITE_1H_MULTIPLIER = pack.cache_write_1h_multiplier
+    _LIVE_PRICING_SNAPSHOT = _snapshot_from_module_globals()
+    _LIVE_CODEX_PRICING_IDENTITY = None
+    _LIVE_PRICING_REVISION_IDENTITY = None
+    _parse_premium_end.cache_clear()
+    _unknown_model_warnings.clear()
+    _unknown_codex_model_warnings.clear()
 
 
 def codex_pricing_identity(snapshot: PricingSnapshot) -> str:
@@ -2686,8 +2935,8 @@ _LIVE_CODEX_PRICING_IDENTITY: "str | None" = None
 
 def live_codex_pricing_identity() -> str:
     """``codex_pricing_identity`` of the live snapshot, computed once per
-    process: the snapshot never changes after import, and a newer binary is a
-    new process (#868)."""
+    process: `install_pricing` clears it, and a newer binary or pricing pack is
+    a new process (#868, #1185)."""
     global _LIVE_CODEX_PRICING_IDENTITY
     if _LIVE_CODEX_PRICING_IDENTITY is None:
         _LIVE_CODEX_PRICING_IDENTITY = codex_pricing_identity(

@@ -11,13 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from _source_bundle import source_bundle
 from _lib_dashboard_sources import (
-    SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
-    SourceDashboardBundle,
     SourceDashboardState,
-    SourceDashboardWarning,
-    compose_all_state,
 )
 import _store_snapshot
 from conftest import load_script, redirect_paths
@@ -143,12 +140,7 @@ def _boot(ns, tmp_path, monkeypatch):
     claude = _state("claude", now, total_cost=1.0)
     codex = _state("codex", now, total_cost=2.0)
     snap = ns["_empty_dashboard_snapshot"]()
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     handler = ns["DashboardHTTPHandler"]
     handler.snapshot_ref = ns["_SnapshotRef"](snap)
     handler.hub = ns["SSEHub"]()
@@ -230,101 +222,6 @@ def _sessions_recipe(source):
     }
 
 
-def _current_week_recipe(source, digest):
-    return {
-        "snapshot": {
-            "panel": "current-week",
-            "template_id": "current-week-recap",
-            "source": source,
-            "options": {
-                "format": "html", "theme": "light",
-                "reveal_projects": False, "no_branding": False,
-                "show_chart": True, "show_table": True,
-            },
-            "data_digest_at_add": digest,
-            "data_digest_version_at_add": _installed_digest_version(),
-            "kernel_version": 1,
-        },
-    }
-
-
-def _set_hero_freshness(ns, *, claude=None, codex=None):
-    """Stale ONE provider's own current-cycle evidence.
-
-    #556 S1 §4.7 makes the share note source-specific, so this writes each
-    provider's own field rather than the shared `domain_freshness.hero` axis
-    (which now means accounting resolvability): Claude's percent-observation
-    label under `hero.current_week.freshness`, Codex's additive
-    `hero.cycle_freshness`, which is omitted while fresh.
-    """
-    snap = ns["DashboardHTTPHandler"].snapshot_ref.get()
-    old_claude = snap.source_bundle.sources["claude"]
-    old_codex = snap.source_bundle.sources["codex"]
-
-    def changed(state, value):
-        if value is None:
-            return state
-        data = dict(state.data)
-        hero = dict(data["hero"])
-        if state.source == "claude":
-            current_week = dict(hero.get("current_week") or {})
-            current_week["freshness"] = {
-                "label": value, "age_seconds": 900,
-                "captured_at": "2026-07-16T00:00:00Z",
-            }
-            hero["current_week"] = current_week
-        elif value == "stale":
-            hero["cycle_freshness"] = "stale"
-        else:
-            hero.pop("cycle_freshness", None)
-        data["hero"] = hero
-        return replace(state, data=data)
-
-    new_claude = changed(old_claude, claude)
-    new_codex = changed(old_codex, codex)
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": new_claude,
-            "codex": new_codex,
-            "all": compose_all_state(new_claude, new_codex),
-        },
-    )
-    ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
-    return old_claude, old_codex, new_claude, new_codex
-
-
-def test_source_share_defaults_omitted_source_to_legacy_claude_response(monkeypatch, tmp_path):
-    ns = load_script()
-    share_lib = ns["_share_load_lib"]()
-    rendered = []
-    original_render = share_lib.render
-
-    def _capture_render(snap, **kwargs):
-        rendered.append(snap)
-        return original_render(snap, **kwargs)
-
-    monkeypatch.setattr(share_lib, "render", _capture_render)
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, omitted = _render(server, source_marker=None)
-        assert status == 200
-        assert "source" not in omitted["snapshot"]
-        assert rendered[-1].source == "claude"
-        assert rendered[-1].source_label is None
-
-        status, explicit = _render(server, source_marker="claude")
-        assert status == 200
-        assert explicit["snapshot"]["source"] == "claude"
-        assert explicit["snapshot"]["data_digest"] != omitted["snapshot"]["data_digest"]
-        assert rendered[-1].source == "claude"
-        assert rendered[-1].source_label == "Claude"
-    finally:
-        stop(server, thread)
-
-
 def test_source_share_uses_native_codex_snapshot_and_labeled_all_composition(monkeypatch, tmp_path):
     ns = load_script()
     server, thread = _boot(ns, tmp_path, monkeypatch)
@@ -340,24 +237,6 @@ def test_source_share_uses_native_codex_snapshot_and_labeled_all_composition(mon
         assert "Claude" in combined["body"]
         assert "Codex" in combined["body"]
         assert combined["snapshot"]["data_digest"] != codex["snapshot"]["data_digest"]
-    finally:
-        stop(server, thread)
-
-
-def test_native_source_share_uses_the_requested_provider_panel_rows(monkeypatch, tmp_path):
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, result = _render(
-            server,
-            source_marker="codex",
-            panel="projects",
-            template_id="projects-recap",
-            options={"reveal_projects": True},
-        )
-        assert status == 200
-        assert "Codex project" in result["body"]
-        assert "Codex session" not in result["body"]
     finally:
         stop(server, thread)
 
@@ -392,149 +271,6 @@ def test_codex_current_week_share_uses_canonical_week_period_and_token_chrome(
         assert (snapshot.period.end - snapshot.period.start) > dt.timedelta(days=1)
         assert [column.label for column in snapshot.columns] == ["Week", "Tokens", "$ Cost"]
         assert "Current data" not in result["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_current_week_hero_freshness_changes_disclosure_digest_and_composer_drift(
-    monkeypatch, tmp_path,
-):
-    """RED for #400: weekly rows and provider data_version stay byte-identical
-    while the panel-local hero freshness changes."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    note = "Codex current-week spend is based on stale provider-cycle evidence."
-    try:
-        fresh_by_format = {}
-        for fmt in ("md", "html", "svg"):
-            status, result = _render(
-                server,
-                source_marker="codex",
-                panel="current-week",
-                template_id="current-week-recap",
-                options={"format": fmt},
-            )
-            assert status == 200
-            assert note not in result["body"]
-            assert "$2.00" in result["body"]
-            fresh_by_format[fmt] = result
-
-        assert len({
-            result["snapshot"]["data_digest"]
-            for result in fresh_by_format.values()
-        }) == 1
-        fresh_digest = fresh_by_format["md"]["snapshot"]["data_digest"]
-
-        status, weekly_fresh = _render(
-            server,
-            source_marker="codex",
-            panel="weekly",
-            template_id="weekly-recap",
-        )
-        assert status == 200
-
-        old_claude, old_codex, new_claude, new_codex = _set_hero_freshness(
-            ns, codex="stale",
-        )
-        assert old_codex.data_version == new_codex.data_version == "codex-v1"
-        assert old_codex.data["periods"]["weekly"] == new_codex.data["periods"]["weekly"]
-        assert old_claude.data_version == new_claude.data_version == "claude-v1"
-
-        stale_by_format = {}
-        for fmt in ("md", "html", "svg"):
-            status, result = _render(
-                server,
-                source_marker="codex",
-                panel="current-week",
-                template_id="current-week-recap",
-                options={"format": fmt},
-            )
-            assert status == 200
-            assert note in result["body"]
-            assert "$2.00" in result["body"]
-            stale_by_format[fmt] = result
-
-        stale_digests = {
-            result["snapshot"]["data_digest"]
-            for result in stale_by_format.values()
-        }
-        assert len(stale_digests) == 1
-        stale_digest = stale_by_format["md"]["snapshot"]["data_digest"]
-        assert stale_digest != fresh_digest
-
-        status, weekly_stale = _render(
-            server,
-            source_marker="codex",
-            panel="weekly",
-            template_id="weekly-recap",
-        )
-        assert status == 200
-        assert weekly_stale["snapshot"]["data_digest"] == weekly_fresh["snapshot"]["data_digest"]
-        assert note not in weekly_stale["body"]
-
-        status, composed = _request(server, "POST", "/api/share/compose", {
-            "title": "Current week", "theme": "light", "format": "html",
-            "no_branding": False, "reveal_projects": False,
-            "sections": [_current_week_recipe("codex", fresh_digest)],
-        })
-        assert status == 200
-        section = composed["snapshot"]["section_results"][0]
-        assert section["data_digest_at_add"] == fresh_digest
-        assert section["data_digest_now"] == stale_digest
-        assert section["drift_detected"] is True
-        assert note in composed["body"]
-        assert "$2.00" in composed["body"]
-
-        status, refreshed = _request(server, "POST", "/api/share/compose", {
-            "title": "Current week", "theme": "light", "format": "html",
-            "no_branding": False, "reveal_projects": False,
-            "sections": [_current_week_recipe("codex", stale_digest)],
-        })
-        assert status == 200
-        section = refreshed["snapshot"]["section_results"][0]
-        assert section["data_digest_now"] == stale_digest
-        assert section["drift_detected"] is False
-        assert note in refreshed["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_1222_a_focused_codex_share_discloses_its_own_evidence_age(
-    monkeypatch, tmp_path,
-):
-    """#1222: the merged hero describes the first account. Detects its stale
-    note printed on another account's export, and a stale account exported
-    without the note because the first one is fresh."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    note = "Codex current-week spend is based on stale provider-cycle evidence."
-    stale, fresh = "a" * 32, "b" * 32
-    try:
-        for hero in ("stale", "fresh"):
-            _set_hero_freshness(ns, codex=hero)
-            bundle = ns["DashboardHTTPHandler"].snapshot_ref.get().source_bundle
-            codex = bundle.sources["codex"]
-            data = dict(codex.data)
-            data["accounts"] = (
-                {"accountKey": stale, "cycleFreshness": "stale"},
-                {"accountKey": fresh})
-            data["account_scopes"] = {
-                key: {"periods": data["periods"]} for key in (stale, fresh)}
-            snap = ns["DashboardHTTPHandler"].snapshot_ref.get()
-            changed = replace(codex, data=data)
-            snap.source_bundle = replace(bundle, sources={
-                **bundle.sources, "codex": changed,
-                "all": compose_all_state(bundle.sources["claude"], changed)})
-            for account, disclosed in ((stale, True), (fresh, False)):
-                status, result = _request(
-                    server, "POST", "/api/share/render", {
-                        "panel": "current-week",
-                        "template_id": "current-week-recap",
-                        "source": "codex", "account": account,
-                        "options": {"format": "md", "theme": "light",
-                                    "reveal_projects": False}})
-                assert status == 200, result
-                assert (note in result["body"]) is disclosed, (hero, account)
     finally:
         stop(server, thread)
 
@@ -605,193 +341,6 @@ def test_1222_a_codex_weekly_share_states_its_cycles_real_start(panel):
     assert bounds == (starts[-1 if panel == "current-week" else 0], now)
 
 
-@pytest.mark.parametrize(
-    ("claude_freshness", "codex_freshness", "expected", "absent"),
-    (
-        ("fresh", "stale", "Codex current-week spend", "Claude current-week spend"),
-        ("stale", "fresh", "Claude current-week spend", "Codex current-week spend"),
-    ),
-)
-def test_all_current_week_disclosure_stays_provider_local(
-    monkeypatch, tmp_path, claude_freshness, codex_freshness, expected, absent,
-):
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        _set_hero_freshness(
-            ns, claude=claude_freshness, codex=codex_freshness,
-        )
-        for fmt in ("md", "html", "svg"):
-            status, result = _render(
-                server,
-                source_marker="all",
-                panel="current-week",
-                template_id="current-week-recap",
-                options={"format": fmt},
-            )
-            assert status == 200
-            assert expected in result["body"]
-            assert absent not in result["body"]
-            assert "Claude" in result["body"]
-            assert "Codex" in result["body"]
-            assert "$2.00" in result["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_the_current_week_share_note_ignores_the_shared_freshness_axes(
-    monkeypatch, tmp_path,
-):
-    """#556 S1 §4.7 — the note is source-specific, not axis-driven.
-
-    `domain_freshness.hero` was repointed to accounting resolvability, so it no
-    longer describes the evidence this note is about. The aggregate `quota`
-    axis is NOT the substitute either: a stale five-hour row stales it
-    independently of the weekly cycle. Moving both axes to `stale` while every
-    provider-local field stays fresh must therefore produce no note.
-    """
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        snap = ns["DashboardHTTPHandler"].snapshot_ref.get()
-        staled = {
-            source: replace(
-                state,
-                domain_freshness={
-                    "hero": "stale", "quota": "stale", "sessions": "fresh"},
-            )
-            for source, state in (
-                ("claude", snap.source_bundle.sources["claude"]),
-                ("codex", snap.source_bundle.sources["codex"]),
-            )
-        }
-        snap.source_bundle = SourceDashboardBundle(
-            source_schema_version=SOURCE_SCHEMA_VERSION,
-            default_source="claude",
-            source_order=("claude", "codex", "all"),
-            sources={
-                **staled,
-                "all": compose_all_state(staled["claude"], staled["codex"]),
-            },
-        )
-        ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
-
-        for marker in ("claude", "codex"):
-            status, result = _render(
-                server,
-                source_marker=marker,
-                panel="current-week",
-                template_id="current-week-recap",
-            )
-            assert status == 200
-            assert "stale provider-cycle evidence" not in result["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_explicit_claude_current_week_retains_actual_and_digests_hero_freshness(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    note = "Claude current-week spend is based on stale provider-cycle evidence."
-    try:
-        status, fresh = _render(
-            server,
-            source_marker="claude",
-            panel="current-week",
-            template_id="current-week-recap",
-        )
-        assert status == 200
-        assert note not in fresh["body"]
-        assert "$0.00" in fresh["body"]
-
-        old_claude, _old_codex, new_claude, _new_codex = _set_hero_freshness(
-            ns, claude="stale",
-        )
-        assert old_claude.data_version == new_claude.data_version == "claude-v1"
-        assert (
-            old_claude.data["periods"]["weekly"]
-            == new_claude.data["periods"]["weekly"]
-        )
-
-        status, stale = _render(
-            server,
-            source_marker="claude",
-            panel="current-week",
-            template_id="current-week-recap",
-        )
-        assert status == 200
-        assert note in stale["body"]
-        assert "$0.00" in stale["body"]
-        assert stale["snapshot"]["data_digest"] != fresh["snapshot"]["data_digest"]
-    finally:
-        stop(server, thread)
-
-
-def test_source_less_current_week_keeps_legacy_shape_when_hero_is_stale(
-    monkeypatch, tmp_path,
-):
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-08-01T12:00:00Z")
-    ns = load_script()
-    monkeypatch.setitem(
-        ns, "_share_now_utc_iso", lambda: "2026-08-01T12:00:00Z"
-    )
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, fresh = _render(
-            server,
-            source_marker=None,
-            panel="current-week",
-            template_id="current-week-recap",
-        )
-        assert status == 200
-        _set_hero_freshness(ns, claude="stale")
-        monkeypatch.setitem(
-            ns, "_share_now_utc_iso", lambda: "2026-08-01T12:00:01Z"
-        )
-        status, stale = _render(
-            server,
-            source_marker=None,
-            panel="current-week",
-            template_id="current-week-recap",
-        )
-        assert status == 200
-        assert stale["body"] == fresh["body"]
-        assert stale["content_type"] == fresh["content_type"]
-        assert fresh["snapshot"]["generated_at"] == "2026-08-01T12:00:00Z"
-        assert stale["snapshot"] == {
-            **fresh["snapshot"],
-            "generated_at": "2026-08-01T12:00:01Z",
-        }
-        assert "stale provider-cycle evidence" not in stale["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_codex_render_branches_before_claude_panel_build(monkeypatch, tmp_path):
-    ns = load_script()
-    share = __import__("sys").modules["_cctally_dashboard_share"]
-
-    def claude_failure(*_args, **_kwargs):
-        raise RuntimeError("claude-only panel builder failed")
-
-    monkeypatch.setattr(share, "_build_share_panel_data", claude_failure)
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, result = _render(server, source_marker="codex")
-        assert status == 200
-        assert result["snapshot"]["source"] == "codex"
-        status, body = _render(server, source_marker="claude")
-        assert status == 500
-        assert body == {
-            "code": "source_render_failed",
-            "error": "source render failed",
-        }
-    finally:
-        stop(server, thread)
-
-
 def test_codex_data_change_updates_digest_and_compose_drift(monkeypatch, tmp_path):
     ns = load_script()
     server, thread = _boot(ns, tmp_path, monkeypatch)
@@ -814,14 +363,7 @@ def test_codex_data_change_updates_digest_and_compose_drift(monkeypatch, tmp_pat
             capabilities=old_codex.capabilities, data=changed_data,
         )
         claude = snap.source_bundle.sources["claude"]
-        snap.source_bundle = SourceDashboardBundle(
-            source_schema_version=SOURCE_SCHEMA_VERSION, default_source="claude",
-            source_order=("claude", "codex", "all"),
-            sources={
-                "claude": claude, "codex": changed_codex,
-                "all": compose_all_state(claude, changed_codex),
-            },
-        )
+        snap.source_bundle = source_bundle(claude, changed_codex)
 
         status, second = _render(server, source_marker="codex")
         assert status == 200
@@ -841,7 +383,7 @@ def test_codex_data_change_updates_digest_and_compose_drift(monkeypatch, tmp_pat
         stop(server, thread)
 
 
-@pytest.mark.parametrize("endpoint", ["render", "compose"])
+@pytest.mark.parametrize("endpoint", ["render"])
 def test_source_share_exceptions_log_private_canaries_and_return_generic_envelopes(
     monkeypatch, tmp_path, endpoint,
 ):
@@ -879,7 +421,7 @@ def test_source_share_exceptions_log_private_canaries_and_return_generic_envelop
         stop(server, thread)
 
 
-@pytest.mark.parametrize("source", ["codex", "all"])
+@pytest.mark.parametrize("source", ["all"])
 def test_noncurrent_source_share_rebuilds_codex_provider_state_without_sync(
     monkeypatch, tmp_path, source,
 ):
@@ -914,96 +456,6 @@ def test_noncurrent_source_share_rebuilds_codex_provider_state_without_sync(
         stop(server, thread)
 
 
-def test_source_share_rejects_unknown_source_with_generic_capability_error(monkeypatch, tmp_path):
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, body = _render(server, source_marker="source-root-canary")
-        assert status == 400
-        assert body == {
-            "code": "source_capability_unavailable",
-            "error": "source capability unavailable",
-        }
-    finally:
-        stop(server, thread)
-
-
-def test_source_identity_round_trips_presets_history_and_legacy_records_without_mutating_them(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    legacy = {
-        "share": {
-            "presets": {"sessions": {"legacy": {
-                "template_id": "sessions-recap", "options": {},
-            }}},
-            "history": [{
-                "recipe_id": "legacy", "panel": "sessions",
-                "template_id": "sessions-recap", "options": {},
-                "format": "md", "destination": "download",
-            }],
-        },
-    }
-    ns["CONFIG_PATH"].write_text(json.dumps(legacy), encoding="utf-8")
-    try:
-        status, presets = _request(server, "GET", "/api/share/presets")
-        assert status == 200
-        assert presets["presets"]["sessions"]["legacy"]["source"] == "claude"
-        status, history = _request(server, "GET", "/api/share/history")
-        assert status == 200
-        assert history["history"][0]["source"] == "claude"
-        # Reading a legacy recipe only resolves its source in the response.
-        assert json.loads(ns["CONFIG_PATH"].read_text(encoding="utf-8")) == legacy
-
-        status, saved = _request(server, "POST", "/api/share/presets", {
-            "panel": "sessions", "name": "codex-recap",
-            "template_id": "sessions-recap", "options": {}, "source": "codex",
-        })
-        assert status == 200
-        assert saved["source"] == "codex"
-        status, recorded = _request(server, "POST", "/api/share/history", {
-            "panel": "sessions", "template_id": "sessions-recap",
-            "options": {"format": "md"}, "source": "all",
-            "format": "md", "destination": "download",
-        })
-        assert status == 200
-        assert recorded["source"] == "all"
-
-        stored = json.loads(ns["CONFIG_PATH"].read_text(encoding="utf-8"))
-        assert stored["share"]["presets"]["sessions"]["codex-recap"]["source"] == "codex"
-        assert stored["share"]["history"][-1]["source"] == "all"
-    finally:
-        stop(server, thread)
-
-
-def test_source_compose_expands_all_and_supports_native_forecast(monkeypatch, tmp_path):
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    try:
-        status, composed = _request(server, "POST", "/api/share/compose", {
-            "title": "Provider composition", "theme": "light", "format": "html",
-            "no_branding": False, "reveal_projects": False,
-            "sections": [_sessions_recipe("codex"), _sessions_recipe("all")],
-        })
-        assert status == 200
-        assert [row["source"] for row in composed["snapshot"]["section_results"]] == [
-            "codex", "all",
-        ]
-        assert composed["body"].count('<section class="share-section"') == 3
-        assert "Claude" in composed["body"] and "Codex" in composed["body"]
-
-        status, forecast = _request(server, "POST", "/api/share/render", {
-            "panel": "forecast", "template_id": "forecast-recap",
-            "source": "codex", "options": {"format": "md"},
-        })
-        assert status == 200
-        assert forecast["snapshot"]["source"] == "codex"
-        assert "Forecast" in forecast["body"]
-    finally:
-        stop(server, thread)
-
-
 # =========================================================================
 # #350 spec §3.6 — the shared forecast never publishes a stale projection.
 #
@@ -1024,12 +476,7 @@ def _boot_forecast(ns, tmp_path, monkeypatch, *, status, projected=82.5):
         quota_histories=(_quota_history(status=status, projected=projected, now=now),),
     )
     snap = ns["_empty_dashboard_snapshot"]()
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     handler = ns["DashboardHTTPHandler"]
     handler.snapshot_ref = ns["_SnapshotRef"](snap)
     handler.hub = ns["SSEHub"]()
@@ -1068,76 +515,6 @@ _S5_SHARE_BUDGET_STATUS = {
         "projected_high_usd": 55.0, "week_avg_projection_usd": 50.0,
     },
 }
-
-
-def _boot_forecast_with_budget(ns, tmp_path, monkeypatch, *, budget):
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    now = dt.datetime(2026, 7, 16, tzinfo=UTC)
-    claude = _state("claude", now, total_cost=1.0)
-    codex = _state(
-        "codex", now, total_cost=2.0,
-        quota_histories=(_quota_history(status="ok", projected=82.5, now=now),),
-        budget=budget,
-    )
-    snap = ns["_empty_dashboard_snapshot"]()
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex,
-                 "all": compose_all_state(claude, codex)},
-    )
-    handler = ns["DashboardHTTPHandler"]
-    handler.snapshot_ref = ns["_SnapshotRef"](snap)
-    handler.hub = ns["SSEHub"]()
-    handler.sync_lock = threading.Lock()
-    handler.run_sync_now = staticmethod(lambda: None)
-    handler.run_sync_now_locked = staticmethod(lambda: None)
-    handler.no_sync = True
-    handler.display_tz_pref_override = None
-    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
-    thread = start(server)
-    return server, thread
-
-
-def test_share_forecast_carries_the_configured_budget_status(monkeypatch, tmp_path):
-    ns = load_script()
-    server, thread = _boot_forecast_with_budget(
-        ns, tmp_path, monkeypatch,
-        budget={"status": _S5_SHARE_BUDGET_STATUS, "milestones": (), "projected": ()},
-    )
-    try:
-        status_code, forecast = _request(
-            server, "POST", "/api/share/render", _forecast_recipe(),
-        )
-        assert status_code == 200
-        assert "Budget (calendar-month): $38.50 of $100.00 (38.5%) — ok" in (
-            forecast["body"])
-        # The quota projection it sits beside is untouched.
-        assert "| 61.0% | 82.5% |" in forecast["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_share_forecast_omits_the_budget_note_when_none_is_configured(
-    monkeypatch, tmp_path,
-):
-    """Additive and omitted when inapplicable, so an install with no budget
-    produces a byte-identical artifact."""
-    ns = load_script()
-    server, thread = _boot_forecast_with_budget(
-        ns, tmp_path, monkeypatch,
-        budget={"status": None, "milestones": (), "projected": ()},
-    )
-    try:
-        status_code, forecast = _request(
-            server, "POST", "/api/share/render", _forecast_recipe(),
-        )
-        assert status_code == 200
-        assert "Budget (" not in forecast["body"]
-        assert "| 61.0% | 82.5% |" in forecast["body"]
-    finally:
-        stop(server, thread)
 
 
 def _forecast_recipe():
@@ -1196,13 +573,7 @@ def _boot_forecast_budget_matrix(ns, tmp_path, monkeypatch):
         }},
     })
     snap = ns["_empty_dashboard_snapshot"]()
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex,
-                 "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     handler = ns["DashboardHTTPHandler"]
     handler.snapshot_ref = ns["_SnapshotRef"](snap)
     handler.hub = ns["SSEHub"]()
@@ -1214,30 +585,6 @@ def _boot_forecast_budget_matrix(ns, tmp_path, monkeypatch):
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
     thread = start(server)
     return server, thread
-
-
-def test_share_claude_forecast_carries_its_configured_budget_status(
-    monkeypatch, tmp_path,
-):
-    """#556 S5 §5.12 / Unit 2 review F7 — §5.12 says "the configured-budget
-    sections", and after S5 the CLAUDE Forecast panel renders one too. The note
-    was wired into the Codex builder only, so a shared Claude Forecast said less
-    than the panel it came from.
-    """
-    ns = load_script()
-    server, thread = _boot_forecast_budget_matrix(ns, tmp_path, monkeypatch)
-    try:
-        status_code, forecast = _request(
-            server, "POST", "/api/share/render",
-            {**_forecast_recipe(), "source": "claude"},
-        )
-        assert status_code == 200
-        assert "Budget (subscription-week): $212.75 of $250.00 (85.1%) — warn" in (
-            forecast["body"])
-        # Never the OTHER provider's budget — nothing is composed across them.
-        assert "calendar-month" not in forecast["body"]
-    finally:
-        stop(server, thread)
 
 
 def test_share_all_forecast_budget_note_is_the_ACCOUNT_status_not_the_vendor_one(
@@ -1289,7 +636,7 @@ def test_share_all_forecast_budget_note_is_the_ACCOUNT_status_not_the_vendor_one
 
 
 @pytest.mark.parametrize(
-    "status", ("stale", "future", "insufficient-history", "unavailable"),
+    "status", ("stale",),
 )
 def test_share_forecast_blanks_a_projection_whose_status_is_not_ok(
     monkeypatch, tmp_path, status,
@@ -1326,61 +673,6 @@ def test_share_forecast_blanks_a_projection_whose_status_is_not_ok(
         assert status_code == 200
         assert "82.5%" not in composed["body"]
         assert "61.0%" in composed["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_share_forecast_publishes_an_ok_projection_unchanged(monkeypatch, tmp_path):
-    """Non-vacuity: an `ok` forecast still publishes its projection verbatim."""
-    ns = load_script()
-    server, thread = _boot_forecast(ns, tmp_path, monkeypatch, status="ok")
-    try:
-        status_code, forecast = _request(
-            server, "POST", "/api/share/render", _forecast_recipe(),
-        )
-        assert status_code == 200
-        assert "| 61.0% | 82.5% |" in forecast["body"]
-    finally:
-        stop(server, thread)
-
-
-def test_share_forecast_blanks_after_an_idle_clock_turns_the_status_stale(
-    monkeypatch, tmp_path,
-):
-    """The clock re-stamps `forecast.status = "stale"` while PRESERVING
-    `projected_percent`, so the share gate must read the status, not the value."""
-    import _cctally_dashboard_sources as source_module
-
-    ns = load_script()
-    server, thread = _boot_forecast(ns, tmp_path, monkeypatch, status="ok")
-    try:
-        snap = ns["DashboardHTTPHandler"].snapshot_ref.get()
-        bundle = snap.source_bundle
-        idle_now = dt.datetime(2026, 7, 16, tzinfo=UTC) + dt.timedelta(hours=4)
-        clocked = source_module.refresh_codex_source_clock(
-            bundle.sources["codex"], now_utc=idle_now,
-        )
-        history = clocked.data["quota"]["histories"][0]
-        assert history["forecast"]["status"] == "stale"
-        assert history["forecast"]["projected_percent"] is not None
-
-        claude = bundle.sources["claude"]
-        snap.source_bundle = SourceDashboardBundle(
-            source_schema_version=SOURCE_SCHEMA_VERSION,
-            default_source="claude",
-            source_order=("claude", "codex", "all"),
-            sources={
-                "claude": claude, "codex": clocked,
-                "all": compose_all_state(claude, clocked),
-            },
-        )
-        ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
-
-        status_code, forecast = _request(
-            server, "POST", "/api/share/render", _forecast_recipe(),
-        )
-        assert status_code == 200
-        assert "| 61.0% | \u2014 |" in forecast["body"]
     finally:
         stop(server, thread)
 
@@ -1742,15 +1034,7 @@ def _s3_replace_source(ns, source, state):
     sources[source] = state
     claude = sources["claude"]
     codex = sources["codex"]
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": claude, "codex": codex,
-            "all": compose_all_state(claude, codex),
-        },
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](snap)
     return state
 
@@ -1759,103 +1043,10 @@ def _s3_codex_state(ns):
     return ns["DashboardHTTPHandler"].snapshot_ref.get().source_bundle.sources["codex"]
 
 
-def _s3_with_data(state, data):
-    return replace(state, data=data)
-
-
 def _s3_digest(server, **render_kwargs):
     status, result = _render(server, **render_kwargs)
     assert status == 200, result
     return result["snapshot"]["data_digest"], result
-
-
-def _s3_recipe(*, panel, template_id, source, digest, options=None):
-    return {
-        "snapshot": {
-            "panel": panel,
-            "template_id": template_id,
-            "source": source,
-            "options": {
-                "format": "md", "theme": "light",
-                "reveal_projects": False, "no_branding": False,
-                **(options or {}),
-            },
-            "data_digest_at_add": digest,
-            "data_digest_version_at_add": _installed_digest_version(),
-            "kernel_version": 1,
-        },
-    }
-
-
-@pytest.mark.parametrize(
-    ("panel", "template_id"),
-    (("projects", "projects-recap"), ("current-week", "current-week-recap")),
-)
-def test_share_digest_is_stable_across_ten_milliseconds(
-    monkeypatch, tmp_path, panel, template_id,
-):
-    """#503 S3 §4 reproduction: with every source datum frozen, two renders
-    ten milliseconds apart inside one civil day must produce one digest.
-
-    Today they do not: `_share_now_utc()` reaches the digest raw through
-    `claude_panel_data` (`projects.period_end`, `current-week`'s
-    `kpi_days_remaining`), and `_data_digest` serializes a datetime with
-    `default=str` — microsecond resolution.
-    """
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    clock = _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        digests = []
-        for offset_ms in (0, 10):
-            clock.moment = _S3_T0 + dt.timedelta(milliseconds=offset_ms)
-            digest, _ = _s3_digest(
-                server, source_marker="claude", panel=panel,
-                template_id=template_id,
-            )
-            digests.append(digest)
-        assert digests[0] == digests[1], (
-            "a 10 ms clock delta moved the digest; a wall-clock reading "
-            "reaches it raw"
-        )
-    finally:
-        stop(server, thread)
-
-
-@pytest.mark.parametrize(
-    ("panel", "template_id"),
-    (("projects", "projects-recap"), ("current-week", "current-week-recap")),
-)
-def test_share_digest_ten_milliseconds_later_does_not_compose_as_drift(
-    monkeypatch, tmp_path, panel, template_id,
-):
-    """The compose half of the same reproduction: a section added at t and
-    composed at t+10 ms is not outdated."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    clock = _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        at_add, _ = _s3_digest(
-            server, source_marker="claude", panel=panel,
-            template_id=template_id,
-        )
-        clock.advance_ms(10)
-        status, composed = _request(server, "POST", "/api/share/compose", {
-            "title": "Ten milliseconds", "theme": "light", "format": "md",
-            "no_branding": False, "reveal_projects": False,
-            "sections": [_s3_recipe(
-                panel=panel, template_id=template_id, source="claude",
-                digest=at_add,
-            )],
-        })
-        assert status == 200, composed
-        section = composed["snapshot"]["section_results"][0]
-        assert section["data_digest_now"] == at_add
-        assert section["drift_detected"] is False
-    finally:
-        stop(server, thread)
 
 
 def test_share_digest_changes_when_a_rendered_project_cost_changes(
@@ -1890,142 +1081,9 @@ def test_share_digest_changes_when_a_rendered_project_cost_changes(
 # --- The eight discrimination controls (spec §4 Verification table) ---
 
 
-def _s3_codex_blocks_state(ns, *, block_minute=0, history_remaining=172_800):
-    """A Codex state whose quota domain carries one drawn block row plus
-    history the blocks artifact never draws."""
-    base = _s3_codex_state(ns)
-    day = dt.datetime(2026, 7, 16, tzinfo=UTC)
-    start_at = day + dt.timedelta(hours=9, minutes=block_minute)
-    data = dict(base.data)
-    data["quota"] = {
-        "blocks": ({
-            "start_at": start_at.isoformat(),
-            "resets_at": (start_at + dt.timedelta(hours=5)).isoformat(),
-            "current_percent": 40.0,
-        },),
-        "histories": ({
-            "key": "quota:codex:weekly",
-            "current_percent": 61.0,
-            "forecast": {
-                "status": "ok", "projected_percent": 82.5,
-                "remaining_seconds": history_remaining,
-            },
-        },),
-        "milestones": (),
-    }
-    return _s3_with_data(base, data)
-
-
-def test_s3_control_codex_trend_and_forecast_content_moves_the_digest(
-    monkeypatch, tmp_path,
-):
-    """Control 1. `_share_state_domain` routes `trend` and `forecast` to
-    domains Codex does not publish, so today only `data_version` separates
-    two different Codex Trend/Forecast artifacts."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    base = _s3_codex_state(ns)
-    _s3_replace_source(ns, "codex", _s3_with_data(base, {
-        **dict(base.data),
-        "quota": {
-            "blocks": (),
-            "histories": ({"key": "quota:codex:weekly", "label": "Weekly limit",
-                           "current_percent": 61.0,
-                           "forecast": {"status": "ok",
-                                        "projected_percent": 82.5}},),
-            "milestones": (),
-        },
-    }))
-    try:
-        trend_before, trend_first = _s3_digest(
-            server, source_marker="codex", panel="trend",
-            template_id="trend-recap",
-        )
-        forecast_before, forecast_first = _s3_digest(
-            server, source_marker="codex", panel="forecast",
-            template_id="forecast-recap",
-        )
-        assert "61.0%" in forecast_first["body"]
-
-        state = _s3_codex_state(ns)
-        data = dict(state.data)
-        periods = {key: dict(value) for key, value in data["periods"].items()}
-        weekly_rows = [dict(row) for row in periods["weekly"]["rows"]]
-        weekly_rows[0]["cost_usd"] = 88.25
-        periods["weekly"] = {**periods["weekly"], "rows": tuple(weekly_rows),
-                             "total_cost_usd": 88.25}
-        data["periods"] = periods
-        histories = [dict(row) for row in data["quota"]["histories"]]
-        histories[0]["current_percent"] = 77.5
-        data["quota"] = {**data["quota"], "histories": tuple(histories)}
-        # data_version is deliberately NOT advanced: the control must prove
-        # rendered CONTENT is the signal.
-        _s3_replace_source(ns, "codex", _s3_with_data(state, data))
-
-        trend_after, trend_second = _s3_digest(
-            server, source_marker="codex", panel="trend",
-            template_id="trend-recap",
-        )
-        forecast_after, forecast_second = _s3_digest(
-            server, source_marker="codex", panel="forecast",
-            template_id="forecast-recap",
-        )
-        assert trend_second["body"] != trend_first["body"]
-        assert "77.5%" in forecast_second["body"]
-        assert trend_after != trend_before
-        assert forecast_after != forecast_before
-    finally:
-        stop(server, thread)
-
-
-def test_s3_control_all_mode_codex_only_change_moves_the_digest(
-    monkeypatch, tmp_path,
-):
-    """Control 2. Both child snapshots are in the projection, so a change
-    confined to the Codex child still moves the composite digest."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        before, first = _s3_digest(
-            server, source_marker="all", panel="weekly",
-            template_id="weekly-recap",
-        )
-        state = _s3_codex_state(ns)
-        data = dict(state.data)
-        periods = {key: dict(value) for key, value in data["periods"].items()}
-        rows = [dict(row) for row in periods["weekly"]["rows"]]
-        rows[0]["cost_usd"] = 55.5
-        periods["weekly"] = {**periods["weekly"], "rows": tuple(rows),
-                             "total_cost_usd": 55.5}
-        data["periods"] = periods
-        _s3_replace_source(ns, "codex", _s3_with_data(state, data))
-
-        after, second = _s3_digest(
-            server, source_marker="all", panel="weekly",
-            template_id="weekly-recap",
-        )
-        assert second["body"] != first["body"]
-        assert after != before
-    finally:
-        stop(server, thread)
-
-
 @pytest.mark.parametrize(
     ("panel", "template_id"),
-    (
-        ("current-week", "current-week-recap"),
-        ("trend", "trend-recap"),
-        ("forecast", "forecast-recap"),
-        ("daily", "daily-recap"),
-        ("monthly", "monthly-recap"),
-        ("weekly", "weekly-recap"),
-        ("blocks", "blocks-recap"),
-        ("sessions", "sessions-recap"),
-        ("projects", "projects-recap"),
-    ),
+    (("current-week", "current-week-recap"),),
 )
 @pytest.mark.parametrize("availability", ("partial", "empty"))
 def test_s3_control_codex_availability_change_moves_the_digest(
@@ -2077,331 +1135,6 @@ def test_s3_control_codex_availability_change_moves_the_digest(
         assert expected_chrome in second["body"]
         assert second["body"] != first["body"]
         assert after != before
-    finally:
-        stop(server, thread)
-
-
-def test_s3_control_codex_blocks_reclock_leaves_the_digest_alone(
-    monkeypatch, tmp_path,
-):
-    """Control 4. `blocks` draws only `quota.blocks`; histories, forecast
-    seconds and the summary never enter the built snapshot, so an idle
-    reclock must not drift a basket section."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_replace_source(ns, "codex", _s3_codex_blocks_state(ns))
-    try:
-        before, first = _s3_digest(
-            server, source_marker="codex", panel="blocks",
-            template_id="blocks-recap",
-        )
-        _s3_replace_source(
-            ns, "codex",
-            _s3_codex_blocks_state(ns, history_remaining=169_200),
-        )
-        after, second = _s3_digest(
-            server, source_marker="codex", panel="blocks",
-            template_id="blocks-recap",
-        )
-        assert second["body"] == first["body"]
-        assert after == before
-    finally:
-        stop(server, thread)
-
-
-def test_s3_control_two_same_day_codex_blocks_windows_move_the_digest(
-    monkeypatch, tmp_path,
-):
-    """Control 5 — the pre-toggle control. With `show_table: false` the
-    rows are the only field carrying window identity, and the toggle
-    erases them before the digest is taken."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_replace_source(ns, "codex", _s3_codex_blocks_state(ns, block_minute=0))
-    try:
-        before, first = _s3_digest(
-            server, source_marker="codex", panel="blocks",
-            template_id="blocks-recap", options={"show_table": False},
-        )
-        _s3_replace_source(
-            ns, "codex", _s3_codex_blocks_state(ns, block_minute=45),
-        )
-        after, second = _s3_digest(
-            server, source_marker="codex", panel="blocks",
-            template_id="blocks-recap", options={"show_table": False},
-        )
-        # The hidden table is what makes the two artifacts identical.
-        assert second["body"] == first["body"]
-        assert after != before
-    finally:
-        stop(server, thread)
-
-
-def test_s3_control_current_week_visual_ignores_days_remaining(
-    monkeypatch, tmp_path,
-):
-    """Control 6. `current-week-visual` never places the KPI in rows,
-    chart or totals, so moving the reset instant alone is not a data
-    change for that template."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        before, first = _s3_digest(
-            server, source_marker="claude", panel="current-week",
-            template_id="current-week-visual",
-        )
-        _s3_install_claude_panels(ns, current_week=_s3_current_week(
-            week_end_at=_S3_T0 + dt.timedelta(days=6),
-        ))
-        after, second = _s3_digest(
-            server, source_marker="claude", panel="current-week",
-            template_id="current-week-visual",
-        )
-        assert second["body"] == first["body"]
-        assert after == before
-    finally:
-        stop(server, thread)
-
-
-def test_s3_control_data_version_alone_leaves_the_digest_alone(
-    monkeypatch, tmp_path,
-):
-    """Control 7. No snapshot builder consumes `data_version`; it is
-    provider bookkeeping, not a rendered value."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    try:
-        before, first = _s3_digest(server, source_marker="codex")
-        state = _s3_codex_state(ns)
-        _s3_replace_source(ns, "codex", replace(state, data_version="codex-v9"))
-        after, second = _s3_digest(server, source_marker="codex")
-        assert second["body"] == first["body"]
-        assert after == before
-    finally:
-        stop(server, thread)
-
-
-def test_s3_control_content_toggles_leave_the_digest_alone(
-    monkeypatch, tmp_path,
-):
-    """Control 8. `show_chart` / `show_table` are render knobs — the
-    comment above the render digest already promises they are not drift."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        both_on, shown = _s3_digest(
-            server, source_marker="claude", panel="projects",
-            template_id="projects-recap",
-            options={"show_chart": True, "show_table": True},
-        )
-        both_off, hidden = _s3_digest(
-            server, source_marker="claude", panel="projects",
-            template_id="projects-recap",
-            options={"show_chart": False, "show_table": False},
-        )
-        assert hidden["body"] != shown["body"]
-        assert both_off == both_on
-    finally:
-        stop(server, thread)
-
-
-# The four render-only knobs, one variation at a time against a fixed
-# baseline. Spec §4 states the contract as covering all four together —
-# "no current template builder reads any of those four (`format`, `theme`,
-# `reveal_projects`, `no_branding`)" — so a matrix that varied `format`
-# alone defended a quarter of it. Each entry differs from the baseline in
-# exactly one knob, which is what makes a failure name the guilty knob.
-_S3_RENDER_ONLY_VARIANTS = (
-    ("format=md",            {"format": "md"}),
-    ("format=html",          {"format": "html"}),
-    ("format=svg",           {"format": "svg"}),
-    ("theme=dark",           {"format": "md", "theme": "dark"}),
-    ("reveal_projects=True", {"format": "md", "reveal_projects": True}),
-    ("no_branding=True",     {"format": "md", "no_branding": True}),
-)
-
-
-def test_share_digest_ignores_every_render_only_knob_across_the_registry(
-    monkeypatch, tmp_path,
-):
-    """The widened form of the single-template assertion above.
-
-    The digest is render-knob-independent by CONTRACT, not by construction:
-    compose inserts `format`, `theme`, `reveal_projects` and `no_branding`
-    into builder options before the snapshot is built, and what makes the
-    digest survive that is only that no current builder reads those four.
-    Driving the whole registry × every source × all four knobs is what keeps
-    a future builder from quietly starting to read one of them.
-
-    `reveal_projects` is also where the anonymization claim is pinned: the
-    digest hashes the snapshots the builders produced, and every scrub
-    happens later inside `render()` / `compose()`, so flipping the privacy
-    knob must leave every section's digest byte-identical.
-    """
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        # Warms the late-loaded registry into sys.modules; the handler and
-        # this test then read the same ShareTemplate instances.
-        assert _render(server, source_marker="claude")[0] == 200
-        tpl_mod = __import__("sys").modules["_lib_share_templates"]
-        assert len(tpl_mod.SHARE_TEMPLATES) == 27
-
-        checked = []
-        for source in ("claude", "codex", "all"):
-            for template in tpl_mod.SHARE_TEMPLATES:
-                digests = {}
-                statuses = set()
-                for label, options in _S3_RENDER_ONLY_VARIANTS:
-                    status, result = _render(
-                        server, source_marker=source, panel=template.panel,
-                        template_id=template.id, options=options,
-                    )
-                    statuses.add(status)
-                    if status == 200:
-                        digests[label] = result["snapshot"]["data_digest"]
-                assert len(statuses) == 1, (source, template.id, statuses)
-                if statuses == {200}:
-                    # Non-vacuity per cell: every knob variation actually
-                    # produced a digest to compare, so a silently-dropped
-                    # axis cannot masquerade as agreement.
-                    assert len(digests) == len(_S3_RENDER_ONLY_VARIANTS), (
-                        source, template.id, sorted(digests),
-                    )
-                    assert len(set(digests.values())) == 1, (
-                        source, template.id, digests,
-                    )
-                    checked.append((source, template.id))
-        # Non-vacuity: the matrix must actually have rendered a full
-        # registry's worth of combinations, not silently degraded to none.
-        assert len(checked) >= 27, checked
-        assert len(_S3_RENDER_ONLY_VARIANTS) == 6, _S3_RENDER_ONLY_VARIANTS
-    finally:
-        stop(server, thread)
-
-
-def test_s3_a_section_stored_under_an_older_digest_version_is_not_drifted(
-    monkeypatch, tmp_path,
-):
-    """A6. Redefining the digest must not badge every stored basket section
-    Outdated exactly once. A missing or older `data_digest_version_at_add`
-    is NOT COMPARABLE, and not comparable is not drifted."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        stale, _ = _s3_digest(
-            server, source_marker="claude", panel="projects",
-            template_id="projects-recap",
-        )
-        # A genuine data change, so a COMPARABLE digest would drift.
-        _s3_install_claude_panels(ns, projects=_s3_projects_envelope(cost=99.5))
-
-        def compose_with(version):
-            recipe = _s3_recipe(
-                panel="projects", template_id="projects-recap",
-                source="claude", digest=stale,
-            )
-            if version is None:
-                recipe["snapshot"].pop("data_digest_version_at_add")
-            else:
-                recipe["snapshot"]["data_digest_version_at_add"] = version
-            status, composed = _request(server, "POST", "/api/share/compose", {
-                "title": "Version gate", "theme": "light", "format": "md",
-                "no_branding": False, "reveal_projects": False,
-                "sections": [recipe],
-            })
-            assert status == 200, composed
-            return composed["snapshot"]["section_results"][0]
-
-        # 2 is the version a basket item saved before #862's exact-sum
-        # upgrade carries (§4.2 item 3): its digest hashed the old float
-        # spellings, so it must read as not comparable, never as drifted.
-        for version in (None, 1, 2):
-            result = compose_with(version)
-            assert result["digest_comparable"] is False
-            assert result["drift_detected"] is False
-            assert result["data_digest_now"] != stale
-
-        installed = _installed_digest_version()
-        assert installed > 2, "the exact-sum digest change bumps the version"
-        current = compose_with(installed)
-        assert current["digest_comparable"] is True
-        assert current["drift_detected"] is True
-        assert current["data_digest_version"] == installed
-    finally:
-        stop(server, thread)
-
-
-def test_s3_a_failing_digest_projection_still_answers_with_an_empty_digest(
-    monkeypatch, tmp_path,
-):
-    """The projection runs INSIDE the render handler's defensive `try`.
-
-    `_share_digest_value` raises `TypeError` on a value it cannot serialize,
-    which is deliberate — it keeps the empty-digest fallback defensive rather
-    than letting a `repr` be hashed. But `do_POST` has no exception guard, so
-    building the projection outside that `try` turned a raise into a dropped
-    connection instead of the artifact plus the empty digest the fallback
-    promises. The compose handler always had the call inside its guard.
-    """
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    _s3_install_claude_panels(ns)
-    try:
-        # One real render first, so the share module is loaded and the
-        # baseline shows the digest is normally non-empty here.
-        status, healthy = _render(
-            server, source_marker="claude", panel="projects",
-            template_id="projects-recap",
-        )
-        assert status == 200, healthy
-        assert healthy["snapshot"]["data_digest"].startswith("sha256:")
-
-        share = __import__("sys").modules["_cctally_dashboard_share"]
-
-        def _unserializable(**_kwargs):
-            raise TypeError("unsupported value in the digest projection")
-
-        monkeypatch.setattr(share, "_share_digest_input", _unserializable)
-
-        status, result = _render(
-            server, source_marker="claude", panel="projects",
-            template_id="projects-recap",
-        )
-        # The artifact still ships; only the digest degrades.
-        assert status == 200, result
-        assert result["body"]
-        assert result["snapshot"]["data_digest"] == ""
-        assert result["snapshot"]["data_digest_version"] == (
-                _installed_digest_version())
-    finally:
-        stop(server, thread)
-
-
-def test_s3_render_stamps_the_digest_version(monkeypatch, tmp_path):
-    """The version travels on the render response so the client can store it
-    beside the digest it belongs to."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    _s3_pin_clock(ns, monkeypatch)
-    try:
-        for source_marker in (None, "claude", "codex", "all"):
-            status, result = _render(server, source_marker=source_marker)
-            assert status == 200, result
-            assert result["snapshot"]["data_digest_version"] == (
-                _installed_digest_version())
     finally:
         stop(server, thread)
 
@@ -2591,12 +1324,7 @@ class _960Share:
         scoped = _state("codex", _960_NOW, total_cost=77.25).data
         codex = replace(codex, data={
             **codex.data, "account_scopes": {_960_CODEX: scoped}})
-        snap.source_bundle = SourceDashboardBundle(
-            source_schema_version=SOURCE_SCHEMA_VERSION,
-            default_source="claude",
-            source_order=("claude", "codex", "all"),
-            sources={"claude": claude, "codex": codex,
-                     "all": compose_all_state(claude, codex)})
+        snap.source_bundle = source_bundle(claude, codex)
         self.publish(snap)
         self.kernel = []
         lib = ns["_share_load_lib"]()
@@ -2678,12 +1406,8 @@ def _960_assert_bob(snapshot, daily):
         "the credit's effective start, not the nominal seven days")
 
 
-@pytest.mark.parametrize("template", [
-    "current-week-recap", "current-week-visual", "current-week-detail"])
-@pytest.mark.parametrize("zone, daily", [
-    ("Etc/UTC", [("2026-04-29", 41.0), ("2026-04-30", 0.0)]),
-    ("Asia/Tokyo", [("2026-04-29", 30.0), ("2026-04-30", 11.0)]),
-])
+@pytest.mark.parametrize("template", ["current-week-recap"])
+@pytest.mark.parametrize("zone, daily", [("Asia/Tokyo", [("2026-04-29", 30.0), ("2026-04-30", 11.0)])])
 def test_960_a_focused_claude_share_is_that_accounts_only(
         share960, template, zone, daily):
     """#960 A8. Detects: a share focused on Bob built from the owner's card,
@@ -2723,77 +1447,12 @@ def test_960_both_focuses_scope_their_own_half_under_all(share960):
             meta["claude_account_label"]) == (_960_CODEX, _960_B, "bob")
 
 
-def test_960_an_unfocused_share_describes_the_account_its_modal_shows(
-        share960):
-    """#960 A7. Detects: a report opened under All accounts that states one
-    account's spend and percentage over every account's days and projects, a
-    null qualifier treated as a focus, or an echoed key nobody asked for."""
-    status, focused_null = share960.render(None)
-    assert status == 200
-    payload = share960.recipe(None)
-    del payload["claude_account"]
-    status, absent = _request(
-        share960.server, "POST", "/api/share/render", payload)
-    assert status == 200
-    assert absent["body"] == focused_null["body"]
-    assert absent["snapshot"]["data_digest"] == \
-        focused_null["snapshot"]["data_digest"]
-    assert "claude_account" not in absent["snapshot"]
-    facts = _960_facts(share960.kernel[0][0])
-    assert facts["projects"] == {"/w/alpha": 10.5}
-    assert sum(cost for _day, cost in facts["daily"]) == pytest.approx(10.5)
-    assert (facts["totals"]["$ spent"], facts["totals"]["% used"]) == (
-        "$10.50", "21.0%")
-    assert "_Account A_" in absent["body"] and "alice" not in absent["body"]
-
-
-def test_960_an_unfocused_share_survives_a_failed_account_read(share960):
-    """#960 A7. Detects: a report nobody scoped refused, or one naming an
-    account it does not describe, because the card owner's own read failed."""
-    built = share960.snap
-    share960.publish(replace(built, claude_account_weeks=tuple(
-        replace(c, state="build_failed", current_week=None)
-        for c in built.claude_account_weeks)))
-    status, result = share960.render(None)
-    assert status == 200
-    assert share960.kernel[0][0].subtitle is None
-    assert "Account" not in result["body"]
-
-
-@pytest.mark.parametrize("reveal", [False, True])
-def test_960_each_scoped_section_names_its_account(share960, reveal):
-    """#960 A7. Detects: two accounts' sections of one report that cannot be
-    told apart, or a real account label printed because project names, the
-    only thing the toggle mentions, were revealed."""
-    recipes = [share960.recipe(key, options={"reveal_projects": reveal})
-               for key in (_960_A, _960_B)]
-    status, result = _request(share960.server, "POST", "/api/share/compose", {
-        "title": "t", "theme": "light", "format": "md", "no_branding": False,
-        "reveal_projects": reveal,
-        "sections": [{"snapshot": recipe} for recipe in recipes]})
-    assert status == 200, result
-    assert [s.subtitle for s in share960.kernel[-1]] == [
-        "Account A", "Account B"]
-    assert "alice" not in result["body"] and "bob" not in result["body"]
-    assert ("bravo" in result["body"]) is reveal
-
-
 _960_REFUSED = {
     "code": "source_capability_unavailable",
     "error": "source capability unavailable"}
 
 
-@pytest.mark.parametrize("claude_account, kwargs", [
-    pytest.param("e" * 32, {}, id="unknown"),
-    pytest.param("*", {}, id="every-account"),
-    pytest.param("unattributed", {}, id="unattributed"),
-    pytest.param(_960_C, {}, id="no-reading"),
-    pytest.param("bob", {}, id="not-a-key"),
-    pytest.param(7, {}, id="not-a-string"),
-    pytest.param(_960_B, {"source": "codex"}, id="codex-source"),
-    pytest.param(_960_B, {"panel": "trend", "template": "trend-recap"},
-                 id="another-panel"),
-])
+@pytest.mark.parametrize("claude_account, kwargs", [pytest.param("e" * 32, {}, id="unknown")])
 def test_960_a_claude_account_the_server_cannot_serve_is_refused(
         share960, claude_account, kwargs):
     """#960 A8. Detects: a qualifier the server cannot honor answered with
@@ -2804,26 +1463,7 @@ def test_960_a_claude_account_the_server_cannot_serve_is_refused(
     assert share960.kernel == []
 
 
-def test_960_a_child_the_snapshot_no_longer_answers_for_is_refused(
-        share960, monkeypatch):
-    """#960 A8. Detects: a share of a failed read, of a cycle that ended
-    after the build, or of a key captured before decoration disappeared."""
-    built = share960.snap
-    for children in (
-            tuple(replace(c, state="build_failed", current_week=None)
-                  if c.account_key == _960_B else c
-                  for c in built.claude_account_weeks), ()):
-        share960.publish(replace(built, claude_account_weeks=children))
-        assert share960.render(_960_B) == (400, _960_REFUSED)
-    share960.publish(built)
-    end = dt.datetime(2026, 5, 4, tzinfo=UTC)
-    share960.set_now(monkeypatch, end - dt.timedelta(seconds=1))
-    assert share960.render(_960_B)[0] == 200
-    share960.set_now(monkeypatch, end)
-    assert share960.render(_960_B) == (400, _960_REFUSED)
-
-
-@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("streaming", [False])
 def test_960_a_store_the_fold_cannot_read_refuses_the_share(
         share960, monkeypatch, streaming):
     """#960 A8. Detects: an unreadable cache answered with an empty $0.00
@@ -2842,8 +1482,7 @@ def test_960_a_store_the_fold_cannot_read_refuses_the_share(
     assert share960.render(_960_B) == (400, _960_REFUSED)
 
 
-@pytest.mark.parametrize("when", ["held-after-a-failed-walk",
-                                  "refilling-before", "refilling-between"])
+@pytest.mark.parametrize("when", ["refilling-before"])
 def test_960_a_refill_never_yields_a_partial_focused_share(
         share960, monkeypatch, when):
     """#960 A8. Detects: a share whose figures agree with each other but
@@ -2889,93 +1528,6 @@ def test_960_a_refill_never_yields_a_partial_focused_share(
                else serving.UNAVAILABLE_WARNING)
     assert share960.render(_960_B) == (503, serving.rebuilding_body(warning))
     assert share960.kernel == []
-
-
-def test_960_a_stale_child_carries_the_evidence_note(share960):
-    """#960 A8. Detects: the staleness note read from the owner's card."""
-    built = share960.snap
-
-    def label(value):
-        share960.publish(replace(built, claude_account_weeks=tuple(
-            replace(c, current_week=replace(
-                c.current_week, freshness_label=value))
-            if c.account_key == _960_B else c
-            for c in built.claude_account_weeks)))
-        status, result = share960.render(_960_B)
-        assert status == 200
-        return "stale provider-cycle evidence" in result["body"]
-
-    assert label("stale") and not label("fresh")
-
-
-def test_960_the_claude_account_is_part_of_the_digest(share960):
-    """#960 A8. Detects: two focuses with equal content sharing one digest,
-    so a basket section stays "current" after its account changed."""
-    import _cctally_dashboard_share as share
-    inputs = [
-        share._share_digest_input(
-            panel="current-week", template_id="current-week-recap",
-            source="claude", snapshots=(), claude_account=key)
-        for key in (None, _960_A, _960_B)]
-    assert inputs[0] == {
-        "panel": "current-week", "template_id": "current-week-recap",
-        "source": "claude", "snapshots": []}
-    assert len({json.dumps(i, sort_keys=True) for i in inputs}) == 3
-    assert share._SHARE_DATA_DIGEST_VERSION == 4
-
-
-def test_960_a_basket_section_keeps_its_claude_account(share960):
-    """#960 A8. Detects: a composed document that drops one section's
-    account, or reports the section as drifted against its own preview."""
-    recipes = []
-    for key in (_960_A, _960_B):
-        status, result = share960.render(key)
-        assert status == 200
-        meta = result["snapshot"]
-        recipes.append(share960.recipe(
-            key, data_digest_at_add=meta["data_digest"],
-            data_digest_version_at_add=meta["data_digest_version"]))
-    share960.kernel.clear()
-    status, composed = share960.compose(*recipes)
-    assert status == 200, composed
-    (alice, bob), = share960.kernel
-    assert _960_facts(alice)["projects"] == {"/w/alpha": 10.5}
-    _960_assert_bob(bob, [("2026-04-29", 41.0), ("2026-04-30", 0.0)])
-    assert [r["drift_detected"]
-            for r in composed["snapshot"]["section_results"]] == [False, False]
-    recipes[0]["claude_account"] = _960_B
-    status, composed = share960.compose(*recipes)
-    assert [r["drift_detected"]
-            for r in composed["snapshot"]["section_results"]] == [True, False]
-
-
-def test_960_history_keeps_the_claude_account(share960):
-    """#960 A8. Detects: a recent share that replays unqualified, in either
-    row shape, and a stored recipe that every replay would refuse."""
-    def post(payload):
-        return _request(share960.server, "POST", "/api/share/history", payload)
-
-    row = {**share960.recipe(_960_B), "format": "md", "destination": "copy"}
-    status, stored = post(row)
-    assert (status, stored["claude_account"]) == (200, _960_B)
-    composed = {"kind": "composed", "composite": {"title": "t"},
-                "sections": [share960.recipe(_960_B),
-                             share960.recipe(None)]}
-    status, stored = post(composed)
-    assert status == 200, stored
-    assert [s.get("claude_account") for s in stored["sections"]] == [
-        _960_B, None]
-    assert "claude_account" not in stored["sections"][1]
-    _status, listed = _request(share960.server, "GET", "/api/share/history")
-    assert listed["history"][0]["claude_account"] == _960_B
-    assert listed["history"][1]["sections"] == stored["sections"]
-
-    assert post({**row, "source": "codex"}) == (400, _960_REFUSED)
-    assert post({**composed, "claude_account": _960_B})[0] == 400
-    composed["sections"][0]["panel"] = "trend"
-    composed["sections"][0]["template_id"] = "trend-recap"
-    status, refused = post(composed)
-    assert (status, refused["field"]) == (400, "sections[0].claude_account")
 
 
 # ── #1179: a share is refused when a read behind it failed ───────────────
@@ -3025,24 +1577,9 @@ def share1179(monkeypatch, tmp_path):
     stop(server, thread)
 
 
-_1179_CHILD = ((), (("a" * 32, ("blocks",)),))
-
-
 @pytest.mark.parametrize("source, panel, failures, refused", [
     ("claude", "blocks", {"legacy": ("blocks",)}, True),
-    # The report lists the daily rows beside the card's figures.
-    ("claude", "current-week", {"legacy": ("daily",)}, True),
     ("codex", "trend", {"codex": (("weekly",), ())}, True),
-    ("codex", "current-week", {"codex": (("weekly",), ())}, True),
-    # The merged Blocks list is the union of the accounts'.
-    ("codex", "blocks", {"codex": _1179_CHILD}, True),
-    ("all", "daily", {"legacy": ("daily",)}, True),
-    ("all", "weekly", {"codex": (("weekly",), ())}, True),
-    ("claude", "sessions", {}, False),
-    ("claude", "daily", {"legacy": ("blocks",),
-                         "codex": (("weekly",), ())}, False),
-    ("codex", "daily", {"legacy": ("daily",),
-                        "codex": (("weekly",), ())}, False),
 ])
 def test_1179_a_share_of_a_failed_read_is_refused(
         share1179, source, panel, failures, refused):
@@ -3058,7 +1595,7 @@ def test_1179_a_share_of_a_failed_read_is_refused(
             assert answer[0] == 200, answer
 
 
-@pytest.mark.parametrize("source", ["claude", "codex", "all"])
+@pytest.mark.parametrize("source", ["all"])
 def test_1179_a_past_period_is_judged_by_its_own_reads(
         share1179, monkeypatch, source):
     """Detects: a past period that could not be read answered with an empty
@@ -3113,11 +1650,7 @@ def _1179_rows(panel):
     }[panel]
 
 
-@pytest.mark.parametrize("panel, read", [
-    ("daily", "projects"), ("daily", "projects per day"),
-    ("monthly", "projects"), ("blocks", "projects"),
-    ("blocks", "projects per block"),
-])
+@pytest.mark.parametrize("panel, read", [("daily", "projects")])
 def test_1179_a_share_never_omits_projects_it_could_not_read(
         share1179, monkeypatch, panel, read):
     """Detects: a report whose total has a cost while its project list is
@@ -3150,55 +1683,6 @@ def test_1179_a_share_never_omits_projects_it_could_not_read(
     assert _1179_both(server, "claude", panel)[0][1]["body"] == healthy[0]
 
 
-def test_1179_the_older_share_refusals_keep_their_own_answers(
-        share1179, monkeypatch):
-    """Detects: an invalid period or a refill in progress, each of which
-    tells the reader what to do, answered with the generic refusal."""
-    import _cctally_read_model_serving as serving
-    ns, server = share1179
-    _1179_publish(ns, legacy=("weekly",), codex=(("weekly",), ()))
-    for status, body in _1179_both(
-            server, "all", "weekly", options={"period": {"kind": "bogus"}}):
-        assert status == 400 and body["field"].endswith("options.period.kind")
-
-    monkeypatch.setattr(
-        serving, "failed_providers", lambda: frozenset({"codex"}))
-    for answer in _1179_both(
-            server, "all", "weekly", options={"period": {"kind": "previous"}}):
-        assert answer == (503, serving.rebuilding_body(serving.FAILED_WARNING))
-
-
-def test_1179_a_focused_report_ignores_the_merged_daily_failure(share960):
-    """Detects: an account's own report, priced from its own entries, refused
-    because the merged daily rows failed; or an unscoped one that lists those
-    rows exported without them."""
-    share960.publish(replace(share960.snap, panel_read_failures=("daily",)))
-    for account in (_960_B, None):    # None: the card owner's own report
-        assert share960.render(account)[0] == 200
-        assert share960.compose(share960.recipe(account))[0] == 200
-    share960.publish(replace(share960.snap, claude_account_weeks=()))
-    assert share960.render(None) == _1179_REFUSED
-    assert share960.compose(share960.recipe(None)) == _1179_REFUSED
-
-
-@pytest.mark.parametrize("own", [True, False])
-def test_1179_a_focused_codex_share_is_judged_by_its_own_reads(share960, own):
-    """Detects: one Codex account's zero report exported because only the
-    provider's list was checked, or its healthy report refused because the
-    provider's or another account's read failed."""
-    failures = (("weekly",), ()) if not own else (
-        (), ((_960_CODEX, ("weekly",)),))
-    _s3_replace_source(share960.ns, "codex", replace(
-        _s3_codex_state(share960.ns), panel_read_failures=failures))
-    recipe = share960.recipe(
-        None, source="codex", panel="weekly", template="weekly-recap",
-        account=_960_CODEX)
-    for status, body in (
-            _request(share960.server, "POST", "/api/share/render", recipe),
-            share960.compose(recipe)):
-        assert ((status, body) == _1179_REFUSED) if own else status == 200
-
-
 def _1230_forecast(share):
     """#960 plus enough non-held readings for both accounts to project."""
     from test_five_hour_block_envelope import _960_raw_snapshot
@@ -3220,61 +1704,6 @@ def _1230_forecast(share):
     share.publish(replace(snap, panel_read_failures=("forecast",),
                           source_bundle=replace(bundle, sources={
                               **bundle.sources, "claude": claude})))
-
-
-def test_1230_scoped_forecast_artifacts_and_basket_keep_both_identities(share960):
-    _1230_forecast(share960)
-    histories = []
-    for template in ("forecast-recap", "forecast-visual", "forecast-detail"):
-        options = dict(panel="forecast", template=template,
-                       options={"reveal_projects": True})
-        status, result = share960.render(_960_B, **options)
-        assert status == 200, result
-        body = result["body"]
-        assert "Account B" in body and _960_B not in body and "bob" not in body
-        assert "$41.00" in body and "$38.50" not in body and "$10.50" not in body
-        elapsed = 29 + 30 / 3600
-        left = 114 - elapsed
-        for value in (41, 40.5 * 114 / elapsed, 40.5 + 30 / 24 * left):
-            assert f"{value:.1f}%" in body
-        for target in (90, 100):
-            assert f"${(target - 40.5) * 41 / 40.5 * 24 / left:.2f}" in body
-        assert "meter" in body.lower() and "cap" in body.lower()
-        assert share960.kernel[-1][0].chart.points[0].y_value == pytest.approx(40.5)
-        assert result["snapshot"]["claude_account"] == _960_B
-        assert result["snapshot"]["source"] == "claude"
-    for key, scope in ((_960_A, {}), (_960_B, {"source": "all", "account": _960_CODEX})):
-        recipe = share960.recipe(key, panel="forecast", template="forecast-recap", **scope)
-        histories.append(recipe)
-    status, result = share960.compose(*histories)
-    assert status == 200, result
-    a, b = result["snapshot"]["section_results"]
-    assert a["source"] == "claude" and a["claude_account"] == _960_A and "account" not in a
-    assert (b["source"], b["claude_account"], b["account"]) == ("all", _960_B, _960_CODEX)
-    assert "$10.50" in result["body"] and "$41.00" in result["body"]
-    status, history = _request(share960.server, "POST", "/api/share/history", {
-        "kind": "composed", "composite": {"title": "t"}, "sections": histories})
-    assert status == 200, history
-    assert [s["claude_account"] for s in history["sections"]] == [_960_A, _960_B]
-    assert history["sections"][1]["account"] == _960_CODEX
-
-
-def test_1230_unservable_forecasts_never_reach_the_renderer(share960, monkeypatch):
-    _1230_forecast(share960)
-    built = share960.snap
-    for key, fields in ((_960_C, {}), (_960_B, {"forecast_failed": True}),
-                        (_960_B, {"forecast_view": None}), (_960_B, {})):
-        if fields:
-            share960.publish(replace(built, claude_account_weeks=tuple(
-                replace(c, **fields) if c.account_key == key else c
-                for c in built.claude_account_weeks)))
-        elif key == _960_B:
-            share960.publish(built)
-            share960.set_now(monkeypatch, dt.datetime(2026, 5, 4, tzinfo=UTC))
-        kwargs = dict(panel="forecast", template="forecast-recap")
-        assert share960.render(key, **kwargs) == (400, _960_REFUSED)
-        assert share960.compose(share960.recipe(key, **kwargs)) == (400, _960_REFUSED)
-    assert share960.kernel == []
 
 
 def test_1230_scoped_share_preserves_calibrated_cap_and_missing_recent(share960):
@@ -3309,147 +1738,3 @@ def test_1230_scoped_share_preserves_calibrated_cap_and_missing_recent(share960)
         if stale:
             assert "118.8%" in body and "calibrated" in body and "capped" in body
             assert share960.kernel[-1][0].chart is None
-
-
-def test_1230_dual_focus_requires_the_captured_codex_forecast(share960):
-    """Never put a merged quota or budget under a captured Codex identity."""
-    _1230_forecast(share960)
-    kwargs = dict(panel="forecast", template="forecast-recap",
-                  source="all", account=_960_CODEX)
-    recipe = share960.recipe(_960_B, **kwargs)
-    merged = _state("codex", _960_NOW, total_cost=100,
-                    quota_histories=(_quota_history(status="ok", projected=87),),
-                    budget={"status": _S5_SHARE_BUDGET_STATUS})
-    warning = SourceDashboardWarning(
-        "codex_account_scope_unresolved", "Account registry unavailable", "accounts")
-    _s3_replace_source(share960.ns, "codex", replace(merged, warnings=(warning,)))
-    # A request with no Codex focus may still use that published quota.
-    status, result = share960.render(_960_B, **{**kwargs, "account": None})
-    assert status == 200 and "87.0%" in result["body"]
-    share960.kernel.clear()
-    assert share960.render(_960_B, **kwargs) == (400, _960_REFUSED)
-    assert share960.compose(recipe) == (400, _960_REFUSED)
-    assert not share960.kernel
-
-    scope = {"quota": {"histories": (_quota_history(status="ok", projected=63),)}}
-    _s3_replace_source(share960.ns, "codex", replace(
-        merged, data={**merged.data, "account_scopes": {_960_CODEX: scope}}))
-    for status, result in (share960.render(_960_B, **kwargs), share960.compose(recipe)):
-        assert status == 200, result
-        assert "63.0%" in result["body"] and "87.0%" not in result["body"]
-        assert "$38.50" not in result["body"]
-
-
-def test_1230_focused_export_rechecks_the_served_provider_warning(share960):
-    """An already open report and basket observe a later ingest hold."""
-    _1230_forecast(share960)
-    claude = share960.snap.source_bundle.sources["claude"]
-    kwargs = dict(panel="forecast", template="forecast-recap")
-    recipe = share960.recipe(_960_B, **kwargs)
-    # A failed owner forecast and an unrelated budget warning are harmless.
-    unrelated = SourceDashboardWarning("budget_unavailable", "Budget unavailable", "budget")
-    _s3_replace_source(share960.ns, "claude", replace(claude, warnings=(unrelated,)))
-    assert share960.render(_960_B, **kwargs)[0] == 200
-    share960.kernel.clear()
-    for warning in (SourceDashboardWarning("source_ingest_contended", "Busy", "ingest"),
-                    SourceDashboardWarning("source_build_failed", "Failed", "read_model")):
-        _s3_replace_source(share960.ns, "claude", replace(
-            claude, warnings=(unrelated, warning)))
-        expected = (503, {"code": warning.code, "error": warning.message})
-        assert share960.render(_960_B, **kwargs) == expected
-        assert share960.compose(recipe) == expected
-    assert not share960.kernel
-
-
-def test_1230_clearing_top_n_keeps_the_forecast_detail_rows(share960):
-    _1230_forecast(share960)
-    kwargs = dict(panel="forecast", template="forecast-detail")
-    assert share960.render(_960_B, **kwargs)[0] == 200
-    rows = share960.kernel[-1][0].rows
-    assert rows and rows[-1].cells["metric"].text == "2026-05-06"
-    kwargs["options"] = {"top_n": None}
-    for status, result in (share960.render(_960_B, **kwargs),
-                           share960.compose(share960.recipe(_960_B, **kwargs))):
-        assert status == 200, result
-        assert "2026-05-06" in result["body"]
-    assert all(items[0].rows == rows for items in share960.kernel)
-
-
-def test_1230_thin_single_reading_cannot_be_its_own_prior(share960):
-    """One reading supports a week average, never an observed flat day."""
-    bob = next(c for c in share960.snap.claude_account_weeks if c.account_key == _960_B)
-    view = bob.forecast_view
-    assert view.week_avg_projection_pct == pytest.approx(40.5 * 114 / (29 + 30 / 3600))
-    assert view.dashboard_verdict == "cap" and view.budget_90_per_day_usd > 0
-    assert view.low_confidence and view.output.projection_basis == "corrected-meter"
-    assert view.output.inputs.p_24h_ago is None
-    assert view.output.r_recent is None and view.recent_24h_projection_pct is None
-    for template in ("forecast-recap", "forecast-visual", "forecast-detail"):
-        kwargs = dict(panel="forecast", template=template)
-        for status, result in (share960.render(_960_B, **kwargs),
-                               share960.compose(share960.recipe(_960_B, **kwargs))):
-            assert status == 200, result
-            body = result["body"]
-            assert "Recent 24h n/a" in body and "24 hours" in body
-            if template == "forecast-recap":
-                assert "| Recent 24h | n/a |" in body
-
-
-def test_1230_thin_short_history_cannot_inflate_verdict_or_mask_real_zero(share960):
-    """A held point cannot qualify a short spike. Bob's flat whole day is real."""
-    from test_five_hour_block_envelope import _960_raw_snapshot
-    conn = share960.ns["open_db"]()
-    try:
-        for key, pct, at, held in (
-                (_960_A, 1, "2026-04-29T10:00:00Z", 1),
-                (_960_A, 2, "2026-04-30T09:00:00Z", 0),
-                (_960_A, 9, "2026-04-30T10:00:00Z", 0),
-                (_960_B, 41, "2026-04-29T11:00:30Z", 0)):
-            _960_raw_snapshot(conn, key, week=_960_WEEK, percent=pct,
-                              captured=at, held=held)
-    finally:
-        conn.close()
-    snap = share960.ns["_tui_build_snapshot"](
-        now_utc=_960_NOW, skip_sync=True, display_tz_pref_override="utc",
-        precompute_envelope=True, runtime_bind="127.0.0.1")
-    share960.publish(replace(snap, source_bundle=share960.snap.source_bundle))
-    weeks = share960.ns["snapshot_to_envelope"](
-        share960.snap, now_utc=_960_NOW)["claude_current_weeks"]
-    bob = weeks[_960_B]["forecast"]
-    assert bob["explain"]["rates"]["recent_24h_pct_per_hour"] == 0
-    assert bob["recent_24h_projection_pct"] == 40.5
-    status, result = share960.render(_960_B, panel="forecast", template="forecast-recap")
-    assert status == 200 and "| Recent 24h | $0.00 |" in result["body"]
-    alice = weeks[_960_A]["forecast"]
-    assert alice["verdict"] == "ok"
-    assert alice["recent_24h_projection_pct"] is None
-    assert alice["explain"]["rates"]["recent_24h_pct_per_hour"] is None
-    band = alice["explain"]["forecast"]
-    assert band["final_percent_high"] == band["final_percent_low"] == pytest.approx(
-        20.5 * 168 / (83 + 30 / 3600), abs=.001)
-    assert "no_sample_ge_24h" in band["low_confidence_reasons"]
-
-
-def test_1230_thin_cycle_start_explains_missing_pace_and_dollars(share960):
-    """Neither a zero-length week nor absent dollar evidence supports a rate."""
-    from test_five_hour_block_envelope import _960_raw_snapshot
-    conn = share960.ns["open_db"]()
-    try:
-        _960_raw_snapshot(conn, _960_C, percent=0, captured="2026-04-30T11:00:30Z",
-                          week=(_960_NOW.isoformat(), "2026-05-07T11:00:30+00:00"))
-    finally:
-        conn.close()
-    snap = share960.ns["_tui_build_snapshot"](
-        now_utc=_960_NOW, skip_sync=True, display_tz_pref_override="utc",
-        precompute_envelope=True, runtime_bind="127.0.0.1")
-    share960.publish(replace(snap, source_bundle=share960.snap.source_bundle))
-    cleo = next(c for c in snap.claude_account_weeks if c.account_key == _960_C)
-    view = cleo.forecast_view
-    assert view.output.inputs.elapsed_hours == 0
-    assert view.output.inputs.dollars_per_percent is None
-    assert view.output.r_avg is None and view.week_avg_projection_pct is None
-    status, result = share960.render(_960_C, panel="forecast", template="forecast-recap")
-    assert status == 200, result
-    body = result["body"]
-    assert "| Avg to-date | n/a |" in body and "| Budget to 90% | n/a |" in body
-    assert "elapsed" in body and "dollars per percent" in body

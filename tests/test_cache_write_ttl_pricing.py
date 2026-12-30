@@ -14,7 +14,8 @@ SONNET45 = "claude-sonnet-4-5"   # whole request at premium over 200k
 
 
 def _cost(model, **usage):
-    return pricing._calculate_entry_cost(model, usage, mode="calculate")
+    return pricing._calculate_entry_cost(
+        model, usage, mode="calculate", request_at=None)
 
 
 def test_all_1h_prices_at_2x_base_input():
@@ -197,7 +198,8 @@ _CRSPEC.loader.exec_module(cache_report)
 
 def _dollars(cc, cr, h):
     return cache_report._compute_entry_cache_dollars(
-        OPUS5, cc, cr, input_tokens=0, pricing=pricing.CLAUDE_MODEL_PRICING, cache_1h_tokens=h)
+        OPUS5, cc, cr, input_tokens=0, pricing=pricing.CLAUDE_MODEL_PRICING, cache_1h_tokens=h,
+        request_at=None)
 
 
 def test_wasted_uses_the_1h_rate_for_the_1h_portion():
@@ -214,7 +216,8 @@ def test_wasted_is_unchanged_for_an_all_5m_entry():
 
 def test_wasted_is_unchanged_when_the_split_is_unknown():
     baseline = cache_report._compute_entry_cache_dollars(
-        OPUS5, 1_000_000, 0, input_tokens=0, pricing=pricing.CLAUDE_MODEL_PRICING)
+        OPUS5, 1_000_000, 0, input_tokens=0, pricing=pricing.CLAUDE_MODEL_PRICING,
+        request_at=None)
     assert _dollars(1_000_000, 0, None) == baseline
 
 
@@ -380,7 +383,7 @@ def test_usage_entry_from_joined_carries_the_split(tmp_path, monkeypatch):
     ue = mod._usage_entry_from_joined(_joined_1h_entry(mod, 60_000))
     assert ue.usage["cache_creation_1h_input_tokens"] == 60_000
     assert pricing._calculate_entry_cost(
-        OPUS5, ue.usage, mode="calculate") == _expected_1h(100_000, 60_000)
+        OPUS5, ue.usage, mode="calculate", request_at=None) == _expected_1h(100_000, 60_000)
 
 
 def test_usage_entry_from_joined_omits_the_key_when_split_unknown(tmp_path, monkeypatch):

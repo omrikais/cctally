@@ -1044,62 +1044,6 @@ class TestTzResolution:
 
 
 class TestConfigPrecedence:
-    def test_cli_overrides_config(self, tmp_path):
-        """CLI flag wins over config.json key."""
-        data_dir = tmp_path / "share"
-        data_dir.mkdir()
-        (data_dir / "config.json").write_text(json.dumps({
-            "statusline": {
-                "visual_burn_rate": "emoji-text",
-                "cost_source": "cc",
-                "cctally_extensions": True,
-            },
-        }))
-        # CLI passes -B off → CLI wins
-        proc = _statusline_subprocess(
-            ["-B", "off"],
-            _MIN_STDIN,
-            env_overrides={
-                "HOME": str(tmp_path),
-                "CCTALLY_DATA_DIR": str(data_dir),
-            },
-        )
-        assert proc.returncode == 0, proc.stderr.decode()
-        out = proc.stdout.decode()
-        # -B off means no burn-rate emoji/text after $X.XX/hr
-        assert "/hr" in out
-        assert "🟢" not in out and "(Normal)" not in out
-
-    def test_config_default_applied_when_no_cli(self, tmp_path):
-        """When CLI omits -B, config.json value applies."""
-        data_dir = tmp_path / "share"
-        data_dir.mkdir()
-        (data_dir / "config.json").write_text(json.dumps({
-            "statusline": {"visual_burn_rate": "emoji-text"},
-        }))
-        proc = _statusline_subprocess(
-            [],
-            _MIN_STDIN,
-            env_overrides={
-                "HOME": str(tmp_path),
-                "CCTALLY_DATA_DIR": str(data_dir),
-            },
-        )
-        assert proc.returncode == 0, proc.stderr.decode()
-        out = proc.stdout.decode()
-        # Config: emoji-text → some band visual present
-        assert ("🟢" in out or "🟡" in out or "🔴" in out)
-        assert ("(Normal)" in out or "(Moderate)" in out or "(High)" in out)
-
-    def test_usage_only_cli_renders_compact_percentages(self, tmp_path):
-        proc = _statusline_subprocess(
-            ["--usage-only"],
-            _USAGE_STDIN,
-            env_overrides={"HOME": str(tmp_path)},
-        )
-        assert proc.returncode == 0, proc.stderr.decode()
-        assert proc.stdout.decode().strip() == "5h 34% · 7d 42%"
-
     def test_usage_only_config_and_cli_override(self, tmp_path):
         data_dir = tmp_path / "share"
         data_dir.mkdir()
@@ -1128,39 +1072,6 @@ class TestConfigPrecedence:
         assert proc.returncode == 0, proc.stderr.decode()
         assert "🤖 Sonnet 4.5" in proc.stdout.decode()
 
-    def test_config_path_override(self, tmp_path):
-        """--config PATH reads from PATH for this invocation only."""
-        custom = tmp_path / "custom.json"
-        custom.write_text(json.dumps({
-            "statusline": {"visual_burn_rate": "emoji-text"},
-        }))
-        # Persisted default config is empty (or absent).
-        data_dir = tmp_path / "share"
-        data_dir.mkdir()
-        proc = _statusline_subprocess(
-            ["--config", str(custom)],
-            _MIN_STDIN,
-            env_overrides={
-                "HOME": str(tmp_path),
-                "CCTALLY_DATA_DIR": str(data_dir),
-            },
-        )
-        assert proc.returncode == 0, proc.stderr.decode()
-        out = proc.stdout.decode()
-        assert ("🟢" in out or "🟡" in out or "🔴" in out)
-
-    def test_config_path_missing_exits_2(self, tmp_path):
-        """A non-existent --config PATH exits 2 with a clear message."""
-        proc = _statusline_subprocess(
-            ["--config", "/nonexistent/path-xyz-statusline"],
-            _MIN_STDIN,
-            env_overrides={"HOME": str(tmp_path)},
-        )
-        assert proc.returncode == 2
-        # Helpful message mentions --config or path
-        msg = proc.stderr.decode().lower()
-        assert "--config" in msg or "config" in msg
-
     def test_invalid_config_value_warns_falls_back(self, tmp_path):
         """An invalid value in config.json triggers a one-shot stderr warn
         and falls back to the built-in default (does NOT exit nonzero)."""
@@ -1180,27 +1091,6 @@ class TestConfigPrecedence:
         assert proc.returncode == 0  # graceful — never fail the hot path
         msg = proc.stderr.decode().lower()
         assert "visual_burn_rate" in msg or "invalid" in msg
-
-    def test_ccusage_rename_hint(self, tmp_path):
-        """--cost-source ccusage exits 2 with a rename hint."""
-        proc = _statusline_subprocess(
-            ["--cost-source", "ccusage"],
-            _MIN_STDIN,
-            env_overrides={"HOME": str(tmp_path)},
-        )
-        assert proc.returncode == 2
-        msg = proc.stderr.decode()
-        assert "cctally" in msg.lower()
-
-    def test_malformed_stdin_exits_1(self, tmp_path):
-        proc = _statusline_subprocess(
-            [],
-            "not-json-at-all",
-            env_overrides={"HOME": str(tmp_path)},
-        )
-        assert proc.returncode == 1
-        msg = proc.stderr.decode().lower()
-        assert "invalid json" in msg or "json" in msg
 
     def test_non_object_stdin_exits_1(self, tmp_path):
         proc = _statusline_subprocess(

@@ -38,6 +38,7 @@ import type {
 const SET_COMMAND: Record<SourceName, string> = {
   claude: 'cctally budget set <amount>',
   codex: 'cctally budget set <amount> --vendor codex',
+  antigravity: 'cctally budget set <amount> --vendor antigravity',
 };
 
 // A deliberate divergence from the CLI string (§4.6): `cctally budget` prints

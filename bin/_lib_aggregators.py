@@ -153,6 +153,7 @@ def _fold_entry(acc: dict[str, Any], entry: UsageEntry, mode: str = "auto") -> N
     cr = int(usage.get("cache_read_input_tokens", 0) or 0)
     cost = _calculate_entry_cost(
         entry.model, usage, mode=mode, cost_usd=entry.cost_usd,
+        request_at=entry.timestamp,
     )
     acc["input"] += inp
     acc["output"] += out
@@ -939,7 +940,10 @@ def _aggregate_claude_sessions(
             cache_1h_tokens=getattr(entry, "cache_1h_tokens", None),
             speed=getattr(entry, "speed", None),
         )
-        cost = _calculate_entry_cost(entry.model, usage, mode=mode, cost_usd=entry.cost_usd)
+        cost = _calculate_entry_cost(
+            entry.model, usage, mode=mode, cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
+        )
 
         sess["input"] += entry.input_tokens
         sess["cache_create"] += entry.cache_creation_tokens

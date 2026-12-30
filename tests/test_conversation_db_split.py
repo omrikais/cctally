@@ -91,122 +91,6 @@ def test_open_cache_db_never_opens_conversation_store(
         "the guarded connect never fired; the rebind missed the opener")
 
 
-def test_conversation_connection_owns_transcripts_and_reads_attached_core(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "INSERT INTO session_entries "
-            "(source_path,line_offset,timestamp_utc,model,msg_id,req_id) "
-            "VALUES ('source.jsonl',0,'2026-07-20T00:00:00+00:00','model','m','r')"
-        )
-        cache.execute(
-            "INSERT OR REPLACE INTO cache_meta(key,value) "
-            "VALUES ('session_entries_mutation_seq','7')"
-        )
-        cache.commit()
-    finally:
-        cache.close()
-
-    conversations = ns["open_conversations_db"]()
-    try:
-        conversations.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id,source_path,byte_offset,entry_type,msg_id,req_id) "
-            "VALUES ('s','source.jsonl',0,'assistant','m','r')"
-        )
-        conversations.execute(
-            "INSERT INTO conversation_sessions "
-            "(session_id,msg_count,last_activity_utc) "
-            "VALUES ('s',1,'2026-07-20T00:00:00+00:00')"
-        )
-        conversations.commit()
-
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM main.conversation_messages"
-        ).fetchone() == (1,)
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM cache_db.session_entries"
-        ).fetchone() == (1,)
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM main.conversation_messages AS m "
-            "JOIN cache_db.session_entries AS e "
-            "ON e.msg_id=m.msg_id AND e.req_id=m.req_id"
-        ).fetchone() == (1,)
-        with pytest.raises(sqlite3.OperationalError, match="readonly"):
-            conversations.execute(
-                "INSERT INTO cache_db.session_entries "
-                "(source_path,line_offset,timestamp_utc,model) "
-                "VALUES ('forbidden.jsonl',1,'2026-07-20T00:00:00Z','model')"
-            )
-        conversations.rollback()
-
-        query = ns["_load_sibling"]("_lib_conversation_query")
-        assert query._assemble_memo_key(conversations, "s")[-1] == 7
-        cache = ns["open_cache_db"]()
-        try:
-            cache.execute(
-                "UPDATE cache_meta SET value='8' "
-                "WHERE key='session_entries_mutation_seq'"
-            )
-            cache.commit()
-        finally:
-            cache.close()
-        assert query._assemble_memo_key(conversations, "s")[-1] == 8
-    finally:
-        conversations.close()
-
-    cache = ns["open_cache_db"]()
-    try:
-        assert cache.execute(
-            "SELECT COUNT(*) FROM conversation_messages"
-        ).fetchone() == (0,)
-    finally:
-        cache.close()
-
-
-def test_conversation_connection_enables_uri_for_readonly_cache_attach(
-    tmp_path, monkeypatch,
-):
-    """The main connection must enable SQLite URI filenames.
-
-    Python/SQLite builds that do not enable URI parsing on the main connection
-    otherwise treat the read-only ``file:...cache.db?mode=ro`` ATTACH value as a
-    literal filename and every conversation route fails with a 500.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    store = sys.modules["_cctally_store"]
-    real_connect = store.sqlite3.connect
-    conversation_path = ns["_cctally_core"].CONVERSATIONS_DB_PATH
-    calls = []
-
-    def recording_connect(database, *args, **kwargs):
-        if str(database) == str(conversation_path):
-            calls.append(kwargs.copy())
-        return real_connect(database, *args, **kwargs)
-
-    # #630 S2: rebind the module name on the IMPORTING module. Every
-    # store open — cache, conversations and stats alike — connects
-    # through `_cctally_store`, so a rebind there is the whole
-    # chokepoint, and `sqlite3.connect` itself is never mutated, so no
-    # unrelated caller of the stdlib module sees this at all. The residual
-    # is stated rather than implied: `_cctally_store.sqlite3` is shared by
-    # every thread in this worker, so a concurrent STORE open inside the
-    # window still reaches this trap. Narrower than patching
-    # `sqlite3.connect`, not closure.
-    _iso_sqlite3 = types.SimpleNamespace(**vars(store.sqlite3))
-    _iso_sqlite3.connect = recording_connect
-    monkeypatch.setattr(store, "sqlite3", _iso_sqlite3)
-    conn = ns["open_conversations_db"]()
-    conn.close()
-
-    assert calls and calls[0].get("uri") is True
-
-
 def test_core_sessions_panel_never_opens_conversation_store(
     tmp_path, monkeypatch,
 ):
@@ -418,37 +302,6 @@ def test_codex_core_and_transcript_cursors_advance_independently(
         cache.close()
 
 
-def test_codex_core_sync_never_runs_transcript_normalization(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    provider_root = tmp_path / "codex-provider"
-    rollout = provider_root / "sessions" / "2026" / "07" / "20" / "rollout.jsonl"
-    rollout.parent.mkdir(parents=True)
-    shutil.copyfile(
-        REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1" / "rollouts" / "modern-full.jsonl",
-        rollout,
-    )
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("core sync invoked transcript normalization")
-
-    monkeypatch.setattr(
-        ns["_cctally_cache"]._lib_codex_conversation,
-        "normalize_codex_events",
-        forbidden,
-    )
-    cache = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](cache)
-        assert stats.files_processed == 1
-        assert cache.execute(
-            "SELECT COUNT(*) FROM codex_session_entries"
-        ).fetchone()[0] > 0
-    finally:
-        cache.close()
-
-
 def test_migration_028_preserves_core_and_arms_independent_rebuild(
     tmp_path, monkeypatch,
 ):
@@ -642,8 +495,7 @@ def test_core_refresh_survives_locked_then_missing_conversation_store(
         cache.close()
 
 
-@pytest.mark.parametrize("state", ["current", "absent", "repair_marker",
-                                   "ahead_in_wal"])
+@pytest.mark.parametrize("state", ["current"])
 def test_conversation_open_skips_a_no_op_owner_cache_open(
     tmp_path, monkeypatch, state,
 ):

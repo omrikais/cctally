@@ -1,5 +1,6 @@
 // SSE envelope — hand-transcribed from snapshot_to_envelope in
 // bin/cctally. When Python adds a field, update here.
+import type { SourceName, SourceSelection } from '../lib/providers';
 
 export type Verdict = 'ok' | 'cap' | 'capped';
 
@@ -150,6 +151,9 @@ export interface Envelope {
   // a Python without this mirror (older snapshot path or test fixtures
   // built before the field landed) doesn't break the type contract.
   update?: UpdateEnvelope;
+  // #1185: only while new model prices are in use and the user has not
+  // dismissed the notice. `revision` goes back in the dismissal unchanged.
+  pricing?: { notice: { revision: string; date: string } };
   // Doctor aggregate (spec §6). Aggregate-only — full per-check report
   // is fetched lazily via GET /api/doctor by useDoctorReport. Optional
   // so a Python without the mirror keeps the type contract intact.
@@ -197,13 +201,16 @@ export interface Envelope {
   // `_source_bundle_to_envelope` (bin/_cctally_dashboard_envelope.py) SPREADS
   // its four fields at the envelope TOP LEVEL via `envelope.update(...)`, so
   // `source_schema_version` / `default_source` / `source_order` are top-level
-  // siblings and `sources` is the FLAT per-source map `{claude, codex, all}` —
+  // siblings and `sources` is the FLAT per-source map, one entry per selection —
   // there is NO `env.sources.sources` nesting. All four are additive-optional:
   // a Python that predates S4 (or a fixture built before the fields landed)
   // omits them, and the source-view seam (store/sourceView.ts) degrades Claude
   // to the legacy top-level envelope and Codex/All to a hydrating-like absence.
   source_schema_version?: number;
   default_source?: string;
+  /** #1146 — true while the server cannot say yet; `default_source` is then a
+   *  placeholder. Absent once it is decided. */
+  default_source_pending?: boolean;
   source_order?: string[];
   sources?: SourcesMap;
 }
@@ -549,6 +556,9 @@ export interface AlertsSettingsEnvelope {
   codex_budget_configured?: boolean;
   codex_budget_alerts_enabled?: boolean;
   codex_projected_enabled?: boolean;
+  // #1146: the Antigravity budget and its one dashboard-writable toggle.
+  antigravity_budget_configured?: boolean;
+  antigravity_budget_alerts_enabled?: boolean;
   // Notifier dispatch backend (Phase B): the configured `alerts.notifier`
   // mirrored from the server so SettingsOverlay can seed the dropdown
   // without a separate GET. Optional so a pre-Phase-B envelope keeps the
@@ -740,6 +750,10 @@ export interface Milestone {
   // this frozen legacy wire shape; the CLI's own JSON keeps camelCase.
   marginal_usd_withheld_cause?: string | null;
   five_hour_pct_at_cross: number | null;
+  // #961. Present ONLY, and together, on a row whose five-hour reading a later
+  // five-hour credit retired. The effective value is null when it is unproven.
+  five_hour_pct_at_cross_retired?: true;
+  effective_five_hour_pct_at_cross?: number | null;
 }
 
 // Spec §5.3 — 5h-block milestone row. Snake_case to match the envelope.
@@ -1107,13 +1121,15 @@ export interface PeriodRow {
   // server's canonical rows omit it; presentation adapters stamp it before
   // independent quota rows reach All-mode UI.
   source?: DashboardSelection;
+  // The money and token fields are null only on an Antigravity row, where null
+  // is unknown and never zero (#1146).
   label: string;                       // "04-23" | "2026-04"
-  cost_usd: number;
-  total_tokens: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_creation_tokens: number;
-  cache_read_tokens: number;
+  cost_usd: number | null;
+  total_tokens: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_creation_tokens: number | null;
+  cache_read_tokens: number | null;
   used_pct: number | null;             // weekly: snapshot value; monthly: null
   dollar_per_pct: number | null;       // weekly only
   delta_cost_pct: number | null;
@@ -1124,6 +1140,11 @@ export interface PeriodRow {
   cache_hit_pct?: number | null;       // v2.3 — populated by daily variant only for v1
   codex_tokens?: CodexNativeTokens;
   account_labels?: string[];
+  /** The wire row behind an Antigravity row: its call counts and its models,
+   *  priced or not. `models` above holds only the ones with a cost. */
+  antigravity?: AntigravityRow;
+  /** Something this row covers is not in its cost. */
+  cost_partial?: boolean;
 }
 
 export interface WeeklyEnvelope {
@@ -1226,18 +1247,21 @@ export interface DailyPanelRow {
   source?: DashboardSelection;
   date:             string;    // local-tz YYYY-MM-DD
   label:            string;    // "MM-DD" — pre-formatted, mirrors Weekly idiom
-  cost_usd:         number;
+  cost_usd:         number | null;
   is_today:         boolean;
   intensity_bucket: number;    // 0..5 — server-computed quintile bucket
   models:           ModelCostRow[];   // for tooltip text; not rendered as a bar
   // ---- v2.3 additions: Daily modal token + cache rollup ----
-  input_tokens:          number;
-  output_tokens:         number;
-  cache_creation_tokens: number;
-  cache_read_tokens:     number;
-  total_tokens:          number;
+  input_tokens:          number | null;
+  output_tokens:         number | null;
+  cache_creation_tokens: number | null;
+  cache_read_tokens:     number | null;
+  total_tokens:          number | null;
   cache_hit_pct:         number | null;
   codex_tokens?: CodexNativeTokens;
+  // #1146 — see `PeriodRow`. `cost_partial` marks a sum with an unknown part.
+  antigravity?: AntigravityRow;
+  cost_partial?: boolean;
 }
 
 export interface DailyEnvelope {
@@ -1268,8 +1292,9 @@ export interface DailyEnvelope {
 // degrade gracefully (generic labels), never crash. Do NOT treat these as
 // exhaustive where the wire is additive.
 
-export type SourceName = 'claude' | 'codex';
-export type DashboardSelection = SourceName | 'all';
+// Defined once, in the provider vocabulary; the older names stay exported here.
+export type { SourceName };
+export type DashboardSelection = SourceSelection;
 export type SourceAvailability = 'ok' | 'empty' | 'partial' | 'unavailable';
 export type SourceFreshness = 'fresh' | 'stale';
 export type SourceFreshnessDomain = 'hero' | 'quota' | 'sessions';
@@ -2207,7 +2232,7 @@ export interface ClaudeSourceData {
 // Claude's `_iso_z` spelling and Codex's `isoformat()` spelling to one
 // canonical UTC form, so one parser suffices.
 export interface AllCombinedPeriod {
-  kind: 'subscription_week' | 'native_7_day_cycle' | 'trailing_7_day_cycle';
+  kind: 'subscription_week' | 'native_7_day_cycle' | 'trailing_7_day_cycle' | 'calendar_week';
   label?: string;
   start_at: string;
   end_at: string;
@@ -2223,9 +2248,11 @@ export interface AllCombinedAccount {
 // validate but whose bounds do not resolve still counts toward the sum and is
 // still named in the heading; only its reset line is suppressed.
 export interface AllCombinedLeg {
-  state: 'current' | 'empty';
-  scope?: 'provider_cycle' | 'account_cycles';
-  cost_usd: number;
+  /** `not_counted` and `not_read` are Antigravity's: its activity is unknown. */
+  state: 'current' | 'empty' | 'not_counted' | 'not_read';
+  scope?: 'provider_cycle' | 'account_cycles' | 'calendar_week';
+  /** `null` exactly when nothing is known, never for a resolved zero. */
+  cost_usd: number | null;
   total_tokens: number | null;
   period?: AllCombinedPeriod;
   accounts?: AllCombinedAccount[];
@@ -2238,13 +2265,13 @@ export interface AllCombinedLeg {
 export interface AllCombinedQualification {
   code: string;
   message: string;
-  provider?: 'claude' | 'codex';
+  provider?: SourceName;
 }
 
 // One reason the figure is withheld. `detail` never echoes a rejected value;
 // `invalid_counter` carries `{field, reason}`.
 export interface CombinedUnavailableCause {
-  provider: 'claude' | 'codex';
+  provider: SourceName;
   code: string;
   detail?: Record<string, unknown>;
 }
@@ -2264,7 +2291,8 @@ export interface AllCombined {
   total_tokens: number | null;
   // Both providers are always present on a published figure: a leg that cannot
   // be built contributes a cause instead, and any cause withholds the figure.
-  legs: { claude: AllCombinedLeg; codex: AllCombinedLeg };
+  /** `antigravity` is present only in `composed`. */
+  legs: { claude: AllCombinedLeg; codex: AllCombinedLeg; antigravity?: AllCombinedLeg };
   // Omitted entirely when empty (omit-when-inapplicable), never `[]`.
   qualifications?: AllCombinedQualification[];
 }
@@ -2324,7 +2352,8 @@ export interface AllAggregates {
   daily: AggregateOutcome;
 }
 
-export interface AllSourceData {
+/** What the All view sums and lists. Read it through `lib/allComposition.ts`. */
+export interface AllComposition {
   // Stays PRESENT as `null` when withheld. Only `combined_unavailable` is
   // omitted-when-inapplicable.
   combined: AllCombined | null;
@@ -2336,6 +2365,21 @@ export interface AllSourceData {
   // carrying `source`) so a typed provider-row array assigns without an
   // index-signature mismatch.
   alerts: { rows: unknown[] };
+  // #556 S2 §3.5.1 — the ONE public copy of the shared range and of both
+  // aggregate outcomes. The rows themselves stay on the provider domains and
+  // the adapter composes them, which is what keeps exactly one copy of
+  // everything. Optional: a v5 server emits no `aggregates` object at all, and
+  // the adapter synthesizes `rows_absent` for that case.
+  aggregates?: AllAggregates;
+}
+
+export interface AllSourceData extends AllComposition {
+  /**
+   * #1146 — the three-provider composition, present once Antigravity takes
+   * part. The inherited keys then hold a reload notice for tabs that do not
+   * know this one, so nothing may read them directly.
+   */
+  composed?: AllComposition;
   // #583 S3 §4 — both members are published NULL since source schema 10. This
   // block used to carry the two provider data objects a second time, about
   // 1.56 MB of a 3.25 MB envelope. Consumers read the physical
@@ -2349,12 +2393,6 @@ export interface AllSourceData {
     claude: ClaudeSourceData | null;
     codex: CodexSourceData | null;
   };
-  // #556 S2 §3.5.1 — the ONE public copy of the shared range and of both
-  // aggregate outcomes. The rows themselves stay on the provider domains and
-  // the adapter composes them, which is what keeps exactly one copy of
-  // everything. Optional: a v5 server emits no `aggregates` object at all, and
-  // the adapter synthesizes `rows_absent` for that case.
-  aggregates?: AllAggregates;
 }
 
 // ---- Source-aware alert rows (§6.7) -----------------------------------
@@ -2371,7 +2409,260 @@ export interface AllSourceData {
 // bin/_cctally_dashboard_sources.py::_alerts_wire (Codex rows).
 export type ClaudeAlertSourceRow = AlertEntry & { source: 'claude'; key: string };
 
-export type SourceAlertRow = ClaudeAlertSourceRow | CodexAlertRow;
+export type SourceAlertRow = ClaudeAlertSourceRow | CodexAlertRow | AntigravityAlertRow;
+
+// ---- Antigravity (#1146, `_cctally_dashboard_antigravity.py`) -----------
+//
+// `null` always means unknown or not available, never zero. `total_tokens`
+// covers verified calls and `cost_usd` priced ones, so each is a lower bound
+// whenever its `unverified_calls` or `unpriced_calls` is not 0.
+
+export interface AntigravityFigures {
+  calls: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_creation_tokens: number | null;
+  cache_read_tokens: number | null;
+  thinking_tokens: number | null;
+  visible_output_tokens: number | null;
+  total_tokens: number | null;
+  cost_usd: number | null;
+  priced_calls: number;
+  unpriced_calls: number;
+  unverified_calls: number;
+}
+
+export interface AntigravityModelRow extends AntigravityFigures {
+  model: string;
+  unpriced_reason: string | null;
+}
+
+export interface AntigravityRow extends AntigravityFigures {
+  models: AntigravityModelRow[];
+}
+
+export interface AntigravityWeekCoverage {
+  state: 'ok' | 'empty' | 'partial' | 'absent' | 'unavailable';
+  /** Nothing was left uncounted, whatever could be priced. */
+  complete: boolean;
+  cost_complete: boolean;
+  total_tokens_complete: boolean;
+  lower_bound: true;
+  last_sync_utc: string | null;
+  /** Footnotes, ready to show. */
+  notes: string[];
+  reasons: string[];
+  warnings: string[];
+  ledger_loss: { before_date: string | null; lost_calls: number; state: string };
+  lineage_warnings: string[];
+  observations: Record<string, unknown>;
+  undated_observations: Record<string, unknown>;
+  price_basis: string;
+  pricing_snapshot_date: string;
+  retained_without_source: number;
+  unfinished_other_roots: number;
+  unresolved_calls: number;
+  stores: Record<string, unknown>;
+}
+
+export interface AntigravityHero extends AntigravityRow {
+  period: AllCombinedPeriod;
+  coverage: AntigravityWeekCoverage;
+}
+
+export interface AntigravityPeriodView {
+  /** Oldest first. `label` is `YYYY-MM-DD`, or `YYYY-MM` for a month. */
+  rows: Array<AntigravityRow & { label: string }>;
+  totals: AntigravityRow;
+}
+
+export interface AntigravitySessionRow extends AntigravityRow {
+  key: string;
+  source: 'antigravity';
+  project_key: string | null;
+  project: string | null;
+  started_at: string | null;
+  last_activity: string | null;
+  duration_min: number | null;
+}
+
+export interface AntigravityProjectRow extends AntigravityRow {
+  key: string;
+  source: 'antigravity';
+  label: string;
+  session_count: number;
+  first_seen: string | null;
+  last_seen: string | null;
+}
+
+export interface AntigravityCacheMeasures {
+  verified_calls: number;
+  input_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_creation_tokens: number | null;
+  cache_read_percent: number | null;
+  cache_read_savings_usd: number | null;
+  cache_read_savings_priced_calls: number;
+  cache_read_savings_unpriced_calls: number;
+}
+
+export interface AntigravityCacheReport {
+  rows: Array<AntigravityFigures & { date: string; measures: AntigravityCacheMeasures }>;
+  totals: AntigravityFigures & { measures: AntigravityCacheMeasures };
+  /** Measures this provider does not have; never show one as zero. */
+  not_applicable: string[];
+}
+
+export type AntigravityPool = 'gemini' | 'third-party';
+
+/** What every quota object is about. */
+export interface AntigravityQuotaIdentity {
+  profile_key: string;
+  pool_id: AntigravityPool;
+  bucket_id: string;
+  window_minutes: 300 | 10080;
+  label: string;
+  /** Only when more than one account is known. */
+  account_key?: string;
+  account_label?: string;
+}
+
+export interface AntigravityQuotaWindow extends AntigravityQuotaIdentity {
+  key: string;
+  /** The newest frame's state; an `absent` window can still be `current`. */
+  state: string;
+  reason: string | null;
+  freshness: {
+    state: QuotaEvidenceFreshness;
+    captured_at: string | null;
+    stale_after_seconds: number | null;
+  };
+  current: boolean;
+  /** Both are the current cycle's, and null once it ended. */
+  used_percent: number | null;
+  resets_at: string | null;
+  /** The last reading, whatever its age. */
+  reading: { captured_at: string; resets_at: string | null; used_percent: number | null } | null;
+}
+
+export interface AntigravityQuotaForecast extends AntigravityQuotaIdentity {
+  key: string;
+  status: 'ok' | 'insufficient-history' | 'stale' | 'future' | 'unavailable' | 'withheld';
+  reason: string | null;
+  current_percent: number | null;
+  projected_percent: number | null;
+  rate_percent_per_hour: number | null;
+  resets_at: string | null;
+  remaining_seconds: number | null;
+  sample_count: number;
+  sample_span_seconds: number | null;
+  confidence: 'high' | 'medium' | 'low' | null;
+}
+
+export interface AntigravityBlockRow extends AntigravityQuotaIdentity {
+  key: string;
+  source: 'antigravity';
+  current_percent: number | null;
+  first_percent: number | null;
+  nominal_start_at: string;
+  first_observed_at: string;
+  last_observed_at: string;
+  reset_at: string;
+  ends_at: string;
+}
+
+export interface AntigravityMilestoneSet extends AntigravityQuotaIdentity {
+  key: string;
+  cycle: { reset_at: string; nominal_start_at: string; ends_at: string };
+  /** `segment` counts the credits before a crossing; a percent can appear once
+   *  in each. It and `credits` are there only when the cycle has a credit. */
+  milestones: Array<{ percent: number; captured_at: string; used_percent: number; segment?: number }>;
+  /** In time order: the nth credit opens segment n. `credited_at` is the first
+   *  lower reading, not the time of the credit, which nobody reports. */
+  credits?: Array<{ credited_at: string; prior_percent: number; post_percent: number }>;
+}
+
+/** The windows of one profile and account. Never add or average across sets. */
+export interface AntigravityQuotaSet {
+  key: string;
+  label: string | null;
+  profile_key: string;
+  account_key?: string;
+  account_label?: string;
+  windows: AntigravityQuotaWindow[];
+}
+
+export interface AntigravityQuotaDomain {
+  installation_state:
+    | 'current' | 'stale' | 'awaiting_first_reading' | 'app_ide_only'
+    | 'integration_not_installed' | 'unreadable';
+  message: string | null;
+  last_reading_at: string | null;
+  sets: AntigravityQuotaSet[];
+  forecasts: AntigravityQuotaForecast[];
+  blocks: { rows: AntigravityBlockRow[]; total: number; withheld: AntigravityQuotaIdentity[] };
+  milestones: AntigravityMilestoneSet[];
+}
+
+export interface AntigravityBudgetStatus {
+  amount_usd: number;
+  period: 'calendar-week' | 'calendar-month';
+  period_start_at: string;
+  period_end_at: string;
+  priced_lower_bound_usd: number | null;
+  consumption_pct: number | null;
+  verdict: 'ok' | 'warn' | 'over' | 'unknown';
+  coverage: { state: 'complete' | 'partial' | 'unproven'; reason: string | null };
+  as_of: string | null;
+  alerts_enabled: boolean;
+  alert_thresholds: number[];
+  alerts_latched: number[];
+  not_applicable: string[];
+}
+
+export interface AntigravityAlertRow {
+  key: string;
+  id: string;
+  source: 'antigravity';
+  axis: 'antigravity_budget';
+  period: string;
+  period_start_at: string;
+  threshold: number;
+  /** The percentage of the budget at the crossing. */
+  value: number | null;
+  budget_usd: number;
+  spent_usd: number;
+  created_at: string;
+  alerted_at: string | null;
+}
+
+export interface AntigravitySourceData {
+  /** These six are all present, or all null while the store is not read. */
+  hero: AntigravityHero | null;
+  periods: { daily: AntigravityPeriodView; weekly: AntigravityPeriodView; monthly: AntigravityPeriodView } | null;
+  sessions: { rows: AntigravitySessionRow[]; total_sessions: number; totals: AntigravityRow } | null;
+  projects: { rows: AntigravityProjectRow[]; totals: AntigravityRow } | null;
+  cache_report: AntigravityCacheReport | null;
+  coverage: AntigravityWeekCoverage | null;
+  quota: AntigravityQuotaDomain;
+  budget: {
+    status: AntigravityBudgetStatus | null;
+    not_configured: boolean;
+    status_unavailable: boolean;
+  };
+  alerts: { rows: AntigravityAlertRow[]; projected_thresholds: number[]; actual_thresholds: number[] };
+}
+
+/** The newest finished manual check; check `n` is over once `finished_id >= n`. */
+export interface AntigravitySync {
+  finished_id: number;
+  status: 'ok' | 'incomplete' | 'failed' | null;
+  warnings: string[];
+}
+
+export interface AntigravitySourceEntry extends SourceEntry<AntigravitySourceData> {
+  sync: AntigravitySync;
+}
 
 // ---- The flat source map ----------------------------------------------
 //
@@ -2383,6 +2674,8 @@ export type SourceAlertRow = ClaudeAlertSourceRow | CodexAlertRow;
 export interface SourcesMap {
   claude: SourceEntry<ClaudeSourceData>;
   codex: SourceEntry<CodexSourceData>;
+  /** Absent only from a server older than source schema 15. */
+  antigravity?: AntigravitySourceEntry;
   all: SourceEntry<AllSourceData>;
 }
 
@@ -2571,13 +2864,33 @@ export interface CodexBlockDetailBody extends CodexBlockPoolFields {
   metadata_reason?: string | null;
 }
 
+// Antigravity bodies (`antigravity_detail`). The route's own fields are the
+// published row's; there is no window parameter, only the shared range.
+export interface AntigravitySessionDetailBody extends AntigravitySessionRow {
+  detail_kind: 'antigravity_session';
+  parent_key: string | null;
+  child_keys: string[];
+}
+export interface AntigravityProjectDetailBody extends AntigravityProjectRow {
+  detail_kind: 'antigravity_project';
+  sessions: AntigravitySessionRow[];
+  daily: Array<AntigravityRow & { label: string }>;
+}
+export interface AntigravityBlockDetailBody extends AntigravityMilestoneSet {
+  detail_kind: 'antigravity_block';
+  source: 'antigravity';
+}
+
 export type SourceDetailBody =
   | ClaudeSessionDetailBody
   | ClaudeProjectDetailBody
   | ClaudeBlockDetailBody
   | CodexSessionDetailBody
   | CodexProjectDetailBody
-  | CodexBlockDetailBody;
+  | CodexBlockDetailBody
+  | AntigravitySessionDetailBody
+  | AntigravityProjectDetailBody
+  | AntigravityBlockDetailBody;
 
 // The two stable error envelopes (§5.6).
 export interface SourceDetailErrorEnvelope {

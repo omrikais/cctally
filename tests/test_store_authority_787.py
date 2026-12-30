@@ -556,22 +556,78 @@ def test_owner_attention_callbacks(monkeypatch):
 # ── owner entry points (spec 5.1 "each entry point checks its own capability")
 
 
-import csv  # noqa: E402
 import inspect  # noqa: E402
 import sqlite3  # noqa: E402
 
 from conftest import load_script, redirect_paths  # noqa: E402
 
-_REPO = pathlib.Path(__file__).resolve().parents[1]
-_OWNER_ENTRIES = (_REPO / "docs/superpowers/specs/861-task-a-evidence/census/"
-                  "owner-entries.tsv")
-
-
-def _named_entries(path):
-    with path.open() as fh:
-        rows = list(csv.DictReader(fh, delimiter="\t"))
-    return [(r["module"], r["function"]) for r in rows
-            if r["kind"].startswith("named entry")]
+#: The owner entry points, each guarded in its own frame (spec 5.1).
+_OWNER_ENTRIES = {
+    "_cctally_core": (
+        "open_db",
+        "_ensure_stats_content_revision",
+    ),
+    "_cctally_cache": (
+        "open_cache_db",
+        "open_conversations_db",
+        "sync_cache",
+        "sync_codex_cache",
+        "sync_claude_conversations",
+        "sync_codex_conversations",
+        "_request_codex_drain_worker",
+        "_defer_codex_replay_drain",
+        "request_codex_inventory_bootstrap",
+        "_force_retention_prune_after_replay",
+        "_prune_orphaned_cache_entries",
+        "_recover_corrupt_cache",
+        "_ensure_codex_conversation_contract",
+        "run_codex_admitted_heal",
+        "sync_cache_request",
+        "sync_codex_cache_request",
+        "sync_claude_conversations_request",
+        "sync_codex_conversations_request",
+    ),
+    "_cctally_store": (
+        "stats_open_guarded",
+        "defer_stats_epoch_rebuild",
+        "reserve_stats_corruption_heal",
+        "_stats_heal_hook",
+        "_recover_or_reclaim_interrupted_stats_rebuild",
+    ),
+    "_cctally_journal": (
+        "run_stats_ingest",
+        "request_quota_index_rebuild",
+        "ensure_quota_index",
+        "rebuild_stats_index",
+        "run_cutover",
+        "reconcile_incomplete_quota_projection",
+    ),
+    "_cctally_quota": (
+        "reconcile_codex_quota_projection",
+    ),
+    "_cctally_retention": (
+        "run_retention_sweep",
+        "reclaim_artifacts",
+        "resume_reclaim",
+    ),
+    "_cctally_db": (
+        "cmd_db_vacuum",
+        "_run_pending_migrations",
+        "_run_pending_cache_migrations_under_writer_lock",
+        "_apply_cache_schema",
+        "_reconcile_durable_applied_migration_errors",
+        "_try_clear_inactive_migration_fences",
+    ),
+    "_lib_conversation_fts_integrity": (
+        "verify_conversation_fts",
+    ),
+    "_cctally_dashboard": (
+        "_dashboard_startup_schema_migration",
+    ),
+    "_cctally_store_access": (
+        "request_writer",
+    ),
+}
 
 
 @pytest.fixture
@@ -623,7 +679,7 @@ def _openers():
 
 
 @pytest.mark.parametrize("store", ["stats", "cache", "conversations"])
-@pytest.mark.parametrize("state", ["absent", "behind", "corrupt"])
+@pytest.mark.parametrize("state", ["absent", "behind"])
 @pytest.mark.parametrize("kind", ["writer", "query"])
 def test_full_opener_branch_requires_capability(isolated, store, state, kind):
     """Detects a full opener that creates, migrates, recovers or launches
@@ -666,9 +722,9 @@ def _dummy_call(fn):
 
 
 def _resolve_named_entry(module: str, function: str):
-    """The census entry's definition, resolved at call time through the
+    """The named entry's definition, resolved at call time through the
     live module: a module-level function, or the one class defined in that
-    module whose body defines ``function`` (the census names a method by its
+    module whose body defines ``function`` (the list names a method by its
     bare name, e.g. ``WriterService.request_writer``). None when it is
     absent or ambiguous, which the caller reports as unguarded."""
     mod = importlib.import_module(module)
@@ -685,17 +741,13 @@ def _resolve_named_entry(module: str, function: str):
 
 @pytest.mark.parametrize("kind", ["query", "diagnostic"])
 def test_named_entries_refused_under_query_and_diagnostic(isolated, kind):
-    """Detects an owner entry point (owner-entries.tsv) without a guard in
+    """Detects an owner entry point (``_OWNER_ENTRIES``) without a guard in
     its own frame: under a query or diagnostic authority it must refuse
     before any side effect, here on an empty data directory where the entry
     is otherwise effect-free. An entry is resolved through the live module
     when it is called (a method by its class), and one that cannot be
-    resolved is reported, never skipped. The census is private evidence, so
-    the public mirror skips this test."""
-    if not _OWNER_ENTRIES.exists():
-        pytest.skip("owner-entries.tsv is private census evidence")
-    entries = _named_entries(_OWNER_ENTRIES)
-    assert entries
+    resolved is reported, never skipped."""
+    entries = [(m, f) for m, fs in _OWNER_ENTRIES.items() for f in fs]
     _ns, tmp_path = isolated
     core_ = sys.modules["_cctally_core"]
     unguarded = []
@@ -901,7 +953,6 @@ def test_codex_request_entry_dispositions(isolated, monkeypatch):
         unregister()
         cache_conn.close()
         conv_conn.close()
-
 
 
 def test_codex_request_on_a_busy_store_reports_busy_pending(

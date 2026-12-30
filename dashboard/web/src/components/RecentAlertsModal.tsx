@@ -27,10 +27,13 @@ import { PanelReadFailure, PanelReadFailures } from './PanelReadFailure';
 import { PanelSkeleton } from './PanelSkeleton';
 import { failedSources, panelReadState, type ProviderReadState } from '../lib/dashboardPresentation';
 import { ZoneTag } from './ZoneTag';
+import { allProviders } from '../lib/allComposition';
+import { budgetAlertsCopy, QUOTA_ALERTS_NOTE, unreadCopy } from '../lib/antigravity';
 import { rateChangeSummary } from '../lib/quotaCopy';
 import { rateChangeWithheldCopy } from '../lib/withheldCopy';
 import type {
   AlertEntry,
+  AntigravityAlertRow,
   CodexAlertRow,
   MeterRateChangeEntry,
   SourceAlertRow,
@@ -179,6 +182,19 @@ function CodexContextCell({ row }: { row: CodexAlertRow }): JSX.Element {
       {noun}
       {' · '}
       <span className="num">{Math.round(row.value)}% of budget</span>
+    </span>
+  );
+}
+
+function AntigravityContextCell({ row, ctx }: {
+  row: AntigravityAlertRow;
+  ctx: { tz: string; offsetLabel: string };
+}): JSX.Element {
+  return (
+    <span className="alert-context alert-context--budget">
+      {budgetPeriodNoun(row.period)} of {fmt.dateShort(row.period_start_at, ctx)}
+      {' · '}
+      <span className="num">{fmt.usd2(row.budget_usd)}</span> budget
     </span>
   );
 }
@@ -398,6 +414,7 @@ export function RecentAlertsModal(): JSX.Element {
   const ctx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
   const alertsConfig = useSyncExternalStore(subscribeStore, () => getState().alertsConfig);
   const codexQuota = env?.sources?.codex?.data?.quota.summary;
+  const antigravity = env?.sources?.antigravity?.data;
   const claudeThresholds = alertsConfig.weekly_thresholds?.length
     ? alertsConfig.weekly_thresholds
     : [90, 95];
@@ -417,12 +434,19 @@ export function RecentAlertsModal(): JSX.Element {
       ? (scope.scopesSupported && scope.accountKey == null
         ? null
         : codexQuota?.latest_percent ?? null)
-      : null;
+      : activeSource === 'antigravity'
+        // Its dashboard alerts are about its budget, so the gauge is too.
+        ? antigravity?.budget.status?.consumption_pct ?? null
+        : null;
   const weeklyThresholds = activeSource === 'claude'
     ? claudeThresholds
     : activeSource === 'codex'
       ? codexThresholds
-      : [...new Set([...claudeThresholds, ...codexThresholds])].sort((a, b) => a - b);
+      : activeSource === 'antigravity'
+        ? antigravity?.alerts.actual_thresholds ?? []
+        : [...new Set([
+            ...claudeThresholds, ...codexThresholds, ...(antigravity?.alerts.actual_thresholds ?? []),
+          ])].sort((a, b) => a - b);
   const rows = focusedRows.slice(0, ALERTS_MODAL_CAP);
   const showSourceColumn = activeSource === 'all';
   const showAccountColumn = rows.some((row) => alertAccount(row) != null);
@@ -449,18 +473,31 @@ export function RecentAlertsModal(): JSX.Element {
     />
   ) : null;
 
+  const note = activeSource === 'antigravity' || (activeSource === 'all' && allProviders(env).includes('antigravity'))
+    ? <p className="ag-note">{QUOTA_ALERTS_NOTE}</p> : null;
+
   if (rows.length === 0) {
-    const empty = failedSources(reads).length > 0
+    const empty = activeSource === 'antigravity' && antigravity == null
+      ? <div className="panel-empty">{unreadCopy(env?.sources?.antigravity)}</div>
+      : failedSources(reads).length > 0
       ? failures
       : reads.some((read) => read.status === 'loading')
         ? <PanelSkeleton />
-        : <AlertsEmptyGauge source={activeSource} usedPct={usedPct} thresholds={weeklyThresholds} />;
+        : (
+          <AlertsEmptyGauge
+            source={activeSource} usedPct={usedPct} thresholds={weeklyThresholds}
+            withAntigravity={allProviders(env).includes('antigravity')}
+            claudeAlertsOn={alertsConfig.enabled}
+            antigravityCopy={budgetAlertsCopy(antigravity?.budget)}
+          />
+        );
     // A store with a recorded rate transition and no threshold crossing is a
     // real state, and the empty gauge would hide the one thing there IS to
     // report. The gauge still renders, because "no thresholds crossed" is
     // also true and is what it says.
     return (
       <Modal title="Recent alerts" accentClass="accent-amber">
+        {note}
         {rateSection ? <div className="alerts-modal-body">{empty}{rateSection}</div> : empty}
       </Modal>
     );
@@ -469,6 +506,7 @@ export function RecentAlertsModal(): JSX.Element {
   return (
     <Modal title="Recent alerts" accentClass="accent-amber">
       <div className="alerts-modal-body">
+        {note}
         {failures}
         <table className="alerts-table">
           <thead>
@@ -521,10 +559,13 @@ export function RecentAlertsModal(): JSX.Element {
                     </td>
                   )}
                   <td className="alert-cell-cost num">
-                    {isClaude ? <CostCell alert={row} /> : <CodexCostCell />}
+                    {isClaude ? <CostCell alert={row} />
+                      : row.source === 'antigravity' ? fmt.usd2(row.spent_usd) : <CodexCostCell />}
                   </td>
                   <td className="alert-cell-context">
-                    {isClaude ? <ContextCell alert={row} ctx={ctx} /> : <CodexContextCell row={row} />}
+                    {isClaude ? <ContextCell alert={row} ctx={ctx} />
+                      : row.source === 'antigravity' ? <AntigravityContextCell row={row} ctx={ctx} />
+                        : <CodexContextCell row={row} />}
                     {isClaude && <AlertFollowCell alert={row} env={env} />}
                   </td>
                   <td

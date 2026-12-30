@@ -20,6 +20,7 @@ import {
   ACCOUNT_B,
   FRESH_WEEKLY_KEY,
   STALE_WEEKLY_KEY,
+  makeAntigravityEnvelope,
   makeCodexSourceData,
   makeDecoratedCodexSourceData,
   withTwoLiveWeeklyWindows,
@@ -891,7 +892,7 @@ describe('panelReadState (#1179)', () => {
   }
 
   function failWholeProvider(env: Envelope, source: SourceName): Envelope {
-    const entry = env.sources![source];
+    const entry = env.sources![source]!;
     entry.data = null;
     entry.availability = 'unavailable';
     entry.warnings = [{ code: 'source_build_failed', message: 'could not be built' }];
@@ -905,7 +906,7 @@ describe('panelReadState (#1179)', () => {
     accountKey?: string | null,
   ): SourceName[] => failedSources(panelReadState(env, view, panel, accountKey));
 
-  it.each<[string, PanelReadSurface, PanelReadFailures, Record<DashboardSelection, SourceName[]>]>([
+  it.each<[string, PanelReadSurface, PanelReadFailures, Record<Exclude<DashboardSelection, 'antigravity'>, SourceName[]>]>([
     ['a Claude tab list reads the legacy input, All the projection', 'sessions',
       { claude: { retrying: false, legacy: ['sessions'] } },
       { claude: ['claude'], codex: [], all: [] }],
@@ -1072,11 +1073,22 @@ describe('panelReadState (#1179)', () => {
   it('gives a failed provider no figure in the period footer', () => {
     const rows = [{ ...periodRow('2026-07'), source: 'codex' as const }];
 
-    expect(providerLegs(rows, ['claude'])).toEqual([
+    expect(providerLegs(rows, ['claude', 'codex'], ['claude'])).toMatchObject([
       { source: 'claude', label: 'Claude', cost: null },
       { source: 'codex', label: 'Codex', cost: 1 },
     ]);
     // Without a failure an empty provider keeps its measured zero.
-    expect(providerLegs(rows)[0].cost).toBe(0);
+    expect(providerLegs(rows, ['claude', 'codex'])[0].cost).toBe(0);
+  });
+});
+
+// #1146 — the older keys then carry no aggregates, and a reader of those says
+// "reload" on a tab that has nothing to reload.
+describe('the All view with Antigravity', () => {
+  it('keeps its Daily and Projects rows', () => {
+    const env = makeAntigravityEnvelope('participating') as unknown as Envelope;
+    expect(env.sources!.all.data!.aggregates).toBeUndefined();
+    expect(presentationDailyRows(env, 'all').state).toBe('available');
+    expect(presentationProjects(env, 'all').state).toBe('available');
   });
 });

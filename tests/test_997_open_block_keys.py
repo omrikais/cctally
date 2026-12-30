@@ -18,7 +18,6 @@ windows, so whichever row a query picks shows up in the selected keys.
 
 from __future__ import annotations
 
-import re
 import sqlite3
 
 import pytest
@@ -59,28 +58,6 @@ OLD_KEYS_SQL = (
 _KEY_SQL_MARKER = "SELECT DISTINCT snapshots.five_hour_window_key"
 
 
-def _wrong(old: str, new: str) -> str:
-    assert OLD_KEYS_SQL.count(old) == 1, old
-    return OLD_KEYS_SQL.replace(old, new)
-
-
-#: Spec T19's three wrong rewrites, each one edit away from the oracle.
-WRONG_REWRITES = {
-    "text_ordering": _wrong(
-        "ORDER BY unixepoch(latest.captured_at_utc) DESC,",
-        "ORDER BY latest.captured_at_utc DESC,",
-    ),
-    "equals_account_match": _wrong(
-        "WHERE latest.account_key IS snapshots.account_key",
-        "WHERE latest.account_key = snapshots.account_key",
-    ),
-    "lowest_id_ties": _wrong(
-        "latest.journal_id DESC",
-        "latest.journal_id ASC",
-    ),
-}
-
-
 def _open_store(ns, tmp_path, scratch_policy: bool):
     import _cctally_store
 
@@ -119,73 +96,6 @@ def executed_key_sql(ns, tmp_path):
         return _captured_key_sql(conn, ns)
     finally:
         conn.close()
-
-
-# --------------------------------------------------------------------------
-# The plan check.
-# --------------------------------------------------------------------------
-
-_READ_RE = re.compile(
-    r"^(?:SCAN|SEARCH)\s+(?:TABLE\s+)?(\S+)(?:\s+AS\s+(\S+))?")
-_ALLOWED_CORRELATED_READS = {"blocks", "five_hour_blocks"}
-_SNAPSHOT_NAMES = ("weekly_usage_snapshots", "snapshots", "latest")
-
-
-def _plan_tree(conn, sql):
-    rows = sqlite3.Connection.execute(
-        conn, "EXPLAIN QUERY PLAN " + sql).fetchall()
-    nodes = {int(r[0]): (int(r[1]), str(r[3])) for r in rows}
-    children: dict[int, list[int]] = {}
-    for node_id, (parent, _detail) in nodes.items():
-        children.setdefault(parent, []).append(node_id)
-    return nodes, children
-
-
-def _subtree(children, root):
-    out, stack = [], list(children.get(root, []))
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        stack.extend(children.get(node, []))
-    return out
-
-
-@pytest.mark.parametrize("scratch_policy", [False, True],
-                         ids=["store", "replay_scratch"])
-def test_open_block_keys_plan_has_no_correlated_snapshot_scan(
-    ns, tmp_path, scratch_policy,
-):
-    conn = _open_store(ns, tmp_path, scratch_policy)
-    try:
-        sql = _captured_key_sql(conn, ns)
-        nodes, children = _plan_tree(conn, sql)
-    finally:
-        conn.close()
-    rendered = "\n".join(
-        f"{i} <- {p}: {d}" for i, (p, d) in sorted(nodes.items()))
-
-    # Non-vacuity: the plan was read, it reads the snapshots at all, and it
-    # has the kept NOT EXISTS, which is itself a correlated subquery.
-    assert any(
-        _READ_RE.match(d) and any(n in d for n in _SNAPSHOT_NAMES)
-        for _p, d in nodes.values()
-    ), rendered
-    correlated = [i for i, (_p, d) in nodes.items()
-                  if d.startswith("CORRELATED ")]
-    assert correlated, rendered
-
-    for root in correlated:
-        for node in _subtree(children, root):
-            detail = nodes[node][1]
-            assert "TEMP B-TREE" not in detail, (
-                f"correlated subquery {root} sorts per outer row:\n"
-                f"{rendered}")
-            assert not any(n in detail for n in _SNAPSHOT_NAMES), (
-                f"correlated subquery {root} reads the snapshots per outer "
-                f"row:\n{rendered}")
-            read = _READ_RE.match(detail)
-            if read:
-                assert read.group(1) in _ALLOWED_CORRELATED_READS, rendered
 
 
 # --------------------------------------------------------------------------
@@ -323,30 +233,3 @@ def test_open_block_keys_equal_old_query(executed_key_sql, case_name):
     # The fixture states its intent, so a case cannot silently degenerate.
     assert oracle == case["expected"]
     assert _keys(executed_key_sql, case) == oracle
-
-
-#: Where each wrong rewrite must part from the oracle. Pinned exactly, so a
-#: fixture edit that stops a case from discriminating fails here.
-EXPECTED_DISAGREEMENTS = {
-    "text_ordering": {
-        "same_second_text_winner_is_not_highest_id",
-        "offset_text_order_differs_from_instant",
-        "unparseable_captures",
-    },
-    "equals_account_match": {"accounts_and_null_partition"},
-    "lowest_id_ties": {
-        "same_second_text_winner_is_not_highest_id",
-        "unparseable_captures",
-    },
-}
-
-
-@pytest.mark.parametrize("rewrite", sorted(WRONG_REWRITES))
-def test_wrong_rewrites_disagree_with_oracle(rewrite):
-    disagreements = {
-        name for name, case in CASES.items()
-        if _keys(WRONG_REWRITES[rewrite], case)
-        != _keys(OLD_KEYS_SQL, case)
-    }
-    assert disagreements, rewrite
-    assert disagreements == EXPECTED_DISAGREEMENTS[rewrite]

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import dataclasses
 import datetime as dt
 import json
@@ -83,6 +84,7 @@ def _cctally():
 # surgery, OAuth token, sync_cache, …) that live in bin/cctally itself
 # stay on the _cctally() accessor.
 import _cctally_core
+import _lib_data_dir
 from _cctally_core import (
     eprint,
     _command_as_of,
@@ -1446,8 +1448,8 @@ def _setup_count_hook_entries(settings: dict) -> dict[str, int]:
     return counts
 
 
-def _setup_data_dir_size_bytes() -> int:
-    app_dir = _cctally_core.APP_DIR
+def _setup_data_dir_size_bytes(folder=None) -> int:
+    app_dir = pathlib.Path(folder or _cctally_core.APP_DIR)
     total = 0
     if not app_dir.exists():
         return 0
@@ -1476,8 +1478,6 @@ def _setup_recent_log_stats(seconds: float = 24 * 3600) -> dict:
               "errors": 0, "last_fire_ago_s": None}
     last_ts = 0.0
     for path in (_cctally_core.HOOK_TICK_LOG_ROTATED_PATH, _cctally_core.HOOK_TICK_LOG_PATH):
-        if not path.exists():
-            continue
         try:
             for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not ln.strip():
@@ -1896,6 +1896,8 @@ def _setup_status(args: argparse.Namespace) -> int:
     legacy = _setup_detect_legacy_snippet()
     bespoke = _setup_detect_legacy_bespoke_hooks(settings)
     data_bytes = _setup_data_dir_size_bytes()
+    location = _cctally_core.data_dir_location(scan=False)
+    data_dir = _cctally_core.data_dir_shown(location)
     codex_hooks = _codex_hooks_summary(
         _setup_codex_hooks_preflight(str(_setup_resolve_hook_target(repo_root)))
     )
@@ -1931,7 +1933,8 @@ def _setup_status(args: argparse.Namespace) -> int:
                     "files": bespoke["files"],
                 },
             },
-            "data": {"path": str(_cctally_core.APP_DIR), "size_bytes": data_bytes},
+            "data": {"path": data_dir, "size_bytes": data_bytes,
+                     "source": location.source, "state": location.state},
         }
         print(json.dumps(envelope, indent=2))
         return 0
@@ -2003,13 +2006,71 @@ def _setup_status(args: argparse.Namespace) -> int:
         )
         out.append("                       run `cctally setup --migrate-legacy-hooks` to migrate")
     out.append("Data")
-    out.append(f"  {_cctally_core.APP_DIR}/    {_setup_format_bytes(data_bytes)}")
+    out.append(f"  {data_dir}/    {_setup_format_bytes(data_bytes)}  "
+               f"({_lib_data_dir.label(location)})")
     _setup_emit_text(out)
     return 0
 
 
+def _setup_location_refusal(exc, *, mode: str, is_json: bool) -> int:
+    """Report a refused choice of the data folder (#1001). Nothing was changed."""
+    if is_json:
+        print(json.dumps({
+            "schema_version": SETUP_JSON_SCHEMA_VERSION,
+            "mode": mode,
+            "result": "err",
+            "reason": exc.blockers[0][0],
+            "error": str(exc),
+            "exit_code": exc.exit_code,
+        }, indent=2))
+    else:
+        eprint(f"setup: {exc}")
+    return exc.exit_code
+
+
 def _setup_uninstall(args: argparse.Namespace) -> int:
+    """Everything about the data folder that can refuse does so before the
+    first hook is edited (#1001 §4.10)."""
+    import _cctally_data_dir
     c = _cctally()
+    purge = bool(getattr(args, "purge", False))
+
+    def hold():
+        return _cctally_data_dir.uninstall_location(
+            purge=purge, migrate_legacy=lambda _name: c._migrate_legacy_data_dir())
+
+    try:
+        agreed = None
+        if purge and not getattr(args, "yes", False) and not getattr(args, "json", False):
+            # Asked without the locks: they keep every other cctally process
+            # out, and the answer can take hours.
+            with hold() as place:
+                asked, size = place.folder, _setup_data_dir_size_bytes(place.folder)
+            agreed = _setup_ask_to_purge(asked, size)
+        with hold() as place:
+            if agreed and place.folder != asked:
+                raise _cctally_data_dir.LocationError([(
+                    "changed", f"Nothing was removed: the data folder is {place.folder} now. "
+                    "Run the command again.")])
+            return _setup_uninstall_at(args, place, declined=agreed is False)
+    except _cctally_data_dir.LocationError as exc:
+        return _setup_location_refusal(
+            exc, mode="uninstall", is_json=bool(getattr(args, "json", False)))
+
+
+def _setup_ask_to_purge(folder: str, size: int) -> bool:
+    if not size:
+        return True
+    try:
+        answer = input(f"Wipe {_setup_format_bytes(size)} of usage history at {folder}/? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _setup_uninstall_at(args: argparse.Namespace, place, *, declined: bool) -> int:
+    c = _cctally()
+    data_folder = place.folder
     purge = bool(getattr(args, "purge", False))
     yes = bool(getattr(args, "yes", False))
     is_json = bool(getattr(args, "json", False))
@@ -2125,7 +2186,7 @@ def _setup_uninstall(args: argparse.Namespace) -> int:
             f"Note: legacy status-line snippet found in {legacy[0]} — leaving untouched."
         )
 
-    data_bytes = _setup_data_dir_size_bytes()
+    data_bytes = _setup_data_dir_size_bytes(data_folder)
     if purge:
         if not yes:
             if is_json:
@@ -2139,7 +2200,7 @@ def _setup_uninstall(args: argparse.Namespace) -> int:
                     "codex_hooks": codex_hooks,
                     "symlinks_removed": sym_removed,
                     "purged": False,
-                    "data_path": str(_cctally_core.APP_DIR),
+                    "data_path": data_folder,
                     "data_size_bytes": data_bytes,
                     "legacy": {
                         "statusline_snippet_path": str(legacy[0]) if legacy else None,
@@ -2147,22 +2208,14 @@ def _setup_uninstall(args: argparse.Namespace) -> int:
                     "exit_code": 3,
                 }, indent=2))
                 return 3
-            if data_bytes > 0:
-                try:
-                    resp = input(
-                        f"Wipe {_setup_format_bytes(data_bytes)} of usage history at "
-                        f"{_cctally_core.APP_DIR}/? [y/N] "
-                    )
-                except EOFError:
-                    resp = "n"
-                if resp.strip().lower() not in ("y", "yes"):
-                    out.append("Purge declined.")
-                    _setup_emit_text(out)
-                    return 3
-        if _cctally_core.APP_DIR.exists():
+            if declined:
+                out.append("Purge declined.")
+                _setup_emit_text(out)
+                return 3
+        if os.path.exists(data_folder):
             try:
-                shutil.rmtree(_cctally_core.APP_DIR)
-                out.append(f"Wiped {_cctally_core.APP_DIR}/")
+                place.purge()
+                out.append(f"Wiped {data_folder}/")
             except OSError as exc:
                 if is_json:
                     print(json.dumps({
@@ -2171,7 +2224,7 @@ def _setup_uninstall(args: argparse.Namespace) -> int:
                         "result": "err",
                         "reason": "rmtree_failed",
                         "error": str(exc),
-                        "data_path": str(_cctally_core.APP_DIR),
+                        "data_path": data_folder,
                         "data_size_bytes": data_bytes,
                         "legacy": {
                             "statusline_snippet_path": str(legacy[0]) if legacy else None,
@@ -2179,13 +2232,20 @@ def _setup_uninstall(args: argparse.Namespace) -> int:
                         "exit_code": 1,
                     }, indent=2))
                 else:
-                    eprint(f"setup: failed to wipe {_cctally_core.APP_DIR}: {exc}")
+                    eprint(f"setup: failed to wipe {data_folder}: {exc}")
                 return 1
     else:
-        out.append(
-            f"Note: usage history kept at {_cctally_core.APP_DIR}/ "
-            f"({_setup_format_bytes(data_bytes)}). Use --purge to remove."
-        )
+        kept_record = place.forget()
+        if os.path.isdir(data_folder) or not place.location.problem:
+            out.append(
+                f"Note: usage history kept at {data_folder}/ "
+                f"({_setup_format_bytes(data_bytes)}). Use --purge to remove."
+            )
+        else:
+            out.append(f"Note: usage history is at {data_folder}/, which is not there "
+                       "now. Its disk may be disconnected.")
+        out += kept_record
+    out += place.retained_lines()
     if is_json:
         envelope = {
             "schema_version": SETUP_JSON_SCHEMA_VERSION,
@@ -2195,13 +2255,16 @@ def _setup_uninstall(args: argparse.Namespace) -> int:
             "codex_hooks": codex_hooks,
             "symlinks_removed": sym_removed,
             "purged": purge,
-            "data_path": str(_cctally_core.APP_DIR),
+            "data_path": data_folder,
             "data_size_bytes": data_bytes,
             "legacy": {
                 "statusline_snippet_path": str(legacy[0]) if legacy else None,
             },
             "exit_code": 0,
         }
+        retained = place.retained_paths()
+        if retained:    # Only an installation that moved has any (#1001).
+            envelope["retained_copies"] = retained
         print(json.dumps(envelope, indent=2))
         return 0
     _setup_emit_text(out)
@@ -2246,6 +2309,15 @@ def _setup_dry_run(args: argparse.Namespace) -> int:
     blocked = [name for name, s in sym_results if s == "blocked"]
     is_brew = _setup_is_brew_install(repo_root)
     out: list[str] = []
+    if getattr(args, "data_dir", None):
+        import _cctally_data_dir
+        folder = _cctally_data_dir.spell(args.data_dir)
+        blockers = _cctally_data_dir.publish_blockers(folder)
+        if blockers:
+            return _setup_location_refusal(
+                _cctally_data_dir.LocationError(blockers), mode="dry-run",
+                is_json=bool(getattr(args, "json", False)))
+        out.append(f"Would keep the data in {folder}/")
     if is_brew:
         prefix = _setup_brew_prefix(repo_root)
         out.append(f"Brew install — would skip ~/.local/bin/ symlinks "
@@ -2621,6 +2693,31 @@ def _setup_install(args: argparse.Namespace) -> int:
         "performed": False,
         "reason": reason or "not_detected",
     }
+
+    # #1001 §4.5: every check above only reads, so a refusal leaves everything
+    # as it was. The rest of setup already writes to the new folder.
+    if getattr(args, "data_dir", None):
+        import _cctally_data_dir
+        try:
+            if claude_available:
+                _settings_merge_install(copy.deepcopy(settings), abs_path)
+            location = _cctally_data_dir.publish_location(args.data_dir)
+        except c.SetupError as exc:
+            eprint(f"setup: {exc}")
+            return 1
+        except _cctally_data_dir.LocationError as exc:
+            return _setup_location_refusal(
+                exc, mode="install", is_json=bool(getattr(args, "json", False)))
+        except OSError as exc:
+            eprint(f"setup: cannot use {args.data_dir} for the data: {exc}")
+            return 3
+        admission = _lib_data_dir.admit(
+            pathlib.Path.home(), _cctally_core.APP_DIR, **_cctally_core.data_dir_request())
+        if admission.status != "admitted":
+            eprint(_lib_data_dir.refusal_text(
+                admission.location, moving=admission.status == "moving"))
+            return 3
+        out.append(f"✓ Data folder: {location.folder}")
 
     backup_dir: pathlib.Path | None = None
     if decision == "migrate":
@@ -3145,6 +3242,66 @@ def _setup_antigravity(args: argparse.Namespace) -> int:
                 result.exit_code, result.lines)
 
 
+def _setup_antigravity_hooks(args: argparse.Namespace) -> int:
+    """`cctally setup --antigravity-hooks [--status | --dry-run | --uninstall]`.
+
+    Manages the global `~/.gemini/config/hooks.json` `cctally-quota` hook so
+    Antigravity App and IDE sessions capture quota via `agy usage --json`."""
+    if getattr(args, "antigravity", False):
+        eprint("setup: --antigravity and --antigravity-hooks cannot be combined")
+        return 2
+    for attr, flag in _ANTIGRAVITY_REFUSED_FLAGS:
+        if getattr(args, attr, False):
+            eprint(f"setup: {flag} cannot be combined with --antigravity-hooks")
+            return 2
+    import _lib_antigravity_setup as AS
+    data_dir = _cctally_core.APP_DIR
+    home = pathlib.Path.home()
+    as_json = getattr(args, "json", False)
+
+    def emit(mode: str, payload: dict, exit_code: int, lines: "list[str]") -> int:
+        if as_json:
+            print(json.dumps({
+                "schema_version": SETUP_JSON_SCHEMA_VERSION,
+                "mode": mode,
+                "result": "ok" if exit_code == 0 else "error",
+                "antigravity_hooks": payload,
+                "exit_code": exit_code,
+            }, indent=2))
+        else:
+            stream = sys.stdout if exit_code == 0 else sys.stderr
+            for line in lines:
+                print(line, file=stream)
+        return exit_code
+
+    if getattr(args, "status", False):
+        st = AS.antigravity_hooks_status(data_dir, home)
+        lines = [f"Antigravity App/IDE quota hook: {st.status}"]
+        if st.target:
+            lines.append(f"  hooks: {st.target}")
+        if st.reason:
+            lines.append(f"  reason: {st.reason}")
+        return emit("status", st.as_json(), 0, lines)
+    if getattr(args, "dry_run", False):
+        plan = AS.antigravity_hooks_plan(data_dir, home)
+        lines = [f"Antigravity App/IDE quota hook: {plan.status.status}"]
+        if plan.status.target:
+            lines.append(f"  hooks: {plan.status.target}")
+        if plan.action == "install":
+            lines.append(
+                f"  would install cctally-quota (PostInvocation, Stop) ({plan.splice})")
+        elif plan.action == "none":
+            lines.append("  nothing to do")
+        else:
+            lines.append(f"  would refuse: {plan.reason}")
+        return emit("dry-run", plan.as_json(), 2 if plan.action == "refuse" else 0, lines)
+    uninstall = getattr(args, "uninstall", False)
+    fn = AS.antigravity_hooks_uninstall if uninstall else AS.antigravity_hooks_install
+    result = fn(data_dir, home, force_dev=getattr(args, "force_dev", False))
+    return emit("uninstall" if uninstall else "install", result.as_json(),
+                result.exit_code, result.lines)
+
+
 # ── entry point ────────────────────────────────────────────────────────
 
 
@@ -3173,6 +3330,24 @@ def cmd_setup(args: argparse.Namespace) -> int:
     ):
         eprint(_DEV_SETUP_REFUSAL_MSG.format(data_dir=_cctally_core.APP_DIR))
         return 2
+    if getattr(args, "data_dir", None) is not None:
+        import _cctally_data_dir
+        blocked = [flag for flag, name in (
+            ("--status", "status"), ("--uninstall", "uninstall"),
+            ("--antigravity", "antigravity"), ("--antigravity-hooks", "antigravity_hooks"))
+            if getattr(args, name, False)]
+        if blocked or not args.data_dir:
+            eprint(f"setup: --data-dir cannot be used with {blocked[0]}" if blocked
+                   else "setup: --data-dir needs a folder")
+            return 2
+        try:
+            _cctally_data_dir.refuse_context()
+        except _cctally_data_dir.LocationError as exc:
+            return _setup_location_refusal(
+                exc, mode="dry-run" if getattr(args, "dry_run", False) else "install",
+                is_json=bool(getattr(args, "json", False)))
+    if getattr(args, "antigravity_hooks", False):
+        return _setup_antigravity_hooks(args)
     if getattr(args, "antigravity", False):
         return _setup_antigravity(args)
     # P2: --force-dev install on a checkout with CCTALLY_DATA_DIR set splits

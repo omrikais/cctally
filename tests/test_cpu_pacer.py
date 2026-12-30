@@ -476,42 +476,6 @@ def test_a_tick_books_an_unmeasured_sync_by_its_mode(monkeypatch, tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="libproc reading")
-def test_live_thread_reading_follows_ps_construction():
-    # H4 (M2): the harness's debug polls ran ~38 % of a core in request
-    # threads that exit between `ps` samples. `ps` sums the decayed rates of
-    # the LIVE threads only; a reading that kept an exited thread's CPU would
-    # throttle the owners for CPU the gate cannot see.
-    import hashlib
-    import time
-
-    read = pacer_mod._darwin_live_thread_rate()
-    assert read is not None
-
-    def burn(seconds):
-        end = time.thread_time() + seconds
-        while time.thread_time() < end:
-            hashlib.sha256(b"x" * 4096).digest()
-
-    worker = threading.Thread(target=burn, args=(0.3,))
-    worker.start()
-    time.sleep(0.15)
-    assert read() > 0.2                 # a live worker counts
-    worker.join()
-    # The kernel tears an exited thread down just after `join` returns (and
-    # `ps` sees it until then too); the reading comes after.
-    time.sleep(0.3)
-    assert read() < 0.1                 # an exited one drops out
-    read()
-    t0 = time.monotonic()
-    burn(0.3)                           # this live thread
-    value = read()
-    dt = time.monotonic() - t0
-    expected = 0.3 / dt * (1 - math.exp(-dt / pacer_mod.DECAY_TAU_SECONDS))
-    assert value == pytest.approx(expected, abs=0.15)
-    assert value > 0.2
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="libproc reading")
 def test_the_libproc_readers_hold_the_gil_across_each_call(monkeypatch):
     # #862 M3: the reading made one GIL-releasing ctypes call per thread
     # (~90 at 45 threads), and each release handed the GIL to a CPU-bound

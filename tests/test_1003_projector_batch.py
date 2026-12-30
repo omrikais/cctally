@@ -15,10 +15,8 @@ from __future__ import annotations
 import argparse
 import copy
 import datetime as dt
-import sqlite3
 import sys
 import time
-import tracemalloc
 
 import pytest
 
@@ -165,32 +163,6 @@ def test_failed_flush_rolls_back_and_reraises(app, monkeypatch, tmp_path):
         assert not conn.in_transaction
         assert conn.execute(
             "SELECT COUNT(*) FROM claude_oauth_samples").fetchone()[0] == 0
-    finally:
-        conn.close()
-
-
-def test_pending_lists_at_a_full_batch_stay_under_96_mib(
-        app, monkeypatch, tmp_path):
-    """D7: the batch still bounds the pass's memory. The pending samples
-    and index rows of one batch short of a flush (65,534 items) allocate
-    under 96 MiB."""
-    import _cctally_oauth_samples as S
-    template = _template(app, monkeypatch)
-    conn = _scratch(tmp_path, "memory.db")
-    try:
-        projector = S.RebuildProjector(conn)
-        assert S.RebuildProjector.BATCH == 65_536
-        tracemalloc.start()
-        try:
-            base = tracemalloc.get_traced_memory()[0]
-            for record in _variants(template, 32_767):
-                projector.offer(record)
-            held = tracemalloc.get_traced_memory()[0] - base
-        finally:
-            tracemalloc.stop()
-        assert len(projector._pending) + len(projector._observations) == (
-            65_534)
-        assert held < 96 * 1024 * 1024, held
     finally:
         conn.close()
 

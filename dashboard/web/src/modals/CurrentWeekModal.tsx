@@ -1,3 +1,8 @@
+import { FigureNotes, ModelsTable, TokenTiles } from '../components/AntigravityFigures';
+import { Milestones, WindowsTable } from '../components/AntigravityQuota';
+import { envelopeNow } from '../lib/alertScope';
+import { allProviders } from '../lib/allComposition';
+import { LOCAL_HISTORY, unreadCopy, weekSpend } from '../lib/antigravity';
 import {
   useCallback,
   useEffect,
@@ -204,10 +209,14 @@ interface MilestoneNav {
   selectedEntry: WeekIndexEntry | null;
   currentEntry: WeekIndexEntry | null;
   detail: WeekDetailPayload | null;
+  // The current cycle's previous detail while a newer one loads; `heldBlocks`
+  // decides whether its blocks may still be shown.
+  heldDetail: WeekDetailPayload | null;
   loading: boolean;
   error: { status?: number; code?: string } | null;
   vanished: boolean;
   wantDetail: boolean;
+  blockRequested: boolean;
   pendingBlockStep: -1 | 1 | null;
   requestCurrentDetail: (dir: -1 | 1) => void;
   clearPendingBlockStep: () => void;
@@ -232,6 +241,8 @@ function initialSelection(scope: string): NavSelection {
 interface NavResult {
   // The request identity (`fetchKey`) this outcome answers.
   key: string;
+  // The same identity without the stamp: which cycle it describes.
+  cycle: string | null;
   payload?: WeekDetailPayload;
   error?: { status?: number; code?: string };
 }
@@ -278,6 +289,8 @@ function useMilestoneNav(
   accountKey: string | null = null,
   // A decorated Claude block can be first or last among the account-owned
   // rows for the same window. Fetch to know its actual position before nav.
+  // #1224 — so does a current cycle whose latest block has closed
+  // (`latestBlockClosed`): only the detail still describes that block.
   eagerCurrentBlocks = false,
   // #960 — what the selection belongs to. An account alone does not name it:
   // "All accounts" and a focus on the owner show the same account, and moving
@@ -303,8 +316,9 @@ function useMilestoneNav(
   const sel = selection.scope === scope ? selection : initialSelection(scope);
   const { weekKey, blockSel, wantDetail, pendingBlockStep } = sel;
   // Fetched/error state is tagged with the request identity (`fetchKey`,
-  // which carries the account), so a response is only ever read back for the
-  // exact request that produced it.
+  // which carries the account) and its cycle. An error is only ever read back
+  // for the exact request that produced it, a payload also for a later request
+  // of the same cycle and scope.
   const [result, setResult] = useState<NavResult | null>(null);
   const reqSeq = useRef(0);
 
@@ -339,14 +353,15 @@ function useMilestoneNav(
     (b: string | number | null) => updateSelection((prev) => ({ ...prev, blockSel: b })),
     [updateSelection],
   );
-  const requestCurrentDetail = useCallback(
-    (dir: -1 | 1) => updateSelection((prev) => ({ ...prev, pendingBlockStep: dir, wantDetail: true })),
-    [updateSelection],
-  );
   const clearPendingBlockStep = useCallback(
     () => updateSelection((prev) => ({ ...prev, pendingBlockStep: null })),
     [updateSelection],
   );
+
+  // #1224 — a block chosen on the current cycle, or a step still waiting for the
+  // detail. It keeps the detail once the reason it was loaded for has passed:
+  // a new live block must not take the reader off the block they stepped to.
+  const blockRequested = weekKey == null && (blockSel != null || pendingBlockStep != null);
 
   // Fetch policy (spec §4): historic selection always fetches; the current
   // week fetches when its entry is multi-segment (envelope is
@@ -360,36 +375,46 @@ function useMilestoneNav(
       // payload and the envelope's active-segment rows carry no runs.
       selectedEntry.has_observation_gap === true ||
       eagerCurrentBlocks ||
+      blockRequested ||
       wantDetail
     );
-  const fetchKey = shouldFetch && selectedEntry
-    ? `${scope}|${selectedEntry.key}|${selectedEntry.detail_stamp}`
-    : null;
+  const fetchCycle = shouldFetch && selectedEntry ? `${scope}|${selectedEntry.key}` : null;
+  const fetchKey = fetchCycle != null ? `${fetchCycle}|${selectedEntry!.detail_stamp}` : null;
   // A prior response remains in state until the new fetch settles. Never
-  // expose it as the selected cycle's facts during that interval (or on error).
+  // expose another cycle's as the selected cycle's facts during that interval
+  // (or on error).
   const settled = fetchKey != null && result?.key === fetchKey ? result : null;
-  const detail = settled?.payload ?? null;
+  const earlierDetail = settled == null && fetchCycle != null
+    && result?.cycle === fetchCycle ? result.payload ?? null : null;
+  // #1255 — the same past cycle's earlier detail stays while a newer one loads.
+  // Every Codex ingest moves the stamp of every cycle, so without it an open
+  // past cycle would collapse to its Loading line again and again.
+  const detail = settled?.payload ?? (weekKey != null ? earlierDetail : null);
   const error = settled?.error ?? null;
+  // The current cycle's figures come from the envelope, so its earlier detail
+  // is offered separately, for its blocks alone (`heldBlocks`).
+  const heldDetail = weekKey == null ? earlierDetail : null;
   // Derived, not set by the effect: the render that first names a request is
-  // already loading, so it never shows the previous request's state.
-  const loading = fetchKey != null && settled == null;
+  // already loading, unless this past cycle still has its earlier detail.
+  const loading = fetchKey != null && settled == null && detail == null;
 
   const doFetch = useCallback(() => {
     if (!selectedEntry || fetchKey == null) return;
     const seq = ++reqSeq.current;
     const key = fetchKey;
+    const cycle = fetchCycle;
     // A retry drops its own failed attempt so the request reads as loading.
     setResult((prev) => (prev?.key === key ? null : prev));
     fetchWeekDetail(source, selectedEntry, accountKey)
       .then((payload) => {
         if (seq !== reqSeq.current) return; // only the latest live request resolves
-        setResult({ key, payload });
+        setResult({ key, cycle, payload });
       })
       .catch((e: { status?: number; code?: string }) => {
         if (seq !== reqSeq.current) return;
-        setResult({ key, error: { status: e?.status, code: e?.code } });
+        setResult({ key, cycle, error: { status: e?.status, code: e?.code } });
       });
-  }, [source, selectedEntry, accountKey, fetchKey]);
+  }, [source, selectedEntry, accountKey, fetchKey, fetchCycle]);
 
   useEffect(() => {
     // Current week rendered purely from the envelope — nothing to fetch.
@@ -402,10 +427,20 @@ function useMilestoneNav(
   }, [fetchKey]);
 
   const retry = useCallback(() => doFetch(), [doFetch]);
+  const requestCurrentDetail = (dir: -1 | 1) => {
+    updateSelection((prev) => ({
+      ...prev,
+      pendingBlockStep: dir,
+      // A detail loaded for its blocks is not one the milestones wait for: a
+      // step must not let its loading or failure hide them.
+      wantDetail: prev.wantDetail || !(eagerCurrentBlocks || blockRequested),
+    }));
+    if (error) doFetch();
+  };
 
   return {
-    index, hasCurrent, weekKey, setWeekKey, selectedEntry, currentEntry, detail, loading,
-    error, vanished, wantDetail, pendingBlockStep, requestCurrentDetail,
+    index, hasCurrent, weekKey, setWeekKey, selectedEntry, currentEntry, detail, heldDetail,
+    loading, error, vanished, wantDetail, blockRequested, pendingBlockStep, requestCurrentDetail,
     clearPendingBlockStep, retry, blockSel, setBlockSel,
   };
 }
@@ -511,7 +546,7 @@ function BlockNavHeaderFrame({
       <span className={`m-pill ${accentClass}`}>
         {crossed ? '⚡ ' : ''}Block {selectedIndex + 1} of {blockCount}
       </span>
-      <span className="mcw-ms-sub">{startShort} → {endShort}</span>
+      {block != null && <span className="mcw-ms-sub">{startShort} → {endShort}</span>}
       {block?.account_key != null && (
         <span className="mcw-ms-sub">{block.account_label ?? block.account_key}</span>
       )}
@@ -600,11 +635,13 @@ function PendingAccountBlockNavHeader({
       <button type="button" className={`m-pill ${accentClass} mcw-blocknav-btn`}
         aria-label="Older block" disabled>‹</button>
       <span className={`m-pill ${accentClass}`}>Current block</span>
-      <span className="mcw-ms-sub">
-        {fmt.startedShort(block?.block_start_at, ctx, { noSuffix: true })}
-        {' → '}
-        {fmt.startedShort(block?.five_hour_resets_at, ctx, { noSuffix: true })}
-      </span>
+      {block != null && (
+        <span className="mcw-ms-sub">
+          {fmt.startedShort(block.block_start_at, ctx, { noSuffix: true })}
+          {' → '}
+          {fmt.startedShort(block.five_hour_resets_at, ctx, { noSuffix: true })}
+        </span>
+      )}
       <button type="button" className={`m-pill ${accentClass} mcw-blocknav-btn`}
         aria-label="Newer block" disabled>›</button>
     </div>
@@ -617,6 +654,38 @@ function BlockDetailLoading({ id }: { id?: string }) {
       Loading block detail…
     </p>
   );
+}
+
+function BlockDetailFailed({ accentClass, onRetry }: { accentClass: string; onRetry: () => void }) {
+  return (
+    <p className="empty-state">
+      Couldn’t load this block.{' '}
+      <button type="button" className={`m-pill ${accentClass}`} onClick={onRetry}>Retry</button>
+    </p>
+  );
+}
+
+// #1224 — the current cycle has blocks and none of them is live. Claude's
+// envelope then describes no block at all, and Codex's list leaves out a window
+// without activity that `block_count` counts, so its newest row need not be
+// block N. The latest block's times and crossings come from the cycle detail.
+function latestBlockHasClosed(index: WeekIndexEntry[], liveBlock: unknown): boolean {
+  return liveBlock == null && (index.find((e) => e.is_current)?.block_count ?? 0) > 0;
+}
+
+// #1224 — any new entry moves the detail stamp, and the block on screen would
+// blank on each one. An earlier detail may stand in only for what the reader is
+// already looking at: the block they chose, or the latest closed block while the
+// cycle still counts the same blocks. A new block makes the old list wrong.
+function heldBlocks(
+  nav: MilestoneNav, latestBlockClosed: boolean, isChosen: (b: WeekDetailBlock) => boolean,
+): WeekDetailBlock[] | null {
+  const blocks = nav.heldDetail?.blocks;
+  if (blocks == null) return null;
+  const holds = nav.blockSel != null
+    ? blocks.some(isChosen)
+    : latestBlockClosed && blocks.length === nav.currentEntry?.block_count;
+  return holds ? blocks : null;
 }
 
 function fiveHoursAfter(startAt: string | null | undefined): string | null {
@@ -937,8 +1006,28 @@ function CodexCurrentCycleModal({
   const reads = cycleReads(env, 'codex', accountKey);
   const cycleUnread = reads.cycle.status === 'failed';
   const indexFailed = reads.index.status === 'failed';
+  // #373: the account's 5h window, not merely the first 300-minute row. The
+  // retained foreign-pool 5h rows sit on the PRIMARY slot and Codex stopped
+  // emitting standard 300-minute windows on 2026-07-12, so an unfiltered
+  // `.find` resolves to the foreign pool whenever the standard history is
+  // absent — which then anchors the current block and the 5h milestone filter.
+  const fiveHourHistory = codex?.quota.histories.find(
+    (row) => row.window_minutes === 300 && !row.model_scoped,
+  );
+  const currentFiveHourBlock = codex?.quota.blocks.find((row) =>
+    row.window_minutes === 300
+    && !row.model_scoped
+    && row.is_active
+    && !row.orphaned
+    && (
+      fiveHourHistory?.forecast.resets_at == null
+      || row.resets_at === fiveHourHistory.forecast.resets_at
+    )
+  ) ?? null;
+  const latestBlockClosed = !perAccountCycles
+    && latestBlockHasClosed(cycleIndex, currentFiveHourBlock);
   const nav = useMilestoneNav(
-    'codex', cycleIndex, accountKey, false, accountKey ?? '', true, indexFailed,
+    'codex', cycleIndex, accountKey, latestBlockClosed, accountKey ?? '', true, indexFailed,
   );
   const {
     weekKey, setWeekKey, selectedEntry, detail, loading, error, vanished,
@@ -984,24 +1073,6 @@ function CodexCurrentCycleModal({
       && row.resets_at === cycle?.resets_at
       && inCycle(row))
     .sort((a, b) => a.percent - b.percent || a.captured_at.localeCompare(b.captured_at));
-  // #373: the account's 5h window, not merely the first 300-minute row. The
-  // retained foreign-pool 5h rows sit on the PRIMARY slot and Codex stopped
-  // emitting standard 300-minute windows on 2026-07-12, so an unfiltered
-  // `.find` resolves to the foreign pool whenever the standard history is
-  // absent — which then anchors the current block and the 5h milestone filter.
-  const fiveHourHistory = codex?.quota.histories.find(
-    (row) => row.window_minutes === 300 && !row.model_scoped,
-  );
-  const currentFiveHourBlock = codex?.quota.blocks.find((row) =>
-    row.window_minutes === 300
-    && !row.model_scoped
-    && row.is_active
-    && !row.orphaned
-    && (
-      fiveHourHistory?.forecast.resets_at == null
-      || row.resets_at === fiveHourHistory.forecast.resets_at
-    )
-  ) ?? null;
   const currentBlockPreview: BlockNavWindow | null = currentFiveHourBlock
     ? {
       block_start_at: currentFiveHourBlock.start_at,
@@ -1014,32 +1085,36 @@ function CodexCurrentCycleModal({
       && row.quota_key === fiveHourHistory?.key
       && inCycle(row));
 
-  // Historic cycles read their milestone rows from the fetched payload's
-  // single segment; the current cycle stays envelope-driven.
-  const useDetail = isHistoric && detail != null;
-  const detailWeekly = useDetail
-    ? ((detail!.segments[0]?.milestones ?? []) as CodexQuotaMilestoneRow[])
-    : [];
-  const detailFiveHour: CodexQuotaMilestoneRow[] = useDetail
-    ? detail!.blocks.flatMap((b) => (b.milestones as CodexQuotaMilestoneRow[]))
-    : [];
-  const weeklyMilestones = useDetail ? detailWeekly : envWeeklyMilestones;
-  const fiveHourMilestones = useDetail ? detailFiveHour : envFiveHourMilestones;
+  // Historic cycles read their figures from the fetched payload's single
+  // segment; the current cycle stays envelope-driven. The navigator moves
+  // before that payload arrives, and until then (or after a failed request) the
+  // CURRENT envelope has no authority over the selected cycle (#1255).
+  const hasSelectedCycleFacts = !isHistoric || detail != null;
+  // The reader asked for this detail, so its Loading and error lines take the
+  // milestones' place. One loaded only for a closed block must not hide them.
+  const detailRequested = isHistoric || wantDetail;
+  const weeklyMilestones = isHistoric
+    ? ((detail?.segments[0]?.milestones ?? []) as CodexQuotaMilestoneRow[])
+    : envWeeklyMilestones;
+  const fiveHourMilestones = isHistoric
+    ? (detail?.blocks ?? []).flatMap((b) => (b.milestones as CodexQuotaMilestoneRow[]))
+    : envFiveHourMilestones;
   // A past cycle's ledger comes from its own fetch, not from this frame.
   const milestonesFailed = !isHistoric && reads.milestones.status === 'failed';
   const weeklyUnread = milestonesFailed && weeklyMilestones.length === 0;
   const weeklyPending = !isHistoric && reads.milestones.status === 'loading'
     && weeklyMilestones.length === 0;
-  const currentPercent = useDetail
-    ? (weeklyMilestones.length ? weeklyMilestones[weeklyMilestones.length - 1].percent : 0)
+  const lastMilestone = weeklyMilestones[weeklyMilestones.length - 1];
+  const currentPercent = isHistoric
+    ? (detail ? lastMilestone?.percent ?? 0 : null)
     : envCurrentPercent;
 
   const pct = clamp0_100(currentPercent);
   const [bigInt, bigUnit] = splitBigNum(currentPercent);
-  const spent = useDetail
-    ? (weeklyMilestones.length ? weeklyMilestones[weeklyMilestones.length - 1].cumulative_usd ?? null : null)
+  const spent = isHistoric
+    ? lastMilestone?.cumulative_usd ?? null
     : hero?.cost_usd ?? null;
-  const dpp = !useDetail
+  const dpp = !isHistoric
     ? codexDollarsPerPercent(codex, currentPercent, activeHistory)
     : spent != null && currentPercent != null && currentPercent > 0
       ? spent / currentPercent
@@ -1051,13 +1126,16 @@ function CodexCurrentCycleModal({
   // Block navigator over the fetched cycle's 5h blocks. Codex carries no
   // per-block envelope stream, so the block view is fully detail-driven for
   // BOTH historic cycles and the current cycle (spec Q2-A): the current
-  // cycle's first block-step lazily fetches the cycle detail, then blocks
-  // render from the payload (default = last block). The herobar + weekly
-  // table stay envelope-driven for the current cycle (`useDetail` is
-  // historic-only), so the fetch never disturbs the live big number.
+  // cycle's first block-step, or a latest block that has closed (#1224),
+  // fetches the cycle detail, then blocks render from the payload (default =
+  // last block). The herobar + weekly table stay envelope-driven for the
+  // current cycle, so the fetch never disturbs the live big number.
   const currentHasBlocks = !isHistoric && (selectedEntry?.block_count ?? 0) > 0;
-  const blocksReady = detail != null && (isHistoric || wantDetail);
-  const blocks: WeekDetailBlock[] = blocksReady ? detail!.blocks : [];
+  const readyBlocks = detail != null
+    ? (detailRequested || latestBlockClosed || nav.blockRequested ? detail.blocks : null)
+    : heldBlocks(nav, latestBlockClosed, (b) => (b.key ?? b.five_hour_window_key) === blockSel);
+  const blocksReady = readyBlocks != null;
+  const blocks: WeekDetailBlock[] = readyBlocks ?? [];
   const hasBlocks = blocks.length > 0;
   const activeBlockIndex = !isHistoric
     ? blocks.reduce((found, block, index) => (!block.is_closed ? index : found), -1)
@@ -1074,9 +1152,9 @@ function CodexCurrentCycleModal({
     return defaultBlockIndex;
   })();
   useEffect(() => {
-    if (pendingBlockStep == null || !blocksReady) return;
+    if (pendingBlockStep == null || detail == null || !blocksReady) return;
     if (hasBlocks) {
-      const next = defaultBlockIndex + pendingBlockStep;
+      const next = selectedBlockIndex + pendingBlockStep;
       if (next >= 0 && next < blocks.length) {
         const b = blocks[next];
         setBlockSel(b.key ?? b.five_hour_window_key ?? null);
@@ -1084,8 +1162,8 @@ function CodexCurrentCycleModal({
     }
     clearPendingBlockStep();
   }, [
-    blocks, blocksReady, clearPendingBlockStep, defaultBlockIndex, hasBlocks,
-    pendingBlockStep, setBlockSel,
+    blocks, blocksReady, clearPendingBlockStep, detail, hasBlocks,
+    pendingBlockStep, selectedBlockIndex, setBlockSel,
   ]);
   const stepBlock = (dir: -1 | 1) => {
     // The current cycle's first block-step fetches the cycle payload once; the
@@ -1128,7 +1206,7 @@ function CodexCurrentCycleModal({
       { key: 'ArrowRight', scope: 'modal', when: isTopmost, action: () => stepBlock(1) },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cycleIndex, weekKey, selectedBlockIndex, blocks.length, blocksReady]);
+  }, [cycleIndex, weekKey, selectedBlockIndex, blocks.length, blocksReady, error]);
   // The per-account state offers no cycle navigator, so it registers no
   // cycle-step bindings either — an arrow press must not silently fetch the
   // representative account's historic cycle behind a table that never shows it.
@@ -1224,6 +1302,9 @@ function CodexCurrentCycleModal({
           <CodexIngestBacklogDisclosure note={ingestBacklogNote} />
         ) : null}
 
+        {/* The index supplies the historic dates, but not the figures: an
+            outstanding or failed detail request is not 0% or 0 crossed. */}
+        {hasSelectedCycleFacts && <>
         <div className="mcw-herobar">
           <div className="mcw-bignum" id={singleId('mcw-bignum')}>
             <span className="int">{bigInt}</span>
@@ -1279,9 +1360,11 @@ function CodexCurrentCycleModal({
         {milestonesFailed && !cycleUnread && (
           <CycleReadFailure read={reads.milestones} noun="milestones" hasRows={!weeklyUnread} />
         )}
-        {weeklyUnread ? null : weeklyPending ? <PanelSkeleton /> : loading ? (
+        </>}
+        {weeklyUnread ? null : weeklyPending ? <PanelSkeleton /> : (loading && detailRequested)
+          || (!hasSelectedCycleFacts && !error) ? (
           <p className="empty-state">Loading…</p>
-        ) : error ? (
+        ) : error && detailRequested ? (
           <p className="empty-state">
             Couldn’t load this cycle.{' '}
             <button type="button" className="m-pill accent-orange" onClick={() => nav.retry()}>Retry</button>
@@ -1313,7 +1396,7 @@ function CodexCurrentCycleModal({
         </table>
         )}
 
-        {!error && (
+        {hasSelectedCycleFacts && (!error || !detailRequested) && (
           hasBlocks ? (
             <>
               <SecTag className="m-sec sec-ms sec-5h">
@@ -1328,13 +1411,13 @@ function CodexCurrentCycleModal({
                 singleId={singleId}
                 accentClass="accent-orange"
               />
-              {loading ? <BlockDetailLoading id={singleId('mcw-block-loading')} /> : null}
             </>
           ) : currentHasBlocks ? (
             // Current cycle with retained blocks but no fetched payload yet:
             // render the same complete navigator as historic cycles from the
             // compact index + active-block envelope. The first older step
-            // still lazily fetches detail before applying its direction.
+            // still lazily fetches detail before applying its direction; with
+            // no active block that fetch is already under way.
             <>
               <SecTag className="m-sec sec-ms sec-5h">
                 <svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg>
@@ -1348,7 +1431,8 @@ function CodexCurrentCycleModal({
                 singleId={singleId}
                 accentClass="accent-orange"
               />
-              {loading ? <BlockDetailLoading id={singleId('mcw-block-loading')} /> : null}
+              {loading ? <BlockDetailLoading id={singleId('mcw-block-loading')} />
+                : error ? <BlockDetailFailed accentClass="accent-amber" onRetry={nav.retry} /> : null}
             </>
           ) : !isHistoric && (milestonesFailed || indexFailed) ? null : (
             <p className="mcw-ms-sub">No 5h data retained for this cycle.</p>
@@ -1403,8 +1487,9 @@ function ClaudeCurrentWeekModal({
   const owner = cw ?? (cycleUnread ? lastCard : null);
   const activeAccountKey = selection.focused ? selection.accountKey : owner?.account_key;
   const accountLabel = selection.focused ? selection.accountLabel : owner?.account_label;
+  const latestBlockClosed = cw != null && latestBlockHasClosed(index, cw.five_hour_block);
   const nav = useMilestoneNav(
-    'claude', index, activeAccountKey ?? null, activeAccountKey != null,
+    'claude', index, activeAccountKey ?? null, activeAccountKey != null || latestBlockClosed,
     `${view}|${selection.focused ? 'focused' : 'all'}|${activeAccountKey ?? ''}`,
     !absent,
     indexFailed,
@@ -1511,11 +1596,16 @@ function ClaudeCurrentWeekModal({
   const SecTag = embedded ? 'h4' : 'h3';
 
   // Block list: undecorated current-default → the envelope active block;
-  // decorated current and historic weeks → the fetched account-owned blocks.
+  // decorated current and historic weeks, and a current week whose latest block
+  // has closed (#1224) → the fetched account-owned blocks.
   // Fetching decorated blocks must not replace the envelope's live weekly
   // rows with the merged historic weekly detail on a single-segment cycle.
-  const blocksReady = detail != null && (useDetail || activeAccountKey != null);
-  const payloadBlocks: WeekDetailBlock[] = blocksReady && detail ? detail.blocks : [];
+  const readyBlocks = detail != null
+    ? (weeklyFromDetail || activeAccountKey != null || latestBlockClosed || nav.blockRequested
+      ? detail.blocks : null)
+    : heldBlocks(nav, latestBlockClosed, (b) => blockIdentity(b) === blockSel);
+  const blocksReady = readyBlocks != null;
+  const payloadBlocks: WeekDetailBlock[] = readyBlocks ?? [];
   const hasPayloadBlocks = payloadBlocks.length > 0;
   const defaultBlockIndex = (() => {
     if (!hasPayloadBlocks) return -1;
@@ -1536,19 +1626,23 @@ function ClaudeCurrentWeekModal({
     return defaultBlockIndex;
   })();
   useEffect(() => {
-    if (pendingBlockStep == null || !blocksReady) return;
+    if (pendingBlockStep == null || detail == null || !blocksReady) return;
     if (hasPayloadBlocks) {
-      const next = defaultBlockIndex + pendingBlockStep;
+      const next = selectedBlockIndex + pendingBlockStep;
       if (next >= 0 && next < payloadBlocks.length) {
         setBlockSel(blockIdentity(payloadBlocks[next]));
       }
     }
     clearPendingBlockStep();
   }, [
-    clearPendingBlockStep, defaultBlockIndex, hasPayloadBlocks,
+    clearPendingBlockStep, detail, hasPayloadBlocks, selectedBlockIndex,
     payloadBlocks, pendingBlockStep, setBlockSel, blocksReady,
   ]);
   const selectedBlock = selectedBlockIndex >= 0 ? payloadBlocks[selectedBlockIndex] : null;
+  // Until its detail arrives nothing is known about a closed or chosen block's
+  // crossings, so the section must not say that there were none.
+  const blockUnread = !isHistoric && selectedBlock == null
+    && (latestBlockClosed || nav.blockRequested);
   const stepBlock = (dir: -1 | 1) => {
     // No cycle is selected, so there is no block to step and nothing to fetch.
     if (!isHistoric && absent) return;
@@ -1604,7 +1698,7 @@ function ClaudeCurrentWeekModal({
       { key: 'ArrowRight', scope: 'modal', when: isTopmost, action: () => stepBlock(1) },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [index, weekKey, setWeekKey, absent, selectedBlockIndex, payloadBlocks.length, useDetail]);
+  }, [index, weekKey, setWeekKey, absent, selectedBlockIndex, payloadBlocks.length, blocksReady, error]);
   useKeymap(embedded ? EMPTY_BINDINGS : bindings);
 
   // A focused account without a current cycle has no report to share.
@@ -1835,6 +1929,14 @@ function ClaudeCurrentWeekModal({
                         ? Math.round(row.m.five_hour_pct_at_cross) + '%'
                         : '—'}
                     </span>
+                    {row.m.five_hour_pct_at_cross_retired && (
+                      <span className="m-fh-retired"> · retired reading</span>
+                    )}
+                    {row.m.effective_five_hour_pct_at_cross != null && (
+                      <span className="m-fh-retired effective">
+                        {Math.round(row.m.effective_five_hour_pct_at_cross)}% effective
+                      </span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -1850,7 +1952,8 @@ function ClaudeCurrentWeekModal({
             cross-reset straddler) never unmounts the navigator — and equally
             for the current-default navigator (`currentHasBlocks`) or a
             non-empty live stream; only the TABLE below varies (spec §4). */}
-        {(!error || (!isHistoric && activeAccountKey != null))
+        {(!error || (!isHistoric && activeAccountKey != null)
+          || (blockUnread && !weeklyFromDetail))
           && (showBlockNav || currentHasBlocks || fiveHourFailed || selectedBlockStream.length > 0) && (
           <>
             <SecTag className="m-sec sec-ms sec-5h">
@@ -1894,8 +1997,11 @@ function ClaudeCurrentWeekModal({
             {fiveHourFailed && (
               <CycleReadFailure read={reads.fiveHour} noun="milestones" hasRows={fhMs.length > 0} />
             )}
-            {loading && (isHistoric || activeAccountKey == null) ? (
+            {loading && selectedBlock == null && (isHistoric || activeAccountKey == null
+              || latestBlockClosed || blockSel != null) ? (
               <BlockDetailLoading id={singleId('mcw-5h-loading')} />
+            ) : error && blockUnread ? (
+              <BlockDetailFailed accentClass="accent-green" onRetry={nav.retry} />
             ) : selectedBlockStream.length === 0 ? fiveHourFailed ? null : (
               <p className="empty-state" id={singleId('mcw-5h-empty')}>
                 No integer-percent crossings in this block.
@@ -2052,6 +2158,70 @@ function accountCycleRanges(
   return ranges;
 }
 
+// #1146 — every quota window with the reading behind it, when each percent was
+// reached, and what this calendar week's calls add up to.
+function AntigravityCurrentWeek({ env, ctx, embedded = false }: {
+  env: Envelope | null; ctx: FmtCtx; embedded?: boolean;
+}) {
+  const Heading = embedded ? 'h4' : 'h3';
+  const entry = env?.sources?.antigravity;
+  const quota = entry?.data?.quota;
+  const hero = entry?.data?.hero;
+  const spend = weekSpend(entry);
+  return (
+    <div className="ag-modal">
+      <Heading className="m-sec">Quota</Heading>
+      {quota == null ? <p className="ag-note">{unreadCopy(entry)}</p>
+        : <WindowsTable quota={quota} nowMs={envelopeNow(env).getTime()} />}
+      {quota != null && quota.sets.length > 0 && (
+        <>
+          <Heading className="m-sec">Percent milestones</Heading>
+          <Milestones quota={quota} />
+          <p className="ag-note">Spend can&apos;t be matched to a quota pool, so a milestone has no cost.</p>
+        </>
+      )}
+      <Heading className="m-sec">
+        This calendar week
+        {hero != null && ` · ${fmt.dateShort(hero.period.start_at, ctx)} – ${
+          fmt.dateShort(new Date(Date.parse(hero.period.end_at) - 1000).toISOString(), ctx)}`}
+      </Heading>
+      <div className="ag-spend">
+        {spend.kind === 'figure' && spend.lowerBound && 'at least '}
+        <strong>{spend.text}</strong>
+      </div>
+      {hero == null || hero.calls === 0 ? spend.note != null && <p className="ag-note">{spend.note}</p> : (
+        <>
+          <div className="ag-tiles"><TokenTiles row={hero} /></div>
+          <ModelsTable models={hero.models} />
+          <FigureNotes row={hero} notes={[...hero.coverage.notes, LOCAL_HISTORY]} />
+        </>
+      )}
+    </div>
+  );
+}
+
+function AntigravityCurrentWeekModal({ env, ctx }: { env: Envelope | null; ctx: FmtCtx }) {
+  return (
+    <Modal
+      title="Current Usage"
+      accentClass="accent-blue"
+      wide
+      dataSource="antigravity"
+      triggerId={CURRENT_WEEK_HERO_TRIGGER_ID}
+      headerExtras={(
+        <ShareIcon
+          panel="current-week"
+          placement="modal"
+          triggerId="current-week-modal"
+          onClick={() => dispatch(openShareModal('current-week', 'current-week-modal'))}
+        />
+      )}
+    >
+      <AntigravityCurrentWeek env={env} ctx={ctx} />
+    </Modal>
+  );
+}
+
 function AllCurrentWeekModal({
   env,
   ctx,
@@ -2183,6 +2353,20 @@ function AllCurrentWeekModal({
           {codexReason && <p className="provider-section-reason">{codexReason}</p>}
           <CodexCurrentCycleModal env={env} ctx={ctx} embedded />
         </section>
+        {allProviders(env).includes('antigravity') && (
+          <section
+            className="source-provider-section provider-composition-section current-week-provider-section"
+            data-provider-section="antigravity"
+            aria-labelledby="current-usage-antigravity-heading"
+          >
+            <div className="source-provider-head provider-composition-head">
+              <h3 className="sr-only" id="current-usage-antigravity-heading">Antigravity calendar week</h3>
+              <SourceChip source="antigravity" />
+              <span>calendar week</span>
+            </div>
+            <AntigravityCurrentWeek env={env} ctx={ctx} embedded />
+          </section>
+        )}
       </div>
     </Modal>
   );
@@ -2203,6 +2387,7 @@ export function CurrentWeekModal() {
   const claudeWeek = useClaudeWeek(source);
   const display = useDisplayTz();
   const ctx: FmtCtx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
+  if (source === 'antigravity') return <AntigravityCurrentWeekModal env={env} ctx={ctx} />;
   if (source === 'codex') return <CodexCurrentCycleModal env={env} ctx={ctx} />;
   if (source === 'all') return <AllCurrentWeekModal env={env} ctx={ctx} display={display} />;
   return (

@@ -18,4 +18,4 @@ Legacy
   bespoke hooks        detected (3 entries, 4 files)    ⚠
                        run `cctally setup --migrate-legacy-hooks` to migrate
 Data
-  /FAKE/.local/share/cctally/    0 B
+  /FAKE/.local/share/cctally/    0 B  (default)

@@ -8,7 +8,7 @@ what it looks like on disk, the reserved `collector.*` block, and how the
 week-start fallback resolves.
 
 `config.json` lives at `~/.local/share/cctally/config.json` and is
-auto-created on first run with a random collector token.
+auto-created on first run with a random collector token. The folder itself is not a setting in this file: see [`data-dir`](commands/data-dir.md).
 
 ## Shape
 
@@ -38,7 +38,7 @@ A real `config.json` holds keys of three kinds, and knowing which kind you
 are looking at tells you how to change it.
 
 1. **Settable keys.** Most of what you will see — the `display`, `alerts`,
-   `budget`, `dashboard`, `update`, `statusline`, `telemetry`,
+   `budget`, `dashboard`, `update`, `pricing`, `statusline`, `telemetry`,
    `conversation`, `storage` and `codex` blocks — is written by
    `cctally config set` and is documented in the
    [allowed-keys table](commands/config.md#allowed-keys).

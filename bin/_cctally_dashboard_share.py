@@ -528,6 +528,7 @@ def _share_per_day_per_project_for_range(
         )
         cost = _calculate_entry_cost(
             entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         )
         day = entry.timestamp.astimezone(tz).strftime("%Y-%m-%d")
         proj = entry.project_path or "(unknown)"
@@ -572,6 +573,7 @@ def _share_entry_cost(entry) -> float:
     )
     return _calculate_entry_cost(
         entry.model, usage, mode="auto", cost_usd=entry.cost_usd,
+        request_at=entry.timestamp,
     )
 
 
@@ -1658,7 +1660,7 @@ def _share_source_selection(req: dict) -> tuple[str, bool]:
     """Resolve S4's optional source field without changing legacy requests."""
     explicit = "source" in req
     source = req.get("source", "claude")
-    if source not in ("claude", "codex", "all"):
+    if source not in ("claude", "codex", "antigravity", "all"):
         raise ValueError("source capability unavailable")
     return source, explicit
 
@@ -2550,6 +2552,315 @@ def _share_budget_notes(data) -> tuple[str, ...]:
     )
 
 
+# ---- Antigravity (#1146 §6.10): sections over its published state ----
+
+_ANTIGRAVITY_SHARE_TITLES = {
+    "current-week": "Antigravity Current Week",
+    "forecast": "Antigravity Quota Forecast",
+    "daily": "Antigravity Token Usage — Daily",
+    "weekly": "Antigravity Token Usage — Weekly",
+    "monthly": "Antigravity Token Usage — Monthly",
+    "blocks": "Antigravity Quota Windows",
+    "sessions": "Antigravity Token Usage — Sessions",
+    "projects": "Antigravity Project Usage",
+}
+_ANTIGRAVITY_QUOTA_PANELS = ("forecast", "blocks")
+_ANTIGRAVITY_NOT_READ = "Antigravity data has not been read yet"
+
+
+def _share_antigravity_state_for_period(data_snap, *, panel: str, options: dict):
+    """The Antigravity state a request shows: the published one, or for a
+    period override one built over the requested range. It reads through
+    query sessions, starts no read of Antigravity's files, and carries no
+    accounting while no finished read vouches for the store."""
+    now_override, start_override, err = _share_resolve_period(panel, options)
+    if err is not None:
+        raise ValueError("source capability unavailable")
+    if now_override is None:
+        return _source_state_for_share(data_snap, "antigravity")
+    import _cctally_core
+    import _cctally_dashboard_antigravity as antigravity
+    c = sys.modules["cctally"]
+    config = c.load_config()
+    stats_conn = _share_stats_reader()
+    try:
+        with antigravity.read_context(
+                stats_conn=stats_conn, now_utc=now_override.astimezone(dt.timezone.utc),
+                range_start=_share_codex_range_start(
+                    panel, now_override, start_override).astimezone(dt.timezone.utc),
+                display_tz_name=_share_resolved_display_tz(options.get("display_tz")),
+                week_start_idx=c.WEEKDAY_MAP[_cctally_core.get_week_start_name(config)],
+                raw_config=config) as ctx:
+            return antigravity.build_antigravity_state(
+                ctx, worker=antigravity.DISABLED_VIEW).state
+    finally:
+        stats_conn.close()
+
+
+def _antigravity_share_ready(state, panel: str) -> bool:
+    """Whether ``state`` holds what ``panel`` shows."""
+    data = state.data
+    if not isinstance(data, Mapping):
+        return False
+    return panel in _ANTIGRAVITY_QUOTA_PANELS or data.get("coverage") is not None
+
+
+def _antigravity_share_figures(figures) -> "tuple[str, str]":
+    """``(tokens, cost)`` as the CLI writes them: ``—`` for a value nothing
+    reported, a trailing ``*`` on a cost that misses calls."""
+    from _lib_fmt import _fmt_num
+    tokens, cost = figures["total_tokens"], figures["cost_usd"]
+    return ("—" if tokens is None else _fmt_num(tokens),
+            "—" if cost is None else
+            f"${cost:,.2f}" + ("*" if figures["unpriced_calls"] else ""))
+
+
+def _antigravity_share_notes(totals, coverage, aliases) -> "tuple[str, ...]":
+    """What ``totals`` leave out. The calls without a price or a verified
+    token count are named under the artifact's own model names;
+    ``coverage["notes"]`` holds what was not read at all and names none."""
+    import _lib_antigravity_report as report
+    models = totals["models"]
+    shim = SimpleNamespace(
+        unpriced_calls=totals["unpriced_calls"],
+        unverified_calls=totals["unverified_calls"],
+        unpriced_models=[m["model"] for m in models if m["unpriced_calls"]],
+        unverified_models=[m["model"] for m in models if m["unverified_calls"]],
+        unpriced_by_reason={m["unpriced_reason"]: 1 for m in models})
+    return (
+        *filter(None, (report.unpriced_line(shim, aliases.get),
+                       report.unverified_line(shim, aliases.get))),
+        *coverage["notes"], report.LOWER_BOUND_LINE, report.PRICE_BASIS_LINE)
+
+
+def _antigravity_budget_notes(data) -> "tuple[str, ...]":
+    """`_share_budget_notes` for a spend that is a priced lower bound."""
+    status = (data.get("budget") or {}).get("status")
+    if not status:
+        return ()
+    head = f"Budget ({status['period']}): "
+    spent, target = status["priced_lower_bound_usd"], status["amount_usd"]
+    if spent is None or status["consumption_pct"] is None:
+        return (f"{head}${target:,.2f} — what was spent is not known yet",)
+    least = "" if status["coverage"]["state"] == "complete" else "at least "
+    return (f"{head}{least}${spent:,.2f} of ${target:,.2f} "
+            f"({status['consumption_pct']:.1f}%) — {status['verdict']}",)
+
+
+def _antigravity_quota_labels(ls, quota) -> "dict[tuple, str]":
+    """What a limit's row adds to its name so one account's or profile's
+    reading is not taken for another's: a positional account name, as every
+    shared Claude account has, and never the account's own label."""
+    sets = quota["sets"]
+    accounts = list(dict.fromkeys(
+        one["account_key"] for one in sets if "account_key" in one))
+    profiles = list(dict.fromkeys(one["profile_key"] for one in sets))
+    labels = {}
+    for one in sets:
+        parts = []
+        if len(profiles) > 1:
+            parts.append(f"Profile {profiles.index(one['profile_key']) + 1}")
+        if "account_key" in one:
+            parts.append(ls.anonymize_account_label(
+                one["account_label"], accounts.index(one["account_key"]), reveal=False))
+        labels[one["profile_key"], one.get("account_key")] = " · ".join(parts)
+    return labels
+
+
+def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
+                                             template_id: str, options: dict,
+                                             as_of: "dt.datetime",
+                                             unavailable: "str | None" = None):
+    """One panel of the Antigravity source as a share section, under the S1
+    rules for shared output: models through `artifact_model_labels`, projects
+    as `ProjectCell`s, sessions and accounts by position, and no path,
+    conversation or profile identity. ``as_of`` is the served frame's
+    instant; ``unavailable`` names why the section has no rows."""
+    if panel not in _ANTIGRAVITY_SHARE_TITLES:
+        raise ValueError("source capability unavailable")      # Trend (§6.10)
+    display_tz = _share_resolved_display_tz(options.get("display_tz"))
+    zone = _resolve_tz(display_tz, fallback=dt.timezone.utc)
+    ready = unavailable is None
+    data = state.data if ready else None
+    quota_panel = panel in _ANTIGRAVITY_QUOTA_PANELS
+    text = ls.TextCell
+
+    def instant(raw) -> "dt.datetime":
+        return parse_iso_datetime(str(raw), "antigravity.instant").astimezone(
+            dt.timezone.utc)
+
+    def right(key, label):
+        return ls.ColumnSpec(key=key, label=label, align="right")
+
+    rows: list = []
+    starts: list = []
+    totals_out: tuple = ()
+    notes: "tuple[str, ...]" = ()
+    if quota_panel:
+        columns = ((ls.ColumnSpec(key="limit", label="Limit"), right("current", "Current"),
+                    right("projected", "Projected"), right("resets", "Resets"))
+                   if panel == "forecast" else
+                   (ls.ColumnSpec(key="limit", label="Limit"),
+                    ls.ColumnSpec(key="start", label="Window start"),
+                    right("usage", "Usage"), right("resets", "Resets")))
+        if ready:
+            quota = data["quota"]
+            owners = _antigravity_quota_labels(ls, quota)
+
+            def limit(row) -> str:
+                owner = owners.get((row["profile_key"], row.get("account_key")))
+                name = row["label"].split(" · ")[0]
+                return f"{name} · {owner}" if owner else name
+
+            def percent(value) -> str:
+                return "—" if value is None else f"{value:.1f}%"
+
+            def stamp(raw) -> str:
+                return "—" if raw is None else ls._format_generated_at_iso(instant(raw))
+
+            if panel == "forecast":
+                projections = {row["key"]: row for row in quota["forecasts"]}
+                for window in (w for one in quota["sets"] for w in one["windows"]):
+                    projection = projections.get(window["key"]) or {}
+                    current = window["used_percent"] if window["state"] == "usable" else None
+                    if window["resets_at"] is not None:
+                        starts.append(instant(window["resets_at"]) - dt.timedelta(
+                            minutes=window["window_minutes"]))
+                    rows.append({
+                        "limit": text(limit(window)), "current": text(percent(current)),
+                        # #350 §3.6: a projection that is not current is blank.
+                        "projected": text(percent(
+                            projection.get("projected_percent")
+                            if projection.get("status") == "ok" else None)),
+                        "resets": text(stamp(window["resets_at"]))})
+                notes = _antigravity_budget_notes(data)
+            else:
+                now_override, start_override, _err = _share_resolve_period(panel, options)
+                since = (None if now_override is None else _share_codex_range_start(
+                    panel, now_override, start_override))
+                for row in quota["blocks"]["rows"]:
+                    if since is not None and instant(row["ends_at"]) <= since:
+                        continue
+                    starts.append(instant(row["nominal_start_at"]))
+                    rows.append({
+                        "limit": text(limit(row)),
+                        "start": text(stamp(row["nominal_start_at"])),
+                        "usage": text(percent(row["current_percent"])),
+                        "resets": text(stamp(row["reset_at"]))})
+                unclear = sum(since is None or instant(item["reset_at"]) > since
+                              for item in quota["blocks"]["withheld"])
+                if unclear:
+                    notes = (f"{unclear} quota window{'' if unclear == 1 else 's'} with an unclear"
+                             f" reset time {'is' if unclear == 1 else 'are'} not listed.",)
+            if state.domain_freshness.get("quota") == "stale":
+                notes += ("Antigravity quota readings may be out of date.",)
+    else:
+        first = {"current-week": "Week", "daily": "Date", "weekly": "Week",
+                 "monthly": "Month", "sessions": "Session", "projects": "Project"}[panel]
+        extra = {"sessions": (ls.ColumnSpec(key="last", label="Last Activity"),),
+                 "projects": ()}.get(
+                     panel, (ls.ColumnSpec(key="models", label="Models", kind="model"),))
+        columns = (ls.ColumnSpec(key="bucket", label=first), *extra,
+                   right("tokens", "Tokens"), right("cost", "$ Cost"))
+        if ready:
+            hero = data["hero"]
+            body = (None if panel == "current-week" else
+                    data[panel] if panel in ("sessions", "projects")
+                    else data["periods"][panel])
+            totals = hero if body is None else body["totals"]
+            # One alias map for the table and the notes (S1 §6.13).
+            aliases = ls.artifact_model_labels([m["model"] for m in totals["models"]])
+            for index, row in enumerate((hero,) if body is None else body["rows"], start=1):
+                tokens, cost = _antigravity_share_figures(row)
+                cells = {"tokens": text(tokens), "cost": text(cost)}
+                if panel == "projects":
+                    cells["bucket"] = ls.ProjectCell(
+                        row["label"], rank_cost=row["cost_usd"] or 0.0, identity=row["key"])
+                    began = row["first_seen"]
+                elif panel == "sessions":
+                    cells["bucket"] = text(f"Session {index}")
+                    cells["last"] = text(
+                        instant(row["last_activity"]).astimezone(zone).date().isoformat())
+                    began = row["last_activity"]
+                else:
+                    began = (hero["period"]["start_at"] if body is None else row["label"])
+                    cells["bucket"] = text(
+                        instant(began).astimezone(zone).date().isoformat()
+                        if body is None else row["label"])
+                    cells["models"] = text(", ".join(dict.fromkeys(
+                        aliases[m["model"]] for m in row["models"])))
+                began = _share_parse_bucket_start(
+                    "monthly" if panel == "monthly" else "daily", began, zone)
+                if began is not None:
+                    starts.append(began)
+                rows.append(cells)
+            tokens, cost = _antigravity_share_figures(totals)
+            totals_out = (ls.Totalled(label="Tokens", value=tokens),
+                          ls.Totalled(label="Total", value=cost))
+            notes = _antigravity_share_notes(
+                totals, hero["coverage"] if body is None else data["coverage"], aliases)
+            hidden = data["sessions"]["total_sessions"] - len(rows)
+            if panel == "sessions" and hidden > 0:
+                notes = (f"{hidden} older sessions are counted in the total and not"
+                         " listed.", *notes)
+            if state.freshness == "stale":
+                notes += ("Antigravity figures are from its last finished read and may"
+                          " be out of date.",)
+    now_override, start_override, _err = _share_resolve_period(panel, options)
+    end = now_override or max(filter(None, (
+        state.last_success_at,
+        instant(data["quota"]["last_reading_at"])
+        if quota_panel and ready and data["quota"]["last_reading_at"] else None)),
+        default=as_of)
+    end = min(end, as_of).astimezone(dt.timezone.utc)
+    start = start_override or min(starts, default=end)
+    end = max(start, end)       # a week or a window can open after the last read
+    return ls.ShareSnapshot(
+        cmd="antigravity", title=_ANTIGRAVITY_SHARE_TITLES[panel], subtitle=None,
+        period=ls.PeriodSpec(start=start.astimezone(dt.timezone.utc), end=end, label=None,
+                             display_tz=display_tz),
+        columns=columns, rows=tuple(ls.Row(cells=cells) for cells in rows), chart=None,
+        totals=totals_out, notes=notes, generated_at=end,
+        version=sys.modules["cctally"]._share_resolve_version(),
+        template_id=template_id, source="antigravity", source_label="Antigravity",
+        availability="unavailable" if unavailable else "ok" if rows else "empty",
+        availability_reason=unavailable,
+    )
+
+
+def _share_build_antigravity_section(ls, *, data_snap, panel: str, template_id: str,
+                                     options: dict, alone: bool):
+    """``(snapshot, state)`` of the Antigravity section. ``alone`` answers a
+    store no finished read vouches for with the retryable refusal; beside
+    Claude and Codex it is a section that says so, so it never costs their
+    report."""
+    if panel not in _ANTIGRAVITY_SHARE_TITLES:
+        raise ValueError("source capability unavailable")
+    reason = None
+    try:
+        state = _share_antigravity_state_for_period(
+            data_snap, panel=panel, options=options)
+        if not _antigravity_share_ready(state, panel):
+            reason = _ANTIGRAVITY_NOT_READ
+    except (sqlite3.Error, OSError) as exc:
+        if alone:
+            raise _share_read_refusal(exc)
+        state = _source_state_for_share(data_snap, "antigravity")
+        reason = "Antigravity data could not be read"
+    if alone and reason is not None:
+        import _cctally_dashboard_antigravity
+        raise _cctally_dashboard_antigravity.not_read_refusal()
+    return _build_antigravity_source_share_snapshot(
+        ls, state=state, panel=panel, template_id=template_id, options=options,
+        as_of=data_snap.generated_at, unavailable=reason), state
+
+
+def _share_all_title(panel: str, snapshots) -> str:
+    """An All report's title: the providers whose sections it holds."""
+    providers = " + ".join(dict.fromkeys(one.source_label for one in snapshots))
+    return f"{providers} {panel.replace('-', ' ').title()}"
+
+
 def _share_refuse_failed_reads(failed, needed) -> None:
     """Refuse a share one of whose ``needed`` panel reads is in ``failed``."""
     if not set(needed).isdisjoint(failed):
@@ -2573,6 +2884,15 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
     if _period_err is None and _now_override is not None:
         import _cctally_read_model_serving
         _cctally_read_model_serving.refuse_rebuilding((source,))
+    if source == "antigravity":
+        # No account selector: a request that names an account cannot be
+        # answered with figures that belong to none.
+        if account not in (None, "*", "unattributed"):
+            raise ValueError("source capability unavailable")
+        section, state = _share_build_antigravity_section(
+            ls, data_snap=data_snap, panel=panel, template_id=template_id,
+            options=options, alone=True)
+        return (section,), (state,), None
     if source in ("claude", "all"):
         try:
             claude_data_snap, period_err = _share_apply_period_override(
@@ -2703,11 +3023,15 @@ def _share_build_source_snapshots(*, ls, template, template_id: str,
         return (claude_snapshot,), (claude_state,), panel_data
     if source == "codex":
         return (codex_snapshot,), (codex_state,), None
-    return (
-        (claude_snapshot, codex_snapshot),
-        (claude_state, codex_state),
-        panel_data,
-    )
+    snapshots, states = (claude_snapshot, codex_snapshot), (claude_state, codex_state)
+    antigravity = data_snap.source_bundle.sources.get("antigravity")
+    if (panel in _ANTIGRAVITY_SHARE_TITLES
+            and getattr(antigravity, "participation", None) == "participating"):
+        section, state = _share_build_antigravity_section(
+            ls, data_snap=data_snap, panel=panel, template_id=template_id,
+            options=options, alone=False)
+        snapshots, states = (*snapshots, section), (*states, state)
+    return snapshots, states, panel_data
 
 
 def _share_source_rebuilding():
@@ -2987,7 +3311,7 @@ def _handle_share_render_post_impl(handler) -> None:
                     for item in source_snaps
                 ),
                 opts=ls.ComposeOptions(
-                    title=f"Claude + Codex {panel.replace('-', ' ').title()}",
+                    title=_share_all_title(panel, source_snaps),
                     theme=options.get("theme", "light"), format=fmt,
                     no_branding=bool(options.get("no_branding", False)),
                     reveal_projects=reveal,

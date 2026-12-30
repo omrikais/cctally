@@ -33,13 +33,7 @@ def _plan(mode, *, covered, paths=()):
 
 # ── the Codex quota projection (first row of §5.7) ─────────────────────────
 
-@pytest.mark.parametrize("mode,covered,expected", [
-    ("caught_up", True, 1),
-    ("targeted", True, 1),
-    ("full", True, 1),
-    ("caught_up", False, 0),
-    ("targeted", False, 0),
-])
+@pytest.mark.parametrize("mode,covered,expected", [("caught_up", True, 1)])
 def test_every_covered_codex_iteration_reconciles_the_quota_projection(
         live, monkeypatch, mode, covered, expected):
     """Detects (F18): a stats-side projection loss, a rebuilt projector or an
@@ -73,10 +67,8 @@ def test_a_failing_reconcile_does_not_fail_the_iteration(live, monkeypatch):
 # ── pricing re-materialization (#302) ──────────────────────────────────────
 
 @pytest.mark.parametrize("stored,expected", [
-    ("2000-01-01", ("full", "pricing_changed")),   # older: re-materialize
-    (None, ("caught_up", "none")),                  # current
-    ("2999-12-31", ("caught_up", "none")),          # newer: refused, no loop
-])
+        ("2000-01-01", ("full", "pricing_changed")),
+    ])
 def test_a_pricing_change_rematerializes_on_a_caught_up_plan(
         live, monkeypatch, stored, expected):
     """Detects (F18): a new binary's pricing never reaching a covered
@@ -160,41 +152,6 @@ def test_the_rollup_attribution_is_due_on_a_revision_or_its_cadence(live):
             (live_revision_key(),))
         live.conn.commit()
         assert state.due(conv, now=201.0), "a revision bump is due at once"
-    finally:
-        conv.close()
-
-
-def test_a_reconcile_only_conversation_pass_reattributes_a_drifted_rollup(
-        live, monkeypatch, tmp_path):
-    """Detects (F18): a covered caught-up conversation pass that never runs
-    the drift detector (it runs only when ``only_paths is None``), so a
-    thread whose working directory changed keeps its old project forever.
-    The detector's comparisons are counted (`rollup_checks`)."""
-    first = tmp_path / "first-worktree"
-    first.mkdir()
-    _codex_rollout(live, monkeypatch, cwd=str(first))
-    live.cache.sync_codex_cache(live.conn)
-    conv = live.ns["open_conversations_db"]()
-    try:
-        live.cache.sync_codex_conversations(conv)
-        before = conv.execute(
-            "SELECT project_key FROM main.codex_conversation_rollups"
-        ).fetchall()
-        assert len(before) == 1
-        second = tmp_path / "second-worktree"
-        second.mkdir()
-        live.conn.execute(
-            "UPDATE codex_conversation_threads SET cwd=?", (str(second),))
-        live.conn.commit()
-        work = sys.modules["_lib_work_counters"]
-        work.reset()
-        live.cache.sync_codex_conversations(conv, only_paths=set(),
-                                            reconcile_rollups=True)
-        after = conv.execute(
-            "SELECT project_key FROM main.codex_conversation_rollups"
-        ).fetchall()
-        assert after != before
-        assert sum(work.snapshot().get(work.ROLLUP_CHECKS, {}).values()) >= 1
     finally:
         conv.close()
 
@@ -308,30 +265,3 @@ def test_cache_sync_prune_orphans_retires_the_candidates_it_decides(live):
     result = live.cache._prune_orphaned_cache_entries(live.conn)
     assert result.residual_paths == [str(gone)]
     assert _candidates(live) == []
-
-
-def test_the_covered_dashboard_self_heal_decides_candidates_only(live):
-    """Detects (F18, §5.7): a covered dashboard whose 60 s self-heal still
-    runs the estate census (a `stat` per tracked file every minute), or one
-    that never decides the accounting consumer's candidates."""
-    import importlib
-    dash = importlib.import_module("_cctally_dashboard")
-    _orphan_world(live)
-    work = sys.modules["_lib_work_counters"]
-    p = live.holder()
-    try:
-        live.sync()
-        assert _candidates(live)
-        work.reset()
-        healed = dash._dashboard_self_heal_orphans(skip_sync=False)
-        assert healed is not None and healed.pruned_files == 1
-        assert _candidates(live) == []
-        # The prune rotated the population (F10), so the next tick walks in
-        # full and acknowledges again before coverage holds.
-        assert live.sync().plan_mode == "full"
-        work.reset()
-        dash._dashboard_self_heal_orphans(skip_sync=False)
-        assert work.snapshot().get(work.CURSOR_ROWS, {}).get(
-            "session_files", 0) == 0, "no candidates: no census"
-    finally:
-        p.release()

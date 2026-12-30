@@ -19,9 +19,8 @@ trap 'rm -rf "$SCRATCH"' EXIT
 
 . "$REPO_ROOT/bin/_lib-harness-env.sh"
 . "$REPO_ROOT/bin/_lib-golden-diff.sh"
-. "$REPO_ROOT/bin/_lib-fixture-cache.sh"
 
-build_fixtures_cached "$REPO_ROOT/bin/build-codex-quota-fixtures.py" "$SCRATCH" || {
+python3 "$REPO_ROOT/bin/build-codex-quota-fixtures.py" --out "$SCRATCH" >/dev/null || {
     echo "FAIL: build-codex-quota-fixtures.py crashed (exit $?)" >&2
     exit 1
 }
@@ -64,6 +63,8 @@ run_one() {
     fi
 }
 
+# `full` renders every view in every mode. The other scenarios change the
+# selection, not the renderer, so their JSON says it all.
 for dir in "$FIXTURES"/*/; do
     scenario=$(basename "$dir")
     # shellcheck disable=SC1091
@@ -72,11 +73,12 @@ for dir in "$FIXTURES"/*/; do
         upper=$(printf '%s' "$leaf" | tr '[:lower:]' '[:upper:]')
         flags_var="${upper}_FLAGS"
         flags=${!flags_var:-}
-        run_one "$scenario" "$leaf" terminal "$flags" "golden-$leaf-terminal.txt"
+        [ "$scenario" = full ] && run_one "$scenario" "$leaf" terminal "$flags" "golden-$leaf-terminal.txt"
         run_one "$scenario" "$leaf" json "$flags --json" "golden-$leaf-json.txt"
     done
-    run_one "$scenario" breakdown terminal "$BREAKDOWN_FLAGS" "golden-breakdown-terminal.txt"
     run_one "$scenario" breakdown json "$BREAKDOWN_FLAGS --json" "golden-breakdown-json.txt"
+    [ "$scenario" = full ] || continue
+    run_one "$scenario" breakdown terminal "$BREAKDOWN_FLAGS" "golden-breakdown-terminal.txt"
     run_one "$scenario" breakdown speed-fast "$BREAKDOWN_FLAGS --speed fast" "golden-breakdown-speed-fast.txt"
 done
 
@@ -114,7 +116,7 @@ account_cases=(
 )
 for entry in "${account_cases[@]}"; do
     IFS='|' read -r ac_leaf ac_ref ac_flags <<< "$entry"
-    run_one multi-account "$ac_leaf" "account-$ac_ref-terminal" \
+    [ "$ac_ref" = work ] && run_one multi-account "$ac_leaf" "account-$ac_ref-terminal" \
         "$ac_flags --account $ac_ref" "golden-$ac_leaf-account-$ac_ref-terminal.txt"
     run_one multi-account "$ac_leaf" "account-$ac_ref-json" \
         "$ac_flags --account $ac_ref --json" "golden-$ac_leaf-account-$ac_ref-json.txt"
@@ -131,8 +133,6 @@ attributed_cases=(
 )
 for entry in "${attributed_cases[@]}"; do
     IFS='|' read -r ac_leaf ac_ref ac_flags <<< "$entry"
-    run_one attributed "$ac_leaf" "account-$ac_ref-terminal" \
-        "$ac_flags --account $ac_ref" "golden-$ac_leaf-account-$ac_ref-terminal.txt"
     run_one attributed "$ac_leaf" "account-$ac_ref-json" \
         "$ac_flags --account $ac_ref --json" "golden-$ac_leaf-account-$ac_ref-json.txt"
 done

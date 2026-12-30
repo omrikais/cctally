@@ -44,7 +44,10 @@ import {
   cacheRowVerdict,
 } from '../lib/cacheReportVerdict';
 import { getState, subscribeStore } from '../store/store';
-import type { DashboardSelection } from '../types/envelope';
+import { CacheReadDetail } from '../components/AntigravityCacheReport';
+import { AntigravitySection } from '../components/AntigravityPanel';
+import { allProviders } from '../lib/allComposition';
+import { PROVIDER_LABEL } from '../lib/providers';
 import { CACHE_REPORT_BAND_PP } from '../lib/cache-report-constants';
 import {
   cachePercent, cachePercentText, cacheVocabulary, notApplicableReason,
@@ -228,6 +231,15 @@ function AllCacheReportSection({
   );
 }
 
+function AntigravityCacheReportModal() {
+  const env = useScopedSnapshot('antigravity');
+  return (
+    <Modal title="Cache Report" accentClass="accent-teal" dataSource="antigravity">
+      <div className="ag-modal"><CacheReadDetail env={env} /></div>
+    </Modal>
+  );
+}
+
 function AllCacheReportModal() {
   const env = useScopedSnapshot('all');
   const composition = presentationCacheReportComposition(env, 'all');
@@ -239,17 +251,20 @@ function AllCacheReportModal() {
         // a landmark. `group` makes its existing accessible name semantic
         // without adding a redundant nested region to the modal.
         role="group"
-        aria-label="Claude and Codex cache reports"
+        aria-label={allProviders(env).length > 2 ? 'Claude, Codex and Antigravity cache reports' : 'Claude and Codex cache reports'}
       >
         {composition.sections.map((section) => (
           <AllCacheReportSection key={section.source} section={section} />
         ))}
+        {allProviders(env).includes('antigravity') && (
+          <AntigravitySection id="cache-report-modal" title="cache report" modal><CacheReadDetail env={env} /></AntigravitySection>
+        )}
       </div>
     </Modal>
   );
 }
 
-function CanonicalCacheReportModal({ source }: { source: DashboardSelection }) {
+function CanonicalCacheReportModal({ source }: { source: 'claude' | 'codex' }) {
   // #416 — the expansion of a scoped panel stays scoped (see `useScopedSnapshot`).
   const env = useScopedSnapshot(source);
   // #443 S2 (F3/F4/F10) — the `sourceCr` compatibility fallback is DELETED. It
@@ -356,8 +371,8 @@ function CanonicalCacheReportModal({ source }: { source: DashboardSelection }) {
         style={{ marginRight: 12, color: 'var(--text-dim)' }}
       >
         {isMobile
-          ? `${cr.window_days}d · ${source === 'claude' ? 'Claude' : source === 'codex' ? 'Codex' : 'All'}`
-          : `Last ${cr.window_days} days · ${cr.anomaly_window_days}d baseline · ${source === 'claude' ? 'Claude only' : source === 'codex' ? 'Codex native cache' : 'All sources'}`}
+          ? `${cr.window_days}d · ${PROVIDER_LABEL[source]}`
+          : `Last ${cr.window_days} days · ${cr.anomaly_window_days}d baseline · ${source === 'claude' ? 'Claude only' : 'Codex native cache'}`}
       </span>
       {/*
         The chip stays in the header; the reason does NOT. `.modal-header` is
@@ -654,7 +669,7 @@ export function CacheReportModal() {
     subscribeStore,
     () => getState().openModalSource ?? getState().activeSource,
   );
-  return source === 'all'
-    ? <AllCacheReportModal />
-    : <CanonicalCacheReportModal source={source} />;
+  if (source === 'all') return <AllCacheReportModal />;
+  if (source === 'antigravity') return <AntigravityCacheReportModal />;
+  return <CanonicalCacheReportModal source={source} />;
 }

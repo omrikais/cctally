@@ -63,6 +63,10 @@ function makeEnv(weekIndex: WeekIndexEntry[], generatedAt = '2026-05-18T12:00:00
   } as unknown as Envelope;
 }
 
+// `makeEnv` publishes no live block, so a current cycle that counts one has a
+// CLOSED block, whose detail is fetched on open (#1224). This one has none.
+const INDEX_WITHOUT_BLOCKS = INDEX.map((e) => (e.is_current ? { ...e, block_count: 0 } : e));
+
 const HISTORIC_CYCLE_PAYLOAD = {
   source: 'claude',
   key: 'milestone_cycle:post-reset',
@@ -155,7 +159,7 @@ describe('fetch policy + reset-defined cycle wire', () => {
     global.fetch = vi.fn((url: string) => url.includes('pre-reset')
       ? new Promise((_resolve, reject) => { rejectOlder = reject; })
       : Promise.resolve({ ok: true, json: async () => HISTORIC_CYCLE_PAYLOAD })) as unknown as typeof fetch;
-    updateSnapshot(makeEnv(INDEX));
+    updateSnapshot(makeEnv(INDEX_WITHOUT_BLOCKS));
     render(<CurrentWeekModal />);
     fireEvent.click(screen.getByLabelText('Older cycle'));
     await screen.findByText('Jul 16–Jul 18');
@@ -174,7 +178,7 @@ describe('fetch policy + reset-defined cycle wire', () => {
 
   it('does NOT fetch on mount for a single-segment current week', () => {
     const spy = mockFetch(HISTORIC_CYCLE_PAYLOAD);
-    updateSnapshot(makeEnv(INDEX));
+    updateSnapshot(makeEnv(INDEX_WITHOUT_BLOCKS));
     render(<CurrentWeekModal />);
     expect(spy).not.toHaveBeenCalled();
   });
@@ -1341,6 +1345,75 @@ describe('Codex current-cycle block navigator (P2-A)', () => {
     expect((screen.getByLabelText('Older block') as HTMLButtonElement).disabled).toBe(true);
   });
 
+  const codexPastPayload = (percent: number, stamp: string) => ({
+    source: 'codex', key: 'milestone_cycle:codex-prev', label: 'Cyc prev',
+    start_at_utc: '2026-04-16T00:00:00Z', end_at_utc: '2026-04-23T00:00:00Z',
+    resets_at_utc: '2026-04-23T00:00:00Z', is_current: false, detail_stamp: stamp,
+    segments: [{
+      key: 'milestone_segment:codex-prev',
+      milestones: [{ key: `prev-${percent}`, percent, captured_at: '2026-04-17T01:00:00Z', cumulative_usd: 2.3, marginal_usd: 0.1 }],
+    }],
+    dividers: [],
+    blocks: [],
+  });
+
+  // #1255 — the navigator moves before the past cycle's detail arrives. Every
+  // figure on screen until then would be the current cycle's.
+  it('shows no figure of the current cycle while a past one loads or fails, and recovers on Retry', async () => {
+    const answer: ((response: unknown) => void)[] = [];
+    global.fetch = vi.fn(() => new Promise((resolve) => { answer.push(resolve); })) as unknown as typeof fetch;
+    openCodex();
+    updateSnapshot(codexEnvWithIndex(CODEX_IDX));
+    render(<CurrentWeekModal />);
+    const figures = () => ['mcw-bignum', 'mcw-fill', 'mcw-mini', 'mcw-ms-count', 'mcw-table']
+      .filter((id) => document.getElementById(id) != null);
+    const expectNoCycleFacts = () => {
+      expect(figures()).toEqual([]);
+      expect(screen.queryByText('No 5h data retained for this cycle.')).toBeNull();
+    };
+    expect(figures()).toHaveLength(5);
+
+    fireEvent.click(screen.getByLabelText('Older cycle'));
+    expect(screen.getByText('Loading…')).toBeTruthy();
+    expectNoCycleFacts();
+
+    await act(async () => { answer[0]({ ok: false, status: 500, json: async () => ({}) }); });
+    expect(screen.getByText(/Couldn’t load this cycle/)).toBeTruthy();
+    expectNoCycleFacts();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(screen.getByText('Loading…')).toBeTruthy();
+    expectNoCycleFacts();
+
+    await act(async () => { answer[1]({ ok: true, json: async () => codexPastPayload(23, 'st-prev') }); });
+    expect(document.getElementById('mcw-bignum')).toHaveTextContent('23.0%');
+    expect(document.getElementById('mcw-mini')).toHaveTextContent('$2.30');
+    expect(document.getElementById('mcw-mini')).toHaveTextContent('$0.100');
+    expect(document.getElementById('mcw-ms-count')).toHaveTextContent('1 crossed');
+    expect(screen.getByText('No 5h data retained for this cycle.')).toBeTruthy();
+  });
+
+  // Every Codex ingest moves the stamp of every cycle, so this runs again and
+  // again under a reader who has a past cycle open while Codex is working.
+  it('keeps a loaded past cycle on screen while its newer detail loads', async () => {
+    const answer: ((response: unknown) => void)[] = [];
+    global.fetch = vi.fn(() => new Promise((resolve) => { answer.push(resolve); })) as unknown as typeof fetch;
+    openCodex();
+    updateSnapshot(codexEnvWithIndex(CODEX_IDX));
+    render(<CurrentWeekModal />);
+    fireEvent.click(screen.getByLabelText('Older cycle'));
+    await act(async () => { answer[0]({ ok: true, json: async () => codexPastPayload(23, 'st-prev') }); });
+
+    act(() => { updateSnapshot(codexEnvWithIndex(CODEX_IDX.map((e) => ({ ...e, detail_stamp: `${e.detail_stamp}-2` })))); });
+    expect(answer).toHaveLength(2);
+    expect(document.getElementById('mcw-bignum')).toHaveTextContent('23.0%');
+    expect(document.getElementById('mcw-table')).not.toBeNull();
+    expect(screen.queryByText('Loading…')).toBeNull();
+
+    await act(async () => { answer[1]({ ok: true, json: async () => codexPastPayload(24, 'st-prev-2') }); });
+    expect(document.getElementById('mcw-bignum')).toHaveTextContent('24.0%');
+  });
+
   it('hides the block navigator on the current cycle when block_count === 0', () => {
     mockFetch({});
     openCodex();
@@ -1380,6 +1453,195 @@ describe('Codex current-cycle block navigator (P2-A)', () => {
     fireEvent.click(within(codex).getByLabelText('Older cycle'));
     await within(codex).findByText('Apr 16–Apr 23');
     expect(within(claude).getByText('Jul 16–Jul 18')).toBeTruthy();
+  });
+});
+
+// #1224 — once the cycle's latest block has closed, the envelope names no live
+// block, so the modal showed "Block 1 of 1  — → —" with both step buttons
+// disabled: the block's times (and, on Claude, its crossings) were unreachable.
+describe.each(['claude', 'codex'] as const)('a %s current cycle whose latest block has closed (#1224)', (source) => {
+  const BLOCK = source === 'claude'
+    ? { five_hour_window_key: 901, block_start_at: '2026-05-16T05:00:00Z', five_hour_resets_at: '2026-05-16T10:00:00Z' }
+    : { key: 'blk-1', block_start_at: '2026-04-24T13:00:00Z', five_hour_resets_at: '2026-04-24T18:00:00Z' };
+  const payload = {
+    source, key: 'k', label: 'Cycle', start_at_utc: null, end_at_utc: null,
+    is_current: true, detail_stamp: 'st', segments: [], dividers: [],
+    blocks: [{
+      ...BLOCK, final_five_hour_percent: 19, total_cost_usd: 1,
+      crossed_seven_day_reset: false, is_closed: true, credits: [],
+      milestones: source === 'claude' ? [{
+        percent_threshold: 19, reset_event_id: 0, captured_at_utc: '2026-05-16T06:00:00Z',
+        block_cost_usd: 1, marginal_cost_usd: 1, seven_day_pct_at_crossing: 23,
+        effective_seven_day_pct_at_crossing: 23,
+      }] : [],
+    }],
+  };
+
+  function envelope(live: boolean, entry: Partial<WeekIndexEntry> = {}): Envelope {
+    if (source === 'claude') {
+      const env = makeEnv([idxEntry('milestone_cycle:current', { is_current: true, ...entry })]);
+      if (live) {
+        env.current_week!.five_hour_block = {
+          block_start_at: BLOCK.block_start_at, five_hour_window_key: 901,
+          seven_day_pct_at_block_start: 19, seven_day_pct_delta_pp: 1,
+          crossed_seven_day_reset: false, credits: [],
+        };
+      }
+      return env;
+    }
+    const env = codexEnvWithIndex([{ ...CODEX_IDX[0], block_count: 1, ...entry }]);
+    const { blocks } = (env.sources!.codex!.data as unknown as {
+      quota: { blocks: { is_active: boolean }[] };
+    }).quota;
+    blocks[0].is_active = live;
+    return env;
+  }
+
+  const navText = () => document.querySelector('#mcw-blocknav')?.textContent ?? '';
+
+  beforeEach(() => {
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    dispatch({ type: 'OPEN_MODAL', kind: 'current-week' });
+  });
+
+  it('keeps the times it showed while the block was live', async () => {
+    const spy = mockFetch(payload);
+    updateSnapshot(envelope(true));
+    render(<CurrentWeekModal />);
+    const live = navText();
+    expect(live).toMatch(/Block 1 of 1.*\d\d:\d\d → .*\d\d:\d\d/);
+    expect(spy).not.toHaveBeenCalled();
+
+    act(() => updateSnapshot({ ...envelope(false), generated_at: '2026-05-18T12:05:00Z' }));
+    expect(navText()).not.toContain('—');
+    expect(screen.queryByText('No integer-percent crossings in this block.')).toBeNull();
+    await waitFor(() => expect(navText()).toBe(live));
+    expect((screen.getByLabelText('Older block') as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText('Newer block') as HTMLButtonElement).disabled).toBe(true);
+    if (source === 'claude') {
+      expect(document.querySelector('#mcw-5h-table')?.textContent).toContain('19');
+    }
+  });
+
+  it('says so when the block cannot load, keeps the weekly rows, and retries', async () => {
+    global.fetch = vi.fn(async () => { throw new Error('offline'); }) as unknown as typeof fetch;
+    updateSnapshot(envelope(false));
+    render(<CurrentWeekModal />);
+    const failure = await screen.findByText(/Couldn’t load this block/);
+    expect(document.querySelector('#mcw-table')).toBeTruthy();
+    expect(screen.queryByText(/Couldn’t load this cycle/)).toBeNull();
+    expect(screen.queryByText('No integer-percent crossings in this block.')).toBeNull();
+    expect(navText()).not.toContain('—');
+
+    mockFetch(payload);
+    fireEvent.click(within(failure).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(navText()).toMatch(/\d\d:\d\d → .*\d\d:\d\d/));
+  });
+
+  it('retries when the reader steps after a failed load, and keeps the weekly rows', async () => {
+    const spy = vi.fn(async () => { throw new Error('offline'); });
+    global.fetch = spy as unknown as typeof fetch;
+    updateSnapshot(envelope(false, { block_count: 2 }));
+    render(<CurrentWeekModal />);
+    await screen.findByText(/Couldn’t load this block/);
+    fireEvent.click(screen.getByLabelText('Older block'));
+    await waitFor(() => expect(spy).toHaveBeenCalledTimes(2));
+    await screen.findByText(/Couldn’t load this block/);
+    expect(document.querySelector('#mcw-table')).toBeTruthy();
+    expect(screen.queryByText(/Couldn’t load this cycle/)).toBeNull();
+  });
+
+  it('keeps the block on screen while a newer detail loads', async () => {
+    mockFetch(payload);
+    updateSnapshot(envelope(false));
+    render(<CurrentWeekModal />);
+    await waitFor(() => expect(navText()).toMatch(/\d\d:\d\d → .*\d\d:\d\d/));
+    const shown = document.querySelector('#mcw-blocknav')!.parentElement!.textContent;
+
+    global.fetch = vi.fn(() => new Promise(() => {})) as unknown as typeof fetch;
+    act(() => updateSnapshot({
+      ...envelope(false, { detail_stamp: 'st-moved' }), generated_at: '2026-05-18T12:05:00Z',
+    }));
+    await waitFor(() => expect(global.fetch).toHaveBeenCalled());
+    expect(document.querySelector('#mcw-blocknav')!.parentElement!.textContent).toBe(shown);
+  });
+
+  // Block n of the cycle, each with its own start; an open one is the live block.
+  const nth = (n: number, open = false) => ({
+    ...payload.blocks[0],
+    ...(source === 'claude' ? { five_hour_window_key: open ? 901 : 890 + n } : { key: `blk-${n}` }),
+    block_start_at: `${BLOCK.block_start_at.slice(0, 10)}T0${n}:00:00Z`,
+    is_closed: !open,
+  });
+  const publish = (live: boolean, count: number, stamp: string) => act(() => updateSnapshot({
+    ...envelope(live, { block_count: count, detail_stamp: stamp }),
+    generated_at: `2026-05-18T12:0${count}:0${live ? 0 : 5}Z`,
+  }));
+  async function openWithClosedBlocks(count: number) {
+    mockFetch({ ...payload, blocks: Array.from({ length: count }, (_, i) => nth(i + 1)) });
+    updateSnapshot(envelope(false, { block_count: count }));
+    render(<CurrentWeekModal />);
+    await waitFor(() => expect(navText()).toMatch(new RegExp(`Block ${count} of ${count}.*→`)));
+  }
+  const pendingFetch = () => {
+    global.fetch = vi.fn(() => new Promise(() => {})) as unknown as typeof fetch;
+  };
+
+  it('stays on the block the reader stepped to when a new block opens', async () => {
+    await openWithClosedBlocks(2);
+    fireEvent.click(screen.getByLabelText('Older block'));
+    expect(navText()).toContain('Block 1 of 2');
+    mockFetch({ ...payload, blocks: [nth(1), nth(2), nth(3, true)] });
+    publish(true, 3, 'st-opened');
+    await waitFor(() => expect(navText()).toContain('Block 1 of 3'));
+  });
+
+  it('steps from the new block, not from the earlier list, once one has opened', async () => {
+    await openWithClosedBlocks(2);
+    mockFetch({ ...payload, blocks: [nth(1), nth(2), nth(3, true)] });
+    publish(true, 3, 'st-opened');
+    fireEvent.click(screen.getByLabelText('Older block'));
+    await waitFor(() => expect(navText()).toContain('Block 2 of 3'));
+  });
+
+  it('does not show the previous block when the next one closes', async () => {
+    await openWithClosedBlocks(1);
+    pendingFetch();
+    publish(true, 2, 'st-opened');
+    publish(false, 2, 'st-closed');
+    expect(navText()).toContain('Block 2 of 2');
+    expect(navText()).not.toContain('→');
+  });
+
+  it('keeps the weekly rows when the chosen block cannot load beside a live one, then steps from it', async () => {
+    await openWithClosedBlocks(3);
+    fireEvent.click(screen.getByLabelText('Older block'));
+    global.fetch = vi.fn(async () => { throw new Error('offline'); }) as unknown as typeof fetch;
+    publish(true, 4, 'st-opened');
+    await screen.findByText(/Couldn’t load this block/);
+    mockFetch({ ...payload, blocks: [nth(1), nth(2), nth(3), nth(4, true)] });
+    fireEvent.click(screen.getByLabelText('Older block'));
+    expect(document.querySelector('#mcw-table')).toBeTruthy();
+    await waitFor(() => expect(navText()).toContain('Block 1 of 4'));
+  });
+
+  it.runIf(source === 'claude')('shows a decorated account’s new live block at once', async () => {
+    const decorate = (env: Envelope) => {
+      env.current_week!.account_key = 'bob';
+      env.current_week!.account_label = 'Bob';
+      if (env.current_week!.five_hour_block) env.current_week!.five_hour_block.account_key = 'bob';
+      return env;
+    };
+    mockFetch({ ...payload, blocks: [{ ...nth(1), account_key: 'bob' }] });
+    updateSnapshot(decorate(envelope(false)));
+    render(<CurrentWeekModal />);
+    await waitFor(() => expect(navText()).toMatch(/01:00 →/));
+    pendingFetch();
+    act(() => updateSnapshot({
+      ...decorate(envelope(true, { block_count: 2, detail_stamp: 'st-opened' })),
+      generated_at: '2026-05-18T12:05:00Z',
+    }));
+    expect(navText()).toMatch(/05:00 →/);
   });
 });
 

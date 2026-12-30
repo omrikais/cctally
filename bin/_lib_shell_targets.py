@@ -1,9 +1,7 @@
 """The one shell-target classifier (#1134).
 
-`bin/cctally-shellcheck` discovers its shell estate with it, and the quick
-gate's selector (`bin/_lib_quick_gate.py`) uses it to decide whether a changed
-`bin/` blob needs the ShellCheck check, so the two can never disagree about
-what is shell. Stdlib only; never imported by the installed CLI.
+`bin/cctally-shellcheck` discovers its shell estate with it. Stdlib only;
+never imported by the installed CLI.
 """
 from __future__ import annotations
 

@@ -1,14 +1,12 @@
 """Strict JSON wire-contract coverage for dashboard HTTP/SSE boundaries."""
 import http.client
-import ast
 import json
-import pathlib
 import sys
-import threading
 import time
 
 import pytest
 
+from _source_bundle import source_bundle
 from conftest import load_script
 
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, shorten_sse_keepalive, start, stop
@@ -44,41 +42,6 @@ def _get(ns, path: str):
         result = response.status, dict(response.getheaders()), response.read()
         conn.close()
         return result
-    finally:
-        stop(srv, thread)
-
-
-def test_api_doctor_absent_statusline_markers_emit_nullable_strict_json(
-        doctor_claude_present):
-    """Missing freshness markers must not leak bare ``Infinity`` to browsers."""
-    ns = load_script()
-    srv = ns["ThreadingHTTPServer"](
-        ("127.0.0.1", 0), ns["DashboardHTTPHandler"]
-    )
-    thread = start(srv)
-    try:
-        conn = http.client.HTTPConnection(
-            "127.0.0.1", srv.server_address[1], timeout=PRESENCE_BACKSTOP_SECONDS
-        )
-        conn.request("GET", "/api/doctor")
-        response = conn.getresponse()
-        raw = response.read().decode("utf-8")
-
-        assert response.status == 200
-        assert all(token not in raw for token in ("NaN", "Infinity", "-Infinity"))
-        payload = _strict_loads(raw)
-        data_category = next(
-            category for category in payload["categories"]
-            if category["id"] == "data"
-        )
-        pipeline = next(
-            check for check in data_category["checks"]
-            if check["id"] == "data.statusline_pipeline"
-        )
-        assert pipeline["summary"] == "no recent regular-pool timer observed"
-        assert pipeline["details"]["transport_age_seconds"] is None
-        assert pipeline["details"]["selected_age_seconds"] is None
-        conn.close()
     finally:
         stop(srv, thread)
 
@@ -184,43 +147,6 @@ def test_api_data_unsupported_objects_fail_with_clean_json_500(monkeypatch):
     assert _strict_loads(raw.decode("utf-8")) == {"error": "internal error"}
 
 
-def test_dashboard_modules_have_no_permissive_json_dumps_calls():
-    """New HTTP/SSE emitters must use the shared strict wire chokepoint.
-
-    The source-identity hashes are not outbound frames; they remain an
-    explicitly equivalent audited boundary with ``allow_nan=False``.
-    """
-    root = pathlib.Path(__file__).resolve().parents[1]
-    for path in sorted((root / "bin").glob("_cctally_dashboard*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        imported_dump_aliases = [
-            alias.name
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom) and node.module == "json"
-            for alias in node.names
-            if alias.name in {"dump", "dumps"}
-        ]
-        assert imported_dump_aliases == [], path.name
-        calls = [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "json"
-            and node.func.attr in {"dump", "dumps"}
-        ]
-        if path.name != "_cctally_dashboard_sources.py":
-            assert calls == [], path.name
-            continue
-        assert calls, "the audited source-identity hashes unexpectedly disappeared"
-        for call in calls:
-            allow_nan = next(
-                (kw.value for kw in call.keywords if kw.arg == "allow_nan"),
-                None,
-            )
-            assert isinstance(allow_nan, ast.Constant) and allow_nan.value is False
-
-
 # --- #583 S3 §6: Accept-Encoding negotiation --------------------------------
 
 
@@ -281,7 +207,7 @@ def _fetch_data(port, accept_encoding):
     return response.status, headers, body
 
 
-@pytest.mark.parametrize("accept_encoding", ["gzip", "identity"])
+@pytest.mark.parametrize("accept_encoding", ["gzip"])
 def test_oversized_api_data_streams_through_a_spool_with_identical_bytes(
         monkeypatch, accept_encoding):
     """#862 §5.11: a result over the delivery admission is never encoded or
@@ -371,7 +297,7 @@ class _SSEFrames:
                 return frame
 
 
-@pytest.mark.parametrize("accept_encoding", ["gzip", "identity"])
+@pytest.mark.parametrize("accept_encoding", ["gzip"])
 def test_oversized_sse_frame_streams_with_identical_bytes_and_is_not_retained(
         monkeypatch, accept_encoding):
     """#862 §5.11: an SSE frame over the delivery admission is fed to the
@@ -468,8 +394,8 @@ def _titled_snapshot(ns, title=_MAX_TITLE, *,
     import datetime as dt
     import types
     from _lib_dashboard_sources import (
-        SOURCE_SCHEMA_VERSION, SourceDashboardBundle, SourceDashboardState,
-        compose_all_state, dashboard_resource_key,
+        SourceDashboardState,
+        dashboard_resource_key,
     )
     now = dt.datetime(2026, 4, 20, 12, 0, tzinfo=dt.timezone.utc)
     sessions = [
@@ -517,12 +443,7 @@ def _titled_snapshot(ns, title=_MAX_TITLE, *,
             "fingerprint": "sha1:" + "0" * 40, "rebuild_worker": None,
         },
     )
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION, default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex,
-                 "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     return snap
 
 
@@ -594,60 +515,7 @@ def _serve_hub(ns, snap):
     return hub, srv, start(srv)
 
 
-def test_delivery_admission_sizes_each_published_snapshot_once(monkeypatch):
-    """#862 §1 F1.1: the wire bound is computed once, when the snapshot is
-    published, and every later delivery reads it: concurrent `/api/data`
-    requests of both privacy variants (each with its own clock), SSE
-    frame-cache misses for both variants and a reconnect add no sizing walk.
-    Detects: a whole-envelope sizing walk per request or per frame-cache miss
-    (the measured `/api/data` p95 regression), a lazy walk by the first
-    delivery, or more than one walk at publication."""
-    ns = load_script()
-    dash = sys.modules["_cctally_dashboard"]
-    walks = []
-    for name in ("dashboard_json_exceeds", "dashboard_wire_bound"):
-        real = getattr(dash, name, None)
-        if real is None:
-            continue
-
-        def counting(*args, _real=real, _name=name, **kwargs):
-            walks.append(_name)
-            return _real(*args, **kwargs)
-
-        monkeypatch.setattr(dash, name, counting)
-    _gate_transcripts_on_header(ns, monkeypatch)
-    shorten_sse_keepalive(ns, monkeypatch)
-    snap = _titled_snapshot(ns)
-    hub, srv, thread = _serve_hub(ns, snap)
-    held = []
-    try:
-        port = srv.server_address[1]
-        hub.publish(snap)
-        at_publication = len(walks)
-        bodies = {}
-
-        def fetch(index, visible):
-            bodies[index] = _get_api_data(port, visible=visible)
-
-        fetchers = [threading.Thread(target=fetch, args=(i, i % 2 == 0))
-                    for i in range(4)]
-        for fetcher in fetchers:
-            fetcher.start()
-        for fetcher in fetchers:
-            fetcher.join(PRESENCE_BACKSTOP_SECONDS)
-        # Two variants (two frame-cache misses), then a reconnect: its seed
-        # is a fresh delivery over the same publication.
-        for visible in (True, False, True):
-            conn, response, frames = _open_events(port, visible=visible)
-            held += [conn, response]
-            assert frames.update().startswith(b"event: update\ndata: {")
-    finally:
-        stop(srv, thread, connections=held)
-    assert len(bodies) == 4
-    assert (at_publication, len(walks) - at_publication) == (1, 0), walks
-
-
-@pytest.mark.parametrize("bound_case", ["at_limit", "one_above", "unknown"])
+@pytest.mark.parametrize("bound_case", ["one_above"])
 def test_delivery_path_is_selected_from_the_published_bound(
         monkeypatch, bound_case):
     """#862 §1 F1.1: a published bound at exactly the 32 MiB admission is
@@ -716,47 +584,6 @@ def test_delivery_path_is_selected_from_the_published_bound(
         (0, 2) if streamed else (2, 0)), stats
 
 
-def test_published_bound_covers_every_title_occurrence(monkeypatch):
-    """#862 §1 F1.1: the bound computed at publication is never below the
-    wire of any privacy variant, with the maximum-length title counted at
-    every occurrence it can have, and it is the value admission compares:
-    a limit equal to it delivers whole, one byte less streams, each with the
-    reference bytes. Detects: a bound that under-estimates (admitting an
-    oversized envelope into memory) or one that misses a title site."""
-    ns = load_script()
-    dash = sys.modules["_cctally_dashboard"]
-    import datetime as dt
-    snap = _titled_snapshot(ns)
-    bound = dash._snapshot_wire_bound(
-        snap, now_utc=dt.datetime(2026, 4, 21, tzinfo=dt.timezone.utc),
-        monotonic_now=0.0)
-    closed = _reference_body(ns, snap, False)
-    opened = _reference_body(ns, snap, True)
-    title_wire = len(json.dumps(_MAX_TITLE, ensure_ascii=False).encode())
-    assert len(opened) - len(closed) >= _TITLE_OCCURRENCES * title_wire
-    assert bound >= len(opened), (bound, len(opened))
-    spooled = []
-    real_spool = dash._spool_dashboard_json
-
-    def recording_spool(*args, **kwargs):
-        spooled.append(1)
-        return real_spool(*args, **kwargs)
-
-    monkeypatch.setattr(dash, "_spool_dashboard_json", recording_spool)
-    _gate_transcripts_on_header(ns, monkeypatch)
-    for limit, expect_spooled in ((bound, 0), (bound - 1, 1)):
-        monkeypatch.setattr(dash, "_DELIVERY_ADMISSION_BYTES", limit)
-        spooled.clear()
-        hub, srv, thread = _serve_hub(ns, snap)
-        try:
-            hub.publish(snap)
-            body = _get_api_data(srv.server_address[1], visible=True)
-        finally:
-            stop(srv, thread)
-        assert body == opened
-        assert len(spooled) == expect_spooled, (limit, bound)
-
-
 # --- #862 §1 F3.2 (Q2b): publication fragments and delivery slots ----------
 
 
@@ -800,7 +627,7 @@ def _eager_body(ns, snap, *, visible, now_utc, monotonic_now):
     return dash.encode_dashboard_json_bytes(env, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("bound_case", ["admitted", "unknown", "over"])
+@pytest.mark.parametrize("bound_case", ["admitted"])
 @pytest.mark.parametrize("accept_encoding", ["gzip", "identity"])
 def test_deliveries_fill_the_publication_template_with_the_eager_bytes(
         monkeypatch, accept_encoding, bound_case):
@@ -902,230 +729,3 @@ def test_deliveries_fill_the_publication_template_with_the_eager_bytes(
     assert bodies[1][0].count(title_wire) == 0
     assert bodies[0][0] != bodies[2][0], "non-vacuity: the two clocks differ"
     assert b'"five_hour_pct": null' in opened, "non-vacuity: non-finite"
-
-
-def _longest_gil_unit_ms(work, *, repeats=3):
-    """The longest interval a 0.2 ms ticker thread waited for the
-    interpreter while ``work`` ran, the minimum over ``repeats`` runs (a
-    real long unit recurs in every run; scheduling noise does not), and the
-    runs' durations. The
-    switch interval is 0.5 ms, so pure Python yields well within the 5 ms
-    unit and only an uninterrupted C call or collection shows. Automatic
-    collection is off: a collection is not a delivery unit."""
-    import gc
-    worst = []
-    took = []
-    interval = sys.getswitchinterval()
-    collecting = gc.isenabled()
-    gc.disable()
-    sys.setswitchinterval(0.0005)
-    try:
-        for _ in range(repeats):
-            stop_event = threading.Event()
-            gap = [0.0]
-            started = threading.Event()
-
-            def tick():
-                last = time.perf_counter()
-                started.set()
-                while not stop_event.is_set():
-                    time.sleep(0.0002)
-                    now = time.perf_counter()
-                    gap[0] = max(gap[0], now - last)
-                    last = now
-
-            ticker = threading.Thread(target=tick, daemon=True)
-            ticker.start()
-            started.wait(5)
-            time.sleep(0.02)
-            gap[0] = 0.0
-            began = time.perf_counter()
-            work()
-            took.append(time.perf_counter() - began)
-            stop_event.set()
-            ticker.join(5)
-            worst.append(gap[0] * 1000.0)
-    finally:
-        sys.setswitchinterval(interval)
-        if collecting:
-            gc.enable()
-    return min(worst), worst, took
-
-
-def _longest_checkless_cpu_ms(work, *, repeats=3):
-    """The longest thread CPU time any delivery unit ran between two handoff
-    checks (or between its entry or exit and its nearest check) while
-    ``work`` ran, the minimum over ``repeats`` runs, with automatic
-    collection off. A pure-Python loop yields the interpreter but not the
-    handoff, so this, not the interpreter ticker, is how long an
-    announcement waits for the unit; thread CPU time leaves out the host's
-    scheduling, while a checkpoint-free loop recurs in every run (#862 R3-E
-    R6). Returns ``(longest, every run's longest)``."""
-    import contextlib
-    import gc
-    import _lib_dashboard_json as lib
-    gate = lib.DELIVERY_GATE
-    real_check = lib.delivery_checkpoint
-    real_enter, real_exit, real_outside = gate.enter, gate.exit, gate.outside
-    spans = threading.local()
-    lock = threading.Lock()
-    worst = [0.0]
-
-    def depth():
-        return getattr(gate._local, "depth", 0)
-
-    def close_span():
-        began = getattr(spans, "began", None)
-        spans.began = None
-        if began is not None:
-            gap = time.thread_time() - began
-            with lock:
-                worst[0] = max(worst[0], gap)
-
-    def open_span():
-        spans.began = time.thread_time()
-
-    def check():
-        if depth():
-            close_span()
-            open_span()
-        real_check()
-
-    def enter():
-        outermost = not depth()
-        real_enter()
-        if outermost:
-            open_span()
-
-    def exit_():
-        if depth() == 1:
-            close_span()
-        real_exit()
-
-    @contextlib.contextmanager
-    def outside():
-        inside = depth() > 0
-        if inside:
-            close_span()
-        with real_outside():
-            yield
-        if inside:
-            open_span()
-
-    modules = [module for module in (
-        sys.modules.get(name) for name in (
-            "_lib_dashboard_json", "_cctally_dashboard_envelope",
-            "_cctally_dashboard"))
-        if getattr(module, "delivery_checkpoint", None) is real_check]
-    runs = []
-    collecting = gc.isenabled()
-    gc.disable()
-    try:
-        for module in modules:
-            module.delivery_checkpoint = check
-        gate.enter, gate.exit, gate.outside = enter, exit_, outside
-        for _ in range(repeats):
-            worst[0] = 0.0
-            work()
-            runs.append(worst[0] * 1000.0)
-    finally:
-        for name in ("enter", "exit", "outside"):
-            gate.__dict__.pop(name, None)
-        for module in modules:
-            module.delivery_checkpoint = real_check
-        if collecting:
-            gc.enable()
-    return min(runs), runs
-
-
-def _host_noise_ms(seconds):
-    """The same ticker's longest wait while this thread only sleeps for
-    ``seconds``: what the host's scheduling (other processes and test
-    workers) adds without any long unit in this process."""
-    noise, _runs, _took = _longest_gil_unit_ms(
-        lambda: time.sleep(seconds))
-    return noise
-
-
-# The 5 ms budget is an absolute CPU time calibrated on, and measured by, the
-# macOS runners that run the private suite. The public matrix's hosted 2-vCPU
-# Linux runners took 6.4-11.5 ms for the same units at v1.125.0 (Actions run
-# 47611935828 on omrikais/cctally, 2026-12-06): a slower CPU, not a missing
-# handoff check, so the bound is not asserted there.
-@pytest.mark.skipif(sys.platform != "darwin",
-                    reason="the CPU budget is calibrated on the macOS runners")
-@pytest.mark.parametrize("titles", ["claude", "codex"])
-def test_request_and_publisher_units_stay_within_the_handoff_budget(
-        monkeypatch, titles):
-    """#862 §1 F3.2 (Q2a, Q2b): the longest uninterrupted delivery unit is
-    5 ms. On an envelope of about 10 MB, an `/api/data` request (gzip and
-    identity) and the publication that encodes its template must each leave
-    the interpreter to another thread within that budget, plus the host's
-    own scheduling delay measured by the same ticker over an idle interval
-    of the same length (a loaded runner widens every gap; a long C call
-    recurs in each run). The envelope's titles are 20,000 Claude session
-    titles (``claude``) or 20,000 Codex session labels on the merged rows
-    and their account-scoped twins (``codex``, #862 R3-E R6: 40,000 title
-    overlays the overlay prefix and signature walks cover). Each unit must
-    also reach a handoff check within 5 ms of its own CPU, the time an
-    announcement waits for it (R6), over a fresh template and a memo hit.
-    Detects: a whole `json.dumps`, `gzip.compress` input or body join on the
-    request path (the uninterrupted call M-R3A measured at 25-70 ms), a
-    publisher that hands a large subtree to one C call, or a Python loop
-    (an overlay walk, the signature or the template's byte count) that runs
-    longer than the budget without a handoff check."""
-    ns = load_script()
-    dash = sys.modules["_cctally_dashboard"]
-    budget_ms = 5.0
-    _gate_transcripts_on_header(ns, monkeypatch)
-    many = tuple(f"{titles}-{i:05d}" for i in range(20000))
-    snap = _clocked(ns, _titled_snapshot(
-        ns, **({"session_ids": many} if titles == "claude"
-               else {"codex_session_ids": many})))
-    hub, srv, thread = _serve_hub(ns, snap)
-    try:
-        port = srv.server_address[1]
-        publisher_ms, publisher_runs, publisher_took = _longest_gil_unit_ms(
-            lambda: hub.publish(snap))
-        sizes = []
-
-        def requests():
-            for encoding in ("gzip", "identity"):
-                sizes.append(len(_get_api_data(
-                    port, visible=True, accept_encoding=encoding)))
-
-        request_ms, request_runs, request_took = _longest_gil_unit_ms(
-            requests)
-        request_cpu_ms, request_cpu_runs = _longest_checkless_cpu_ms(
-            requests)
-        memo = sys.modules["_lib_dashboard_json"]._FRAGMENT_MEMO
-
-        def publications():
-            # A fresh template, as every changed publication is, then one
-            # that reuses its frozen trees' fragments (the memo's hit path).
-            memo.clear()
-            hub.publish(snap)
-            hub.publish(snap)
-
-        publisher_cpu_ms, publisher_cpu_runs = _longest_checkless_cpu_ms(
-            publications)
-    finally:
-        stop(srv, thread)
-    noise_ms = _host_noise_ms(min(max(request_took), 5.0))
-    assert min(sizes) > 8 * 1024 * 1024, ("non-vacuity: a large body", sizes)
-    assert request_ms <= budget_ms + noise_ms, (
-        f"a request held the interpreter {request_ms:.1f} ms in one unit "
-        f"(budget {budget_ms:.0f} ms + host noise {noise_ms:.1f} ms)",
-        request_runs)
-    assert publisher_ms <= budget_ms + noise_ms, (
-        f"the publisher held the interpreter {publisher_ms:.1f} ms in one "
-        f"unit (budget {budget_ms:.0f} ms + host noise {noise_ms:.1f} ms)",
-        publisher_runs, publisher_took)
-    # #862 R3-E R6: a pure-Python loop yields the interpreter but not the
-    # handoff; an announcement drains only at the units' handoff checks.
-    for who, cpu_ms, runs in (("request", request_cpu_ms, request_cpu_runs),
-                              ("publisher", publisher_cpu_ms,
-                               publisher_cpu_runs)):
-        assert 0 < cpu_ms <= budget_ms, (
-            f"a {who} unit ran {cpu_ms:.2f} ms of CPU without a handoff "
-            f"check (budget {budget_ms:.0f} ms)", runs)

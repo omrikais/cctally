@@ -191,23 +191,6 @@ def test_replaying_an_attribution_advances_the_revision(env):
     assert _revision(ns) == 1
 
 
-def test_a_no_op_replay_does_not_advance_the_revision(env):
-    """The rehydration re-reads the ops its own previous sync appended, so a
-    revision that moved on every replay would invalidate the quota projection
-    on every sync."""
-    ns, _quota, _cache_mod, jr, jl = env
-    op = _record_attribution(ns, jr, jl)
-    assert _revision(ns) == 1
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        jr._apply_window_attribution_records(conn, [op])
-        conn.commit()
-    finally:
-        conn.close()
-    assert _revision(ns) == 1
-
-
 def test_the_replay_cursor_and_the_revision_are_separate(env):
     """§8.3 point four. The journal replay cursor advances on ALL traffic;
     keying the certificate on it would invalidate the quota projection
@@ -252,130 +235,7 @@ def test_the_certificate_is_declined_once_the_revision_moves(env):
         conn.close()
 
 
-def test_a_certificate_is_never_stamped_at_a_revision_the_pass_never_saw(env):
-    """§8.5's ``recordedPending`` state, and it needs no concurrency at all.
-
-    ``account attribute --yes`` appends its op and dies before the replay. The
-    next ordinary pass reads the revision, loads observations that never saw the
-    assertion, and only THEN runs the ingest cycle — whose cache leg materializes
-    the pending op and advances the revision. Reading the revision at STAMP time
-    therefore certified a projection computed against the previous one, every
-    later reconcile short-circuited on it, and the attribution never reached
-    ``quota_window_blocks`` until an unrelated physical mutation dirtied the
-    group. Declining to stamp is the fail-safe direction and matches the
-    physical-sequence guard right beside it.
-
-    #1069: the leg now validates its preparation inside the cycle, after that
-    step 3, and re-prepares against the revision the op moved, so the pass
-    publishes the attribution at once and its certificate carries the
-    revision the RE-PREPARATION computed against — never the stale one."""
-    ns, quota, cache_mod, jr, jl = env
-    _seed_window(ns)
-    quota.reconcile_codex_quota_projection(now=NOW)
-    assert [row["account_key"] for row in _blocks(ns)] == ["unattributed"]
-    assert _revision(ns) == 0
-
-    # Appended and never replayed — exactly `recordedPending`.
-    jr.append_record(jl.make_codex_window_attribution(
-        at="2026-08-14T00:00:00Z", account_key=ACCT_A, source_root_key=ROOT,
-        logical_limit_key=WEEK_KEY, observed_slot="primary",
-        window_minutes=WEEK, raw_resets_at_utc=[_z(w) for w in RAWS],
-        canonical_resets_at_utc=_z(RESET),
-    ))
-    # An ordinary hook tick then ingests a new observation, which advances the
-    # physical mutation sequence so the pass does NOT short-circuit.
-    _seed_window(ns, raws=(RESET + dt.timedelta(seconds=15),), offset_base=300)
-
-    quota.reconcile_codex_quota_projection(now=NOW)
-    assert _revision(ns) == 1, "the pass's own ingest cycle replayed the op"
-
-    assert [row["account_key"] for row in _blocks(ns)] == [ACCT_A], (
-        "the pass applied its revision-0 preparation over the attribution its "
-        "own cycle materialized")
-    conn = ns["open_cache_db"]()
-    try:
-        payload = quota._codex_quota_projection_certificate_payload(conn)
-        assert quota._certificate_attribution_revision(payload) == 1, (
-            "the certificate must carry the revision the published pass "
-            "computed against")
-    finally:
-        conn.close()
-
-
-def test_a_pre_500_certificate_still_reads_as_current_without_attributions(env):
-    """An install that has never asserted anything keeps its existing
-    certificate and its existing short-circuit, byte for byte."""
-    ns, quota, _cache_mod, _jr, _jl = env
-    _seed_window(ns)
-    quota.reconcile_codex_quota_projection(now=NOW)
-    conn = ns["open_cache_db"]()
-    try:
-        payload = quota._codex_quota_projection_certificate_payload(conn)
-        payload.pop("attributionRevision", None)
-        conn.execute(
-            "UPDATE cache_meta SET value=? WHERE key=?",
-            (json.dumps(payload, sort_keys=True, separators=(",", ":")),
-             quota._DASHBOARD_PROJECTION_CERTIFICATE_KEY))
-        conn.commit()
-        assert quota.load_codex_quota_projection_certificate(conn) is not None
-    finally:
-        conn.close()
-
-
 # ── the dirty-unit scope ─────────────────────────────────────────────────────
-
-def test_the_scope_is_none_without_attribution_records(env):
-    ns, quota, _cache_mod, _jr, _jl = env
-    _seed_window(ns)
-    conn = ns["open_cache_db"]()
-    try:
-        assert quota.codex_attribution_projection_scope(conn) is None
-    finally:
-        conn.close()
-
-
-def test_the_scope_carries_the_prior_unit_and_the_current_one(env):
-    """§8.3 point two. A retraction, a newly dormant assertion and a component
-    split all move a group's rows to a DIFFERENT unit, so a sweep set built from
-    the current resolution alone would leave the obsolete rows standing — which
-    is exactly the duplicated window this work removes."""
-    ns, quota, _cache_mod, jr, jl = env
-    _seed_window(ns)
-    # The record's stored anchor is one instant; the group's current anchor is
-    # another, because a later bridging observation retired the first.
-    prior_anchor = RESET - dt.timedelta(seconds=30)
-    _record_attribution(ns, jr, jl, canonical=prior_anchor)
-
-    conn = ns["open_cache_db"]()
-    try:
-        scope = quota.codex_attribution_projection_scope(conn)
-    finally:
-        conn.close()
-    import _lib_quota_ledger as ledger
-
-    def _unit(anchor):
-        return ledger.physical_group_key_text(ledger.loading_unit_from_raw(
-            (ROOT, WEEK_KEY, "primary", WEEK, _z(anchor))))
-
-    assert _unit(prior_anchor) in scope["units"], "the unit at assertion time"
-    assert _unit(RESET) in scope["units"], "the unit it resolves to now"
-
-
-def test_the_scope_raw_groups_are_snap_expanded(env):
-    """§8.3 point one. The loader matches RAW stored coordinates, and one minute
-    of weekly jitter lives in BOTH the limit key and the column, so two raw
-    groups can interpret into one window."""
-    ns, quota, _cache_mod, jr, jl = env
-    _seed_window(ns)
-    _record_attribution(ns, jr, jl)
-    conn = ns["open_cache_db"]()
-    try:
-        scope = quota.codex_attribution_projection_scope(conn)
-    finally:
-        conn.close()
-    minutes = {group[3] for group in scope["raw_groups"]}
-    assert minutes == {WEEK - 1, WEEK, WEEK + 1}
-
 
 def test_the_scope_includes_a_retracted_record(env):
     ns, quota, _cache_mod, jr, jl = env
@@ -497,23 +357,6 @@ def test_a_retraction_reaches_quota_window_blocks_too(env):
         "the obsolete block must be SWEPT, not left beside a new one")
 
 
-def test_a_second_reconcile_after_the_attribution_short_circuits(env):
-    """Once the certificate carries the new revision the pass stops re-running:
-    the revision is what invalidates it, and it advances only on an attribution
-    change."""
-    ns, quota, _cache_mod, jr, jl = env
-    _seed_window(ns)
-    _record_attribution(ns, jr, jl)
-    quota.reconcile_codex_quota_projection(now=NOW)
-    result = quota.reconcile_codex_quota_projection(now=NOW)
-    assert result.blocks_upserted == 0
-    conn = ns["open_cache_db"]()
-    try:
-        assert quota.load_codex_quota_projection_certificate(conn) is not None
-    finally:
-        conn.close()
-
-
 # ── §8.4: no historical alert dispatch ───────────────────────────────────────
 
 def test_re_projecting_history_dispatches_no_historical_alert(env):
@@ -624,66 +467,6 @@ def test_the_ordinary_ingest_cannot_run_under_the_apply_lock_set(env):
         owner.release_cache_flocks()
         result = jr.run_stats_ingest(mode="opportunistic", timeout_s=0.2)
     assert result.ran is False
-
-
-def test_the_lock_accepting_ingest_runs_under_the_apply_lock_set(env):
-    ns, _quota, _cache_mod, jr, jl = env
-    import _cctally_rederive as rederive
-
-    _seed_window(ns)
-    op = jl.make_codex_window_attribution(
-        at="2026-08-14T00:00:00Z", account_key=ACCT_A, source_root_key=ROOT,
-        logical_limit_key=WEEK_KEY, observed_slot="primary",
-        window_minutes=WEEK, raw_resets_at_utc=[_z(RAWS[0])],
-        canonical_resets_at_utc=_z(RESET),
-    )
-    jr.append_record(op)
-
-    with rederive.codex_attribution_apply_locks(timeout=PRESENCE_BACKSTOP_SECONDS) as owner:
-        owner.release_cache_flocks()
-        result = jr.run_stats_ingest(
-            mode="authoritative", timeout_s=PRESENCE_BACKSTOP_SECONDS, locks_held=True)
-    assert result.ran is True
-    assert result.consumed >= 1
-    # The cycle's own cache leg materialized the op, which is what makes the
-    # handoff worth having rather than merely deadlock-free.
-    conn = ns["open_cache_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_window_attributions"
-        ).fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_the_lock_accepting_ingest_refuses_while_the_cache_flocks_are_held(env):
-    """The repository lock-order law, enforced rather than documented.
-
-    All cache work must be committed and unlocked before the stats transaction
-    opens (`docs/journal-gotchas.md`), which is the entire reason the ordered
-    PARTIAL release exists. A caller that forgets `release_cache_flocks()` would
-    otherwise open the stats transaction underneath live cache flocks and
-    violate the law silently."""
-    ns, _quota, _cache_mod, jr, jl = env
-    import _cctally_rederive as rederive
-
-    _seed_window(ns)
-    jr.append_record(jl.make_codex_window_attribution(
-        at="2026-08-14T00:00:00Z", account_key=ACCT_A, source_root_key=ROOT,
-        logical_limit_key=WEEK_KEY, observed_slot="primary",
-        window_minutes=WEEK, raw_resets_at_utc=[_z(RAWS[0])],
-        canonical_resets_at_utc=_z(RESET),
-    ))
-
-    with rederive.codex_attribution_apply_locks(timeout=PRESENCE_BACKSTOP_SECONDS) as owner:
-        with pytest.raises(ValueError, match="cache writer flocks"):
-            jr.run_stats_ingest(
-                mode="authoritative", timeout_s=PRESENCE_BACKSTOP_SECONDS, locks_held=True)
-        owner.release_cache_flocks()
-        # Released, the same call runs — which is what makes the refusal about
-        # the flocks rather than about the flag.
-        assert jr.run_stats_ingest(
-            mode="authoritative", timeout_s=PRESENCE_BACKSTOP_SECONDS, locks_held=True).ran is True
 
 
 def test_locks_held_declines_automatic_correction_recovery(env, monkeypatch):

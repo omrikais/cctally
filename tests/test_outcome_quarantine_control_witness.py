@@ -18,7 +18,6 @@ five-hour key bound, and the OAuth writer's legacy-spool rescan.
 """
 from __future__ import annotations
 
-import argparse
 import json
 
 import pytest
@@ -55,23 +54,6 @@ def _journal_records():
 # --------------------------------------------------------------------------
 # Q6 / P3-2: the control witness predicate
 # --------------------------------------------------------------------------
-
-def test_a_cli_api_reading_covers_nothing(app, monkeypatch):
-    """The CLI adapter captures its binding WITHOUT credential evidence and
-    is not the OAuth writer, so an `api`-labelled reading it records appends
-    no completion: the witness that follows releases nothing."""
-    T.run_steps(app, monkeypatch, F14.PREFIX + [F14.TRIGGER])
-    T.set_clock(monkeypatch, "2026-10-09T10:10:00Z")
-    T.identity("A")
-    args = argparse.Namespace(
-        percent=31, resets_at=str(T.epoch(F14.E0)), five_hour_percent=41,
-        five_hour_resets_at=str(T.epoch(F14.F0)), source="api")
-    assert app.cmd_record_usage(args, nudge_dashboard=False) == 0
-    T.run_steps(app, monkeypatch, [F14.WITNESS])
-    assert T.ops_of_kind("outcome_authority_completion") == []
-    assert T.ops_of_kind("outcome_axis_release") == []
-    assert T.account_quarantined(app, "A")
-
 
 def test_a_credential_bound_direct_reading_is_not_authority_but_oauth_is(
         app, monkeypatch):

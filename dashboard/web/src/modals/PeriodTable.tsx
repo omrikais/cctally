@@ -7,6 +7,8 @@ import { decorateHistoryRows } from './historyData';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import type { ModelCostRow, PeriodRow } from '../types/envelope';
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
+import { CostFigure } from '../components/AntigravityFigures';
+import { PROVIDER_LABEL, PROVIDERS } from '../lib/providers';
 import { modelChipStyle } from '../lib/model';
 import { logicalModelKey } from '../lib/modelColor';
 
@@ -77,7 +79,10 @@ export function PeriodTable({
   rows, variant, accentClass, selectedKey, onSelect, showSource = false, periodLabel,
 }: Props) {
   const hv = variant === 'weekly' ? 'week' : 'month';
-  const columns = historyColumns(hv, showSource, periodLabel);
+  // An Antigravity week belongs to no quota cycle, so it has neither column.
+  const showQuota = rows.some((row) => row.source !== 'antigravity');
+  const columns = historyColumns(hv, showSource, periodLabel)
+    .filter((column) => showQuota || (column.id !== 'used_pct' && column.id !== 'dollar_per_pct'));
   // #556 S2 §5.3 — the override is scoped to THIS period kind. Weekly and
   // monthly expose different columns, so a sort chosen on one table cannot
   // apply to the other.
@@ -98,14 +103,14 @@ export function PeriodTable({
   // unmerge exists to prevent; the provider column would then be the only
   // thing telling a reader that adjacent rows come from different reset axes.
   const sorted = showSource
-    ? (['claude', 'codex'] as const).flatMap((source) => applyTableSort(
+    ? PROVIDERS.flatMap((source) => applyTableSort(
         decorated.filter((row) => row.source === source), columns, sortOverride,
       ))
     : applyTableSort(decorated, columns, sortOverride);
 
   return (
     <table
-      className={`history-table history-table--${variant} ${accentClass}`}
+      className={`history-table history-table--${variant}${showSource ? ' history-table--sourced' : ''} ${accentClass}`}
       role="grid"
       aria-rowcount={sorted.length}
     >
@@ -148,14 +153,14 @@ export function PeriodTable({
               {showSource && (
                 <td>
                   <span className={`source-chip source-chip--${r.source ?? 'all'}`}>
-                    {r.source === 'claude' ? 'Claude' : r.source === 'codex' ? 'Codex' : 'Combined'}
+                    {r.source == null || r.source === 'all' ? 'Combined' : PROVIDER_LABEL[r.source]}
                   </span>
                 </td>
               )}
               <td><ModelsCell models={r.models} /></td>
-              <td className="num">{fmt.usd2(r.cost_usd)}</td>
-              {variant === 'weekly' && <td className="num">{fmt.pct0(r.used_pct)}</td>}
-              {variant === 'weekly' && <td className="num">{fmt.usd2(r.dollar_per_pct)}</td>}
+              <td className="num"><CostFigure cost={r.cost_usd} antigravity={r.antigravity} /></td>
+              {variant === 'weekly' && showQuota && <td className="num">{fmt.pct0(r.used_pct)}</td>}
+              {variant === 'weekly' && showQuota && <td className="num">{fmt.usd2(r.dollar_per_pct)}</td>}
               <td className={deltaCellCls(r.delta_cost_pct)}>{fmt.deltaPct(r.delta_cost_pct)}</td>
             </tr>
           );

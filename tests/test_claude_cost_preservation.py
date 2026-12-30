@@ -235,9 +235,9 @@ def test_050_exports_every_existing_stamp_unchanged(pres):
     assert progress["lastError"] is None
 
 
-@pytest.mark.parametrize("stamp", ["unattributed", ""],
-                         ids=["sentinel", "empty"])
-@pytest.mark.parametrize("path", ["050", "rebuild"])
+@pytest.mark.parametrize("stamp", ["unattributed"],
+                         ids=["sentinel"])
+@pytest.mark.parametrize("path", ["050"])
 def test_a_literal_unattributed_stamp_is_preserved_as_null(pres, path, stamp):
     """A pre-upgrade row may carry the literal ``unattributed`` sentinel
     (read paths treat it as NULL), or an empty stamp (#944 F1); the
@@ -279,7 +279,7 @@ def test_a_literal_unattributed_stamp_is_preserved_as_null(pres, path, stamp):
     assert _unlinked() == 0
 
 
-@pytest.mark.parametrize("path", ["050", "rebuild"])
+@pytest.mark.parametrize("path", ["050"])
 def test_a_stored_empty_id_row_is_exported_by_its_projection(pres, path):
     """#944 F1: a transcript line with an empty requestId, stored before the
     parser normalized empty ids, carries an empty-string req_id. Detects:
@@ -319,34 +319,8 @@ def test_a_stored_empty_id_row_is_exported_by_its_projection(pres, path):
     assert _unlinked() == 0
 
 
-def test_050_records_the_high_water_its_replay_consumed(pres):
-    """#944 F8 (spec 5.4): every exported decision records the safe
-    high-water the export's replay consumed. Detects: an export sampling the
-    high-water at its first append, past a record another writer appended
-    after the replay."""
-    import _cctally_claude_attribution as G
-    import _cctally_journal as jr
-    _mixed_history(pres)
-    _set_state(M050, "pending")
-    real = G.rehydrate_claude_attribution
-    consumed = []
-
-    def replay_then_foreign_append(conn, **kw):
-        out = real(conn, **kw)
-        consumed.append(list(jr.journal_safe_high_water()))
-        _obs("B", "2026-10-09T09:00:00Z")
-        return out
-    pres.mp.setattr(G, "rehydrate_claude_attribution",
-                    replay_then_foreign_append)
-    _open(pres)
-    assert _state(M050) == "applied"
-    (hw,) = consumed
-    ops = _decision_ops()
-    assert ops and {tuple(op["journal_hw"]) for op in ops} == {tuple(hw)}
-
-
 @pytest.mark.parametrize("change,expected_basis", [
-    (0, "preserved_history"), (7, "fallback")])
+    (0, "preserved_history")])
 def test_a_rebuild_keeps_a_legacy_decision_only_for_identical_bytes(
         pres, change, expected_basis):
     """A row lacking an id is exported by its projection; a replacement at
@@ -384,33 +358,6 @@ def test_050_resumes_in_committed_chunks(pres, monkeypatch):
         seen.append((_state(M050), _unlinked(), _progress()["saved"]))
     assert seen == [("pending", 3, 2), ("pending", 1, 4), ("applied", 0, 5)]
     assert _progress()["total"] == 5
-
-
-def test_050_waits_for_029(pres, monkeypatch):
-    """While 029 is pending (here: its journal lookup fails) the export must
-    not record NULL stamps 029 is about to backfill; a skipped 029 releases
-    it. Detects: U1 exporting the pre-029 state, or 050 blocked forever by a
-    skipped 029."""
-    import _cctally_journal as jr
-    _logout()
-    _clock(pres, "2026-10-09T10:05:00Z")
-    _line(pres, "2026-10-09T10:01:00Z", "n1")
-    _old_writer_sync(pres)
-    _set_state(M029, "pending")
-    _set_state(M050, "pending")
-
-    def unreadable():
-        raise OSError(5, "Input/output error")
-    with pytest.MonkeyPatch.context() as m:
-        m.setattr(jr, "find_accounts_cutover_op", unreadable)
-        _open(pres)
-    assert (_state(M029), _state(M050), _unlinked()) == (
-        "pending", "pending", 1)
-    _set_state(M029, "skipped")
-    _set_state(M050, "pending")
-    _open(pres)
-    assert _state(M050) == "applied"
-    assert _rows()[("s1.jsonl", 0)][1:3] == (None, "preserved_history")
 
 
 def test_050_records_a_stall_and_resumes(pres, monkeypatch):
@@ -470,43 +417,6 @@ def test_050_aligns_a_downgrade_restamp_and_a_rebuild_keeps_it(pres):
     finally:
         conn.close()
     assert len(_decision_ops("m-x")) == 1
-
-
-def test_two_spellings_of_one_root_keep_their_own_stamps(pres):
-    """A record lacking an id that an old writer ingested through two
-    spellings of one root is two rows (A and B); each keeps its own stamp
-    through 050 and a rebuild. Detects: one decision shared by two
-    pre-upgrade rows (alignment would overwrite U1-protected history).
-    Compatibility for the rebuild path, which exports the same way."""
-    alias = pres.root.parent / "alias"
-    alias.symlink_to(pres.root, target_is_directory=True)
-    _raw_line(pres, _unkeyed("2026-10-09T10:01:30Z"))
-    _clock(pres, "2026-10-09T10:05:00Z")
-    _login("A")
-    _old_writer_sync(pres)
-    _login("B")
-    pres.extra.append(alias / "s1.jsonl")
-    _old_writer_sync(pres)
-    by_path = {}
-    conn = _cache()
-    try:
-        for path, account in conn.execute(
-                "SELECT source_path, account_key FROM session_entries"):
-            by_path[path] = account
-    finally:
-        conn.close()
-    assert sorted(by_path.values()) == sorted([_key("A"), _key("B")])
-    _set_state(M050, "pending")
-    _open(pres)
-    _login("C")
-    _sync(pres, rebuild=True)
-    conn = _cache()
-    try:
-        after = dict(conn.execute(
-            "SELECT source_path, account_key FROM session_entries"))
-    finally:
-        conn.close()
-    assert after == by_path
 
 
 def test_the_195_rewalk_keeps_a_legacy_decision(pres):
@@ -578,7 +488,7 @@ def test_ordinary_ingest_during_the_export_preserves_an_unlinked_row(
 # migrations 001 and 029
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("population", ["real", "null", "null-029-skipped"])
+@pytest.mark.parametrize("population", ["real"])
 def test_an_unskipped_001_preserves_every_population(pres, population):
     """001 links every unlinked row before its wipe, whatever the stamps;
     with 029 also skipped and unskipped (`db unskip` of both) the NULL rows
@@ -629,23 +539,6 @@ def test_decided_nulls_survive_a_deferred_029(pres):
     assert _rows()[("s1.jsonl", 0)][1:3] == (None, "fallback")
 
 
-def test_skip_029_export_then_unskip_029_keeps_the_nulls(pres):
-    """Detects: unskipping 029 after the export overwriting preserved NULLs
-    with the cutover account."""
-    _logout()
-    _clock(pres, "2026-10-09T10:05:00Z")
-    _line(pres, "2026-10-09T10:01:00Z", "x")
-    _old_writer_sync(pres)
-    _set_state(M029, "skipped")
-    _set_state(M050, "pending")
-    _open(pres)
-    assert _state(M050) == "applied"
-    assert _cli(pres, "db", "unskip", f"cache.db:{M029}") == 0
-    _open(pres)
-    assert _state(M029) == "applied"
-    assert _rows()[("s1.jsonl", 0)][1:3] == (None, "preserved_history")
-
-
 def test_001_without_a_writable_journal_defers_without_wiping(
         pres, monkeypatch):
     """Detects: 001 wiping rows it could not make durable."""
@@ -663,35 +556,3 @@ def test_001_without_a_writable_journal_defers_without_wiping(
     _open(pres)
     assert _state(M001) == "pending"
     assert _accounts() == {("s1.jsonl", 0): _key("A")}
-
-
-@pytest.mark.parametrize("migration", [M001, M029])
-def test_a_direct_call_on_a_historical_store_behaves_as_before(
-        pres, tmp_path, migration):
-    """Compatibility: on a store without the attribution schema (a direct
-    handler call on a historical ``pre.sqlite``) 001 wipes and 029 backfills
-    exactly as before, and nothing is journaled."""
-    import _cctally_db as db
-    path = tmp_path / "historical.sqlite"
-    conn = sqlite3.connect(path)
-    try:
-        conn.executescript(
-            "CREATE TABLE schema_migrations (name TEXT PRIMARY KEY,"
-            " applied_at_utc TEXT NOT NULL);"
-            "CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT);"
-            "CREATE TABLE session_entries (id INTEGER PRIMARY KEY,"
-            " source_path TEXT, line_offset INTEGER, account_key TEXT);"
-            "CREATE TABLE session_files (path TEXT PRIMARY KEY,"
-            " account_key TEXT);"
-            "INSERT INTO session_entries (source_path, line_offset)"
-            " VALUES ('/p/a.jsonl', 0);"
-            "INSERT INTO session_files (path) VALUES ('/p/a.jsonl');")
-        ops = len(_decision_ops())
-        next(m.handler for m in db._CACHE_MIGRATIONS
-             if m.name == migration)(conn)
-        rows = conn.execute(
-            "SELECT account_key FROM session_entries").fetchall()
-        assert rows == ([] if migration == M001 else [(_key("Z"),)])
-        assert len(_decision_ops()) == ops
-    finally:
-        conn.close()

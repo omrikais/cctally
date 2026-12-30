@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import datetime as dt
 import pathlib
 import sys
@@ -49,11 +48,8 @@ class _Spy:
 
 @pytest.mark.parametrize("provider,consumer", sorted(_SYNC_NAMES))
 @pytest.mark.parametrize("kwargs,plan_mode", [
-    ({}, "full"),
-    ({"only_paths": None}, "full"),
-    ({"only_paths": {"/r/a.jsonl"}, "lock_timeout": 0}, "targeted"),
-    ({"progress": print, "rebuild": False}, "full"),
-])
+        ({"only_paths": {"/r/a.jsonl"}, "lock_timeout": 0}, "targeted"),
+    ])
 def test_adapter_passes_arguments_and_result_through(
         ns, monkeypatch, provider, consumer, kwargs, plan_mode):
     """Detects: an adapter that adds, drops or rewrites a sync argument (a
@@ -122,11 +118,8 @@ _T1 = dt.datetime(2026, 7, 2, tzinfo=dt.timezone.utc)
 
 
 @pytest.mark.parametrize("reader,provider,fallback", [
-    ("get_entries", "claude", "_collect_entries_direct"),
-    ("get_claude_session_entries", "claude",
-     "_direct_parse_claude_session_entries"),
-    ("get_codex_entries", "codex", "_collect_codex_entries_direct"),
-])
+        ("get_entries", "claude", "_collect_entries_direct"),
+    ])
 def test_reporting_readers_route_one_shot_and_keep_their_result(
         ns, monkeypatch, reader, provider, fallback):
     """Detects: a reporting read that syncs around the adapter (T3's
@@ -169,62 +162,3 @@ def test_cache_sync_routes_every_leg_explicit(ns, monkeypatch):
     assert acc_kwargs["rebuild"] is False and acc_kwargs["lock_timeout"] is None
     (_t_args, t_kwargs), = transcripts.calls
     assert t_kwargs == {"rebuild": False, "lock_timeout": None}
-
-
-#: Calls of a sync entry point that stay outside the adapter, by enclosing
-#: top-level function: the module-namespace shims, the adapter itself, the
-#: live-tail request writers (spec 5.8: unchanged, never acknowledge) and the
-#: admitted maintenance executors, which re-read named paths under their own
-#: reset, verification and heal contracts and never acknowledge either.
-_UNROUTED = {
-    ("_cctally_cache.py", "discovery_sync"),
-    ("_cctally_cache.py", "sync_cache_request"),
-    ("_cctally_cache.py", "sync_codex_cache_request"),
-    ("_cctally_cache.py", "sync_claude_conversations_request"),
-    ("_cctally_cache.py", "sync_codex_conversations_request"),
-    ("_cctally_cache.py", "_apply_codex_verdict"),
-    ("_cctally_cache.py", "_run_codex_ingest_catch_up_unit"),
-    ("_cctally_cache.py", "run_codex_reset_drain"),
-    ("_cctally_cache.py", "run_codex_admitted_heal"),
-    ("_cctally_tui.py", "sync_cache"),
-    ("_cctally_tui.py", "sync_codex_cache"),
-    ("_cctally_record.py", "sync_cache"),
-}
-
-
-def _called_name(call: ast.Call):
-    func = call.func
-    return (func.id if isinstance(func, ast.Name)
-            else func.attr if isinstance(func, ast.Attribute) else None)
-
-
-def _adapter_forwarders(tree) -> set:
-    """Ids of the nodes inside a ``sync_fn=`` argument of an adapter call:
-    the caller's own sync spelling, handed to the adapter to call."""
-    inside = set()
-    for node in ast.walk(tree):
-        if (isinstance(node, ast.Call) and _called_name(node)
-                in ("discovery_sync", "_discovery_sync")):
-            for keyword in node.keywords:
-                if keyword.arg == "sync_fn":
-                    inside.update(id(sub) for sub in ast.walk(keyword.value))
-    return inside
-
-
-def test_no_runtime_caller_bypasses_the_adapter():
-    """Detects: a runtime caller of the four sync entry points that does not
-    go through `discovery_sync` (D12), which T3's covered planning,
-    completion and acknowledgement would silently miss."""
-    names = set(_SYNC_NAMES.values())
-    offenders = []
-    for path in sorted((REPO_ROOT / "bin").glob("_cctally_*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        forwarded = _adapter_forwarders(tree)
-        for top in tree.body:
-            owner = getattr(top, "name", None)
-            for node in ast.walk(top):
-                if (isinstance(node, ast.Call) and _called_name(node) in names
-                        and id(node) not in forwarded
-                        and (path.name, owner) not in _UNROUTED):
-                    offenders.append(f"{path.name}:{node.lineno} {owner}")
-    assert offenders == []

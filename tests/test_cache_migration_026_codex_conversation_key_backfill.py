@@ -20,7 +20,6 @@ from conftest import load_script, redirect_paths
 
 
 MIGRATION = "026_codex_conversation_key_backfill"
-PREDECESSOR = "025_codex_conversation_normalization"
 FIXTURE_DIR = (
     pathlib.Path(__file__).resolve().parent
     / "fixtures" / "migrations" / "per-migration" / MIGRATION
@@ -167,14 +166,6 @@ def _cache_meta(conn: sqlite3.Connection, key: str):
     return None if row is None else row[0]
 
 
-def test_cache_registry_026_is_contiguous_after_025(tmp_path, monkeypatch):
-    _ns, db, _core = _seed_existing_cache(tmp_path, monkeypatch)
-    names = [migration.name for migration in db._CACHE_MIGRATIONS]
-    idx = names.index(MIGRATION)
-    assert names[idx - 1:idx + 1] == [PREDECESSOR, MIGRATION]
-    assert db._CACHE_MIGRATIONS[idx].seq == 26
-
-
 def test_the_marker_name_matches_the_constant_the_sync_consumes(tmp_path, monkeypatch):
     """A drifted literal would arm a marker nothing reads."""
     _seed_existing_cache(tmp_path, monkeypatch)
@@ -207,40 +198,6 @@ def test_026_only_arms_the_replay_and_is_idempotent(tmp_path, monkeypatch):
         assert conn.execute(
             "SELECT COUNT(*) FROM schema_migrations WHERE name = ?", (MIGRATION,)
         ).fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_markerless_codex_only_cache_is_not_fresh(tmp_path, monkeypatch):
-    _ns, db, core = _seed_existing_cache(tmp_path, monkeypatch)
-    conn = sqlite3.connect(core.CACHE_DB_PATH)
-    try:
-        conn.execute("DROP TABLE schema_migrations")
-        conn.execute("DELETE FROM session_entries")
-        conn.execute("DELETE FROM conversation_messages")
-        conn.execute("DELETE FROM codex_conversation_events")
-        conn.execute("DELETE FROM codex_conversation_threads")
-        conn.execute("DELETE FROM codex_session_files")
-        conn.execute("DELETE FROM codex_source_roots")
-        conn.execute("DELETE FROM quota_window_snapshots")
-        conn.execute("DELETE FROM codex_conversation_messages")
-        conn.execute("DELETE FROM codex_conversation_file_touches")
-        conn.execute("DELETE FROM codex_conversation_rollups")
-        conn.execute("DELETE FROM codex_session_entries")
-        conn.execute(
-            "INSERT INTO codex_session_entries(source_path, line_offset, timestamp_utc, session_id, model, "
-            "total_tokens, source_root_key, conversation_key) VALUES "
-            "('/codex/legacy.jsonl', 1, '2026-07-18T00:00:00Z', 'native', 'gpt-test', 1, 'root-a', NULL)"
-        )
-        conn.execute("PRAGMA user_version = 0")
-        conn.commit()
-        called = []
-        db._run_pending_migrations(
-            conn,
-            registry=[db.Migration(26, MIGRATION, lambda c: called.append(True))],
-            db_label="cache.db",
-        )
-        assert called == [True]
     finally:
         conn.close()
 

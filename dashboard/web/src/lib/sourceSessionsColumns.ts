@@ -14,7 +14,7 @@ import type { SessionDisplayRow } from './sourceRows';
 import type { TableColumn } from './tableSort';
 
 export function sessionRowTotalTokens(r: SessionDisplayRow): number {
-  return r.tokens.kind === 'codex' ? r.tokens.total : 0;
+  return r.tokens.kind === 'claude' ? 0 : r.tokens.total ?? 0;
 }
 
 function recencyMs(r: SessionDisplayRow): number {
@@ -52,6 +52,8 @@ export function sourceSessionsColumns(
       compare: (a, b) => (a.cacheHitPct ?? 0) - (b.cacheHitPct ?? 0),
     },
     { id: 'cost', label: 'Cost', defaultDirection: 'desc', numeric: true,
+      // An unknown cost is not a small one, so it never ranks.
+      nullKey: (r) => r.costUsd,
       compare: (a, b) => (a.costUsd ?? 0) - (b.costUsd ?? 0),
     },
   );

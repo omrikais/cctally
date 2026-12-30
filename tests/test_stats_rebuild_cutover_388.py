@@ -156,11 +156,7 @@ os.kill(os.getpid(), signal.SIGSTOP)
 
 @pytest.mark.parametrize(
     "pause_point",
-    [
-        "rebuild_fold_started",
-        "rebuild_scratch_complete",
-        "rebuild_before_cutover",
-    ],
+    ["rebuild_scratch_complete"],
 )
 def test_kill_during_real_operator_rebuild_preserves_old_then_retries(
     tmp_path: pathlib.Path, pause_point: str

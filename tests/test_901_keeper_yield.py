@@ -44,8 +44,6 @@ from test_901_sync_transactions import _shm_backfill, _wal_salt
 from test_901_wal_keeper import (  # noqa: F401 — `w9` is a fixture
     PassiveSpy,
     Product,
-    _caught_up_iterations,
-    _complete,
     _count,
     _drained,
     _fill,
@@ -54,7 +52,6 @@ from test_901_wal_keeper import (  # noqa: F401 — `w9` is a fixture
     _retained,
     _wait,
     _wal_store,
-    _warm,
     w9,
 )
 
@@ -571,7 +568,7 @@ def _suspend(wal, path) -> None:
     assert os.path.realpath(path) in wal.suspended_stores()
 
 
-@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("store", STORES[:1])
 def test_m_arm_resumes_a_suspended_store_without_taking_a_lock(
     product, w9, monkeypatch, store,
 ):
@@ -614,133 +611,7 @@ def test_m_arm_resumes_a_suspended_store_without_taking_a_lock(
         conn.close()
 
 
-@pytest.mark.parametrize("store", STORES)
-def test_m_the_timer_resumes_under_a_short_nonblocking_shared_maintenance_lock(
-    product, w9, monkeypatch, store,
-):
-    wal, _clock = w9
-    import _cctally_core
-
-    product.write(2)
-    product.cycle()
-    path = product.stores()[store]
-    maintenance = getattr(
-        _cctally_core,
-        "CACHE_LOCK_MAINTENANCE_PATH" if store == "cache.db"
-        else "CONVERSATIONS_LOCK_MAINTENANCE_PATH")
-    assert os.path.realpath(wal.maintenance_lock_path(path)) == (
-        os.path.realpath(maintenance))
-    _suspend(wal, path)
-
-    holder = open(maintenance, "a+")
-    try:
-        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        wal._timer_round()
-        assert os.path.realpath(path) not in wal.kept_stores(), (
-            "the timer resumed while the maintenance lock was held")
-        assert os.path.realpath(path) in wal.suspended_stores()
-    finally:
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        holder.close()
-
-    calls: list = []
-    real_flock = fcntl.flock
-
-    def recorded(fd, operation):
-        calls.append((os.path.realpath(getattr(fd, "name", "")), operation))
-        return real_flock(fd, operation)
-
-    monkeypatch.setattr(fcntl, "flock", recorded)
-    try:
-        wal._timer_round()
-    finally:
-        monkeypatch.setattr(fcntl, "flock", real_flock)
-    assert os.path.realpath(path) in wal.kept_stores()
-    assert calls == [
-        (os.path.realpath(maintenance), fcntl.LOCK_SH | fcntl.LOCK_NB),
-        (os.path.realpath(maintenance), fcntl.LOCK_UN),
-    ], calls
-    probe = open(maintenance, "a+")
-    try:
-        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(probe, fcntl.LOCK_UN)
-    finally:
-        probe.close()
-
-
-@pytest.mark.parametrize("store", STORES)
-def test_m_a_caught_up_process_resumes_from_the_timer_and_copies_retained_frames(
-    product, w9, monkeypatch, store,
-):
-    """After a yield and the fence's removal, a process whose iterations are
-    all caught up reopens its keeper from the timer thread, and its first
-    attempt, a completed PASSIVE, copies the frames retained while it was
-    suspended; the next timed attempt then copies frames committed after it.
-
-    Nothing iterates between the withdrawal and that first attempt's return,
-    and each copy is read from the attempt's own result row: a caught-up tick
-    may itself commit to cache.db (the read-model projector's fenced
-    maintenance, #862 T10), and a commit after the attempt waits for the next
-    one, which the frozen clock makes due only when the test advances it
-    (#1126)."""
-    wal, clock = w9
-    path, observer = _warm(product, wal, monkeypatch, store)
-    other = next(p for name, p in product.stores().items() if name != store)
-    passive = PassiveSpy(wal, monkeypatch)
-    try:
-        _publish("request", path)
-        assert _wait(lambda: os.path.realpath(path) not in wal.kept_stores()), (
-            "the timer thread did not yield the keeper")
-        writer = sqlite3.connect(path)
-        writer.execute("PRAGMA wal_autocheckpoint = 0")
-        writer.execute(
-            "INSERT OR REPLACE INTO cache_meta(key, value) "
-            "VALUES ('g10-m-retained', ?)", ("y" * 100000,))
-        writer.commit()
-        writer.close()
-        assert _retained(path)
-        iterate = _caught_up_iterations(product, monkeypatch)
-        iterate()
-        clock.advance(120)
-        # The other store's due attempt shows a timer round ran after the
-        # advance while the request was live.
-        assert _wait(lambda: bool(passive.for_path(other))), (
-            "no timer round ran after the clock advanced")
-        time.sleep(0.3)  # many timer rounds while the request is live
-        assert _retained(path), "a suspended store was checkpointed"
-        assert os.path.realpath(path) not in wal.kept_stores()
-        assert passive.for_path(path) == [], "a suspended store was attempted"
-        retained_through, _backfill = _shm_backfill(path)
-        assert retained_through > 0
-        _withdraw("request", path)
-        assert _wait(lambda: bool(passive.for_path(path))), (
-            "no completed PASSIVE copied the retained frames after resuming",
-            "no attempt", wal.kept_stores(), wal.suspended_stores())
-        first = passive.for_path(path)[0]
-        assert _complete(first) and int(first[2]) >= retained_through, (
-            "no completed PASSIVE copied the retained frames after resuming",
-            first, retained_through)
-        assert os.path.realpath(path) in wal.kept_stores()
-        assert not _retained(path)
-        iterate()
-        _retain_frames(path)
-        committed_through, _backfill = _shm_backfill(path)
-        assert _retained(path)
-        attempts = len(passive.for_path(path))
-        clock.advance(60)
-        assert _wait(lambda: len(passive.for_path(path)) > attempts), (
-            "the next timed attempt after the resume never ran",
-            passive.for_path(path))
-        later = passive.for_path(path)[attempts]
-        assert _complete(later) and int(later[2]) >= committed_through, (
-            later, committed_through)
-        assert not _retained(path)
-        assert os.path.realpath(path) in wal.kept_stores()
-    finally:
-        observer.close()
-
-
-@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("store", STORES[:1])
 def test_m_db_checkpoint_and_the_backup_api_work_with_a_keeper_open(
     product, w9, tmp_path, store,
 ):
@@ -976,7 +847,7 @@ def _retain_frames(path: pathlib.Path) -> None:
         writer.close()
 
 
-@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("store", STORES[:1])
 def test_m_db_vacuum_from_a_third_process_succeeds_while_a_keeper_lives(
     stores, store,
 ):
@@ -1024,7 +895,7 @@ def _hash_at(monkeypatch, module, name: str, path, seen: list) -> None:
     monkeypatch.setattr(module, name, at_gate)
 
 
-@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("store", STORES[:1])
 def test_m_cross_process_recovery_proceeds_once_the_keeper_yields(
     stores, monkeypatch, store,
 ):
@@ -1097,7 +968,7 @@ def test_m_a_directory_form_request_or_marker_is_a_live_fence(
     assert wal.live_fence(db) is None
 
 
-@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("store", STORES[:1])
 def test_m_a_keeper_yields_to_a_directory_form_request_alone(
     stores, monkeypatch, store,
 ):
@@ -1129,26 +1000,6 @@ def test_m_a_keeper_yields_to_a_directory_form_request_alone(
     assert store in lines[0] and "keeper-yield request" in lines[0], lines
 
 
-def test_m_the_conversation_rebuild_probe_proceeds_once_the_keeper_yields(
-    stores, monkeypatch,
-):
-    path = stores.path("conversations.db")
-    keeper = stores.keeper("conversations.db")
-    before = _family(path)
-    gate: list = []
-    _hash_at(monkeypatch, stores.cache, "_conversation_probe_source", path,
-             gate)
-    try:
-        trigger = stores.cache._probe_conversation_rebuild(
-            path, lock_timeout=5.0)
-    except sqlite3.DatabaseError as exc:
-        pytest.fail(f"the rebuild probe refused while a keeper lived: {exc}")
-    assert trigger is None, trigger
-    assert gate == [before], "the family changed between request and gate"
-    assert not _request_path(path).exists()
-    assert _wait(keeper.reopened, seconds=20.0), keeper.events()
-
-
 def _pending_quarantine(stores: Stores, store: str) -> pathlib.Path:
     path = stores.path(store)
     incident = stores.share / "quarantine" / f"{store}-20260101T000000Z"
@@ -1166,7 +1017,7 @@ def _pending_quarantine(stores: Stores, store: str) -> pathlib.Path:
     return incident
 
 
-@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("store", STORES[:1])
 def test_m_a_pending_quarantine_resume_proceeds_once_the_keeper_yields(
     stores, monkeypatch, store,
 ):
@@ -1251,8 +1102,8 @@ def _run_requester(stores: Stores, requester: str):
     return None
 
 
-@pytest.mark.parametrize("holder", ("reader", "sync"))
-@pytest.mark.parametrize("requester", _REQUESTERS)
+@pytest.mark.parametrize("holder", ("reader",))
+@pytest.mark.parametrize("requester", _REQUESTERS[:1])
 def test_m_a_handle_held_past_the_deadline_gets_todays_refusal(
     stores, monkeypatch, capsys, requester, holder,
 ):

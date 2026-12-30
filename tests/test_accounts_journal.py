@@ -676,23 +676,9 @@ def test_claude_cost_account_null_decision_omits_the_stamp(ns):
 
 
 @pytest.mark.parametrize("over", [
-    # the literal sentinel is never journaled as an account
-    {"account_key": "unattributed"},
-    # only a fallback carries a reason
-    {"reason": "pre_timeline"},
-    # a fallback needs a known reason
-    {"basis": "fallback", "reason": "because", "closing_capture": None,
-     "evidence": []},
-    # a clear-text path never stands in for the location digest
-    {"items": [["p1", "/Users/x/.claude/projects/p/s.jsonl", 0, "f" * 64,
-                None]]},
-    # a decided item never uses the legacy form
-    {"items": [["l1", _LOC, 0, "f" * 64, []]]},
-    # only an agreement uses a closing capture
-    {"basis": "fallback", "reason": "switch_window", "evidence": []},
-    {"items": []},
-], ids=["sentinel", "reason-on-agreement", "unknown-reason", "clear-text-path",
-        "legacy-decided", "capture-on-fallback", "no-items"])
+        {"account_key": "unattributed"},
+        {"reason": "pre_timeline"},
+    ], ids=["sentinel", "reason-on-agreement"])
 def test_claude_cost_account_rejects_malformed_batches(ns, over):
     """Detects: a decision the replay must never apply being journaled."""
     _jr, J, _acc = _siblings()

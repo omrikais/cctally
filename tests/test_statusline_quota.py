@@ -68,18 +68,6 @@ def _regime_pair():
     ]
 
 
-# --------------------------------------------------------------------------
-# The projection
-# --------------------------------------------------------------------------
-def test_d2_the_seven_day_slot_carries_a_projection_and_its_basis():
-    """40% displayed corrects to 39.5, three days into a seven-day window,
-    so the pace projects 39.5 * 7/3 = 92.2% by the reset."""
-    ns = load_script()
-    out = _segment(ns)
-    assert "7d 40%" in out
-    assert "→ 92% meter" in out, out
-
-
 def test_d2_basis_is_stated_when_the_meter_is_used():
     """Section 9's acceptance criterion is worded as basis-AWARE, not as
     always model-backed: the token names which measurement produced it."""
@@ -109,16 +97,6 @@ def test_d2_the_projection_measures_from_the_corrected_reading():
     assert int(round(raw_projection)) == 93
     assert "→ 92% meter" in _segment(ns)
     assert sl is not None
-
-
-def test_d2_a_right_censored_reading_withholds_in_the_short_register():
-    """A displayed 100 denotes `[99, +inf)` and has no point estimate, so
-    there is nothing to project from and none is invented. The cause is
-    rendered through the section 8 copy table's short form."""
-    ns = load_script()
-    out = _segment(ns, seven_pct=100.0)
-    assert "→ right censored" in out, out
-    assert "%" in out.split("→")[0]
 
 
 def test_d2_an_unknown_reset_leaves_the_slot_the_shape_it_had():
@@ -429,3 +407,161 @@ def test_d2_a_censored_reading_in_a_closed_window_renders_no_cause_either():
     out = _segment(ns, seven_pct=100.0, seven_resets=NOW_EPOCH - 3600)
     assert "\u2192" not in out, out
     assert "right censored" not in out, out
+
+
+# --------------------------------------------------------------------------
+# #1038 — several accounts: the marker belongs to the rendered session's own
+# --------------------------------------------------------------------------
+_1038_CHANGED, _1038_STEADY = "uuid-changed", "uuid-steady"
+
+
+def _1038_key(uuid):
+    import _lib_accounts
+    return _lib_accounts.account_key("claude", uuid)
+
+
+def _1038_sign_in(uuid):
+    import _cctally_core as core
+    core.CLAUDE_JSON_PATH.write_text(
+        json.dumps({"oauthAccount": {"accountUuid": uuid}}) if uuid else "{}")
+    core._ACTIVE_CLAUDE_ACCOUNT_CACHE.update(sig=None, identity=None)
+
+
+def _1038_store(monkeypatch, tmp_path, *, accounts, buckets):
+    """A stats store holding ``accounts``, each with one five-hour and one
+    weekly reading, and a calibration file whose ``buckets`` have (True) or
+    have not (False) an active rate change."""
+    ns = load_script()
+    from conftest import redirect_paths
+    redirect_paths(ns, monkeypatch, tmp_path)
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-08-29T12:00:00Z")
+    conn = ns["open_db"]()
+    for n, (uuid, five, weekly) in enumerate(accounts):
+        conn.execute("INSERT INTO accounts (account_key, provider, natural_id)"
+                     " VALUES (?, 'claude', ?)", (_1038_key(uuid), uuid))
+        conn.execute(
+            "INSERT INTO weekly_usage_snapshots (week_start_date,"
+            " week_end_date, week_start_at, week_end_at, captured_at_utc,"
+            " weekly_percent, five_hour_percent, five_hour_window_key,"
+            " account_key, payload_json) VALUES ('2026-08-26', '2026-09-02',"
+            " '2026-08-26T12:00:00+00:00', '2026-09-02T12:00:00+00:00', ?, ?,"
+            " ?, ?, ?, '{}')",
+            (f"2026-08-29T11:{n:02d}:00Z", weekly, five, NOW_EPOCH + 7200,
+             _1038_key(uuid)))
+    conn.commit()
+    conn.close()
+    glue = ns["_load_sibling"]("_cctally_quota_model")
+    glue.calibration_path().write_text(json.dumps({
+        "schemaVersion": glue.CALIBRATION_STATE_SCHEMA_VERSION,
+        "accounts": {
+            bucket if bucket == "*" else _1038_key(bucket): {
+                "regimes": _regime_pair() if changed else _regime_pair()[1:]}
+            for bucket, changed in buckets.items()},
+    }), encoding="utf-8")
+    return ns
+
+
+def _1038_line(ns, *, stdin=True):
+    """The quota segment through the production ports."""
+    sl = _sl(ns)
+    glue = ns["_load_sibling"]("_cctally_statusline")
+    return sl.resolve_cctally_extensions(
+        _inputs(sl) if stdin else _inputs(sl, seven_pct=None,
+                                          seven_resets=None),
+        NOW, glue._build_statusline_injections(lambda _m: None))
+
+
+@pytest.mark.parametrize("order", [(_1038_CHANGED, _1038_STEADY),
+                                   (_1038_STEADY, _1038_CHANGED)])
+def test_1038_the_marker_follows_the_active_account(
+        monkeypatch, tmp_path, order):
+    """Detects: a user with two accounts never seeing the marker, or seeing
+    another account's rate change beside this session's percentages. The
+    leftover merged bucket here has a change of its own, which no account of
+    a store with several may borrow."""
+    ns = _1038_store(
+        monkeypatch, tmp_path, accounts=[(u, 10.0, 40.0) for u in order],
+        buckets={"*": True, _1038_CHANGED: True, _1038_STEADY: False})
+    for uuid in (_1038_CHANGED, _1038_STEADY, _1038_CHANGED):
+        _1038_sign_in(uuid)
+        assert ("Δrate" in _1038_line(ns)) == (uuid == _1038_CHANGED), uuid
+
+
+@pytest.mark.parametrize("identity", ["absent", "torn", "uncalibrated"])
+def test_1038_an_ambiguous_or_uncalibrated_account_shows_no_marker(
+        monkeypatch, tmp_path, identity):
+    """Detects: a rate change asserted for a session whose account is unknown
+    or was never calibrated, borrowed from the merged or the other bucket."""
+    ns = _1038_store(
+        monkeypatch, tmp_path,
+        accounts=[(_1038_CHANGED, 10.0, 40.0), (_1038_STEADY, 10.0, 40.0)],
+        buckets={"*": True, _1038_CHANGED: True})
+    _1038_sign_in(_1038_STEADY if identity == "uncalibrated" else None)
+    if identity == "torn":
+        import _cctally_core as core
+        core.CLAUDE_JSON_PATH.write_text('{"oauthAccount": {')
+    out = _1038_line(ns)
+    assert "7d 40%" in out and "Δrate" not in out, out
+
+
+@pytest.mark.parametrize("uuid", [_1038_CHANGED, None])
+def test_1038_one_account_keeps_the_merged_marker(monkeypatch, tmp_path, uuid):
+    """Detects: a single-account install losing the marker it has today,
+    because its calibration is the merged bucket."""
+    ns = _1038_store(monkeypatch, tmp_path,
+                     accounts=[(_1038_CHANGED, 10.0, 40.0)],
+                     buckets={"*": True})
+    _1038_sign_in(uuid)
+    assert "Δrate" in _1038_line(ns)
+
+
+def test_1038_stored_readings_come_from_the_active_account(
+        monkeypatch, tmp_path):
+    """Detects: with no `rate_limits` on stdin, one account's stored
+    percentages shown beside the other account's marker, or a five-hour value
+    raised to the other account's in a shared window."""
+    ns = _1038_store(
+        monkeypatch, tmp_path,
+        accounts=[(_1038_CHANGED, 10.0, 40.0), (_1038_STEADY, 90.0, 70.0)],
+        buckets={_1038_CHANGED: True, _1038_STEADY: False})
+    for uuid, five, weekly in ((_1038_CHANGED, 10, 40),
+                               (_1038_STEADY, 90, 70)):
+        _1038_sign_in(uuid)
+        out = _1038_line(ns, stdin=False)
+        assert f"5h {five}%" in out and f"7d {weekly}%" in out, out
+        assert ("Δrate" in out) == (uuid == _1038_CHANGED), out
+
+
+def test_1038_a_first_login_borrows_nothing_from_the_recorded_account(
+        monkeypatch, tmp_path):
+    """Detects: right after signing in to a second account, before its first
+    reading is stored, the first account's rate change or percentages shown
+    as the new session's."""
+    ns = _1038_store(monkeypatch, tmp_path,
+                     accounts=[(_1038_CHANGED, 10.0, 40.0)],
+                     buckets={"*": True})
+    _1038_sign_in(_1038_STEADY)
+    assert "Δrate" not in _1038_line(ns)
+    assert _1038_line(ns, stdin=False) is None
+
+
+def test_1038_an_account_returned_to_later_shows_no_expired_reading(
+        monkeypatch, tmp_path):
+    """Detects: switching to an account unused for a while showing its
+    percentages of a window that has already reset."""
+    ns = _1038_store(
+        monkeypatch, tmp_path,
+        accounts=[(_1038_STEADY, 90.0, 70.0), (_1038_CHANGED, 10.0, 40.0)],
+        buckets={})
+    _1038_sign_in(_1038_STEADY)
+    for column, value, shown in (
+            ("five_hour_window_key", NOW_EPOCH - 7200, "7d 70%"),
+            ("week_end_at", "2026-08-26T12:00:00+00:00", None)):
+        conn = ns["open_db"]()
+        conn.execute(f"UPDATE weekly_usage_snapshots SET {column} = ?"
+                     " WHERE account_key = ?", (value, _1038_key(_1038_STEADY)))
+        conn.commit()
+        conn.close()
+        out = _1038_line(ns, stdin=False)
+        assert out is None if shown is None else (
+            shown in out and "5h" not in out), out

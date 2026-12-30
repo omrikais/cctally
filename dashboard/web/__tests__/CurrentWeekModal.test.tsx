@@ -260,4 +260,29 @@ describe('<CurrentWeekModal />', () => {
       expect(document.getElementById('mcw-ticks')).not.toBeNull();
     });
   });
+
+  // #961. Detects: a retired 70% shown as an ordinary percentage, or an
+  // effective value shown where the server withheld it.
+  it('marks a 5h percentage whose reading a later credit retired', () => {
+    const e = envWithPct(14);
+    const row = e.current_week!.milestones[0];
+    e.current_week!.milestones = [
+      { ...row, percent: 11, five_hour_pct_at_cross: 70 },
+      { ...row, percent: 12 },
+      { ...row, percent: 13, five_hour_pct_at_cross: 70,
+        five_hour_pct_at_cross_retired: true, effective_five_hour_pct_at_cross: 20 },
+      { ...row, percent: 14, five_hour_pct_at_cross: 70,
+        five_hour_pct_at_cross_retired: true, effective_five_hour_pct_at_cross: null },
+    ];
+    updateSnapshot(e);
+    render(<CurrentWeekModal />);
+    const cells = Array.from(document.querySelectorAll('#mcw-rows tr td:nth-child(5)'));
+    expect(cells.map((c) => c.textContent)).toEqual([
+      '70%', '—', '70% · retired reading20% effective', '70% · retired reading',
+    ]);
+    // The recorded number keeps its own colour; the added text is separate.
+    expect(cells.map((c) => c.querySelector('.m-fh')?.textContent)).toEqual([
+      '70%', '—', '70%', '70%',
+    ]);
+  });
 });

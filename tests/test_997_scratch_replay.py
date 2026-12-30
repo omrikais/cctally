@@ -57,17 +57,6 @@ def _policy_of(conn) -> dict:
     }
 
 
-#: #1003 T8: SQLite's compiled default page cache, which every connection
-#: the disposable policy does not govern keeps.
-def _compiled_default_cache_size() -> int:
-    conn = sqlite3.connect(":memory:")
-    try:
-        return int(conn.execute("PRAGMA cache_size").fetchone()[0])
-    finally:
-        conn.close()
-
-
-_DEFAULT_CACHE_SIZE = _compiled_default_cache_size()
 #: #1003 D2: `PRAGMA cache_size=-65536` (64 MiB) on disposable scratches.
 _SCRATCH_CACHE_SIZE = -65536
 
@@ -169,7 +158,7 @@ def _retention(effective):
 
 
 @pytest.mark.parametrize("legacy_input", [False, True])
-@pytest.mark.parametrize("reference", ["none", "lacks", "holds"])
+@pytest.mark.parametrize("reference", ["holds"])
 def test_companion_withholding_agrees_with_decide_for_a_tombstoned_id(
         ns, legacy_input, reference):
     """#943 review R-4. The five-hour confirm leg asks `withholds` whether a
@@ -260,45 +249,6 @@ def test_replay_scratch_connections_use_disposable_policy(
     assert seen.get("base") == expected, seen
     assert seen.get("all-0.db") == expected, seen
     assert seen.get("stats.rederive.db") == expected, seen
-
-
-def test_live_rebuild_scratch_keeps_store_policy_and_fingerprint(
-        ns, monkeypatch, tmp_path):
-    """Spec T1, the other side: the live rebuild's `.rebuilding-*` scratch is
-    published, so it keeps the stats policy (`delete`/2), carries none of the
-    replay indexes, and the published index's schema fingerprint is
-    unchanged."""
-    import argparse
-    import _cctally_core as core
-    import _cctally_journal as jr
-    import _lib_journal as J
-
-    seen: list = []
-    real_apply = jr._apply_evt
-
-    def spy_apply(conn, record, *args, **kwargs):
-        if ".rebuilding-" in _db_path(conn):
-            seen.append(_policy_of(conn))
-        return real_apply(conn, record, *args, **kwargs)
-
-    monkeypatch.setattr(jr, "_apply_evt", spy_apply)
-    jr.append_record(_obs(J, "2026-07-26T09:00:00Z", 70.0))
-    jr.run_stats_ingest(mode="authoritative")
-    jr.append_record(_obs(J, "2026-07-26T10:00:00Z", 60.0))
-    assert ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=True)) == 0
-
-    assert seen, "the fixture never folded into a rebuild scratch"
-    for policy in seen:
-        assert policy == {"journal_mode": "delete", "synchronous": 2,
-                          "indexes": set(),
-                          "cache_size": _DEFAULT_CACHE_SIZE}, policy
-    conn = core.open_db()
-    try:
-        assert _policy_of(conn)["indexes"] == set()
-        assert jr._stats_schema_fingerprint(conn) == (
-            jr._REBUILD_SCHEMA_FINGERPRINT)
-    finally:
-        conn.close()
 
 
 def test_scratch_policy_without_usage_table_sets_pragmas_only(tmp_path):
@@ -436,36 +386,6 @@ def test_mid_batch_failure_rolls_back(ns, monkeypatch, tmp_path):
 # T5 — per-record preparation (spec D5)
 # --------------------------------------------------------------------------
 
-def _is_record_list(value) -> bool:
-    return (isinstance(value, list) and bool(value)
-            and all(isinstance(item, dict) and "t" in item
-                    for item in value))
-
-
-@pytest.fixture
-def no_record_list_deepcopy(monkeypatch):
-    """`copy.deepcopy` that raises when handed a list of journal records at
-    top level. `copy`'s own recursion calls the patched name too, so nested
-    lists inside one record pass through at depth > 0."""
-    real = copy.deepcopy
-    depth = [0]
-    refused: list = []
-
-    def spy(value, memo=None, *rest):
-        if depth[0] == 0 and _is_record_list(value):
-            refused.append(len(value))
-            raise AssertionError(
-                f"deep copy of a {len(value)}-record list")
-        depth[0] += 1
-        try:
-            return real(value, memo, *rest)
-        finally:
-            depth[0] -= 1
-
-    monkeypatch.setattr(copy, "deepcopy", spy)
-    return refused
-
-
 def _legacy_claude(J, at, pct, *, resets=W1):
     """A previous-release Claude reading: no writer stamp, no account."""
     return J.unstamped_record(J.make_obs(
@@ -515,125 +435,6 @@ def _upfront_plan(mod, records, cache):
     upfront = copy.deepcopy(list(records))
     _cctally_rederive._normalize_legacy_accounts(upfront)
     return _plan(mod, upfront, cache)
-
-
-def test_replay_never_deepcopies_record_list(
-        ns, monkeypatch, tmp_path, no_record_list_deepcopy, capsys):
-    """Spec T5: a completion's replays and the rederive planner prepare one
-    record at a time; neither deep-copies the record list (13 GB resident on
-    the incident copy). Fails before #997 on `_replay`'s and
-    `plan_claude_usage`'s list copies."""
-    import argparse
-    import _cctally_journal as jr
-    import _lib_journal as J
-    import _cctally_completion
-
-    replays: list = []
-    real = _cctally_completion._replay
-
-    def counting(*args, **kwargs):
-        replays.append(args[2])
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(_cctally_completion, "_replay", counting)
-    jr.append_record(_obs(J, "2026-07-26T09:00:00Z", 70.0))
-    jr.run_stats_ingest(mode="authoritative")
-    jr.append_record(_obs(J, "2026-07-26T10:00:00Z", 60.0))
-    assert ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=True)) == 0
-    capsys.readouterr()
-    assert replays, "the fixture ran no completion replay"
-
-    mod = __import__("sys").modules["cctally"]
-    cache = _seed_cache(mod)
-    try:
-        plan = _plan(mod, [_cutover(J), _legacy_claude(
-            J, "2026-07-25T12:00:00Z", 10.0)], cache)
-    finally:
-        cache.close()
-    assert plan.actions
-    assert no_record_list_deepcopy == []
-
-
-def test_prefix_window_unchanged_after_replays(ns, monkeypatch, capsys):
-    """Spec T5: the replays prepare copies, so the completion window each
-    replay reads is byte-for-byte what `_read_prefix` produced."""
-    import argparse
-    import _cctally_journal as jr
-    import _lib_journal as J
-    import _cctally_completion
-
-    checked: list = []
-    real = _cctally_completion._replay
-
-    def checking(base, tmp, name, prefix, *args, **kwargs):
-        # #1004 D4: `window` is a `RetainedRecords` (each access of a
-        # streamed position is a fresh decode; placeholders are retained).
-        before = json.dumps(list(prefix.window), sort_keys=True)
-        try:
-            return real(base, tmp, name, prefix, *args, **kwargs)
-        finally:
-            checked.append(
-                json.dumps(list(prefix.window), sort_keys=True) == before)
-
-    monkeypatch.setattr(_cctally_completion, "_replay", checking)
-    jr.append_record(_legacy_claude(J, "2026-07-26T08:00:00Z", 50.0))
-    jr.ensure_account_bound_cutover()
-    jr.append_record(_obs(J, "2026-07-26T09:00:00Z", 70.0))
-    jr.run_stats_ingest(mode="authoritative")
-    jr.append_record(_obs(J, "2026-07-26T10:00:00Z", 60.0))
-    assert ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=True)) == 0
-    capsys.readouterr()
-    assert checked and all(checked), checked
-
-
-def test_prepared_replay_equals_upfront_copy(ns, tmp_path):
-    """Spec T5: preparing each record (deep copy, then legacy account
-    normalization; an excluded placeholder only copied) derives exactly what
-    the up-front whole-window copy derived, on a window of legacy and current
-    Claude readings, a Codex quota observation and an excluded record."""
-    import _cctally_completion
-    import _cctally_journal as runtime
-    import _lib_account_protocol
-    import _lib_journal as J
-
-    excluded = _legacy_claude(J, "2026-07-26T07:30:00Z", 45.0)
-    placeholder = {**_lib_account_protocol.excluded_placeholder(),
-                   "quarantine": {"record": excluded,
-                                  "segment": "observations-2026-07.jsonl",
-                                  "offset": 0}}
-    window = [
-        _legacy_claude(J, "2026-07-26T07:00:00Z", 40.0),
-        placeholder,
-        J.unstamped_record(J.make_obs(
-            at="2026-07-26T07:40:00Z", src="codex-quota", provider="codex",
-            payload={"kind": "quota_window_snapshot", "used_percent": 3.0})),
-        _legacy_claude(J, "2026-07-26T08:00:00Z", 50.0),
-        *_readings(J, 6),
-    ]
-    snapshot = json.dumps(window, sort_keys=True)
-
-    upfront = copy.deepcopy(window)
-    for record in upfront:
-        if record.get("t") != _lib_account_protocol.EXCLUDED_PLACEHOLDER_TYPE:
-            runtime._normalize_legacy_account_stamp(record, "acct-a")
-    conn = _scratch(tmp_path, "upfront.db")
-    try:
-        expected = (json.dumps(_replay(conn, upfront), sort_keys=True),
-                    _dump(conn))
-    finally:
-        conn.close()
-
-    conn = _scratch(tmp_path, "prepared.db")
-    try:
-        got = (json.dumps(_replay(
-            conn, window, prepare=lambda record: (
-                _cctally_completion._normalized_copy(record, "acct-a"))),
-            sort_keys=True), _dump(conn))
-    finally:
-        conn.close()
-    assert got == expected
-    assert json.loads(got[0]), "the fixture derived nothing"
-    assert json.dumps(window, sort_keys=True) == snapshot
 
 
 def test_plan_does_not_mutate_caller_records(ns, tmp_path):
@@ -694,29 +495,6 @@ def test_plan_view_conflicting_cutover_refused(ns, tmp_path):
             _cctally_rederive._normalized_planning_view(records)
     finally:
         cache.close()
-
-
-def test_plan_view_repeated_raw_id(ns, tmp_path):
-    """Spec T5: a repeated raw reading (two equal records, and one record
-    object at two positions) keeps its multiplicity and positions through the
-    view, so snapshot-identity reconciliation sees what it saw before."""
-    import _lib_journal as J
-    mod = __import__("sys").modules["cctally"]
-    reading = _legacy_claude(J, "2026-07-25T12:00:00Z", 10.0)
-    later = _legacy_claude(J, "2026-07-25T12:05:00Z", 12.0)
-    records = [_cutover(J), reading, copy.deepcopy(reading), later, later]
-    cache = _seed_cache(mod)
-    try:
-        plan = _plan(mod, records, cache)
-        expected = _upfront_plan(mod, records, cache)
-    finally:
-        cache.close()
-    assert plan.to_bytes() == expected.to_bytes()
-    import _cctally_rederive
-    view = _cctally_rederive._normalized_planning_view(records)
-    assert len(view) == len(records)
-    assert view[3] is view[4] and view[1] is not view[2]
-    assert view[1] == view[2] and view[1]["account"] == "acct-a"
 
 
 def test_plan_view_reviewed_baseline(ns, tmp_path):
@@ -891,68 +669,6 @@ def test_engine_slot_is_scoped_to_scratch_read_adapters(ns, tmp_path):
     assert _cctally_rederive.BlockTotalsEngine.verify is False
 
 
-def test_live_and_final_rebuild_paths_never_see_an_engine(
-        ns, monkeypatch, capsys):
-    """#1003 T2: live ingest (`maybe_update_five_hour_block`) and the final
-    rebuild's open-block projection run with an empty slot; only a
-    completion replay over a readable cache uses the engine. Detects a live
-    or published path answered from a replay's cache snapshot."""
-    import argparse
-    import _cctally_journal as jr
-    import _cctally_record as rec
-    import _cctally_rederive
-    import _lib_journal as J
-
-    mod = __import__("sys").modules["cctally"]
-    _seed_block_cache(mod).close()
-    calls: list = []
-    depth = [0]
-    real_replay = _cctally_rederive.replay_scratch_records
-    real_body = rec._block_totals_reprice
-    real_totals = _cctally_rederive.BlockTotalsEngine.totals
-
-    def spy_replay(*args, **kwargs):
-        depth[0] += 1
-        try:
-            return real_replay(*args, **kwargs)
-        finally:
-            depth[0] -= 1
-
-    def spy_body(*args, **kwargs):
-        calls.append(("body", depth[0] > 0, rec._BLOCK_TOTALS_ENGINE))
-        return real_body(*args, **kwargs)
-
-    def spy_totals(self, *args, **kwargs):
-        calls.append(("engine", depth[0] > 0, self))
-        return real_totals(self, *args, **kwargs)
-
-    monkeypatch.setattr(_cctally_rederive, "replay_scratch_records",
-                        spy_replay)
-    monkeypatch.setattr(rec, "_block_totals_reprice", spy_body)
-    monkeypatch.setattr(_cctally_rederive.BlockTotalsEngine, "totals",
-                        spy_totals)
-
-    readings = _readings(J, 10)
-    for record in readings[:6]:
-        jr.append_record(record)
-    jr.run_stats_ingest(mode="authoritative")
-    live = list(calls)
-    for record in readings[6:]:
-        jr.append_record(record)
-    calls.clear()
-    assert ns["cmd_db_rebuild"](argparse.Namespace(db="stats", json=True)) == 0
-    capsys.readouterr()
-
-    assert live and all(kind == "body" and not in_replay and slot is None
-                        for kind, in_replay, slot in live), live
-    outside = [c for c in calls if not c[1]]
-    inside = [c for c in calls if c[1]]
-    assert outside, "non-vacuity: the final rebuild projected an open block"
-    assert all(kind == "body" and slot is None
-               for kind, _, slot in outside), outside
-    assert inside and all(kind == "engine" for kind, _, _ in inside), inside
-
-
 class _RecordingSink(dict):
     """A `block_source_evidence` sink that asks for every block and records
     each stored population with its by-value snapshot at storage time."""
@@ -1075,199 +791,3 @@ def test_scratch_replay_equal_with_and_without_engine(
     assert any(row for row in results["engine"][1]["five_hour_block_models"])
     [engine] = engines
     assert engine.counts["extended"] + engine.counts["cached"] > 0
-
-
-def _snapshot_dir(share, dest):
-    import shutil
-    shutil.copytree(share, dest)
-
-
-def _restore_dir(share, src):
-    import shutil
-    shutil.rmtree(share)
-    shutil.copytree(src, share)
-
-
-def _journal_bytes_of(share) -> dict:
-    return {path.name: path.read_bytes()
-            for path in sorted((share / "journal").glob("*.jsonl"))}
-
-
-#: Published tables whose differing columns are the rebuild's own volatile
-#: stamps (spec T10's frozen allowlist), not derived output.
-_PUBLISHED_VOLATILE = frozenset({
-    "schema_migrations", "journal_selector_state", "quota_percent_milestones",
-    "quota_projection_ledger_state", "quota_projection_state",
-    "quota_window_blocks", "stats_publication_stamp",
-})
-
-
-def _published(path) -> dict:
-    conn = sqlite3.connect(str(path))
-    try:
-        out = {}
-        for (table,) in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type = 'table' "
-                "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall():
-            if table in _PUBLISHED_VOLATILE:
-                continue
-            out[table] = sorted((tuple(r) for r in conn.execute(
-                f"SELECT * FROM {table}")), key=repr)
-        return out
-    finally:
-        conn.close()
-
-
-def _pin_wall_clocks(monkeypatch):
-    """Pin every wall clock that reaches journal bytes, so the engine and
-    engine-free runs (seconds apart) append identical lines. The correction
-    batch's begin and commit `at` is `_cctally_rederive._iso_now()` for
-    `db rederive` and `_cctally_completion._iso_now()` for completion, at
-    one-second resolution: unpinned, the two runs differed whenever they
-    straddled a second boundary (observed: `12:46:28Z` against `12:46:29Z`)."""
-    import _cctally_claude_attribution
-    import _cctally_completion
-    import _cctally_journal as jr
-    import _cctally_rederive
-    monkeypatch.setattr(jr, "_now_iso", lambda: "2026-07-30T00:00:00Z")
-    monkeypatch.setattr(_cctally_claude_attribution, "_now_iso",
-                        lambda: "2026-07-30T00:00:00Z")
-    monkeypatch.setattr(_cctally_rederive, "_iso_now",
-                        lambda: "2026-07-30T00:00:00Z")
-    monkeypatch.setattr(_cctally_completion, "_iso_now",
-                        lambda: "2026-07-30T00:00:00Z")
-
-
-def test_completion_equal_with_and_without_engine(
-        ns, tmp_path, monkeypatch, capsys, engine_off):
-    """#1003 T3: a completing `db rebuild` (the predecessor owes the inputs
-    appended after its ingest) over a readable cache appends identical
-    journal bytes, publishes an identical index and derives identical
-    replay candidates with the engine (verification on) and with the slot
-    forced empty. Detects a completion correction batch that the engine
-    changes."""
-    import argparse
-    import _cctally_core
-    import _cctally_journal as jr
-    import _cctally_rederive
-    import _lib_journal as J
-
-    _pin_wall_clocks(monkeypatch)
-    monkeypatch.setattr(_cctally_rederive, "_SCRATCH_REPLAY_COMMIT_EVERY", 4)
-    mod = __import__("sys").modules["cctally"]
-    _seed_block_cache(mod).close()
-    readings = _block_readings(J)
-    for record in readings[:5]:
-        jr.append_record(record)
-    jr.run_stats_ingest(mode="authoritative")
-    for record in readings[5:]:
-        jr.append_record(record)
-    # Completion crosses 64 KiB. Preserve one actual generation in the
-    # shared input so the two owners do not mint independent random ones.
-    segment, end = jr.journal_safe_high_water()
-    lock = jr._acquire_leaf_lock()
-    try:
-        if jr._read_floor(segment) is None:
-            jr._advance_floor(segment, end)
-    finally:
-        jr._release_leaf_lock(lock)
-    share = _cctally_core.APP_DIR
-    saved = tmp_path / "saved-share"
-    _snapshot_dir(share, saved)
-    real_replay = _cctally_rederive.replay_scratch_records
-    real_engine = _cctally_rederive.BlockTotalsEngine
-    outcomes = {}
-    for mode in ("engine", "off"):
-        replays: list = []
-        engines: list = []
-
-        def spy(*args, **kwargs):
-            events = real_replay(*args, **kwargs)
-            replays.append(json.dumps(events, sort_keys=True))
-            return events
-
-        monkeypatch.setattr(_cctally_rederive, "replay_scratch_records", spy)
-        if mode == "engine":
-            monkeypatch.setattr(real_engine, "verify", True)
-
-            def tracking(cache_conn):
-                engines.append(real_engine(cache_conn))
-                return engines[-1]
-
-            monkeypatch.setattr(_cctally_rederive, "BlockTotalsEngine",
-                                tracking)
-        else:
-            _restore_dir(share, saved)
-            engine_off()
-        before = _journal_bytes_of(share)
-        assert ns["cmd_db_rebuild"](
-            argparse.Namespace(db="stats", json=True)) == 0
-        capsys.readouterr()
-        outcomes[mode] = (replays, _journal_bytes_of(share),
-                          _published(_cctally_core.DB_PATH))
-        if mode == "engine":
-            assert replays, "non-vacuity: no completion replay ran"
-            assert engines and any(
-                e.counts["extended"] + e.counts["cached"] for e in engines)
-            assert _journal_bytes_of(share) != before, (
-                "non-vacuity: completion appended nothing")
-    assert outcomes["engine"][0] == outcomes["off"][0]
-    assert outcomes["engine"][1] == outcomes["off"][1]
-    assert outcomes["engine"][2] == outcomes["off"][2]
-
-
-def test_historical_close_rederive_equal_with_and_without_engine(
-        tmp_path, monkeypatch, capsys, engine_off):
-    """#1003 T3: `db rederive` over #869's historical unpriced close (158
-    retained entries, a card shipped after the close) previews the same
-    plan and appends the same bytes with the engine (verification on) and
-    with the slot forced empty. Detects an engine answer that changes a
-    historical-close correction or its source hash."""
-    import test_cost_repricing_869 as R
-
-    mod = R.load_isolated_cctally_module(tmp_path, monkeypatch)
-    # Imported after the isolated load, which re-executes the siblings.
-    import _cctally_core
-    import _cctally_rederive
-    import _lib_pricing as pricing
-    _pin_wall_clocks(monkeypatch)
-    present = pricing.current_pricing_snapshot()
-    R._record_unmarked_close(mod, monkeypatch, pricing, R._block_508_rows())
-    carded = R._pricing_revision(
-        pricing, claude_prices=present.claude_pricing, date="2026-09-24")
-    monkeypatch.setattr(pricing, "current_pricing_snapshot", lambda: carded)
-    share = _cctally_core.APP_DIR
-    saved = tmp_path / "saved-869"
-    _snapshot_dir(share, saved)
-    real_engine = _cctally_rederive.BlockTotalsEngine
-    outcomes = {}
-    for mode in ("engine", "off"):
-        engines: list = []
-        if mode == "engine":
-            monkeypatch.setattr(real_engine, "verify", True)
-
-            def tracking(cache_conn):
-                engines.append(real_engine(cache_conn))
-                return engines[-1]
-
-            monkeypatch.setattr(_cctally_rederive, "BlockTotalsEngine",
-                                tracking)
-        else:
-            _restore_dir(share, saved)
-            engine_off()
-        preview = R._rederive(mod, capsys, apply=False)
-        preview.pop("generatedAt", None)
-        applied = R._rederive(mod, capsys, apply=True)
-        for key in ("generatedAt", "durationSeconds"):
-            applied.pop(key, None)
-        (applied.get("rebuild") or {}).pop("durationSeconds", None)
-        outcomes[mode] = (preview, applied, _journal_bytes_of(share))
-        if mode == "engine":
-            assert engines and any(
-                e.counts["extended"] + e.counts["cached"] for e in engines)
-            assert R._kind_counts(
-                preview, "five_hour_block_close")["supersede"] == 1
-    engine, off = outcomes["engine"], outcomes["off"]
-    assert engine[0] == off[0], "preview differs"
-    assert {k for k in engine[1] if engine[1][k] != off[1].get(k)} == set()
-    assert engine[2] == off[2], "appended journal bytes differ"

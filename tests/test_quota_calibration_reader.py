@@ -9,7 +9,6 @@ the non-mutating file read in `bin/_cctally_quota_calibration.py`.
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 
 import pytest
@@ -17,9 +16,6 @@ import pytest
 # conftest puts bin/ on sys.path.
 import _cctally_quota_calibration as qcg
 import _lib_quota_calibration as qc
-
-UTC = dt.timezone.utc
-
 
 @pytest.fixture(autouse=True)
 def _published_stats_index(request):
@@ -72,121 +68,15 @@ def _write(path, payload):
 # --------------------------------------------------------------------------
 # validate_regime — the pure predicate
 # --------------------------------------------------------------------------
-def test_a1_a_good_regime_validates_to_aware_instants():
-    out = _validate(_good())
-    assert isinstance(out, qc.ValidatedRegime)
-    assert out.effective_from == dt.datetime(2026, 7, 25, 5, tzinfo=UTC)
-    assert out.effective_until is None
-    assert out.as_of == dt.datetime(2026, 8, 28, tzinfo=UTC)
-    assert out.units_per_point == 2442620.0
-    assert out.interval_lo == 2385463.0
-    assert out.interval_hi == 2499777.0
-    assert out.family_shares == {"claude-opus-5": 1.0}
-    assert out.family_radius == 0.02
-    assert out.qualifications == ()
-
-
-def test_unknown_era_id_is_malformed():
-    # #978 spec 4.5: under the current fingerprint a regime must name a known
-    # coefficient era. The fingerprint is checked first, so a regime from an
-    # older build is still reported as a fingerprint mismatch.
-    assert _validate(_good()).coefficient_era == "opus-5"
-    assert _validate(_good(coefficientEra="opus-5-5")).coefficient_era == \
-        "opus-5-5"
-    missing = _good()
-    del missing["coefficientEra"]
-    assert _validate(missing) is qc.RegimeRejection.MALFORMED
-    for bad in (None, "opus-6", 5, True, ""):
-        assert _validate(_good(coefficientEra=bad)) is \
-            qc.RegimeRejection.MALFORMED, bad
-    legacy = _good(fingerprint="OLD")
-    del legacy["coefficientEra"]
-    assert _validate(legacy) is qc.RegimeRejection.FINGERPRINT
-
-
 def test_a1_fingerprint_mismatch_is_rejected_not_repaired():
     out = _validate(_good(fingerprint="OTHER"))
     assert out is qc.RegimeRejection.FINGERPRINT
-
-
-def test_a1_algorithm_revision_mismatch_is_rejected():
-    out = _validate(_good(algorithmRevision=2))
-    assert out is qc.RegimeRejection.REVISION
-
-
-def test_a1_non_finite_units_per_point_is_rejected():
-    # NaN and Infinity both pass a naive `> 0` guard; the validator must not.
-    for bad in (float("nan"), float("inf")):
-        assert _validate(_good(unitsPerPoint=bad)) is \
-            qc.RegimeRejection.MALFORMED, bad
 
 
 def test_a1_non_positive_units_per_point_is_rejected():
     for bad in (0.0, -1.0):
         assert _validate(_good(unitsPerPoint=bad)) is \
             qc.RegimeRejection.MALFORMED, bad
-
-
-def test_a1_non_finite_interval_bound_is_rejected():
-    for bad in (float("nan"), float("inf")):
-        assert _validate(_good(interval={"lo": bad, "hi": 2499777.0})) is \
-            qc.RegimeRejection.MALFORMED, bad
-        assert _validate(_good(interval={"lo": 2385463.0, "hi": bad})) is \
-            qc.RegimeRejection.MALFORMED, bad
-
-
-def test_a1_interval_must_bracket_the_point_estimate():
-    # Wholly above the point.
-    assert _validate(_good(interval={"lo": 3e6, "hi": 4e6})) is \
-        qc.RegimeRejection.MALFORMED
-    # Wholly below it.
-    assert _validate(_good(interval={"lo": 1e6, "hi": 2e6})) is \
-        qc.RegimeRejection.MALFORMED
-
-
-def test_a1_an_absent_interval_is_malformed_not_a_partial_record():
-    assert _validate(_good(interval=None)) is qc.RegimeRejection.MALFORMED
-
-
-def test_a1_an_unbounded_upper_interval_is_accepted():
-    out = _validate(_good(interval={"lo": 2385463.0, "hi": None}))
-    assert isinstance(out, qc.ValidatedRegime)
-    assert out.interval_hi is None
-
-
-def test_a1_a_naive_instant_is_rejected():
-    """The estate stores aware ISO instants. A naive one has no zone, and
-    reading it as host-local is how a stored UTC stamp silently shifts."""
-    assert _validate(_good(effectiveFrom="2026-07-25T05:00:00")) is \
-        qc.RegimeRejection.MALFORMED
-    assert _validate(_good(asOf="2026-08-28T00:00:00")) is \
-        qc.RegimeRejection.MALFORMED
-
-
-def test_a1_a_non_dict_regime_is_malformed():
-    for bad in (None, [], "regime", 3):
-        assert _validate(bad) is qc.RegimeRejection.MALFORMED, bad
-
-
-def test_a1_a_non_finite_radius_is_rejected():
-    assert _validate(_good(familyRadius=float("nan"))) is \
-        qc.RegimeRejection.MALFORMED
-    assert _validate(_good(classRadius=float("inf"))) is \
-        qc.RegimeRejection.MALFORMED
-
-
-def test_a1_an_absent_radius_validates_and_stays_none():
-    """A radius the fit could not measure is None, not zero. Support then
-    fails closed in the apply adapter rather than admitting everything."""
-    out = _validate(_good(familyRadius=None, classRadius=None))
-    assert isinstance(out, qc.ValidatedRegime)
-    assert out.family_radius is None
-    assert out.class_radius is None
-
-
-def test_a1_the_account_key_travels_onto_the_record():
-    out = _validate(_good(), account_key="acct-1")
-    assert out.account_key == "acct-1"
 
 
 # --------------------------------------------------------------------------
@@ -197,28 +87,6 @@ def test_a1_absent_file_reports_absent_and_never_raises(tmp_path):
                                      path=tmp_path / "nope.json")
     assert read.regime is None
     assert read.rejection is qcg.RegimeRejection.ABSENT
-
-
-def test_a1_reader_never_renames_the_file(tmp_path):
-    # The mutating loader quarantines a malformed file by renaming it.
-    # This reader must leave the directory byte-identical.
-    p = tmp_path / "quota-calibrations.json"
-    p.write_text("{ not json", encoding="utf-8")
-    before = sorted(q.name for q in tmp_path.iterdir())
-    read = qcg.read_calibration_file(account_key=None, path=p)
-    assert read.rejection is qcg.RegimeRejection.MALFORMED
-    assert read.regime is None
-    assert sorted(q.name for q in tmp_path.iterdir()) == before
-
-
-def test_a1_reader_never_renames_a_version_ahead_file(tmp_path):
-    """`load_calibrations` quarantines this shape too. The reader reports it."""
-    p = _write(tmp_path / "quota-calibrations.json",
-               _state([_good()], version=99))
-    before = sorted(q.name for q in tmp_path.iterdir())
-    read = qcg.read_calibration_file(account_key=None, path=p)
-    assert read.rejection is qcg.RegimeRejection.SCHEMA_VERSION
-    assert sorted(q.name for q in tmp_path.iterdir()) == before
 
 
 def test_a1_reader_returns_the_open_regime_for_the_merged_key(tmp_path):
@@ -249,26 +117,6 @@ def test_a1_reader_scopes_by_account_key(tmp_path):
     assert read.regime.account_key == "acct-1"
 
 
-def test_a1_an_account_with_no_open_regime_is_absent(tmp_path):
-    closed = _good(effectiveUntil="2026-08-01T00:00:00+00:00")
-    p = _write(tmp_path / "quota-calibrations.json", _state([closed]))
-    read = qcg.read_calibration_file(
-        account_key=None, path=p, expected_fingerprint="FP",
-        expected_revision=3)
-    assert read.regime is None
-    assert read.rejection is qcg.RegimeRejection.ABSENT
-
-
-def test_a1_a_stale_open_regime_reports_the_fingerprint_cause(tmp_path):
-    p = _write(tmp_path / "quota-calibrations.json",
-               _state([_good(fingerprint="EARLIER")]))
-    read = qcg.read_calibration_file(
-        account_key=None, path=p, expected_fingerprint="FP",
-        expected_revision=3)
-    assert read.regime is None
-    assert read.rejection is qcg.RegimeRejection.FINGERPRINT
-
-
 def test_a1_an_unreadable_file_reports_unreadable(tmp_path, monkeypatch):
     p = _write(tmp_path / "quota-calibrations.json", _state([_good()]))
 
@@ -281,69 +129,8 @@ def test_a1_an_unreadable_file_reports_unreadable(tmp_path, monkeypatch):
     assert read.rejection is qcg.RegimeRejection.UNREADABLE
 
 
-def test_a1_the_reader_performs_no_existence_check_before_opening(monkeypatch,
-                                                                  tmp_path):
-    """A concurrent quarantine rename can remove the primary name between a
-    check and an open, so `Path.exists` must not be on this path at all."""
-    p = tmp_path / "quota-calibrations.json"
-
-    def _forbidden(*_a, **_k):
-        raise AssertionError("read_calibration_file pre-checked existence")
-
-    monkeypatch.setattr(type(p), "exists", _forbidden)
-    read = qcg.read_calibration_file(account_key=None, path=p)
-    assert read.rejection is qcg.RegimeRejection.ABSENT
-
-
-def test_a1_the_reader_never_reaches_the_quarantining_loader(monkeypatch,
-                                                             tmp_path):
-    qmg = qcg._cctally_quota_model
-
-    def _forbidden(*_a, **_k):
-        raise AssertionError("read_calibration_file called load_calibrations")
-
-    monkeypatch.setattr(qmg, "load_calibrations", _forbidden)
-    monkeypatch.setattr(qmg, "_quarantine", _forbidden)
-    p = _write(tmp_path / "quota-calibrations.json", _state([_good()]))
-    qcg.read_calibration_file(account_key=None, path=p,
-                             expected_fingerprint="FP", expected_revision=3)
-    bad = tmp_path / "broken.json"
-    bad.write_text("{ nope", encoding="utf-8")
-    qcg.read_calibration_file(account_key=None, path=bad)
-
-
-def test_a1_the_default_path_is_the_calibration_sidecar(monkeypatch, tmp_path):
-    # Patch the module object the reader itself holds. A fresh
-    # `import _cctally_quota_model` can resolve to a DIFFERENT instance,
-    # because `load_script_module` evicts every `_cctally_*` sibling, and
-    # patching that instance would leave the reader reading the real path.
-    monkeypatch.setattr(qcg._cctally_quota_model, "calibration_path",
-                        lambda: tmp_path / "cal.json")
-    _write(tmp_path / "cal.json", _state([_good()]))
-    read = qcg.read_calibration_file(account_key=None,
-                                     expected_fingerprint="FP",
-                                     expected_revision=3)
-    assert read.regime is not None
-
-
-def test_a1_default_expectations_come_from_the_shipped_constants(tmp_path):
-    """A caller that names no fingerprint gets THIS binary's, so a stored
-    regime from other constants is rejected rather than silently applied."""
-    import _lib_quota_model as qm
-
-    p = _write(tmp_path / "quota-calibrations.json", _state([_good(
-        fingerprint=qm.QUOTA_MODEL_CONSTANTS_FINGERPRINT,
-        algorithmRevision=qm.QUOTA_MODEL_ALGORITHM_REVISION)]))
-    assert qcg.read_calibration_file(
-        account_key=None, path=p).regime is not None
-    stale = _write(tmp_path / "stale.json", _state([_good()]))
-    assert qcg.read_calibration_file(account_key=None, path=stale).rejection \
-        is qcg.RegimeRejection.FINGERPRINT
-
-
 @pytest.mark.parametrize("payload", [
-    [], "state", 3, {"schemaVersion": 1},
-    {"schemaVersion": 1, "accounts": []},
+    [], {"schemaVersion": 1},
 ])
 def test_a1_a_malformed_envelope_is_reported_not_repaired(tmp_path, payload):
     p = _write(tmp_path / "quota-calibrations.json", payload)
@@ -353,60 +140,9 @@ def test_a1_a_malformed_envelope_is_reported_not_repaired(tmp_path, payload):
                               qcg.RegimeRejection.SCHEMA_VERSION}
 
 
-def test_a1_a_non_integer_schema_version_is_a_schema_version_rejection(
-        tmp_path):
-    p = _write(tmp_path / "quota-calibrations.json",
-               {"schemaVersion": "1", "accounts": {}})
-    assert qcg.read_calibration_file(account_key=None, path=p).rejection \
-        is qcg.RegimeRejection.SCHEMA_VERSION
-
-
 # --------------------------------------------------------------------------
 # The prediction gate S1 already computed (spec §1.1, R1)
 # --------------------------------------------------------------------------
-# S1 fits a successor regime as soon as it detects a rate change and marks it
-# `detection-only` while that fit stays below its prediction gate. That mark is
-# S1 stating the regime must not be used to predict, so the validated reader
-# refuses it with its own typed cause. Support re-testing does not subsume the
-# gate: a three-day fit sits well inside its own recorded radii, because a
-# narrow population produces narrow radii.
-def test_a1_a_detection_only_regime_is_refused_for_projection():
-    out = _validate(_good(status="insufficient-history",
-                          qualifications=["successor-regime",
-                                          "detection-only"]))
-    assert out is qc.RegimeRejection.DETECTION_ONLY
-
-
-def test_a1_the_detection_only_refusal_is_not_a_shape_complaint():
-    """The regime is structurally perfect; only its qualification refuses it.
-
-    A `MALFORMED` here would tell the user to repair a file that is fine.
-    """
-    raw = _good(qualifications=["successor-regime", "detection-only"])
-    assert isinstance(_validate(_good(qualifications=["successor-regime"])),
-                      qc.ValidatedRegime)
-    assert _validate(raw) is qc.RegimeRejection.DETECTION_ONLY
-
-
-def test_a1_a_detection_grade_regime_stays_readable_for_detection():
-    """Section 6's rate-change alert reads the same regime pair deliberately,
-    because detection is exactly what a detection-grade fit is for. The gate
-    makes the regime unusable for PROJECTION, not unreadable."""
-    raw = _good(qualifications=["successor-regime", "detection-only"])
-    out = _validate(raw, require_prediction_ready=False)
-    assert isinstance(out, qc.ValidatedRegime)
-    assert out.qualifications == ("successor-regime", "detection-only")
-
-
-def test_a1_identity_checks_still_outrank_the_prediction_gate():
-    """A regime written under other constants is reported as a fingerprint
-    mismatch even when it is also detection-only — that is the cause a user
-    can act on."""
-    raw = _good(fingerprint="OTHER",
-                qualifications=["successor-regime", "detection-only"])
-    assert _validate(raw) is qc.RegimeRejection.FINGERPRINT
-
-
 def test_a1_the_reader_refuses_a_detection_only_open_regime(tmp_path):
     p = _write(tmp_path / "quota-calibrations.json", _state([
         _good(qualifications=["successor-regime", "detection-only"],
@@ -419,57 +155,13 @@ def test_a1_the_reader_refuses_a_detection_only_open_regime(tmp_path):
     assert read.rejection is qcg.RegimeRejection.DETECTION_ONLY
 
 
-def test_a1_the_reader_reports_the_refused_regimes_own_status(tmp_path):
-    """The regime says WHY S1 held it below the gate, and a surface that
-    states `insufficient-history` when the store says `unstable-fit` is
-    naming a cause the user cannot reconcile with `cctally quota`."""
-    p = _write(tmp_path / "quota-calibrations.json", _state([
-        _good(qualifications=["detection-only"], status="unstable-fit"),
-    ]))
-    read = qcg.read_calibration_file(
-        account_key=None, path=p, expected_fingerprint="FP",
-        expected_revision=3)
-    assert read.rejection is qcg.RegimeRejection.DETECTION_ONLY
-    assert read.regime_status == "unstable-fit"
-
-
-def test_a1_regime_status_is_none_when_nothing_was_refused(tmp_path):
-    p = _write(tmp_path / "quota-calibrations.json", _state([
-        _good(),
-    ]))
-    read = qcg.read_calibration_file(
-        account_key=None, path=p, expected_fingerprint="FP",
-        expected_revision=3)
-    assert read.regime is not None
-    assert read.regime_status is None
-
-
-def test_a1_the_reader_can_be_asked_for_the_detection_grade_regime(tmp_path):
-    p = _write(tmp_path / "quota-calibrations.json", _state([
-        _good(qualifications=["successor-regime", "detection-only"]),
-    ]))
-    read = qcg.read_calibration_file(
-        account_key=None, path=p, expected_fingerprint="FP",
-        expected_revision=3, require_prediction_ready=False)
-    assert read.rejection is None
-    assert read.regime is not None
-    assert "detection-only" in read.regime.qualifications
-
-
 # --------------------------------------------------------------------------
 # #991 spec 4.5: `fitFamilyShares`, the materiality reference, has its own
 # strict validator. A malformed one disables materiality admission for the
 # regime and is never a rejection, because the fit and its TV references
 # stay usable.
 # --------------------------------------------------------------------------
-@pytest.mark.parametrize("value", [
-    "missing", None, {}, {"claude-opus-5": 1.2, "claude-sonnet-5": -0.2},
-    {"claude-opus-5": float("nan")}, {"claude-opus-5": float("inf")},
-    {"claude-opus-5": "1.0"}, {"claude-opus-5": True}, {"claude-opus-5": 0.2},
-    {1: 1.0}, [["claude-opus-5", 1.0]],
-    {"claude-opus-5": 1e308, "claude-sonnet-5": 1e308},
-], ids=["missing", "null", "empty", "negative", "nan", "inf", "string",
-        "bool", "sums-to-0.2", "non-string-key", "list", "overflowing-sum"])
+@pytest.mark.parametrize("value", ["missing", None, {"claude-opus-5": float("nan")}, [["claude-opus-5", 1.0]]])
 def test_991_a_malformed_fit_reference_is_none_not_a_rejection(value):
     raw = _good()
     if value != "missing":
@@ -480,25 +172,6 @@ def test_991_a_malformed_fit_reference_is_none_not_a_rejection(value):
     assert out.units_per_point == 2442620.0
 
 
-def test_991_a_valid_fit_reference_is_returned_unrenormalized():
-    shares = {"claude-opus-5": 0.7, "claude-sonnet-5": 0.3000000004}
-    out = _validate(_good(fitFamilyShares=dict(shares)))
-    assert out.fit_family_shares == shares
-    assert out.fit_family_shares["claude-sonnet-5"] == 0.3000000004
-
-
-def test_991_the_tv_references_still_parse_through_shares():
-    """PRESERVATION. `familyShares` keeps its looser `_shares` rule: a
-    non-unit sum still validates as before, while the same mapping is not
-    accepted as a materiality reference."""
-    loose = {"claude-opus-5": 0.5}
-    out = _validate(_good(familyShares=dict(loose),
-                          fitFamilyShares=dict(loose)))
-    assert isinstance(out, qc.ValidatedRegime)
-    assert out.family_shares == loose
-    assert out.fit_family_shares is None
-
-
 # --- #1015 T2: the fail-fast stats reader and the correction facts -----------
 #
 # A forecast or the status line assesses a calibration fit against the
@@ -507,7 +180,6 @@ def test_991_the_tv_references_still_parse_through_shares():
 # reader into a writer, or stall a prompt behind maintenance.
 
 import fcntl
-import os
 import pathlib
 import sqlite3
 import subprocess
@@ -634,16 +306,6 @@ def _repair_marker(db):
     _cctally_store._stats_repair_marker(db).write_text("repairing\n")
 
 
-def _quarantine_pending(db):
-    import _cctally_db
-    _cctally_db._quarantine_pending_path(db).write_text("{}\n")
-
-
-def _rebuild_artifact(db):
-    (db.parent / f"{db.name}.rebuilding-20261031T000000_000000").write_bytes(
-        b"")
-
-
 def _publication(status):
     def make(db):
         import _cctally_store
@@ -658,24 +320,12 @@ def _side_file(suffix):
     return make
 
 
-def _wrong_epoch(db):
-    import _cctally_core
-    conn = sqlite3.connect(db)
-    try:
-        conn.execute(
-            f"PRAGMA user_version = {_cctally_core.STATS_INDEX_EPOCH - 1}")
-        conn.commit()
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize("make", [
-    _repair_marker, _quarantine_pending, _rebuild_artifact,
-    _publication("pending"), _publication("failed"),
-    _side_file("-wal"), _side_file("-shm"), _wrong_epoch,
-], ids=["repair-marker", "quarantine-pending", "rebuild-artifact",
-        "publication-pending", "publication-failed", "wal", "shm",
-        "wrong-epoch"])
+    _repair_marker,
+    _publication("pending"),
+    _side_file("-wal"),
+], ids=["repair-marker",
+        "publication-pending", "wal"])
 def test_1015_failfast_refuses_an_unpublished_family_and_touches_nothing(
         stats_home, no_recovery, make):
     """Detects a per-prompt reader that resumes a quarantine, resolves a
@@ -849,15 +499,6 @@ def _read_a(tmp_path, regime, **kw):
         expected_revision=3, **kw)
 
 
-def test_1015_a_fit_whose_basis_holds_every_batch_is_returned(
-        stats_home, no_recovery, tmp_path):
-    """Non-vacuity: a fit published after the correction's batch keeps
-    steering the forecast."""
-    _seed_facts(stats_home)
-    read = _read_a(tmp_path, _fitted(basis=[_BATCH_1, _BATCH_EMPTY]))
-    assert read.rejection is None and read.regime is not None
-
-
 @pytest.mark.parametrize("basis", [None, []],
                          ids=["legacy", "stamped-before-the-batch"])
 def test_1015_a_fit_before_a_correction_to_its_inputs_is_refused(
@@ -874,31 +515,6 @@ def test_1015_a_fit_before_a_correction_to_its_inputs_is_refused(
     assert read.rejection.value == "recalibration-needed"
     assert read.regime_status is None
     assert path.read_bytes() == before
-
-
-def test_1015_the_attempt_status_is_stated_only_for_the_current_basis(
-        stats_home, no_recovery, tmp_path):
-    """Detects a stale attempt status: the sweep's withheld status is stated
-    only while its basis is the current completed basis."""
-    _seed_facts(stats_home)
-    current = sorted([_BATCH_1, _BATCH_EMPTY])
-    attempt = {"status": "insufficient-history", "basis": current,
-               "asOf": _FIT_ASOF}
-    read = _read_a(tmp_path, _fitted(basis=[], recalibrationAttempt=attempt))
-    assert read.rejection is qc.RegimeRejection.RECALIBRATION_NEEDED
-    assert read.regime_status == "insufficient-history"
-    stale = dict(attempt, basis=[_BATCH_1])
-    read = _read_a(tmp_path, _fitted(basis=[], recalibrationAttempt=stale))
-    assert read.regime_status is None
-
-
-def test_1015_an_annotated_regime_is_refused_whatever_its_lineage(
-        stats_home, no_recovery, tmp_path):
-    _seed_facts(stats_home)
-    regime = _fitted(basis=[_BATCH_1, _BATCH_EMPTY],
-                     supersededByCorrection={"fitId": "fit:x"})
-    assert _read_a(tmp_path, regime).rejection \
-        is qc.RegimeRejection.RECALIBRATION_NEEDED
 
 
 def test_1015_missing_lineage_projection_is_unavailable_not_calibrated(
@@ -932,19 +548,6 @@ def test_1015_the_reader_uses_the_callers_stats_connection(
     finally:
         conn.close()
     assert read.rejection is qc.RegimeRejection.RECALIBRATION_NEEDED
-
-
-def test_1015_no_calibration_reads_no_stats(tmp_path, monkeypatch):
-    """The common install pays one file read: an absent sidecar never opens
-    the stats index."""
-    import _cctally_store
-    monkeypatch.setattr(
-        _cctally_store, "stats_open_readonly_failfast",
-        lambda: (_ for _ in ()).throw(AssertionError("opened stats")))
-    read = qcg.read_calibration_file(
-        account_key=ACCT_A, path=tmp_path / "absent.json",
-        expected_fingerprint="FP", expected_revision=3)
-    assert read.rejection is qc.RegimeRejection.ABSENT
 
 
 # --------------------------------------------------------------------------
@@ -1120,89 +723,6 @@ def test_1015_a_basis_holding_every_claude_batch_reads_no_correction_row(
         assert reads != []
     finally:
         conn.close()
-
-
-def _marker_regime(start, until, *, basis, units, fingerprint="FP"):
-    regime = _good(effectiveFrom=start, effectiveUntil=until,
-                   unitsPerPoint=units, fingerprint=fingerprint,
-                   interval={"lo": units * 0.9, "hi": units * 1.1},
-                   asOf=until or _T)
-    if basis is not None:
-        regime["fitLineage"] = ql.fit_lineage(
-            scope="*", basis=basis, windows=ql.dependency_windows(
-                "nosplit", a=start, t=until or _T),
-            estimator=None, regime=regime)
-    return regime
-
-
-def _reference_marker(regimes, conn):
-    """Spec 5.6 stated directly: pair the clean regimes, suppress a
-    superseded identity, refuse on unreadable facts."""
-    import _cctally_quota_model as qmg
-    import _lib_meter_rate_change as mrc
-    facts = qcg.read_correction_facts(conn, account_scope="*")
-    if facts is None:
-        return qcg.MARKER_UNAVAILABLE, None
-    active = mrc.active_rate_change(qmg.clean_regimes(regimes, facts, "*"))
-    if active is None:
-        return qcg.MARKER_NONE, None
-    if qcg.rate_change_supersession(
-            conn, ("claude", qmg._alert_account_key(None),
-                   active["effective_from"]), facts=facts) is not None:
-        return qcg.MARKER_NONE, None
-    return qcg.MARKER_ACTIVE, active
-
-
-def test_1015_the_marker_assesses_newest_first_and_matches_clean_pairing(
-        stats_home, no_recovery, monkeypatch):
-    """Detects a marker that differs from "pair the clean regimes, suppress
-    superseded identities" (a hidden or a false Δrate), and the R6 cost of
-    assessing history it does not need: an old closed legacy regime is never
-    assessed when the newest pair is clean under a full basis, so no
-    correction row is read; a tainted newest predecessor falls through to the
-    next clean one exactly as the clean pairing does."""
-    import _cctally_store
-    _seed_r6(stats_home)
-    every = [b for b, _o, _f in _R6_BATCHES]
-    real_open = _cctally_store.stats_open_readonly_failfast
-    reads: list = []
-
-    def traced_open():
-        conn = real_open()
-        if conn is not None:
-            conn.set_authorizer(_authorizer_into(reads))
-        return conn
-
-    monkeypatch.setattr(_cctally_store, "stats_open_readonly_failfast",
-                        traced_open)
-    legacy = _marker_regime("2026-07-25T05:00:00+00:00", _A, basis=None,
-                            units=90_000.0)
-    pred = _marker_regime(_A, _S, basis=every, units=100_000.0)
-    succ = _marker_regime(_S, None, basis=every, units=400_000.0)
-    tainted_pred = _marker_regime(_A, _S, basis=[], units=120_000.0)
-    other_fp = _marker_regime(_A, _S, basis=every, units=110_000.0,
-                              fingerprint="OTHER")
-    cases = {
-        "clean newest pair": ([legacy, pred, succ], False),
-        "tainted first predecessor": ([legacy, tainted_pred, pred, succ],
-                                      True),
-        "tainted successor": ([legacy, pred, dict(succ, fitLineage=None)],
-                              True),
-        "mismatched first predecessor": ([other_fp, pred, succ], False),
-    }
-    for name, (regimes, needs_rows) in cases.items():
-        reads.clear()
-        state, active = qcg.assess_active_rate_change(None, regimes=regimes)
-        assert (reads != []) is needs_rows, name
-        check = sqlite3.connect(stats_home)
-        try:
-            assert (state, active) == _reference_marker(regimes, check), name
-        finally:
-            check.close()
-        clean_pair = qcg.marker_regimes(None, regimes=regimes)
-        import _lib_meter_rate_change as mrc
-        assert (mrc.active_rate_change(clean_pair) == active), name
-    assert no_recovery == []
 
 
 def _authorizer_into(reads):

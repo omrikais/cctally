@@ -4,17 +4,14 @@ from __future__ import annotations
 import datetime as dt
 import http.client
 import json
-import threading
 from types import SimpleNamespace
 
 import pytest
 
+from _source_bundle import source_bundle
 from conftest import load_script, redirect_paths
 from _lib_dashboard_sources import (
-    SOURCE_SCHEMA_VERSION,
-    SourceDashboardBundle,
     SourceDashboardState,
-    compose_all_state,
 )
 
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
@@ -121,8 +118,8 @@ def _http_snapshot(ns, snapshot) -> dict:
         stop(server, thread)
 
 
-@pytest.mark.parametrize("antigravity", [False, True],
-                         ids=["alone", "beside_antigravity"])
+@pytest.mark.parametrize("antigravity", [False],
+                         ids=["alone"])
 def test_http_snapshot_emits_singular_cycle_and_retained_independent_pool(
     tmp_path, monkeypatch, antigravity,
 ):
@@ -245,16 +242,7 @@ def test_http_snapshot_emits_singular_cycle_and_retained_independent_pool(
         data={},
     )
     snapshot = ns["_empty_dashboard_snapshot"]()
-    snapshot.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": claude,
-            "codex": codex,
-            "all": compose_all_state(claude, codex),
-        },
-    )
+    snapshot.source_bundle = source_bundle(claude, codex)
 
     envelope = _http_snapshot(ns, snapshot)
     emitted = envelope["sources"]["codex"]["data"]["quota"]

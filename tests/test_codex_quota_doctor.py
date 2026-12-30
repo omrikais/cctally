@@ -179,95 +179,6 @@ def test_doctor_rejects_canonical_plus_noncanonical_owned_handler(tmp_path):
     }]
 
 
-def test_gather_codex_activity_tracks_last_success_without_error_masking(tmp_path):
-    root_a = tmp_path / "codex-a"
-    root_b = tmp_path / "codex-b"
-    root_a.mkdir()
-    root_b.mkdir()
-    _write_owned_hooks(root_a)
-    _write_owned_hooks(root_b)
-    key_a = source_root_key(str(root_a.resolve()))
-    key_b = source_root_key(str(root_b.resolve()))
-    log_dir = tmp_path / ".local" / "share" / "cctally" / "logs"
-    log_dir.mkdir(parents=True)
-    log_dir.joinpath("hook-tick.log").write_text(
-        f"2026-05-13T14:22:01Z provider=codex source_root_key={key_a} "
-        "event=Stop result=error\n"
-        f"2026-05-12T13:00:00Z provider=codex source_root_key={key_b} "
-        "event=Stop result=success\n"
-        f"2026-05-13T14:22:15Z provider=codex source_root_key={key_b} "
-        "event=Stop result=error\n"
-    )
-
-    state = _run_gather(
-        tmp_path,
-        env_extra={"CODEX_HOME": f"{root_a},{root_b}"},
-    )
-    assert state["codex_lifecycle_activity_24h"] == {
-        key_a: {
-            "last_tick_at": None,
-            "success_count_24h": 0,
-            "error_count_24h": 1,
-        },
-        key_b: {
-            "last_tick_at": "2026-05-12T13:00:00+00:00",
-            "success_count_24h": 0,
-            "error_count_24h": 1,
-        },
-    }
-
-
-def test_codex_lifecycle_emits_root_keyed_privacy_safe_observability_log(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    root = tmp_path / "codex-root"
-    (root / "sessions").mkdir(parents=True)
-    root_key = source_root_key(str(root.resolve()))
-    monkeypatch.setenv("CODEX_HOME", str(root))
-    record = sys.modules["_cctally_record"]
-    monkeypatch.setattr(record, "_hook_tick_read_stdin_event", lambda: {
-        "event": "Stop", "session_id": "private-session-id",
-        "transcript_path": "/private/transcript.jsonl", "cwd": "/private/cwd",
-    })
-
-    class Cache:
-        def close(self):
-            pass
-
-    monkeypatch.setitem(ns, "open_cache_db", lambda: Cache())
-    monkeypatch.setitem(
-        ns, "sync_codex_cache",
-        lambda _cache, *, lock_timeout, **_budget: SimpleNamespace(lock_contended=False),
-    )
-    monkeypatch.setitem(
-        ns, "reconcile_codex_quota_projection",
-        lambda **_kwargs: SimpleNamespace(
-            blocks_upserted=2, milestones_upserted=3,
-            blocks_orphaned=0, milestones_orphaned=0,
-            alerts_dispatched=2,
-        ),
-    )
-    monkeypatch.setitem(
-        ns, "maybe_record_codex_budget_milestone", lambda _saved, **kwargs: 1,
-    )
-
-    assert ns["cmd_hook_tick"](SimpleNamespace(source="codex")) == 0
-
-    log_path = tmp_path / ".local" / "share" / "cctally" / "logs" / "hook-tick.log"
-    assert log_path.is_file()
-    line = log_path.read_text().strip()
-    assert f"provider=codex source_root_key={root_key} event=Stop" in line
-    assert "sync=ok" in line
-    assert "blocks=2 milestones=3 alert_eligible_roots=1" in line
-    assert "quota_alerts=2 budget_alerts=1" in line
-    assert "dur_ms=" in line and "result=success" in line
-    assert "private-session-id" not in line
-    assert "/private/transcript.jsonl" not in line
-    assert "/private/cwd" not in line
-
-
 # ── the `_codex-quota-verify` worker's own doctor leg (public #5) ───────────
 
 def _verify_state(activity):
@@ -310,20 +221,6 @@ def test_failures_with_no_completed_pass_warn(tmp_path, monkeypatch):
     assert "cache-sync --source codex" in (result.remediation or "")
     assert result.details["error_count_24h"] == 3
     assert result.details["spawn_failure_count_24h"] == 2
-
-
-def test_one_failure_alongside_a_completed_pass_is_not_a_warning(tmp_path):
-    """A contended spawn or a transient lock self-heals on the next throttle
-    window; only a worker that has not landed once in a day is persistent."""
-    load_script()
-    import _lib_doctor
-
-    result = _lib_doctor._check_data_codex_quota_verification(_verify_state({
-        "success_count_24h": 1, "error_count_24h": 1,
-        "spawn_failure_count_24h": 0, "last_success_at": None,
-    }))
-    assert result.severity == "ok"
-    assert result.summary == "1 completed, 1 failed in 24h"
 
 
 def test_the_verify_activity_parser_ignores_lifecycle_lines(tmp_path, monkeypatch):

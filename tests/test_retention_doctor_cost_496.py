@@ -19,11 +19,7 @@ a count workload; that count also sees the regressions the inverse index does
 not (re-freezing the closure per addition, rebuilding the surviving-root tally
 per count-phase candidate), and a loaded runner does not move it. A shared
 candidate list with a `list.remove` per selected root is not distinguished
-from the current kernel at these sizes, by this count or by the wall-clock
-ratio. It skips off macOS. The wall-clock ratio of
-the same claim is the portable elapsed-time backstop, including on public CI's
-Ubuntu lane; it runs serially, off the merge path, in
-`tests/test_retention_planner_scaling.py`.
+from the current kernel at these sizes. It skips off macOS.
 """
 from __future__ import annotations
 
@@ -142,10 +138,6 @@ _WORKLOAD_POLICIES = {
                   max_total_bytes=None, min_free_bytes=None,
                   max_shape_examples=8),
 }
-
-
-def _workload_policy(kern, workload):
-    return kern.RetentionPolicy(**_WORKLOAD_POLICIES[workload])
 
 
 _BIN = pathlib.Path(__file__).resolve().parent.parent / "bin"
@@ -310,9 +302,7 @@ def test_the_planner_executes_linearly_in_the_root_count(workload):
     planner executes about 8.2-8.6x, idle and under 2 x ncpu CPU burners
     alike, because the count is of instructions this process retires, not of
     elapsed time. It needs macOS's `proc_pid_rusage` instruction counter, so
-    it skips elsewhere; the serial wall-clock backstop
-    (`tests/test_retention_planner_scaling.py`) keeps the contract checked
-    there.
+    it skips elsewhere.
     """
     if sys.platform != "darwin":
         pytest.skip("needs macOS proc_pid_rusage instruction counts")

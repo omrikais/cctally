@@ -352,6 +352,7 @@ def _compute_entry_cache_dollars(
     pricing: dict,
     cache_1h_tokens: int | None = None,
     speed=None,
+    request_at: "dt.datetime | str | None",
 ) -> tuple[float, float, float]:
     """Return ``(saved_usd, wasted_usd, net_usd)`` for a single entry.
 
@@ -375,11 +376,16 @@ def _compute_entry_cache_dollars(
     warning for unknown models elsewhere.
 
     ``input_tokens`` (REQUIRED keyword, #929) is the entry's uncached input.
-    A whole-request card (Claude Haiku 5.5, Claude Sonnet 4 and 4.5) selects
-    ONE card per request from its full prompt — input + cache creation + cache
-    read — exactly as the cost kernel does, so the card is selected once here,
-    before any rate is read. Selecting from the cache tokens alone would price
-    a long request at the base card. A flat card is returned unchanged.
+    A whole-request card (Claude Haiku 5.5, Claude Sonnet 4 and 4.5, and Claude
+    Opus 4.6 and Sonnet 4.6 until March 2026) selects ONE card per request from
+    its full prompt — input + cache creation + cache read — exactly as the cost
+    kernel does, so the card is selected once here, before any rate is read.
+    Selecting from the cache tokens alone would price a long request at the base
+    card. A flat card is returned unchanged.
+
+    ``request_at`` (REQUIRED keyword, #1231) is the entry's own time, which
+    decides whether the retired Claude 4.6 tier applied; see
+    ``_select_claude_request_card``.
     """
     p = _lookup_pricing(model, pricing) or {}
     if not p:
@@ -387,7 +393,8 @@ def _compute_entry_cache_dollars(
     p = _select_claude_request_card(
         p, input_tokens=input_tokens,
         cache_creation_tokens=cache_creation_tokens,
-        cache_read_tokens=cache_read_tokens)
+        cache_read_tokens=cache_read_tokens,
+        request_at=request_at, speed=speed)
 
     def _rate(tokens: int, key: str) -> float:
         """The selected card's $/token rate; 0.0 for a nonpositive count."""
@@ -454,7 +461,7 @@ def _aggregate_cache_by_day(
     *,
     display_tz: ZoneInfo | None,
     pricing: dict,
-    cost_calculator: Callable[[str, dict, str, Optional[float]], float],
+    cost_calculator: Callable[..., float],
 ) -> list[CacheRow]:
     """Group entries by display-tz local date.
 
@@ -466,9 +473,10 @@ def _aggregate_cache_by_day(
     (spec §1.6 / plan A3); callers pass the same resolved tz they used
     for window parsing.
 
-    ``cost_calculator`` is the per-entry cost function (the CLI passes
-    ``_calculate_entry_cost`` with embedded pricing; the dashboard
-    snapshot builder injects the same). Required: the kernel does not
+    ``cost_calculator(model, usage, mode, cost_usd, *, request_at)`` is the
+    per-entry cost function; ``request_at`` is the entry's time (#1231). The
+    CLI passes ``_calculate_entry_cost`` with embedded pricing; the dashboard
+    snapshot builder injects the same. Required: the kernel does not
     fall back to a default so production callers can't accidentally
     bypass the embedded pricing tables.
 
@@ -490,7 +498,8 @@ def _aggregate_cache_by_day(
         # contract; ``astimezone(tz)`` shifts to the display tz before
         # taking the calendar date.
         day_key = entry.timestamp.astimezone(tz).strftime("%Y-%m-%d")
-        cost = cost_calculator(entry.model, entry.usage, "auto", entry.cost_usd)
+        cost = cost_calculator(entry.model, entry.usage, "auto", entry.cost_usd,
+                               request_at=entry.timestamp)
         create_tok = entry.usage.get("cache_creation_input_tokens", 0)
         read_tok = entry.usage.get("cache_read_input_tokens", 0)
         explicit_saved = getattr(entry, "cache_saved_usd", None)
@@ -509,6 +518,7 @@ def _aggregate_cache_by_day(
                 # absent on a pre-split row -> None -> unchanged pricing.
                 cache_1h_tokens=entry.usage.get("cache_creation_1h_input_tokens"),
                 speed=entry.usage.get("speed"),
+                request_at=entry.timestamp,
             )
         models = day_model_buckets.setdefault(day_key, {})
         b = models.setdefault(entry.model, _Bucket())
@@ -596,7 +606,7 @@ def _aggregate_cache_by_session(
     entries: Iterable,
     *,
     pricing: dict,
-    cost_calculator: Callable[[str, dict, str, Optional[float]], float],
+    cost_calculator: Callable[..., float],
     project_decoder: Callable[[str], str],
 ) -> _SessionAggregationResult:
     """Group Claude entries by sessionId (resumed-merged).
@@ -675,6 +685,7 @@ def _aggregate_cache_by_session(
                 ),
                 "auto",
                 entry.cost_usd,
+                request_at=entry.timestamp,
             )
             saved, wasted, net = _compute_entry_cache_dollars(
                 entry.model,
@@ -689,6 +700,7 @@ def _aggregate_cache_by_session(
                 # split unknown, which prices exactly as before.
                 cache_1h_tokens=getattr(entry, "cache_1h_tokens", None),
                 speed=getattr(entry, "speed", None),
+                request_at=entry.timestamp,
             )
             mb_raw.add_cache_dollars(saved, wasted, net)
 
@@ -1140,6 +1152,7 @@ def _aggregate_cache_breakdown(
                 # that does not carry the split prices exactly as before.
                 cache_1h_tokens=getattr(e, "cache_1h_tokens", None),
                 speed=getattr(e, "speed", None),
+                request_at=e.timestamp,
             )
         b.add_cache_dollars(saved, wasted, net)
 
@@ -1254,6 +1267,7 @@ def aggregate_by_day_project(
             pricing=pricing,
             cache_1h_tokens=getattr(e, "cache_1h_tokens", None),   # #195
             speed=getattr(e, "speed", None),
+            request_at=e.timestamp,
         )
         nets.setdefault(k, []).append(net)
         t = toks.setdefault(k, [0, 0, 0])
@@ -1421,7 +1435,7 @@ def build_cached_days(
     *,
     display_tz: ZoneInfo | None,
     pricing: dict,
-    cost_calculator: Callable[[str, dict, str, Optional[float]], float],
+    cost_calculator: Callable[..., float],
 ) -> "dict[str, CachedCacheReportDay]":
     """Per-day frozen aggregates + project partials for the whole input (#272 §5).
 
@@ -1580,7 +1594,7 @@ def _aggregate_cache_report_rows(
     *,
     display_tz: ZoneInfo | None,
     pricing: dict,
-    cost_calculator: Callable[[str, dict, str, Optional[float]], float],
+    cost_calculator: Callable[..., float],
     mode: Literal["day", "session"] = "day",
     project_decoder: Callable[[str], str] | None = None,
 ) -> list[CacheRow]:
@@ -1694,7 +1708,7 @@ def _build_cache_report(
     anomaly_window_days: int,
     display_tz: ZoneInfo | None,
     pricing: dict,
-    cost_calculator: Callable[[str, dict, str, Optional[float]], float],
+    cost_calculator: Callable[..., float],
     mode: Literal["day", "session"] = "day",
     project_decoder: Callable[[str], str] | None = None,
     anomaly_enabled: bool = True,

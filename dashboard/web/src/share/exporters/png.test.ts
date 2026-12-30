@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // Spec §11.1 — client-side rasterization of an SVG body into a PNG blob.
 //
 // jsdom does not implement Image decoding or canvas.toBlob, so we stub

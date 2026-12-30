@@ -243,6 +243,37 @@ def recorded_owned_windows(
     ]
 
 
+def pack_recorded_anchors(recorded_windows, block_start_overrides,
+                          canonical_intervals) -> tuple:
+    """The recorded anchors a listing was grouped with, as one value it can
+    be kept beside (#1168).
+
+    ``((R, …), ((R, bs), …), ((R, (bs, rs)), …))``, every instant in UTC. A
+    plain tuple passes the dashboard's freeze and its persisted payload
+    unchanged, where a datetime-keyed mapping would not.
+    """
+    def utc(value: dt.datetime) -> dt.datetime:
+        return value.astimezone(dt.timezone.utc)
+
+    return (
+        tuple(utc(r) for r in recorded_windows),
+        tuple((utc(r), utc(bs)) for r, bs in block_start_overrides.items()),
+        tuple((utc(r), (utc(bs), utc(rs)))
+              for r, (bs, rs) in canonical_intervals.items()),
+    )
+
+
+def unpack_recorded_anchors(packed: tuple) -> dict:
+    """``packed`` as the anchor keyword arguments of
+    ``_group_entries_into_blocks``."""
+    windows, overrides, intervals = packed
+    return {
+        "recorded_windows": list(windows),
+        "block_start_overrides": dict(overrides),
+        "canonical_intervals": dict(intervals),
+    }
+
+
 def block_burn_and_projection(
     total_tokens: int,
     total_cost: float,
@@ -538,6 +569,7 @@ def _aggregate_block(
         total_cr += usage.get("cache_read_input_tokens", 0)
         total_cost = _lib_exact_sum.money_add(total_cost, _calculate_entry_cost(
             entry.model, usage, mode=mode, cost_usd=entry.cost_usd,
+            request_at=entry.timestamp,
         ))
         model_set.add(entry.model)
     total_cost = _lib_exact_sum.money_value(total_cost)

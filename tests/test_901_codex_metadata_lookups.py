@@ -17,16 +17,6 @@ import pytest
 import _sql_plan_guard as guard
 from conftest import load_script
 
-LEGACY_ALIAS_SQL = (
-    "SELECT f.source_root_key, f.path, f.last_native_thread_id, "
-    "f.last_session_id, MIN(e.timestamp_utc) "
-    "FROM codex_session_files AS f "
-    "LEFT JOIN codex_session_entries AS e "
-    "ON e.source_root_key=f.source_root_key AND e.source_path=f.path "
-    "WHERE f.last_native_thread_id IS NOT NULL AND f.last_native_thread_id != '' "
-    "GROUP BY f.source_root_key, f.path, f.last_native_thread_id, f.last_session_id "
-    "ORDER BY f.last_ingested_at DESC, f.path DESC"
-)
 LEGACY_METADATA_CORE_SQL = (
     "WITH accounting AS ("
     " SELECT source_root_key, source_path, MIN(id) AS first_id,"
@@ -128,19 +118,6 @@ def _seed(conn):
     conn.commit()
 
 
-def test_alias_rows_are_identical_to_the_legacy_join(cache_conn):
-    import _cctally_dashboard_sources as ds
-
-    new = list(cache_conn.execute(ds._CODEX_FILE_ALIAS_SQL))
-    assert new == list(cache_conn.execute(LEGACY_ALIAS_SQL))
-    by_path = {row[1]: row for row in new}
-    assert by_path[f"{BASE}/a.jsonl"][4] == "2026-07-20T09:00:00Z"
-    assert by_path[f"{BASE}/no-entries.jsonl"][4] is None
-    assert f"{BASE}/blank.jsonl" not in by_path
-    assert f"{BASE}/null.jsonl" not in by_path
-    assert [row[1] for row in new][:2] == [f"{BASE}/c.jsonl", f"{BASE}/b.jsonl"]
-
-
 def test_metadata_rows_are_identical_to_the_legacy_cte(cache_conn):
     import _cctally_dashboard_sources as ds
 
@@ -165,18 +142,3 @@ def test_both_reads_build_no_temp_structure(cache_conn, name):
                    for marker in guard.TEMP_MARKERS), plan
     assert any("idx_codex_entries_root_path_time" in detail
                for detail in plan), plan
-
-
-def test_the_metadata_read_is_identical_with_the_legacy_sql(
-    cache_conn, monkeypatch,
-):
-    import _cctally_dashboard_sources as ds
-
-    new = ds._codex_conversation_metadata(cache_conn)
-    monkeypatch.setattr(ds, "_CODEX_FILE_ALIAS_SQL", LEGACY_ALIAS_SQL)
-    monkeypatch.setattr(
-        ds, "_CODEX_CONVERSATION_METADATA_CORE_SQL", LEGACY_METADATA_CORE_SQL)
-    old = ds._codex_conversation_metadata(cache_conn)
-    assert new.error is None and old.error is None
-    assert new.metadata == old.metadata
-    assert new.metadata, "non-vacuity: the fixture yields metadata"

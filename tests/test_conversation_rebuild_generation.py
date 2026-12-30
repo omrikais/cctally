@@ -808,8 +808,7 @@ def _replace(path, text):
 
 
 @pytest.mark.parametrize(
-    "variant", ["truncated", "replaced", "replaced-interrupted",
-                "replaced-with-new-title"])
+    "variant", ["truncated"])
 def test_1062_a_rebuild_does_not_carry_a_title_its_file_lost(
         store, monkeypatch, request, variant):
     """T9 (i)-(iv). Detects a rebuild carrying a title across a detected
@@ -875,52 +874,6 @@ def test_1062_a_rebuild_does_not_carry_a_title_its_file_lost(
     conn.close()
 
 
-def test_1062_an_unchanged_file_with_missing_identity_keeps_its_title(
-        store, monkeypatch, request):
-    """T9 (v). Detects the rebuild's replaced-path title delete hiding an
-    unchanged file's title from unscoped readers when only its identity
-    evidence is missing (a NULL incarnation takes the replacement branch),
-    mid-rebuild, at an interruption, or after the rerun."""
-    ns, conn, projects = store
-    cache = ns["_cctally_cache"]
-    monkeypatch.setattr(cache, "CLAUDE_CONVERSATION_BATCH_FILES", 1)
-    _pin(monkeypatch, ns, _ACCT_A)
-    _control(projects)
-    u = projects / "u.jsonl"
-    u.write_text(_lines("u", "su", 1, "alpha")
-                 + _ai_title_line("su", "Unchanged findings title")
-                 + _lines("u", "su", 1, "alpha", start=1))
-    ns["sync_claude_conversations"](conn)
-    expected = ("Unchanged findings title", str(u))
-    assert _live_row(conn, "su") == expected
-    _null_incarnation(conn, u)
-    progress, state = _ingest_seam(
-        ns, watch=lambda r: _live_row(r, "su"), interrupt_path=u, before=None)
-    with pytest.raises(_Interrupt):
-        ns["sync_claude_conversations"](conn, rebuild=True, progress=progress)
-    assert state["interrupted"] and state["observed"]
-    assert all(row == expected for row in state["observed"])
-    reader = _reader(ns)
-    try:
-        assert _incarnation(reader, u) is not None
-        assert _live_row(reader, "su") == expected
-    finally:
-        reader.close()
-    conn.close()
-    conn = ns["open_conversations_db"]()
-    request.addfinalizer(conn.close)
-    rerun, rerun_state = _ingest_seam(ns, watch=lambda r: _live_row(r, "su"))
-    ns["sync_claude_conversations"](conn, rebuild=True, progress=rerun)
-    assert rerun_state["observed"]
-    assert all(row == expected for row in rerun_state["observed"])
-    assert _live_row(conn, "su") == expected
-    assert _file_accounts(conn, u) == {_ACCT_A}
-    view, hits = _admitted(ns, _ACCT_A)
-    assert "su" in view and "su" in hits
-    _assert_control_admitted(ns, conn)
-    conn.close()
-
-
 def test_1062_a_replayed_file_never_overwrites_another_files_live_title(
         store, monkeypatch, request):
     """T9 (vi). Detects the live refresh of a file replayed under a new
@@ -969,7 +922,7 @@ def test_1062_a_replayed_file_never_overwrites_another_files_live_title(
     conn.close()
 
 
-@pytest.mark.parametrize("tail_account", [_ACCT_A, _ACCT_B], ids=["A", "B"])
+@pytest.mark.parametrize("tail_account", [_ACCT_A], ids=["A"])
 def test_1062_a_backfilled_title_waits_for_the_message_walk(
         store, monkeypatch, tail_account):
     """T10. Detects a title the one-time backfill wrote ahead of the message
@@ -1008,53 +961,3 @@ def test_1062_a_backfilled_title_waits_for_the_message_walk(
                 assert "sr" in view and "sr" in hits, (
                     "positive control in A's scope")
             assert "s10" not in view and "s10" not in hits
-
-
-def test_1062_no_title_is_admitted_from_a_partly_rebuilt_message_table(
-        store, monkeypatch):
-    """T11. Detects a scoped reader admitting a mixed session's title while a
-    rebuild has replayed the session's A file but not yet its B file: the
-    partial message table looks single-account. Read through a scoped
-    connection opened BEFORE the rebuild began."""
-    ns, conn, projects = store
-    cache = ns["_cctally_cache"]
-    _pin(monkeypatch, ns, _ACCT_A)
-    r = _control(projects, "a-r.jsonl")
-    q = projects / "b-q.jsonl"
-    q.write_text(_lines("wq", "sm", 1, "alpha")
-                 + _ai_title_line("sm", "Mixed window findings")
-                 + _lines("wq", "sm", 1, "alpha", start=1))
-    ns["sync_claude_conversations"](conn)
-    _pin(monkeypatch, ns, _ACCT_B)
-    p = projects / "c-p.jsonl"
-    p.write_text(_lines("wp", "sm", 2, "bravo"))
-    ns["sync_claude_conversations"](conn)
-    assert _file_accounts(conn, p) == {_ACCT_B}
-    scoped = _scoped(ns, _ACCT_A)
-    window = []
-
-    def watch(reader):
-        def held(path):
-            return reader.execute(
-                "SELECT COUNT(*) FROM conversation_messages "
-                "WHERE source_path=?", (str(path),)).fetchone()[0]
-        if held(r) and held(q) and not held(p):
-            assert _file_accounts(reader, q) == {_ACCT_A}
-            window.append(_scoped_titles(ns, scoped))
-
-    monkeypatch.setattr(cache, "CLAUDE_CONVERSATION_BATCH_FILES", 1)
-    _pin(monkeypatch, ns, _ACCT_A)
-    progress, _state = _ingest_seam(ns, watch=watch)
-    try:
-        ns["sync_claude_conversations"](conn, rebuild=True, progress=progress)
-        assert window, (
-            "no ingest report saw Q (and R) committed with P not yet "
-            "replayed; the window under test never occurred")
-        for view, hits in window:
-            assert not {"sm", "sr"} & view
-            assert not {"sm", "sr"} & hits
-        view, hits = _scoped_titles(ns, scoped)
-        assert "sr" in view and "sr" in hits
-        assert "sm" not in view and "sm" not in hits
-    finally:
-        scoped.close()

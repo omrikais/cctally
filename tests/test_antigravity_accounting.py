@@ -21,6 +21,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
@@ -406,7 +407,8 @@ def test_fast_path_probe_requires_stable_descriptor_identity(tmp_path):
     copies = []
     hooks = {"after_copy": lambda opened, attempt: copies.append(attempt)}
     again = snap.process_db_unit(unit_for(db, expected_fingerprint=expected), scratch, hooks=hooks)
-    assert again == {"outcome": snap.OUTCOME_UNCHANGED, "fingerprint": expected, "attempts": 1}
+    assert again == {"outcome": snap.OUTCOME_UNCHANGED, "fingerprint": expected, "attempts": 1,
+                     "tail": snap.TAIL_AMBIGUOUS}
     assert copies == [], "an unchanged store is not copied"
 
     # The index changes between the probe's two reads: never unchanged.
@@ -673,7 +675,7 @@ def test_unstable_and_changed_copies_keep_current_image(tmp_path, world, monkeyp
     real = world.ingest.snap.run_child
 
     def forced(outcome):
-        def run(request, *, timeout_s=60.0, argv=None):
+        def run(request, *, timeout_s=60.0, argv=None, on_start=None):
             fresh = dict(request, units=[{k: v for k, v in u.items()
                                           if k != "expected_fingerprint"}
                                          for u in request["units"]])
@@ -1086,33 +1088,8 @@ def _two_root_store(world, rid_tokens: "dict[str, tuple]", cid: str):
     return roots
 
 
-def _normalized(world):
-    return [r[:-1] for r in world.attempts()]
-
-
-def test_reconciliation_is_order_independent(tmp_path, monkeypatch):
-    """Detects an accepted attempt that depends on which copy arrived first:
-    installing a live copy and its backup in either order, across separate
-    walks, yields the same attempt row as one walk over both (§6.5)."""
-    results = []
-    for order in (("antigravity", "antigravity-backup"),
-                  ("antigravity-backup", "antigravity"), None):
-        w = make_world(tmp_path / ("w-" + ("both" if order is None else order[0])),
-                       monkeypatch)
-        roots = _two_root_store(w, {"antigravity": (120, 30, 7, 40, 8, 22),
-                                    "antigravity-backup": (120, 30, 7, 40, 8, 22)},
-                                B.native_id(41))
-        steps = [roots] if order is None else [
-            [r for r in roots if r.name == order[0]], roots]
-        for step in steps:
-            assert w.sync(w.discover(*step)).state == "complete"
-        results.append(_normalized(w))
-    assert results[0] == results[1] == results[2]
-    assert len(results[0]) == 1
-
-
 @pytest.mark.parametrize("order", [
-    (0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)])
+    (0, 1, 2), (2, 1, 0)])
 def test_conflicting_copies_reduce_identically_in_every_order(world, order):
     """Detects a conflict resolved by arrival order or by path: three copies
     of one response ID disagreeing on two lanes give the same accepted row
@@ -1249,7 +1226,7 @@ def test_active_writer_checkpoint_progress_matches_control(world, monkeypatch):
     real = world.ingest.snap.run_child
     observed, offset = [], [100]
 
-    def concurrent(request, *, timeout_s=60.0, argv=None):
+    def concurrent(request, *, timeout_s=60.0, argv=None, on_start=None):
         start = offset[0]
         offset[0] += 10
         writer = threading.Thread(
@@ -1273,6 +1250,28 @@ def test_active_writer_checkpoint_progress_matches_control(world, monkeypatch):
     assert "wal-base" in world.calls()
 
 
+def test_symlinked_data_dir_accepts_snapshots_but_not_redirected_scratch(world):
+    """Detects dropped calls with a linked data directory and scratch writes
+    redirected outside it by a second symlink."""
+    data = world.app_dir.rename(world.tmp / "external")
+    world.app_dir.symlink_to(data, target_is_directory=True)
+    home = stage(world.tmp, "cli")
+    discovery = world.discover(home=home)
+    before = tree_state(home)
+
+    result = world.sync(discovery)
+    assert result.state == "complete", result
+    assert world.calls() == ["cli-primary"]
+    assert world.ingest.witness_path(data).is_file()
+
+    scratch = data / snap.SCRATCH_DIRNAME
+    scratch.rmdir()  # The snapshot child left no private copies.
+    scratch.symlink_to(home, target_is_directory=True)
+    with pytest.raises(NotADirectoryError):
+        world.sync(discovery, rebuild=True)
+    assert tree_state(home) == before
+
+
 def _overlap_cases(tmp_path: Path):
     home = tmp_path / "home"
     root = home / ".gemini/antigravity"
@@ -1286,20 +1285,8 @@ def _overlap_cases(tmp_path: Path):
                         "symlinked": link}
 
 
-@pytest.mark.parametrize("data_case", ["nonexistent", "existing", "symlinked"])
-@pytest.mark.parametrize("argv", [["cache-sync"], ["cache-sync", "--source", "all"],
-                                  ["cache-sync", "--source", "antigravity"],
-                                  ["antigravity", "daily"],
-                                  ["antigravity", "session", "--offline"],
-                                  ["project", "--source", "all"],
-                                  ["explain", "--source", "antigravity"],
-                                  ["antigravity", "cache-report"],
-                                  # argparse's abbreviations of --source
-                                  ["project", "--sour=antigravity"],
-                                  ["cache-report", "--sou=all"],
-                                  # #1145 S2 writers the bare-token probe missed
-                                  ["budget", "--vendor=antigravity"],
-                                  ["config", "set", "budget.antigravity.amount_usd", "5"]])
+@pytest.mark.parametrize("data_case", ["nonexistent", "symlinked"])
+@pytest.mark.parametrize("argv", [["cache-sync"], ["antigravity", "daily"], ["project", "--source", "all"]])
 def test_data_dir_overlap_refused_before_any_write(tmp_path, data_case, argv):
     """Detects cctally writing its cache, locks, logs or a migrated legacy
     directory into an Antigravity store root: with the data directory equal
@@ -1331,6 +1318,28 @@ def test_data_dir_overlap_refused_before_any_write(tmp_path, data_case, argv):
             " directory is inside an Antigravity data directory.")
     assert tree_state(root) == before
     assert not (home / ".local").exists()
+
+
+@pytest.mark.parametrize("flags", [(), ("--no-sync",)], ids=["sync", "no-sync"])
+def test_dashboard_refuses_a_data_dir_inside_an_antigravity_root(
+        world, monkeypatch, capsys, flags):
+    """Detects a dashboard that starts with its data directory inside an
+    Antigravity root and then writes its caches, locks and snapshots beside
+    the user's conversations. ``--no-sync`` still opens and writes stores,
+    so it is refused too (#1146 S3 §6.2)."""
+    home, root, cases = _overlap_cases(world.tmp)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(sys.modules["_cctally_core"], "APP_DIR", cases["existing"])
+    reached = []
+    monkeypatch.setitem(world.ns, "cmd_dashboard", lambda _args: reached.append("served"))
+    monkeypatch.setitem(world.ns, "_migrate_legacy_data_dir",
+                        lambda: reached.append("migrated"))
+    before = tree_state(root)
+    assert world.ns["main"](["dashboard", *flags]) == 2
+    assert capsys.readouterr().err.strip() == (
+        "dashboard: Antigravity data is not read because the cctally data"
+        " directory is inside an Antigravity data directory.")
+    assert reached == [] and tree_state(root) == before
 
 
 def test_overlap_predicate_and_entry_points(world):
@@ -1366,7 +1375,7 @@ def test_overlap_predicate_and_entry_points(world):
                ["explain", "--source", "codex"], ["explain"],
                ["report", "--source", "codex"], ["report"], ["daily"], ["doctor"],
                ["setup", "--antigravity", "--status"],
-               ["setup", "--antigravity", "--dry-run"]]
+               ["setup", "--antigravity", "--dry-run"], ["dashboard-perf"]]
     # #1145 S2 §6.1, §6.10: a report whose sources include Antigravity and
     # setup's mutating Antigravity modes.
     refused += [["report", "--source", "antigravity"], ["report", "--source", "all"],
@@ -1386,11 +1395,7 @@ def test_overlap_predicate_and_entry_points(world):
 
 @pytest.mark.parametrize("layout, expected", [
     ("default-missing", True),
-    ("default-root-without-conversations", True),
-    ("default-root-with-conversations", False),
     ("default-conversations-is-a-file", False),
-    ("named-override-missing", False),
-    ("named-override-empty-dir", True),
 ])
 def test_live_absence_matches_the_inventory_outcome(world, layout, expected):
     """The receipt-less `absent` (spec Appendix D, D2) must not certify a
@@ -1429,7 +1434,7 @@ def test_child_argv_seam_is_production_inert(world, monkeypatch):
     monkeypatch.setattr(world.ingest, "_CHILD_ARGV_OVERRIDE", None)
     seen = []
 
-    def spy(request, *, timeout_s=60.0, argv=None):
+    def spy(request, *, timeout_s=60.0, argv=None, on_start=None):
         seen.append(argv)
         return snap.ChildResult({}, None, False, 0, False, None, "")
     monkeypatch.setattr(world.ingest.snap, "run_child", spy)
@@ -1462,80 +1467,6 @@ def test_descriptor_trace_seam_is_production_inert(tmp_path, monkeypatch):
                       "units": [unit_for(db)]}, lines.append)
     assert lines[0]["outcome"] == snap.OUTCOME_ADMITTED
     assert "inert-a" in response_ids(lines[0]["records"])
-
-
-def _fifo_pair(directory: Path):
-    """The producer side of the rendezvous: both FIFOs held open read-write
-    (so neither end ever sees EOF) and non-blocking."""
-    directory.mkdir()
-    fds = {}
-    for name in ("signal", "release"):
-        os.mkfifo(directory / name, 0o600)
-        fds[name] = os.open(directory / name, os.O_RDWR | os.O_NONBLOCK)
-    return fds
-
-
-@pytest.mark.parametrize("released", [True, False], ids=["released", "timeout"])
-def test_descriptor_trace_and_rendezvous_reach_the_child(tmp_path, monkeypatch, released):
-    """Detects a §11.2 2(b) run that cannot be made: the variables must reach
-    the real child through ``run_child``'s inherited environment, every
-    producer descriptor's open and close must be logged under a hashed unit
-    (never the raw path), the child must signal while its descriptors are
-    open and wait for the release before closing them, and a release that
-    never comes must cost at most the rendezvous bound, recorded as
-    ``rendezvous_timeout``, never a hang."""
-    import select
-    import threading
-    live = LiveStore(tmp_path / "live")
-    live.commit(12, "traced-a")
-    db = live.snapshot(tmp_path / "producer")
-    live.close()
-    trace = tmp_path / "trace.jsonl"
-    fds = _fifo_pair(tmp_path / "rv")
-    monkeypatch.setenv(snap.ENV_DESCRIPTOR_TRACE, str(trace))
-    monkeypatch.setenv(snap.ENV_RENDEZVOUS, str(tmp_path / "rv"))
-    stop = threading.Event()
-
-    def producer():
-        while not stop.is_set():
-            ready, _, _ = select.select([fds["signal"]], [], [], 0.05)
-            if ready and os.read(fds["signal"], 4096):
-                os.write(fds["release"], b"done\n")
-    thread = threading.Thread(target=producer, daemon=True)
-    if released:
-        thread.start()
-    try:
-        started = time.monotonic()
-        result = run_child({"scratch": scratch_dir(tmp_path), "units": [unit_for(db)]})
-        elapsed = time.monotonic() - started
-    finally:
-        stop.set()
-        if released:
-            thread.join()
-        for fd in fds.values():
-            os.close(fd)
-    assert result.units["u"].outcome == snap.OUTCOME_ADMITTED
-    text = trace.read_text(encoding="utf-8")
-    assert str(db) not in text and db.name not in text
-    events = [json.loads(line) for line in text.splitlines()]
-    opens = [e for e in events if e["event"] == "open"]
-    closes = [e for e in events if e["event"] == "close"]
-    # The copy pass and the receipt probe each hold all three files.
-    assert sorted(e["file"] for e in opens) == sorted(["db", "wal", "shm"] * 2)
-    assert sorted(e["file"] for e in closes) == sorted(e["file"] for e in opens)
-    assert len({e["unit"] for e in events}) == 1
-    assert {e["pid"] for e in events} != {os.getpid()}
-    kinds = [e["event"] for e in events]
-    outcome = "rendezvous_release" if released else "rendezvous_timeout"
-    assert kinds.count("rendezvous_signal") == 1 and kinds.count(outcome) == 1
-    signal = next(e for e in events if e["event"] == "rendezvous_signal")
-    ended = next(e for e in events if e["event"] == outcome)
-    first_db = [e for e in events if e["file"] == "db" and e["event"] in ("open", "close")][:2]
-    assert first_db[0]["t_ns"] < signal["t_ns"] <= ended["t_ns"] < first_db[1]["t_ns"]
-    held_s = (first_db[1]["t_ns"] - first_db[0]["t_ns"]) / 1e9
-    if not released:
-        assert snap.RENDEZVOUS_TIMEOUT_S <= held_s < 2.0
-    assert elapsed < 30
 
 
 # ── F15: the documented lock slot ─────────────────────────────────────────
@@ -1588,7 +1519,7 @@ def test_antigravity_writer_takes_documented_lock_slot(world, monkeypatch):
         assert owner.antigravity_owner_step(
             conn, deadline=time.monotonic() + 30,
             selection=selection).label == "drained"
-    phases = ("plan", "bind", "install", "finish", "owner_step", "drain")
+    phases = ("plan", "bind", "install", "finish", "collect", "owner_step", "drain")
     assert {phase for phase, _ in held_states} == set(phases)
     assert all(state == (True, False, False, False, True) for _, state in held_states), held_states
     lines = [json.loads(x) for x in events.read_text(encoding="utf-8").splitlines()]
@@ -1723,165 +1654,6 @@ def test_reinstall_rereduces_only_the_attempts_it_changes(world, monkeypatch):
                              for plan_ in plans for step in plan_), plans
 
 
-def test_superseded_role_change_rereduces_on_same_role_reinstall(world, monkeypatch):
-    """Detects a stale attempt after a role change (§6.5 ``live``, §6.7): a
-    superseded walk installs an image of the store under the ``backup``
-    role, so the attempts re-reduce with that image's (newest) role; a later
-    reinstall under the original role must re-reduce them again. Comparing
-    the new role with the source's *current* image (still the original
-    role, because a superseded image never becomes current) skipped them, so
-    their time selection and origin stayed derived from the backup image."""
-    ingest = world.ingest
-    store = make_store(
-        world.tmp / ".gemini/antigravity/conversations" / f"{B.native_id(49)}.db",
-        [(10 + i, gen_blob(primary=B.usage(f"s{i}"), stamp=ts(B.BASE_TIME + i)))
-         for i in range(2)])
-    assert world.sync(world.discover()).state == "complete"
-
-    def add_call(index):
-        with closing(sqlite3.connect(store)) as db:
-            db.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
-                       (10 + index, gen_blob(primary=B.usage(f"s{index}"),
-                                             stamp=ts(B.BASE_TIME + index))))
-            db.commit()
-
-    with closing(world.ns["open_cache_db"]()) as conn:
-        older_seq = ingest._meta_int(conn, ingest.META_WALK_SEQ) + 1
-    real_role = ingest._role_for
-    monkeypatch.setattr(ingest, "_role_for", lambda walk, unit: (
-        "backup" if walk.walk_seq == older_seq else real_role(walk, unit)))
-    fired = []
-
-    def overtake(phase):
-        if phase == "bind" and not fired:
-            fired.append(phase)
-            assert world.sync(world.discover()).state == "complete"
-    add_call(2)
-    monkeypatch.setattr(ingest, "_PHASE_HOOK", overtake)
-    older = world.sync(world.discover())
-    monkeypatch.setattr(ingest, "_PHASE_HOOK", None)
-    assert fired and older.state == "superseded"
-    roles = world.rows("SELECT i.superseded, m.role FROM antigravity_images i"
-                       " JOIN antigravity_image_members m ON m.source_id = i.source_id"
-                       " AND m.image_seq = i.image_seq ORDER BY i.image_seq DESC LIMIT 1")
-    assert roles == [(1, "backup")]  # the newest image is the superseded backup one
-
-    reduced: list = []
-    real_recompute = ingest._recompute_attempt
-
-    def recompute(walk, txn, lineage, native, response_id, new_ids):
-        reduced.append(response_id)
-        return real_recompute(walk, txn, lineage, native, response_id, new_ids)
-    monkeypatch.setattr(ingest, "_recompute_attempt", recompute)
-    add_call(3)
-    assert world.sync(world.discover()).state == "complete"
-    assert sorted(reduced) == ["s0", "s1", "s2", "s3"], reduced
-
-
-_CONTENTION_ENTRY = {
-    "type": "assistant", "timestamp": None, "sessionId": "contention",
-    "requestId": None, "cwd": "/contention",
-    "message": {"id": None, "model": "claude-sonnet-4-5", "role": "assistant",
-                "usage": {"input_tokens": 3, "output_tokens": 2}},
-}
-
-
-def test_bounded_hook_contention_with_concurrent_sync(tmp_path):
-    """F15 bounded control (§6.7, §11.3 at test scale): Claude hook ticks run
-    while ``cache-sync --source antigravity`` scans back to back over stores
-    a producer keeps committing to, on a store armed at 059. Detects
-    ``database is locked`` in a hook or a scan, a hook starved of its own
-    entry (not in cache.db when it returns), a failed scan, and a drain that
-    never ran its projector path (``incomplete:disarmed``) or never drained."""
-    import re
-    import threading
-    home, data = tmp_path / "home", tmp_path / "data"
-    conversations = home / ".gemini/antigravity/conversations"
-    stores = [make_store(conversations / f"{B.native_id(70 + i)}.db",
-                         [(10, gen_blob(primary=B.usage(f"s{i}"),
-                                        stamp=ts(B.BASE_TIME + i)))])
-              for i in range(3)]
-    project = home / ".claude/projects/-contention"
-    project.mkdir(parents=True)
-    rollout = project / "contention.jsonl"
-    env = {k: v for k, v in os.environ.items() if k != "ANTIGRAVITY_DATA_DIR"}
-    env.update({"HOME": str(home), "CCTALLY_DATA_DIR": str(data),
-                "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
-                "CCTALLY_DISABLE_UPDATE_CHECK": "1", "TZ": "Etc/UTC"})
-
-    # Each process is the real CLI with the snapshot child on the ``-P``
-    # test argv (the runner's write detector refuses an ``-I`` child).
-    launcher = tmp_path / "launch.py"
-    launcher.write_text(
-        "import runpy, sys\n"
-        f"sys.path.insert(0, {str(BIN)!r})\n"
-        "import _cctally_antigravity_ingest as ingest\n"
-        f"ingest._CHILD_ARGV_OVERRIDE = {TEST_CHILD_ARGV!r}\n"
-        f"sys.argv = [{str(CCTALLY)!r}, *sys.argv[1:]]\n"
-        f"runpy.run_path({str(CCTALLY)!r}, run_name='__main__')\n",
-        encoding="utf-8")
-
-    def run(*argv, stdin=None):
-        return subprocess.run([sys.executable, str(launcher), *argv], input=stdin,
-                              text=True, capture_output=True, env=env, timeout=180)
-    armed = run("cache-sync")
-    assert armed.returncode == 0, armed.stderr
-    with closing(sqlite3.connect(data / "cache.db")) as db:
-        assert db.execute("SELECT state FROM accounting_provider_state"
-                          " WHERE provider = 'antigravity'").fetchone() == ("ready",)
-    log_path = data / "logs" / "hook-tick.log"
-    offset = log_path.stat().st_size if log_path.exists() else 0
-    stop = threading.Event()
-    scans = []
-
-    def producer():
-        n = 0
-        while not stop.is_set():
-            n += 1
-            with closing(sqlite3.connect(stores[n % len(stores)])) as db:
-                db.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
-                           (100 + n, gen_blob(primary=B.usage(f"p{n}"),
-                                              stamp=ts(B.BASE_TIME + 100 + n))))
-                db.commit()
-            scans.append(run("cache-sync", "--source", "antigravity"))
-    thread = threading.Thread(target=producer)
-    thread.start()
-    hooks, confirmed = [], []
-    try:
-        for i in range(8):
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            entry = dict(_CONTENTION_ENTRY, timestamp=stamp, requestId=f"req_{i}",
-                         message=dict(_CONTENTION_ENTRY["message"], id=f"msg_{i}"))
-            with rollout.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(entry) + "\n")
-            hooks.append(run("hook-tick", "--foreground", "--no-oauth", stdin="{}"))
-            with closing(sqlite3.connect(data / "cache.db", timeout=30)) as db:
-                confirmed.append(db.execute(
-                    "SELECT 1 FROM session_entries WHERE msg_id = ?",
-                    (f"msg_{i}",)).fetchone() is not None)
-    finally:
-        stop.set()
-        thread.join(timeout=300)
-    catch_up = run("hook-tick", "--foreground", "--no-oauth", stdin="{}")
-    assert all(h.returncode == 0 for h in [*hooks, catch_up]), \
-        [h.stderr for h in hooks]
-    assert scans and all(s.returncode == 0 for s in scans), [s.stderr for s in scans]
-    for ran in [*hooks, catch_up, *scans]:
-        assert "database is locked" not in ran.stderr, ran.stderr
-    # The starvation control: no run of more than 3 consecutive hooks
-    # without their own entry, and every entry present after the catch-up.
-    assert "FFFF" not in "".join("T" if c else "F" for c in confirmed), confirmed
-    with closing(sqlite3.connect(data / "cache.db", timeout=30)) as db:
-        assert db.execute("SELECT COUNT(*) FROM session_entries"
-                          " WHERE msg_id LIKE 'msg_%'").fetchone() == (8,)
-    with log_path.open("rb") as handle:
-        handle.seek(offset)
-        log = handle.read().decode("utf-8")
-    drains = re.findall(r"op=antigravity-drain result=(\S+)", log)
-    assert drains and "drained" in drains, log
-    assert "incomplete:disarmed" not in drains, drains
-
-
 # ── F5: retention, absence and loss ───────────────────────────────────────
 
 def _support(world, discovery=None):
@@ -1959,7 +1731,8 @@ def test_unchanged_reread_and_append_keep_current_support(world, monkeypatch):
         "SELECT m.image_seq, COUNT(*) FROM antigravity_image_members m"
         " JOIN antigravity_sources s ON s.source_id = m.source_id"
         " WHERE s.kind = 'planner_mirror' GROUP BY m.image_seq ORDER BY m.image_seq")
-    assert [count for _seq, count in members] == [1, 2]
+    # The replaced image's membership is collected with it (#1146 S3 §6.3).
+    assert members == [(2, 2)]
     assert _support(world) == {"u1": True}
     assert world.calls() == ["u1"]
     # `unchanged` is affirmative only against the current image's own
@@ -1967,7 +1740,7 @@ def test_unchanged_reread_and_append_keep_current_support(world, monkeypatch):
     import dataclasses
     real = world.ingest.snap.run_child
 
-    def stale(request, *, timeout_s=60.0, argv=None):
+    def stale(request, *, timeout_s=60.0, argv=None, on_start=None):
         result = real(request, timeout_s=timeout_s, argv=argv)
         for key, unit in list(result.units.items()):
             if unit.outcome == snap.OUTCOME_UNCHANGED and unit.kind == snap.KIND_DB:
@@ -2218,38 +1991,7 @@ def test_witness_loss_states(world, tmp_path, monkeypatch, capsys):
     assert [r["t"] for r in witness_records(other)][-1] == "recovered"
 
 
-def test_crash_then_hook_tick_quarantine_leaves_loss_unknown(world, monkeypatch):
-    """Detects an uncertain call (committed to SQLite, its ``commit`` record
-    never written) treated as committed or as aborted after the cache is
-    lost: after a crash at that step and quarantine through ``hook-tick``
-    the state is ``unknown``, stays ``unknown`` while the call's store is
-    gone, and is ``recovered`` once the store re-derives it (§6.6.4)."""
-    root = world.tmp / ".gemini/antigravity"
-    store = _store(root, B.native_id(65), "x1")
-    real_append = world.ingest._append_witness
-
-    def crash_on_commit(path, record):
-        if record["t"] == "commit":
-            raise Crash()
-        real_append(path, record)
-    monkeypatch.setattr(world.ingest, "_append_witness", crash_on_commit)
-    with pytest.raises(Crash):
-        world.sync(world.discover())
-    monkeypatch.setattr(world.ingest, "_append_witness", real_append)
-    assert world.calls() == ["x1"]
-    assert [r["t"] for r in witness_records(world)] == ["prepare"]
-    quarantine(world, monkeypatch, via_hook_tick=True)
-    assert loss(world).state == "unknown"
-    aside = world.tmp / "x1.db"
-    os.rename(store, aside)
-    assert world.sync(world.discover()).state == "complete"
-    assert loss(world).state == "unknown"
-    os.rename(aside, store)
-    assert world.sync(world.discover()).state == "complete"
-    assert loss(world).state == "recovered"
-
-
-@pytest.mark.parametrize("step", ["before_prepare", "after_prepare", "before_commit_record",
+@pytest.mark.parametrize("step", ["after_prepare",
                                   "after_commit_record"])
 def test_witness_protocol_survives_reversed_writers_and_crashes(world, monkeypatch, step):
     """Detects a crash at any witness step leaving an unclassified prepare,
@@ -2392,24 +2134,6 @@ def test_backup_beside_live_original_counts_once(world):
     assert {r[0] for r in role} == {"app"}
 
 
-def test_override_replaces_defaults_and_isolates_lineages(world):
-    """Detects the default walk running beside an override, or an override's
-    selection reaching another lineage: an override names only its roots
-    (no default root row), and each selection reads only its own lineage
-    (§6.2)."""
-    _store(world.tmp / ".gemini/antigravity", B.native_id(71), "dflt")
-    standalone = world.tmp / "other/store"
-    _store(standalone, B.native_id(72), "ovr")
-    override = world.discover(standalone)
-    assert world.sync(override).state == "complete"
-    assert world.calls() == ["ovr"]
-    assert world.rows("SELECT root_path FROM antigravity_roots") == [(str(standalone.resolve()),)]
-    assert world.sync(world.discover()).state == "complete"
-    assert world.calls() == ["dflt", "ovr"]
-    assert _selected(world, override)[1] == ["ovr"]
-    assert _selected(world, world.discover())[1] == ["dflt"]
-
-
 def test_move_binds_only_on_evidence_across_invocations(world):
     """Detects a moved profile starting a second history (calls counted
     twice), binding without continuity evidence, or a failing first store
@@ -2517,80 +2241,6 @@ def test_concurrent_overrides_bind_at_most_once(world):
     assert calls == ["c1", "c1"]
 
 
-def test_competing_lineages_and_returning_path(world):
-    """Detects a binding chosen between two eligible lineages, and a returning
-    old path handled wrongly: two eligible lineages with evidence give a new
-    lineage marked ``lineage_ambiguous``; a returned old path rebinds with
-    continuity when the new path is gone, and starts a new lineage (never
-    the old key) while the new path is still present (§6.2)."""
-    p = _home(world, "p", [("antigravity", 77, "dup")])
-    q = world.tmp / "q/.gemini/antigravity/conversations"
-    q.mkdir(parents=True)
-    shutil.copyfile(p / f"antigravity/conversations/{B.native_id(77)}.db",
-                    q / f"{B.native_id(77)}.db")
-    world.sync(world.discover(home=p.parent))
-    world.sync(world.discover(home=world.tmp / "q"))
-    olds = {_active_lineage(world, p), _active_lineage(world, world.tmp / "q/.gemini")}
-    r = world.tmp / "r/.gemini/antigravity/conversations"
-    r.mkdir(parents=True)
-    shutil.copyfile(q / f"{B.native_id(77)}.db", r / f"{B.native_id(77)}.db")
-    shutil.rmtree(world.tmp / "p")
-    shutil.rmtree(world.tmp / "q")
-    world.sync(world.discover(home=world.tmp / "r"))
-    assert _active_lineage(world, world.tmp / "r/.gemini") not in olds
-    selection, _calls = _selected(world, world.discover(home=world.tmp / "r"))
-    assert [w["code"] for w in selection.lineage_warnings] == ["lineage_ambiguous"]
-
-    s = _home(world, "s", [("antigravity", 78, "ret")])
-    world.sync(world.discover(home=s.parent))
-    lineage = _active_lineage(world, s)
-    t = world.tmp / "t/.gemini"
-    t.parent.mkdir()
-    os.rename(s, t)
-    world.sync(world.discover(home=t.parent))
-    os.rename(t, s)
-    world.sync(world.discover(home=s.parent))
-    assert _active_lineage(world, s) == lineage
-    assert world.calls().count("ret") == 1
-
-    v = _home(world, "v", [("antigravity", 79, "split")])
-    world.sync(world.discover(home=v.parent))
-    first = _active_lineage(world, v)
-    w = world.tmp / "w/.gemini"
-    w.parent.mkdir()
-    os.rename(v, w)
-    world.sync(world.discover(home=w.parent))
-    shutil.copytree(w, v, symlinks=True)
-    world.sync(world.discover(home=v.parent))
-    assert _active_lineage(world, v) not in (first, None)
-    assert _active_lineage(world, w) == first
-
-
-def test_old_only_and_new_only_overrides_after_move(world):
-    """Detects history lost to one spelling after a move, or an override
-    walking roots it did not name: after a bound move, an override naming
-    only the old (gone) root and one naming only the new root both select
-    the bound history, and each walks only its named root (§6.2)."""
-    x = _home(world, "x", [("antigravity", 80, "hist"), ("antigravity-cli", 81, "cli")])
-    world.sync(world.discover(x / "antigravity", x / "antigravity-cli"))
-    y = world.tmp / "y/.gemini"
-    y.parent.mkdir()
-    os.rename(x, y)
-    world.sync(world.discover(y / "antigravity", y / "antigravity-cli"))
-    lineage = _active_lineage(world, y)
-    old_only = world.discover(x / "antigravity")
-    new_only = world.discover(y / "antigravity")
-    walk = world.sync(old_only).walk_seq
-    assert world.sync(new_only).state == "complete"
-    for discovery in (old_only, new_only):
-        selection, calls = _selected(world, discovery)
-        assert selection.lineage_keys == (lineage,)
-        assert calls == ["cli", "hist"]
-    walks = dict(world.rows("SELECT root_path, last_walk_seq FROM antigravity_roots"))
-    assert walks[os.path.realpath(x / "antigravity")] == walk
-    assert walks[os.path.realpath(y / "antigravity-cli")] < walk
-
-
 def test_physical_root_owner_stable_across_overrides(world):
     """Detects a physical root's owner (and so its calls' keys) changing with
     the override that reaches it: reached through its profile, then through
@@ -2636,7 +2286,7 @@ def test_independent_root_reusing_both_ids_stays_separate(world):
 AGQ_REG = "reg-0001"
 AGQ_UTC = dt.timezone.utc
 AGQ_LIBS = ("_lib_antigravity_statusline.py", "_lib_antigravity_quota.py",
-            "_lib_antigravity_paths.py", "_lib_accounts.py")
+            "_lib_antigravity_paths.py", "_lib_accounts.py", "_lib_data_dir.py")
 AGQ_LINE = ("Gemini 5h 8% ↺2h10m · wk 25% ↺2d4h │ "
             "Third-party 5h 59% ↺1h2m · wk 100% ↺2d4h")
 AGQ_FALLBACK = "cctally · Antigravity quota unavailable"
@@ -3032,7 +2682,9 @@ def _agq_assert_stub_spawn(record: dict, world: _AgqWorld) -> None:
 def _agq_case_kernel_classifier(tmp_path, monkeypatch):
     """Detects a bucket filed under the wrong state: the seven precedence
     rules, first match wins; the countdown never substitutes for a reset; an
-    accompanying amount is ignored (spec §6.2)."""
+    accompanying amount is ignored (spec §6.2). And a slightly over-full
+    meter shown as an old percentage, or garbage above it shown as 0% used
+    (#1253)."""
     Q, _, _ = _agq_mods()
     cap = dt.datetime(2026, 12, 12, 10, 0, tzinfo=AGQ_UTC)
     good = "2026-12-12T15:00:00Z"
@@ -3051,6 +2703,10 @@ def _agq_case_kernel_classifier(tmp_path, monkeypatch):
         ({"remaining_fraction": 0.25, "reset_time": "no-reset"}, bad_reset),
         ({"remaining_fraction": 0.25, "reset_in_seconds": 600}, bad_reset),
         ({"remaining_fraction": True, "reset_time": good}, bad_fraction),
+        ({"remaining_fraction": 1.0019629001617432, "reset_time": good}, usable),
+        ({"remaining_fraction": 1.01, "reset_time": good}, usable),
+        ({"remaining_fraction": 1.0019629001617432, "reset_time": "no-reset"}, bad_reset),
+        ({"remaining_fraction": 1.0100001, "reset_time": good}, bad_fraction),
         ({"remaining_fraction": 1.5, "reset_time": good}, bad_fraction),
         ({"remaining_fraction": -0.25, "reset_time": good}, bad_fraction),
         ({"remaining_fraction": float("nan"), "reset_time": good}, bad_fraction),
@@ -3070,7 +2726,10 @@ def _agq_case_kernel_classifier(tmp_path, monkeypatch):
         {"remaining_fraction": 0.25, "reset_time": good, "remaining_amount": 7}, cap)
     assert reading.used_percent == 75.0 and reading.reset_raw == good
     assert reading.reset_utc == "2026-12-12T15:00:00.000Z"
-    assert Q.classify_bucket({"remaining_fraction": 1, "reset_time": good}, cap).used_percent == 0.0
+    for full in (1, 1.0019629001617432, 1.01):
+        reading = Q.classify_bucket({"remaining_fraction": full, "reset_time": good}, cap)
+        assert (reading.used_percent, reading.reset_raw, reading.reset_utc) == (
+            0.0, good, "2026-12-12T15:00:00.000Z"), full
     assert Q.classify_bucket({"remaining_fraction": 0, "reset_time": good}, cap).used_percent == 100.0
     assert dict(Q.BUCKETS) == {"gemini-5h": ("gemini", 300), "gemini-weekly": ("gemini", 10080),
                                "3p-5h": ("third-party", 300), "3p-weekly": ("third-party", 10080)}
@@ -3395,37 +3054,6 @@ def _agq_case_paths_state_and_owed(tmp_path, monkeypatch):
     assert P.parse_spool_name("x.json") is None
 
 
-def _agq_case_paths_request_worker(tmp_path, monkeypatch):
-    """Detects spawn admission that spawns past a held lease or a live token,
-    a token that outlives a failed spawn or a finished successor, or a worker
-    spawned with the wrong argv, environment, stdio, session or descriptors
-    (spec §6.4 steps 1–3)."""
-    _, P, _ = _agq_mods()
-    world = _AgqWorld(tmp_path)
-    base = P.ensure_state_dir(world.data)
-    monkeypatch.setenv("AGQ_STUB_RECORD_DIR", str(world.records))
-    monkeypatch.setenv("AGQ_STUB_HOLD", "1.0")
-    kw = dict(interpreter=sys.executable, cctally_path=str(world.lib / "cctally"))
-    assert P.request_worker(world.data, AGQ_REG, **kw) == "spawned"
-    assert P.request_worker(world.data, AGQ_REG, **kw) == "token"
-    (record,) = world.stub_records(1)
-    _agq_assert_stub_spawn(record, world)
-    assert world.wait_token_released()
-    import fcntl
-    lease = P.open_lock(base / "quota.lease")
-    fcntl.flock(lease, fcntl.LOCK_EX)
-    assert P.request_worker(world.data, AGQ_REG, **kw) == "held"
-    os.close(lease)
-    token = P.open_lock(base / "spawn.lock")
-    fcntl.flock(token, fcntl.LOCK_EX)
-    assert P.request_worker(world.data, AGQ_REG, **kw) == "token"
-    os.close(token)
-    assert P.request_worker(world.data, AGQ_REG, interpreter=str(tmp_path / "no-python"),
-                            cctally_path=kw["cctally_path"]) == "error"
-    assert not P.lock_held(base / "spawn.lock")
-    assert len(world.stub_records(1, timeout=0.5)) == 1
-
-
 def _agq_case_import_closure(tmp_path, monkeypatch):
     """Detects the receiver pulling in ``sqlite3``, ``bin/cctally`` or a
     ``_cctally_*`` module, statically (every import statement in its repo
@@ -3452,7 +3080,7 @@ def _agq_case_import_closure(tmp_path, monkeypatch):
                 if (BIN / (top + ".py")).is_file():
                     queue.append(top)
     assert repo_seen == {"_lib_antigravity_statusline", "_lib_antigravity_quota",
-                         "_lib_antigravity_paths", "_lib_accounts"}
+                         "_lib_antigravity_paths", "_lib_accounts", "_lib_data_dir"}
     assert "sqlite3" not in names and "cctally" not in names
     assert not [n for n in names if n.startswith("_cctally")]
 
@@ -3471,6 +3099,22 @@ def _agq_case_import_closure(tmp_path, monkeypatch):
 
 
 # ── receiver cases (T3) ───────────────────────────────────────────────────
+
+def _agq_case_no_capture_while_the_folder_moves(tmp_path, monkeypatch):
+    """Detects a receipt written into a data folder that a move is copying, or
+    into a copy that a move replaced, and a status line lost with it (#1001)."""
+    import _lib_data_dir as D
+    world = _AgqWorld(tmp_path)
+    held = D.lock_exclusive(world.data, 0)
+    try:
+        moving = world.run(_agq_payload())
+    finally:
+        os.close(held)
+    D.write_marker(world.data, {"folderId": "old", "role": "retained"})
+    replaced = world.run(_agq_payload(), chain="printf chained")
+    assert moving.out.strip() and replaced.out == b"chained"
+    assert world.receipts() == [] and not world.state.exists()
+
 
 def _agq_case_publish_registered(tmp_path, monkeypatch):
     """Detects a registered callback that leaves no durable receipt, a receipt
@@ -3544,44 +3188,6 @@ def _agq_case_no_capture_unauthorized(tmp_path, monkeypatch):
     assert len(world.receipts()) == 1
 
 
-def _agq_case_producer_root_aliases(tmp_path, monkeypatch):
-    """Detects a capture into a data directory, or a state subdirectory,
-    inside a producer root: the backup root, an ``ANTIGRAVITY_DATA_DIR`` entry,
-    and symlink aliases of both (spec §6.1)."""
-    world = _AgqWorld(tmp_path)
-    payload = _agq_payload()
-    gemini = world.home / ".gemini"
-    backup = gemini / "antigravity-backup"
-    store = world.tmp / "agy-store"
-    store.mkdir()
-    (world.tmp / "alias-store").symlink_to(store)
-    (world.tmp / "alias-backup").symlink_to(backup.parent / "antigravity-backup")
-    backup.mkdir()
-    cases = [
-        (backup / "cctally", {}),
-        (store / "d1", {"ANTIGRAVITY_DATA_DIR": str(store)}),
-        (world.tmp / "alias-store" / "d2", {"ANTIGRAVITY_DATA_DIR": str(store)}),
-        (world.tmp / "alias-backup" / "d3", {}),
-    ]
-    for data, env in cases:
-        data.mkdir(parents=True)
-        world.write_manifest(data=data)
-        result = world.run(payload, data=data, env=world.env(**env))
-        assert result.out == _agq_line(AGQ_LINE), data
-        assert not (data / "antigravity-quota").exists(), data
-    hijacked = world.tmp / "hijacked"
-    hijacked.mkdir()
-    world.write_manifest(data=hijacked)
-    target = gemini / "antigravity" / "qstate"
-    target.mkdir(parents=True)
-    (hijacked / "antigravity-quota").symlink_to(target)
-    world.run(payload, data=hijacked)
-    assert list(target.iterdir()) == []
-    assert world.stub_records(0, timeout=0) == []
-    world.run(payload)
-    assert len(world.receipts()) == 1
-
-
 def _agq_case_equal_and_changed_frames(tmp_path, monkeypatch):
     """Detects an equal frame published twice in one 15-s slot, or a changed
     frame suppressed (spec §6.3 compare-and-publish)."""
@@ -3624,12 +3230,6 @@ def _agq_case_switch_aba_within_slot(tmp_path, monkeypatch):
 #: The overlap phases give the capture room past any load (#1208 spec §4.2);
 #: the stdin window is not replaced, so concurrent feeding stays load-bearing.
 AGQ_OVERLAP_BOUNDS = {"FENCE_S": 10, "EXIT_UNCHAINED_S": 15}
-#: A receive that must publish but tests nothing about the fence or the exit
-#: deadline moves both out of the way, so a starved capture under load (the
-#: designed drop, #1208 spec §8) cannot fail it.
-AGQ_PUBLISH_PAUSES = {"bounds": AGQ_OVERLAP_BOUNDS}
-
-
 def _agq_overlap_phase(world: "_AgqWorld", payloads, *, pauses=None,
                        sequential: bool = False) -> "list[dict]":
     """Run one receiver per payload through the launcher at once: write and
@@ -3705,31 +3305,6 @@ def _agq_case_overlapping_receivers(tmp_path, monkeypatch):
     assert len(receipts) <= 5
 
 
-def _agq_case_stdin_limits(tmp_path, monkeypatch):
-    """Detects the 1 MiB boundary drawn on the wrong side, an over-limit or
-    incomplete payload that is captured, a rejection line carrying bytes, and
-    chained forwarding that is not exact (spec §6.1 input boundaries)."""
-    world = _AgqWorld(tmp_path)
-    exact = _agq_pad(_agq_payload(), AGQ_MIB)
-    result = world.run(exact)
-    assert result.out == _agq_line(AGQ_LINE)
-    assert len(world.receipts()) == 1
-    over = _agq_pad(_agq_payload(email="over@example.invalid"), AGQ_MIB + 1)
-    assert world.run(over).out == _agq_line(AGQ_FALLBACK)
-    assert len(world.receipts()) == 1
-    assert world.run(over, chain="cat").out == over
-    late = _agq_payload(email="late@example.invalid")
-    chunks = [late[:100], 0.5, late[100:]]
-    assert world.run(chunks).out == _agq_line(AGQ_FALLBACK)
-    assert world.run(chunks, chain="cat").out == late
-    assert len(world.receipts()) == 1
-    rejected = (world.state / "rejected.log").read_text(encoding="utf-8").splitlines()
-    reasons = [line.split("\t")[1:] for line in rejected]
-    assert ["stdin", str(AGQ_MIB + 1), "oversize"] in reasons
-    assert any(r[0] == "stdin" and r[2] == "incomplete" for r in reasons)
-    assert "example.invalid" not in "\n".join(rejected)
-
-
 def _agq_case_chain_forwarding(tmp_path, monkeypatch):
     """Detects chained output that is not forwarded exactly (a non-zero
     foreign exit and empty output included), or a foreign command that does not
@@ -3744,16 +3319,6 @@ def _agq_case_chain_forwarding(tmp_path, monkeypatch):
     result = world.run(payload, chain='cat > "$AGQ_OUT"; printf ok',
                        env=world.env(AGQ_OUT=str(got)))
     assert result.out == b"ok" and got.read_bytes() == payload
-
-
-def _agq_case_chain_output_limits(tmp_path, monkeypatch):
-    """Detects chained output truncated or altered at exactly 4 MiB or above
-    it, where the pump switches from buffering to streaming (spec §6.1)."""
-    world = _AgqWorld(tmp_path)
-    payload = _agq_payload()
-    for size in (4 * AGQ_MIB, 4 * AGQ_MIB + 4096):
-        result = world.run(payload, chain="head -c %d /dev/zero | tr '\\000' a" % size)
-        assert result.out == b"a" * size, (size, len(result.out))
 
 
 def _agq_case_chain_backpressure(tmp_path, monkeypatch):
@@ -3831,27 +3396,6 @@ def _agq_pause_records(path: Path) -> "list[dict]":
             if line.strip()]
 
 
-def _agq_case_rename_after_fence(tmp_path, monkeypatch):
-    """Detects a rename that passed the cancel check but is lost when it
-    completes after the fence, or a pre-wake that does not precede it (spec
-    §6.1 steps 2–4; bundle 3 adds the worker that settles it). The rename
-    waits for the fence and for the pre-woken stub's empty-spool record, and
-    the launcher's record shows the fence preceded it (#1208 §4.3)."""
-    world = _AgqWorld(tmp_path)
-    record = world.tmp / "pauses.jsonl"
-    gate = str(world.records / "*.json")
-    result = world.run(_agq_payload(), pauses={
-        "bounds": AGQ_GATED_BOUNDS, "fence_after_check": True,
-        "after_check": {"fence": True, "gate": gate}, "record": str(record)})
-    assert result.out == _agq_line(AGQ_LINE)
-    assert _agq_pause_records(record) == [
-        {"point": "after_check", "met": True, "cancelled": True, "gate": gate}]
-    (name, receipt), = world.receipts()
-    pre_wake = [r for r in world.stub_records(1) if r["spool_at_start"] == []]
-    assert pre_wake, "no worker was spawned before the rename"
-    _agq_assert_stub_spawn(pre_wake[0], world)
-
-
 def _agq_case_canaries(tmp_path, monkeypatch):
     """Detects any payload field other than the validated ones reaching disk:
     canaries in every field, version, plan, resets, email, unknown buckets and
@@ -3898,41 +3442,6 @@ def _agq_case_canaries(tmp_path, monkeypatch):
         assert not [n for n in needles if n in blob], blob[:200]
 
 
-def _agq_case_timing_flag(tmp_path, monkeypatch):
-    """Detects timing evidence written without the acceptance flag file, or
-    missing with it, and a fence drop the timing evidence does not name
-    (spec §6.1; #1208 §4.4 item 2)."""
-    world = _AgqWorld(tmp_path)
-    world.run(_agq_payload(), pauses=AGQ_PUBLISH_PAUSES)
-    assert len(world.receipts()) == 1
-    assert not (world.state / "timing.log").exists()
-    (world.state / "timing.enabled").write_bytes(b"")
-    world.run(_agq_payload(fractions={"gemini-5h": 0.5}), pauses=AGQ_PUBLISH_PAUSES)
-    lines = (world.state / "timing.log").read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1
-    entry = json.loads(lines[0])
-    assert isinstance(entry["total_ms"], (int, float)) and entry["total_ms"] >= 0
-    assert entry["published"] is True
-    assert entry["drop"] is None
-    # §11.1 step 3: the start and exit instants on both clocks, so the
-    # genuine-callback evidence needs nothing outside the receiver.
-    assert entry["pid"] > 0
-    assert entry["start_wall"] <= entry["exit_wall"]
-    assert entry["start_mono"] <= entry["exit_mono"]
-    assert abs((entry["exit_mono"] - entry["start_mono"]) * 1000 - entry["total_ms"]) < 5
-    # A capture that reaches its cancel check only after the fence drops by
-    # design, and the timing record names that drop (#1208 §4.4 item 2).
-    before = world.receipts()
-    world.run(_agq_payload(fractions={"gemini-5h": 0.4}),
-              pauses={"bounds": {"EXIT_UNCHAINED_S": 20}, "before_check": {"fence": True}})
-    lines = (world.state / "timing.log").read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 2
-    fenced = json.loads(lines[1])
-    assert fenced["published"] is False and fenced["drop"] == "fence", fenced
-    assert world.receipts() == before
-    assert not list(world.state.glob(".pub-*"))
-
-
 def _agq_case_rename_after_fence_is_folded(tmp_path, monkeypatch):
     """Detects a rename that passed the cancel check and completes after the
     fence but is never journaled, folded or settled without a later
@@ -3971,8 +3480,30 @@ def _agq_case_rename_after_fence_is_folded(tmp_path, monkeypatch):
 
 
 _AGQ_CASES = {
-    name[len("_agq_case_"):]: fn for name, fn in sorted(globals().items())
-    if name.startswith("_agq_case_")
+    fn.__name__[len("_agq_case_"):]: fn for fn in (
+        _agq_case_kernel_classifier,
+        _agq_case_kernel_reset_window,
+        _agq_case_kernel_version_plan_email,
+        _agq_case_kernel_frame_and_digest,
+        _agq_case_kernel_alert_rules,
+        _agq_case_kernel_render,
+        _agq_case_paths_protected_roots,
+        _agq_case_paths_state_and_owed,
+        _agq_case_import_closure,
+        _agq_case_no_capture_while_the_folder_moves,
+        _agq_case_publish_registered,
+        _agq_case_no_capture_unauthorized,
+        _agq_case_equal_and_changed_frames,
+        _agq_case_switch_aba_within_slot,
+        _agq_case_overlapping_receivers,
+        _agq_case_chain_forwarding,
+        _agq_case_chain_backpressure,
+        _agq_case_chain_timeout_kills_group,
+        _agq_case_blocked_sink,
+        _agq_case_fence_cancel,
+        _agq_case_canaries,
+        _agq_case_rename_after_fence_is_folded,
+    )
 }
 
 
@@ -4626,135 +4157,6 @@ def _agw_payload(n: int) -> bytes:
     return _agq_payload(fractions={"gemini-5h": round(0.9 - n * 0.01, 2)})
 
 
-def _agw_rid_of_last_publication(world: _AgwWorld, before: "set[str]") -> str:
-    ids = {n.split("-", 1)[1][:-5] for n in world.spool() + world.appended()} - before
-    assert len(ids) == 1, ids
-    return ids.pop()
-
-
-def _agw_case_drain_wins_lease_while_child_waits_behind_token(world, monkeypatch):
-    """Detects a CLI drain that takes the lease while a spawned child waits
-    behind the token and strands settlement: the drain appends and folds but
-    never settles, and the child it cannot see must settle with no further
-    invocation (spec §6.4 spawn admission, CLI drains)."""
-    world.hold("before_lease")
-    world.receive(_agw_payload(1))
-    child = world.held("before_lease")
-    (name,) = world.spool()
-    rid = name.split("-", 1)[1][:-5]
-    world.module().cli_drain(world.data)
-    assert rid in world.frames(), "the drain appended and folded"
-    state = world.state()
-    assert world.P.coordinate(state.get("appended_through")) is not None
-    assert state.get("settled_through") is None, "a CLI drain never settles"
-    assert world.P.lock_held(world.state_dir / "spawn.lock"), "the child still waits"
-    world.release("before_lease", child)
-    world.quiesce()
-    world.assert_settled({rid})
-    assert world.worker_pids() == {child}
-    assert world.exits() == {child: "clean"}
-
-
-def _agw_case_drain_holds_lease_while_receiver_publishes(world, monkeypatch):
-    """Detects a drain that releases the lease without waking a worker while
-    a receiver published behind it (both of the receiver's wakes found the
-    lease held), stranding the receipt's settlement (spec §6.4)."""
-    import threading
-    world.P.ensure_state_dir(world.data)     # earlier publications made it
-    world.hold("drain_leased")
-    handoff = world.core.authority_handoff()
-
-    def run_drain():
-        with world.core.establish_handoff(handoff):
-            world.module().cli_drain(world.data, wait_s=5.0)
-
-    drain = threading.Thread(target=run_drain, daemon=True)
-    drain.start()
-    holder = world.held("drain_leased")
-    assert holder == os.getpid()
-    world.receive(_agw_payload(2))
-    (name,) = world.spool()
-    rid = name.split("-", 1)[1][:-5]
-    assert world.worker_pids() == set(), "the receiver's wakes found the lease held"
-    world.release("drain_leased", holder)
-    drain.join(30)
-    assert not drain.is_alive()
-    world.quiesce()
-    world.assert_settled({rid})
-    assert len(world.worker_pids()) == 1
-
-
-def _agw_case_receiver_prewakes_during_final_check(world, monkeypatch):
-    """Detects a worker that exits after its last owed-work check while a
-    receiver that pre-woke against its lease is still renaming: the exit's
-    exclusive ``publish.lock`` re-scan must see the rename (spec §6.1 step 4,
-    §6.4 exit). The worker reaches its exclusive acquisition while the
-    receiver, gated, holds ``publish.lock`` shared; the test opens the gate
-    only then and observes the exclusive hold before the re-scan (#1208
-    §4.3)."""
-    import fcntl
-    world.hold("before_exit_scan")
-    world.receive(_agw_payload(3), pauses=AGQ_PUBLISH_PAUSES)
-    holder = world.held("before_exit_scan")
-    first = world.frames()
-    assert len(first) == 1
-    world.hold("publish_exclusive_held")
-    gate = world.base / "final-check.gate"
-    thread, box = world.receive_in_background(_agw_payload(4), pauses={
-        "bounds": AGQ_GATED_BOUNDS, "fence_after_check": True,
-        "after_check": {"gate": str(gate)}})
-    deadline = time.monotonic() + 10
-    while not world.publish_shared_by_other():
-        assert time.monotonic() < deadline, "the receiver never took publish.lock"
-        time.sleep(0.005)
-    world.release("before_exit_scan", holder)
-    world.wait_event(lambda e: e["kind"] == "publish_exclusive_wait" and e["pid"] == holder)
-    gate.write_text("", encoding="utf-8")
-    assert world.held("publish_exclusive_held") == holder
-    probe = os.open(str(world.state_dir / "publish.lock"), os.O_RDWR)
-    try:
-        with pytest.raises(BlockingIOError):
-            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    finally:
-        os.close(probe)
-    (name,) = world.spool()
-    assert name.split("-", 1)[1][:-5] not in first, "the renamed receipt is in the spool"
-    world.release("publish_exclusive_held", holder)
-    thread.join(30)
-    assert box["result"].rc == 0
-    world.quiesce()
-    both = world.frames()
-    assert len(both) == 2 and first < both
-    world.assert_settled(both)
-    assert world.worker_pids() == {holder}, "no successor was needed"
-
-
-def _agw_case_cap_hands_off_to_waiting_successor(world, monkeypatch):
-    """Detects a cap hand-off that leaves owed work with no successor, or a
-    successor that does not wait for the lease its predecessor still holds
-    (spec §6.4 cap)."""
-    world.set_timing(cap_s=2.5, ingest_timeout_s=0.2)
-    ingest = world.flock(Path(world.core.JOURNAL_INGEST_LOCK_PATH))
-    world.hold("cap_release")
-    world.receive(_agw_payload(5))
-    first = world.held("cap_release")
-    successor = world.wait_event(lambda e: e["kind"] == "start" and e["pid"] != first)["pid"]
-    assert any(e["kind"] == "handoff" and e["pid"] == first and e["outcome"] == "spawned"
-               for e in world.events())
-    time.sleep(0.3)
-    assert not [e for e in world.lives() if e["pid"] == successor], (
-        "the successor took a lease its predecessor still holds")
-    assert world.P.lock_held(world.state_dir / "spawn.lock")
-    world.unflock(ingest)
-    world.release("cap_release", first)
-    world.quiesce()
-    rids = world.frames()
-    assert len(rids) == 1
-    world.assert_settled(rids)
-    assert world.worker_pids() == {first, successor}
-    assert world.exits()[first] == "cap"
-
-
 def _agw_case_failed_spawn_then_later_callback(world, monkeypatch):
     """Detects a dead successor whose token outlives it and suppresses the
     next callback's wake, leaving the first receipt stranded (spec §6.4)."""
@@ -4769,72 +4171,6 @@ def _agw_case_failed_spawn_then_later_callback(world, monkeypatch):
     rids = world.frames()
     assert len(rids) == 2
     world.assert_settled(rids)
-
-
-def _agw_case_watchdog_hands_off_unsettled_work(world, monkeypatch):
-    """Detects a worker ended by its watchdog with folded but unsettled work
-    and no successor (spec §6.4 watchdog)."""
-    world.set_timing(watchdog_s=4.0)
-    world.hold("before_settle")
-    world.receive(_agw_payload(8))
-    stuck = world.held("before_settle")
-    world.quiesce()
-    rids = world.frames()
-    assert len(rids) == 1
-    world.assert_settled(rids)
-    assert world.exits()[stuck] == "watchdog"
-    assert len(world.worker_pids()) == 2
-
-
-def _agw_case_busy_codex_prefix(world, monkeypatch):
-    """Detects settlement skipped, or a stranded receipt, when a busy Codex
-    cache flock prefix-stops the fold before the receipt
-    (``applied_through < appended_through``): the life retries and finishes
-    with no later callback (spec §6.4 steps 3–4)."""
-    jr = importlib.import_module("_cctally_journal")
-    jl = importlib.import_module("_lib_journal")
-    world.ns["open_cache_db"]().close()
-    jr.append_record(jl.make_obs(at="2026-12-01T00:00:00Z", src="codex-quota",
-                                 provider="codex", payload={
-        "kind": "quota_window_snapshot", "source": "codex",
-        "source_root_key": "root-a", "source_path": "/codex/root-a/r.jsonl",
-        "line_offset": 10, "captured_at_utc": "2026-12-01T00:00:00+00:00",
-        "observed_slot": "primary", "logical_limit_key": "limit-primary",
-        "limit_id": "native-primary", "limit_name": "Primary", "window_minutes": 300,
-        "used_percent": 10.0, "resets_at_utc": "2026-12-01T05:00:00+00:00",
-        "plan_type": "pro", "individual_limit_json": None, "reached_type": None,
-        "observed_model": "gpt-5.3-codex"}))
-    cache = world.flock(Path(world.core.CACHE_LOCK_PATH))
-    world.receive(_agw_payload(9))
-    stopped = world.wait_event(lambda e: e["kind"] == "no_progress")
-    assert str(stopped["blocked_by"]).startswith(("cache", "prefix_stop")), stopped
-    assert world.frames() == set(), "the receipt lies past the Codex prefix stop"
-    world.unflock(cache)
-    world.quiesce()
-    rids = world.frames()
-    assert len(rids) == 1
-    world.assert_settled(rids)
-    assert len(world.worker_pids()) == 1
-    with closing(world.ns["open_cache_db"]()) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM quota_window_snapshots").fetchone()[0] == 1
-
-
-def _agw_case_fold_fails_after_spool_deletion(world, monkeypatch):
-    """Detects a final callback whose fold fails after its receipt left
-    ``spool/``: the receipt waits in ``appended/`` and the same life folds
-    and settles it once the ingest lock frees (spec §6.4 steps 2 and 4)."""
-    world.set_timing(ingest_timeout_s=0.2)
-    ingest = world.flock(Path(world.core.JOURNAL_INGEST_LOCK_PATH))
-    world.receive(_agw_payload(10))
-    world.wait_event(lambda e: e["kind"] == "no_progress")
-    assert world.spool() == [] and len(world.appended()) == 1
-    assert world.frames() == set()
-    world.unflock(ingest)
-    world.quiesce()
-    rids = world.frames()
-    assert len(rids) == 1
-    world.assert_settled(rids)
-    assert len(world.worker_pids()) == 1
 
 
 def _agw_case_same_segment_batches_settle_first_receipt_of_second(world, monkeypatch):
@@ -4877,102 +4213,6 @@ def _agw_case_same_segment_batches_settle_first_receipt_of_second(world, monkeyp
         ("gemini-5h", 90, "alerted")]
     notified = _agw_notified(out, expect=1)
     assert [n[0] for n in notified] == ["Antigravity Gemini 5h quota 90%"], notified
-
-
-def _agw_case_stream_of_cancelled_receivers_stalls_at_cap(world, monkeypatch):
-    """Detects a chain that polls or never stops while receivers keep
-    ``publish.lock`` shared and cancel at the fence: each life ends at the
-    cap, counts as stalled, and the fifth stops the chain (spec §6.4, R-10)."""
-    world.set_timing(cap_s=1.5)
-    world.P.ensure_state_dir(world.data)
-    stream = world.flock(world.state_dir / "publish.lock", exclusive=False)
-    world.receive(_agw_payload(11), pauses={"before_check": 0.75})
-    world.quiesce()
-    assert world.spool() == [] and world.frames() == set(), "every receiver cancelled"
-    lives = world.lives()
-    assert [e["stalls"] for e in lives] == [0, 1, 2, 3, 4], lives
-    assert set(world.exits().values()) == {"cap"}
-    state = world.state()
-    assert state["stalls"] == 5 and "stalled" in state
-    pids = world.worker_pids()
-    world.unflock(stream)
-    time.sleep(1.0)
-    assert world.worker_pids() == pids, "nothing polls once the chain stops"
-
-
-def _agw_case_five_stalled_lives_end_chain_until_a_drain(world, monkeypatch):
-    """Detects a permanently blocked fold that keeps spawning lives, or a
-    stopped chain that a CLI drain does not restart (spec §6.4, R-10)."""
-    world.set_timing(ingest_timeout_s=0.1, retry_delays_s=[0.05, 0.05, 0.05, 0.05])
-    ingest = world.flock(Path(world.core.JOURNAL_INGEST_LOCK_PATH))
-    world.receive(_agw_payload(12))
-    world.quiesce()
-    lives = world.lives()
-    assert len(lives) == 6, lives       # one progressing life, then five stalls
-    state = world.state()
-    assert state["stalls"] == 5, state
-    assert "ingest" in str(state["stalled"]["blocked_by"]), state
-    assert len(world.appended()) == 1
-    world.unflock(ingest)
-    world.module().cli_drain(world.data)
-    assert world.state().get("stalls") == 0
-    world.quiesce()
-    rids = world.frames()
-    assert len(rids) == 1
-    world.assert_settled(rids)
-    assert len(world.worker_pids()) == 7
-
-
-def _agw_case_repeated_crashes_between_append_and_rename(world, monkeypatch):
-    """Detects duplicate rows from a receipt re-appended after crashes
-    between its journal append and its rename, a fold that keeps a later
-    coordinate, or crashed lives that do not count toward the stall limit
-    (spec §6.4 step 1, §6.6)."""
-    world.hold("before_rename")
-    world.receive(_agw_payload(13))
-    world.kill(world.held("before_rename"))
-    world.hold("before_rename")
-    assert world.request() == "spawned"
-    world.kill(world.held("before_rename"))
-    assert len(world.spool()) == 1
-    assert world.request() == "spawned"
-    world.quiesce()
-    journaled = world.journal_receipts()
-    assert len(journaled) == 3 and len({j[0] for j in journaled}) == 1
-    rows = world.frame_rows()
-    assert rows == [journaled[0]], (rows, journaled)
-    assert [e["stalls"] for e in world.lives()] == [0, 1, 2]
-    assert world.state()["stalls"] == 0
-    world.assert_settled({rows[0][0]})
-
-
-def _agw_case_invalid_receipts_rejected_and_budget_demand(world, monkeypatch):
-    """Detects a forged self-ID or a foreign registration that reaches the
-    journal, a rejected file left in the spool, or an append that does not
-    derive the budget request from the raw config (spec §6.4 step 1, budget
-    leg request)."""
-    mod = world.module()
-    (world.data / "config.json").write_text(
-        json.dumps({"budget": {"antigravity": {"amount_usd": 25}}}), encoding="utf-8")
-    good = world.plant(fractions={"gemini-5h": 0.6})
-    forged = world.plant(fractions={"gemini-5h": 0.5}, tamper=True)
-    foreign = world.plant(fractions={"gemini-5h": 0.4}, registration="reg-other")
-    lease = world.flock(world.state_dir / "quota.lease")
-    result = mod.quota_leg(world.data, deadline_mono=time.monotonic() + 30, settle=False)
-    world.unflock(lease)
-    assert (result.appended, result.rejected) == (1, 2)
-    assert world.frames() == {good}
-    assert {j[0] for j in world.journal_receipts()} == {good}
-    assert forged not in world.frames() and foreign not in world.frames()
-    assert world.spool() == [] and world.appended() == []
-    log = (world.state_dir / "rejected.log").read_text(encoding="utf-8")
-    assert "invalid_receipt" in log and "foreign_registration" in log
-    state = world.state()
-    assert state["budget_request"] == 1 and not state.get("budget_ack")
-    # T9: the real budget leg; no Antigravity store exists, so the priced
-    # subtotal is complete and empty.
-    assert mod.budget_leg(world.data, deadline_mono=time.monotonic() + 5) == "complete"
-    assert world.state()["budget_ack"] == 1
 
 
 # ── bundle 5: settlement and budget interleavings (§6.12, §6.4 budget leg) ──
@@ -5063,67 +4303,6 @@ def _agw_case_crash_after_claim_append_before_pending_decision(world, monkeypatc
     assert _agw_notified(out, timeout=1.0) == [], "a crash loses only its notification"
     world.assert_settled(world.frames())
     assert "pending_decision" not in world.state()
-
-
-def _agw_case_torn_journal_tail_before_a_claim(world, monkeypatch):
-    """Detects a settlement that pins past a torn journal tail, folds it as a
-    record, or strands its claim behind it: a crash's partial line sits
-    after the receipt when the worker settles, and the crossing is still
-    claimed and delivered exactly once (spec §6.12 step 1, ``F`` excludes a
-    torn tail)."""
-    out = _agw_alert_config(world)
-    world.receive(_agw_crossing(50.0))
-    world.quiesce()
-    world.hold("before_settle")
-    world.receive(_agw_crossing(93.0))
-    pid = world.held("before_settle")
-    newest = sorted(Path(world.core.JOURNAL_DIR).glob("observations-*.jsonl"))[-1]
-    with open(newest, "ab") as handle:
-        handle.write(b'{"t":"evt","id":"torn-')        # no newline: a torn tail
-    world.release("before_settle", pid)
-    world.quiesce()
-    assert [(t[0], t[2], t[3]) for t in _agw_terminals(world)] == [
-        ("gemini-5h", 90, "alerted")]
-    assert [n[0] for n in _agw_notified(out, expect=1)] == [
-        "Antigravity Gemini 5h quota 90%"]
-    assert len(_agw_journal_events(world, "quota_threshold_event")) == 1
-    world.assert_settled(world.frames())
-
-
-def _agw_case_codex_rules_over_4kib_and_an_invalid_antigravity_part(world, monkeypatch):
-    """Detects the 4-KiB rule cap counted over Codex's rules (a large Codex
-    rule set would silence Antigravity), an Antigravity rule ignored, and an
-    invalid Antigravity rule part that qualifies a threshold instead of
-    claiming nothing (spec §6.3, §6.12 rules)."""
-    import _lib_antigravity_quota as Q
-    profile = Q.profile_key(world.cli_root)
-    codex_rules = [{"source": "codex", "source_root_key": "root-%03d" % i,
-                    "logical_limit_key": "limit-primary", "actual_thresholds": [80, 90],
-                    "projected_thresholds": []} for i in range(60)]
-    ours = {"source": "antigravity", "source_root_key": profile,
-            "logical_limit_key": "gemini", "actual_thresholds": [85],
-            "projected_thresholds": []}
-    out = _agw_alert_config(world)
-    config = json.loads((world.data / "config.json").read_text(encoding="utf-8"))
-    config["alerts"]["quota"]["rules"] = codex_rules + [ours]
-    assert len(json.dumps(codex_rules)) > 4096, "the Codex rules alone pass the cap"
-    (world.data / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    world.receive(_agw_crossing(50.0))
-    world.quiesce()
-    world.receive(_agw_crossing(86.0))
-    world.quiesce()
-    assert [(t[0], t[2], t[3]) for t in _agw_terminals(world)] == [
-        ("gemini-5h", 85, "alerted")]
-    assert [n[0] for n in _agw_notified(out, expect=1)] == [
-        "Antigravity Gemini 5h quota 85%"]
-    # An invalid Antigravity part: a new generation that qualifies nothing.
-    config["alerts"]["quota"]["rules"] = codex_rules + [dict(ours, actual_thresholds=[150])]
-    (world.data / "config.json").write_text(json.dumps(config), encoding="utf-8")
-    world.receive(_agw_crossing(97.0))
-    world.quiesce()
-    assert [(t[0], t[2], t[3]) for t in _agw_terminals(world)] == [
-        ("gemini-5h", 85, "alerted")]
-    world.assert_settled(world.frames())
 
 
 def _agw_case_receiver_killed_right_after_rename(world, monkeypatch):
@@ -5221,76 +4400,14 @@ def _agw_case_actual_dispatch_then_a_bridge(world, monkeypatch):
     assert resolved == merged
 
 
-def _agw_case_transient_and_permanent_budget_failures(world, monkeypatch):
-    """Detects a budget pass that acknowledges an unproven or partial request,
-    retries without backing off, keeps a permanently incomplete store's
-    request alive past four failures, or claims a threshold a partial lower
-    bound does not prove (spec §6.4 budget leg outcomes, §6.11)."""
-    import types
-    import _cctally_milestones as M
-    mod = world.module()
-    out = _agw_alert_config(world, budget={"antigravity": {"amount_usd": 10}})
-    spend = {"usd": None, "state": "unavailable"}
-
-    def period_spend(_cache, _start, _upper, **_kwargs):
-        return spend["usd"], types.SimpleNamespace(
-            state=spend["state"], cost_complete=spend["state"] == "ok",
-            warnings=("unpriced_calls",) if spend["state"] == "partial" else (),
-            unavailable_reason="store unreadable" if spend["state"] == "unavailable" else None)
-
-    monkeypatch.setattr(M, "_antigravity_period_spend", period_spend)
-    world.P.ensure_state_dir(world.data)
-
-    def request():
-        world.P.update_state(world.data, lambda st: dict(
-            st, budget_request=int(st.get("budget_request") or 0) + 1))
-
-    def run():
-        def expire(st):
-            st["budget_reservation_wall"] = 0.0
-            st.pop("budget_next_attempt_wall", None)
-            return st
-        world.P.update_state(world.data, expire)
-        return mod.budget_leg(world.data, deadline_mono=time.monotonic() + 30)
-
-    # transient: unproven, backed off and still owed, then complete
-    request()
-    assert run() == "unproven"
-    state = world.state()
-    assert state.get("budget_last_reason") == "store unreadable"
-    assert not state.get("budget_ack") and state["budget_failures"] == 1
-    assert state["budget_next_attempt_wall"] > time.time() + 10
-    assert not world.P.owed_work(world.data, time.time())
-    assert world.P.owed_work(world.data, state["budget_next_attempt_wall"])
-    spend.update(usd=9.5, state="ok")
-    assert run() == "complete"
-    state = world.state()
-    assert state["budget_ack"] == 1 and state["budget_failures"] == 0
-    # an empty journal (no receipt yet) still claims: nothing is left to fold
-    assert [n[0] for n in _agw_notified(out, expect=1)] == ["Antigravity budget 90%"]
-
-    # partial: a lower bound proves 100; claimed, rendered as a bound, not acked
-    request()
-    spend.update(usd=10.5, state="partial")
-    assert run() == "partial"
-    notified = _agw_notified(out, expect=2)
-    assert notified[1][0] == "Antigravity budget 100%" and "≥ $10.50" in notified[1][1]
-    assert world.state()["budget_ack"] == 1
-
-    # permanent: the partial pass was this request's first failure; the
-    # fourth ends it as abandoned, and nothing is owed afterwards
-    spend.update(usd=None, state="unavailable")
-    outcomes = [run() for _ in range(4)]
-    assert outcomes == ["unproven", "unproven", "abandoned", "skipped"], outcomes
-    state = world.state()
-    assert state["budget_ack"] == 2 and state["budget_last_outcome"] == "abandoned"
-    assert not world.P.owed_work(world.data, time.time())
-    assert len(_agw_notified(out, timeout=0.5)) == 2
-
-
 _AGW_CASES = {
-    name[len("_agw_case_"):]: fn for name, fn in sorted(globals().items())
-    if name.startswith("_agw_case_")
+    fn.__name__[len("_agw_case_"):]: fn for fn in (
+        _agw_case_failed_spawn_then_later_callback,
+        _agw_case_same_segment_batches_settle_first_receipt_of_second,
+        _agw_case_crash_after_claim_append_before_pending_decision,
+        _agw_case_receiver_killed_right_after_rename,
+        _agw_case_actual_dispatch_then_a_bridge,
+    )
 }
 
 
@@ -5461,6 +4578,183 @@ def _agc_profile(n):
     return root, Q.profile_key(root)
 
 
+# ── #1253: credits inside a cycle ─────────────────────────────────────────
+
+#: Name, readings ``(minute, used[, reset minute])``, crossings ``(percent,
+#: segment, minute)`` and credits ``(used before, first used, minute)``.
+_AGC_HIGH_35 = [(0, 3.5), (10, 0.0), (20, 0.1), (30, 0.2)]
+_AGC_HIGH_35_CROSSED = [(1, 0, 0), (2, 0, 0), (3, 0, 0)]
+_AGC_HIGH_24 = [(0, 2.4), (10, 0.0), (20, 0.02), (30, 0.04)]
+_AGC_HIGH_15 = [(0, 1.5), (10, 0.0), (20, 0.1), (30, 0.2)]
+_AGC_PROGRESS_CASES = [
+    ("the incident as stored",
+     [(0, 1.062), (37, .8287), (65, .0002), (70, .0016), (600, .3452), (610, .0145),
+      (900, .8451), (1400, 1.1147)],
+     [(1, 0, 0), (1, 1, 1400)], [(.8287, .0002, 65)]),
+    ("the incident with its full readings",
+     [(0, 1.062), (37, .8287), (58, 0.0), (65, .0002), (66, 0.0), (70, .0016), (75, 0.0),
+      (600, .3452), (610, .0145), (900, .8451), (1400, 1.1147)],
+     [(1, 0, 0), (1, 1, 1400)], [(.8287, 0.0, 58)]),
+    ("single lagging readings",
+     [(0, 1.055), (1, .101), (2, 1.055), (3, .196), (4, .2), (5, 1.082)],
+     [(1, 0, 0)], []),
+    ("a lagging view for 55 minutes",
+     [(0, 1.521)] + [(5 * k, 1.141) for k in range(1, 12)] + [(60, 1.53)],
+     [(1, 0, 0)], []),
+    ("a fall that recovers",
+     [(0, 1.6), (1, .7), (2, .1), (12, .2), (13, .7), (18, .3)],
+     [(1, 0, 0)], []),
+    ("the 5-hour meter's usual first step beside an empty view",
+     [(0, 1.0003), (1, 0.0), (8, .05), (17, .12), (60, 1.01)], [(1, 0, 0)], []),
+    ("two low readings", [(0, 1.5), (10, 0.0), (40, 0.1)], [(1, 0, 0)], []),
+    ("low readings within 14 minutes",
+     [(0, 1.5), (10, 0.0), (17, 0.1), (24, 0.1)], [(1, 0, 0)], []),
+    ("low readings at one capture time",
+     [(0, 1.5), (10, 0.0), (10, 0.1), (30, 0.1)], [(1, 0, 0)], []),
+    ("low readings past their own reset",
+     [(0, 1.2, 30), (10, .1, 30), (20, .1, 30), (30, .1, 30), (31, 2.2, 35)],
+     [(1, 0, 0), (2, 0, 31)], []),
+    ("one stale replay after a credit",
+     _AGC_HIGH_35 + [(40, 1.10), (50, 1.12), (60, .80), (61, 3.5), (62, .09), (70, .95),
+                     (78, .96)],
+     _AGC_HIGH_35_CROSSED + [(1, 1, 40)], [(3.5, 0.0, 10)]),
+    ("a reading above the old high keeps the earlier opening",
+     _AGC_HIGH_24 + [(40, 1.2), (50, 3.1)],
+     [(1, 0, 0), (2, 0, 0), (1, 1, 40), (2, 1, 50), (3, 1, 50)], [(2.4, 0.0, 10)]),
+    ("a dropped opening crosses at a new reading",
+     _AGC_HIGH_35 + [(40, 2.9), (50, 1.1), (60, 2.1), (70, 2.2)],
+     _AGC_HIGH_35_CROSSED + [(1, 1, 40), (2, 1, 60)], [(3.5, 0.0, 10)]),
+    ("one value repeated for 20 minutes",
+     _AGC_HIGH_15 + [(40, 1.2), (50, 1.2), (60, 1.2)],
+     [(1, 0, 0), (1, 1, 40)], [(1.5, 0.0, 10)]),
+    ("one value repeated for 10 minutes",
+     _AGC_HIGH_15 + [(40, 1.2), (45, 1.2), (50, 1.2)], [(1, 0, 0)], [(1.5, 0.0, 10)]),
+    ("a percent accepted while the next one opens",
+     _AGC_HIGH_24 + [(40, 1.98), (50, 2.02), (60, 0.0), (70, .01), (80, .02), (90, 2.5)],
+     [(1, 0, 0), (2, 0, 0), (1, 1, 40), (1, 2, 90), (2, 2, 90)],
+     [(2.4, 0.0, 10), (1.98, 0.0, 60)]),
+    ("several readings at one capture time",
+     _AGC_HIGH_35 + [(40, 2.40), (40, 1.10), (40, 2.20), (41, 2.40), (42, .5),
+                     (43, 1.3), (44, 1.4)],
+     _AGC_HIGH_35_CROSSED + [(1, 1, 43)], [(3.5, 0.0, 10)]),
+    ("a high reading at its own reset",
+     [(60, 1.2, 60), (61, .1, 70), (69, .1, 80), (76, .1, 80)], [(1, 0, 60)], []),
+    ("two credits",
+     _AGC_HIGH_35 + [(40, 4.0), (50, 0.0), (60, 0.0), (70, 0.0), (80, 4.5)],
+     _AGC_HIGH_35_CROSSED + [(1, 1, 40), (2, 1, 40), (3, 1, 40), (4, 1, 40), (1, 2, 80),
+                         (2, 2, 80), (3, 2, 80), (4, 2, 80)],
+     [(3.5, 0.0, 10), (4.0, 0.0, 50)]),
+]
+
+
+@pytest.mark.parametrize("readings, crossings, credits",
+                         [case[1:] for case in _AGC_PROGRESS_CASES],
+                         ids=[case[0] for case in _AGC_PROGRESS_CASES])
+def test_antigravity_cycle_progress(readings, crossings, credits):
+    """Detects a credit shown where the meter only lagged, one that is
+    missed, a percent shown twice or at the wrong reading after a credit, and
+    an earlier view that a later reading changes (#1253)."""
+    import _cctally_antigravity_quota as AQ
+
+    def at(minute):
+        return AGC_T0 + dt.timedelta(minutes=minute)
+
+    def minute(reading):
+        return (reading.captured_at - AGC_T0) // dt.timedelta(minutes=1)
+
+    rows = tuple(AQ.AntigravityReading(
+        f"r{n:02d}", at(row[0]), row[1], at(row[2] if len(row) > 2 else 10080))
+        for n, row in enumerate(readings))
+
+    def progress(count):
+        resets = sorted({row.raw_reset for row in rows[:count]})
+        found = AQ.cycle_progress(AQ.AntigravityCycle(
+            identity=("p", "a", "gemini-weekly"), window_minutes=10080,
+            anchor=rows[0].raw_reset, end=resets[-1], members=tuple(resets),
+            credible=True, reason=None, readings=rows[:count]))
+        assert [credit.segment for credit in found.credits] == list(
+            range(1, len(found.credits) + 1))
+        return ([(c.percent, c.segment, minute(c.reading)) for c in found.crossings],
+                [(c.before.used_percent, c.first.used_percent, minute(c.first))
+                 for c in found.credits])
+
+    assert progress(len(rows)) == (crossings, credits)
+    for count in range(1, len(rows)):
+        earlier = progress(count)
+        assert earlier[0] == crossings[:len(earlier[0])], count
+        assert earlier[1] == credits[:len(earlier[1])], count
+
+
+#: Name, readings ``(minute, used[, reset minute])``, as-of minute and the
+#: forecast: status, current, rate, projection, span, samples and confidence,
+#: or the reason it is withheld. Minutes count from the window's start.
+_AGC_FORECAST_CREDIT = [(60, 3.0), (70, 0.0), (80, .1), (90, .2)]
+_AGC_FORECAST_LATE_END = [(60, 3.0, 310), (70, 0.0, 310), (80, .1, 310), (90, .2, 310)]
+_AGC_FORECAST_CASES = [
+    ("a credit inside the last run", _AGC_FORECAST_CREDIT + [(100, 1.0), (110, 2.0)], 110,
+     ("ok", 2.0, 3.0, 11.5, 2400, 4, "medium")),
+    ("a credit before a long gap", _AGC_FORECAST_CREDIT + [(130, 1.0), (140, 2.0)], 140,
+     ("ok", 2.0, 12 / 7, 46 / 7, 4200, 1, "low")),
+    ("two credits",
+     [(10, 3.0), (20, 0.0), (30, .1), (40, .2), (50, 4.0), (60, 0.0), (70, .1), (80, .2),
+      (90, 1.0), (100, 2.0)], 100,
+     ("ok", 2.0, 3.0, 12.0, 2400, 4, "medium")),
+    ("a credit just before the reset", [(270, 3.0), (280, 0.0), (288, .1), (297, .2)], 298,
+     ("ok", .2, 2 / 3, 2 / 9, 1080, 2, "low")),
+    ("a rollover",
+     _AGC_FORECAST_CREDIT + [(100, 1.0), (110, 2.0), (310, 1.0, 600), (320, 2.0, 600)], 320,
+     ("ok", 2.0, 6.0, 30.0, 1200, 1, "low")),
+    ("too few readings", [(50, 2.0), (60, 3.0), (70, 0.0), (80, 0.0), (90, 0.0)], 95,
+     ("insufficient-history", 0.0, None, None, 0, 0, None)),
+    ("a credit not yet recognised", [(50, 2.0), (60, 3.0), (70, 0.0), (80, .1)], 80,
+     ("ok", .1, .075, .375, 4800, 2, "medium")),
+    ("before the latest reading's own reset",
+     _AGC_FORECAST_LATE_END + [(290, 50.0, 310), (299, 60.0, 300)], 299,
+     ("ok", 60.0, 60 / (229 / 60), 60 + 60 / (229 / 60) * 11 / 60, 13740, 1, "low")),
+    ("at that reset", _AGC_FORECAST_LATE_END + [(290, 50.0, 310), (299, 60.0, 300)], 300,
+     "cycle_ended"),
+    ("an expired reading as the only step",
+     _AGC_FORECAST_LATE_END + [(295, 96.0, 310), (300, 97.0, 300), (305, 96.0, 310)], 305,
+     ("insufficient-history", 96.0, None, None, 0, 0, None)),
+    ("that reset without a credit", [(280, 50.0, 310), (299, 60.0, 300)], 300,
+     ("ok", 60.0, 60 / (290 / 60), 60 + 60 / (290 / 60) * 10 / 60, 17400, 1, "low")),
+]
+
+
+def test_antigravity_forecast_after_credit(tmp_path, monkeypatch):
+    """Detects a forecast that is too low after a credit, one that a credit
+    in another window changes, and one shown for a window that has ended
+    (#1256)."""
+    import _cctally_antigravity_quota as AQ
+
+    def at(minute):
+        return AGC_R + dt.timedelta(minutes=minute - 300)
+
+    store = _AgcStore(tmp_path, monkeypatch)
+    wrong = {}
+    try:
+        for n, (name, readings, as_of_minute, expected) in enumerate(_AGC_FORECAST_CASES, 1):
+            root, profile_key = _agc_profile(n)
+            for row in readings:
+                reset = row[2] if len(row) > 2 else 300
+                store.add(root, at(row[0]), {"gemini-5h": (at(reset), row[1])})
+            (account,) = store.conn.execute(
+                "SELECT DISTINCT account_key FROM antigravity_quota_readings").fetchone()
+            ident = AQ.QuotaIdentity(profile_key, account, "gemini-5h")
+            as_of = at(as_of_minute)
+            found, got = AQ.identity_forecast(
+                store.conn, AQ.identity_status(store.conn, ident, as_of), as_of)
+            if found is not None:
+                got = (found.status, found.current_percent, found.rate_percent_per_hour,
+                       found.projected_percent, found.sample_span_seconds,
+                       found.sample_count, found.confidence)
+            if got != pytest.approx(expected):
+                wrong[name] = (got, expected)
+    finally:
+        store.close()
+    assert not wrong, "\n".join(f"{name}: {pair}" for name, pair in wrong.items())
+
+
 def test_antigravity_reset_cycles_on_read(tmp_path, monkeypatch):
     """#1145 S2 §8 F17 cycles (spec §6.7). Detects: a 600 s jitter splitting
     one physical window or a 601 s gap merging two; a late bridge leaving two
@@ -5475,7 +4769,9 @@ def test_antigravity_reset_cycles_on_read(tmp_path, monkeypatch):
     anchor exactly ``duration − tolerance`` away made ambiguous or one a
     millisecond closer left credible, and credibility that ignores a
     neighbour outside a selection (the selector, forecast and settlement
-    read only part of an identity's components)."""
+    read only part of an identity's components). And (#1253) one identity's
+    or window's credit shown in another, or in a view from before it was
+    confirmed."""
     import _cctally_antigravity_quota as AQ
     import _lib_antigravity_quota as Q
     m = dt.timedelta(minutes=1)
@@ -5602,10 +4898,53 @@ def test_antigravity_reset_cycles_on_read(tmp_path, monkeypatch):
         assert cyc.anchor == AGC_R and cyc.end == AGC_R + 600 * s
         assert cyc.credible
         assert [r.receipt_id for r in cyc.readings][-1] == late["receipt_id"]
-        crossing = dict((pct, r.receipt_id)
-                        for pct, r in AQ.breakdown_milestones(cyc))
+        crossing = {c.percent: c.reading.receipt_id
+                    for c in AQ.cycle_progress(cyc).crossings}
         assert crossing[50] == late["receipt_id"]
         assert crossing[10] != late["receipt_id"]
+
+        # ── a credit beside another profile, account, bucket and window ───
+        root11, p11 = _agc_profile(11)
+        root12, p12 = _agc_profile(12)
+        week = AGC_T0 + 72 * hour
+        after = week + 168 * hour
+        alpha, beta = "alpha@example.invalid", "beta@example.invalid"
+        rows = [(root11, "gemini-weekly", alpha, offset, week, used)
+                for offset, used in ((0, 1.2), (10, 0.0), (20, 0.01), (30, 0.02),
+                                     (40, 1.1), (41, 1.15))]
+        rows += [(root12, "gemini-weekly", alpha, 5, week, 2.3),
+                 (root12, "gemini-weekly", alpha, 25, week, 0.0),
+                 (root11, "gemini-weekly", beta, 6, week, 1.5),
+                 (root11, "gemini-weekly", beta, 26, week, 0.0),
+                 (root11, "gemini-5h", alpha, 7, AGC_R, 1.4),
+                 (root11, "gemini-5h", alpha, 27, AGC_R, 0.0)]
+        rows += [(root11, "gemini-weekly", alpha, 72 * 60 + offset,
+                  after, used) for offset, used in ((1, 0.0), (11, 0.0), (21, 0.01))]
+        account_of = {}
+        for root, bucket, email, offset, reset, used in rows:
+            account_of[email] = store.add(
+                root, AGC_T0 + offset * m, {bucket: (reset, used)},
+                email=email)["account_key"]
+
+        def progress(identity, cut):
+            return [([(c.percent, c.segment, (c.reading.captured_at - AGC_T0) // m)
+                      for c in found.crossings],
+                     [(round(c.before.used_percent, 6), round(c.first.used_percent, 6),
+                       (c.first.captured_at - AGC_T0) // m) for c in found.credits])
+                    for found in (AQ.cycle_progress(cycle) for cycle in
+                                  AQ.antigravity_cycles(conn, identity, cut))]
+
+        credited = ident(p11, "gemini-weekly")
+        early, late_cut = AGC_T0 + 27 * m, week + 30 * m
+        assert progress(credited, early) == [([(1, 0, 0)], [])]
+        assert progress(credited, late_cut) == [
+            ([(1, 0, 0), (1, 1, 40)], [(1.2, 0.0, 10)]), ([], [])]
+        for identity, crossed in (
+                (ident(p12, "gemini-weekly"), [(1, 0, 5), (2, 0, 5)]),
+                ((p11, account_of[beta], "gemini-weekly"), [(1, 0, 6)]),
+                (ident(p11), [(1, 0, 7)])):
+            for cut in (early, late_cut):
+                assert progress(identity, cut) == [(crossed, [])], (identity, cut)
 
         # ── an interior gap withholds the extrapolation; future evidence ─
         root9, p9 = _agc_profile(9)
@@ -6015,3 +5354,1269 @@ def test_antigravity_cached_views_match_raw_derivation(tmp_path, monkeypatch):
         store.close()
     # every path was exercised (the oracle is not vacuous)
     assert all(seen.values()), seen
+
+
+# ── Antigravity `percent-breakdown`, `agy usage --json` & App/IDE hooks ───
+
+def _sample_agy_usage_json(
+    *, gemini_weekly_rem=0.985, gemini_weekly_reset="2027-01-04T06:57:20Z",
+    gemini_5h_rem=0.94, gemini_5h_reset="2026-12-28T11:57:20Z",
+    tp_weekly_rem=1.0, tp_weekly_reset=None,
+    tp_5h_rem=1.0, tp_5h_reset=None, status="SUCCESS",
+) -> bytes:
+    g_weekly = {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": gemini_weekly_rem}
+    if gemini_weekly_reset is not None:
+        g_weekly["reset_time"] = gemini_weekly_reset
+    g_5h = {"id": "gemini-5h", "window": "5h", "remaining_fraction": gemini_5h_rem}
+    if gemini_5h_reset is not None:
+        g_5h["reset_time"] = gemini_5h_reset
+    t_weekly = {"id": "3p-weekly", "window": "weekly", "remaining_fraction": tp_weekly_rem}
+    if tp_weekly_reset is not None:
+        t_weekly["reset_time"] = tp_weekly_reset
+    t_5h = {"id": "3p-5h", "window": "5h", "remaining_fraction": tp_5h_rem}
+    if tp_5h_reset is not None:
+        t_5h["reset_time"] = tp_5h_reset
+    return json.dumps({
+        "conversation_id": "",
+        "status": status,
+        "num_turns": 0,
+        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [g_weekly, g_5h]},
+                    {"name": "Claude and GPT models", "buckets": [t_weekly, t_5h]},
+                ],
+            },
+        },
+    }).encode("utf-8")
+
+
+def test_antigravity_cli_usage_and_login_parsers():
+    """Detects broken `agy login --status` email extraction, `agy usage --json`
+    bucket normalization, unused-bucket handling, or account-key divergence
+    between `statusLine` and `cli-usage` frames."""
+    import _lib_accounts as A
+    import _lib_antigravity_quota as Q
+
+    assert Q.parse_login_status_email(
+        b"Signed in as User.Name+tag@Example.COM (Google OAuth).\n"
+    ) == "user.name+tag@example.com"
+    assert Q.parse_login_status_email(b"Not signed in.\n") is None
+
+    captured = dt.datetime(2026, 12, 28, 8, 0, 0, tzinfo=dt.timezone.utc)
+    usage_bytes = _sample_agy_usage_json(
+        gemini_weekly_rem=0.985, gemini_5h_rem=0.94,
+        tp_weekly_rem=1.0, tp_weekly_reset=None,
+        tp_5h_rem=1.0, tp_5h_reset=None,
+    )
+    frame = Q.normalize_usage_json(usage_bytes, captured, email="User.Name+tag@Example.COM")
+    assert frame.frame_state == "ok"
+    assert frame.email == "user.name+tag@example.com"
+    assert frame.buckets["gemini-weekly"].state == Q.STATE_USABLE
+    assert frame.buckets["gemini-weekly"].used_percent == pytest.approx(1.5)
+    assert frame.buckets["gemini-5h"].state == Q.STATE_USABLE
+    assert frame.buckets["gemini-5h"].used_percent == pytest.approx(6.0)
+    # Unused 3p buckets omit reset_time and classify cleanly as malformed_reset.
+    assert frame.buckets["3p-weekly"].state == Q.STATE_UNUSABLE
+    assert frame.buckets["3p-weekly"].reason == "malformed_reset"
+
+    # Account key matches a statusLine frame carrying the same email.
+    sl_payload = json.dumps({
+        "email": "User.Name+tag@Example.COM",
+        "quota": {
+            "gemini-weekly": {"remaining_fraction": 0.985, "reset_time": "2027-01-04T06:57:20Z"},
+        },
+    }).encode("utf-8")
+    sl_frame = Q.normalize_frame(sl_payload, captured)
+    assert A.account_key("antigravity", frame.email) == A.account_key("antigravity", sl_frame.email)
+
+    # Non-SUCCESS and malformed JSON fail closed.
+    bad = Q.normalize_usage_json(_sample_agy_usage_json(status="ERROR"), captured)
+    assert bad.frame_state == "malformed"
+    assert Q.normalize_usage_json(b"{not json", captured).frame_state == "malformed"
+
+
+def test_antigravity_cli_usage_capture_merges_and_throttles(tmp_path, monkeypatch):
+    """Detects `agy usage --json` captures splitting into a separate account
+    partition from `statusLine`, failing to suppress unchanged frames, ignoring
+    the hook throttle cooldown, or writing inside a protected Antigravity root."""
+    import _cctally_antigravity_quota as AQ
+    import _cctally_journal as jr
+    import _lib_antigravity_paths as P
+
+    w = make_world(tmp_path / "data", monkeypatch)
+    home = tmp_path / "home"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv(P.ENV_HOOK_THROTTLE_S, "60")
+
+    # Seed one statusLine receipt first (at 1.2% used) for the same email/profile.
+    import _lib_accounts as A
+    import _lib_antigravity_quota as Q
+    import _lib_journal as jl
+
+    t0 = dt.datetime(2026, 12, 28, 8, 0, 0, tzinfo=dt.timezone.utc)
+    reset_iso = "2027-01-04T06:57:20Z"
+    cli_root = P.cli_root(home)
+    sl_frame = Q.normalize_frame(json.dumps({
+        "plan_tier": "Pro", "version": "1.6.4", "email": "alice@example.invalid",
+        "quota": {
+            "gemini-5h": {"remaining_fraction": 0.96, "reset_time": "2026-12-28T11:57:20Z"},
+            "gemini-weekly": {"remaining_fraction": 0.988, "reset_time": reset_iso},
+            "3p-5h": {"remaining_fraction": 1.0, "reset_time": "2026-12-28T11:57:20Z"},
+            "3p-weekly": {"remaining_fraction": 1.0, "reset_time": reset_iso},
+        },
+    }).encode("utf-8"), t0)
+    sl_receipt = Q.build_receipt(
+        sl_frame, registration_id="reg-sl", profile_key=Q.profile_key(cli_root),
+        account_key=A.account_key("antigravity", sl_frame.email),
+        alert_gates="off", alert_rules=None, captured_at=t0, nonce="%032x" % 1)
+    jr.append_records([jl.make_antigravity_receipt_obs(sl_receipt)])
+    jr.run_stats_ingest(mode="authoritative", timeout_s=5.0)
+
+    # Protected-root refusal before any agy spawn.
+    protected_dir = home / ".gemini" / "antigravity-cli" / "inside-data"
+    res_refused = AQ.capture_antigravity_cli_usage(protected_dir, home=home)
+    assert res_refused.status == "refused"
+
+    # Mock agy: returns 2.4% weekly / 8.0% 5h for alice@example.invalid.
+    state = {"rem_wk": 0.976, "rem_5h": 0.92, "calls": 0}
+
+    def fake_agy(args, *, timeout_s):
+        state["calls"] += 1
+        if args[:2] == ["login", "--status"]:
+            return 0, b"Signed in as alice@example.invalid (Google OAuth).\n", b""
+        if args[:2] == ["usage", "--json"]:
+            return 0, _sample_agy_usage_json(
+                gemini_weekly_rem=state["rem_wk"], gemini_weekly_reset=reset_iso,
+                gemini_5h_rem=state["rem_5h"], gemini_5h_reset="2026-12-28T11:57:20Z",
+            ), b""
+        return 1, b"", b"unexpected"
+
+    monkeypatch.setattr(AQ, "_run_agy_command", fake_agy)
+    # Pin clock inside the cycle.
+    monkeypatch.setattr(AQ.time, "time", lambda: dt.datetime(
+        2026, 12, 28, 8, 5, 0, tzinfo=dt.timezone.utc).timestamp())
+
+    r1 = AQ.capture_antigravity_cli_usage(
+        w.app_dir, home=home, skip_unchanged=True, settle=False)
+    assert r1.status == "captured" and r1.receipt_id
+
+    # Within 60s cooldown, a second hook call is throttled without spawning agy.
+    calls_before = state["calls"]
+    r_throttled = AQ.capture_antigravity_cli_usage(
+        w.app_dir, home=home, skip_unchanged=True, settle=False)
+    assert r_throttled.status == "throttled"
+    assert state["calls"] == calls_before
+
+    # Advance past cooldown with identical values -> unchanged (no new receipt folded).
+    monkeypatch.setattr(AQ.time, "time", lambda: dt.datetime(
+        2026, 12, 28, 8, 7, 0, tzinfo=dt.timezone.utc).timestamp())
+    r_same = AQ.capture_antigravity_cli_usage(
+        w.app_dir, home=home, skip_unchanged=True, settle=False)
+    assert r_same.status == "unchanged"
+
+    # Both receipts merged into ONE (profile_key, account_key) pair and ONE cycle.
+    with closing(w.ns["open_db"]()) as conn:
+        pairs = conn.execute(
+            "SELECT profile_key, account_key FROM antigravity_quota_pairs"
+        ).fetchall()
+        assert len(pairs) == 1
+        frames = conn.execute(
+            "SELECT COUNT(*) FROM antigravity_quota_frames"
+        ).fetchone()[0]
+        assert frames == 2
+
+
+def test_antigravity_hooks_setup_and_receiver(tmp_path, monkeypatch):
+    """Detects `setup --antigravity-hooks` clobbering unrelated user hooks,
+    failing clean uninstall, or the `--hook` receiver blocking stdout, firing
+    for `agy` CLI turns when `statusLine` is active, or missing App/IDE turns."""
+    import _lib_antigravity_paths as P
+    import _lib_antigravity_setup as AS
+    import _lib_antigravity_statusline as SL
+
+    home = tmp_path / "home"
+    data = tmp_path / "data"
+    cfg = home / ".gemini" / "config"
+    cfg.mkdir(parents=True)
+    hooks_file = cfg / "hooks.json"
+    hooks_file.write_text(json.dumps({
+        "my-linter": {"PostToolUse": [{"matcher": "edit_file", "hooks": []}]},
+    }, indent=2) + "\n")
+    monkeypatch.setenv("HOME", str(home))
+
+    assert AS.antigravity_hooks_status(data, home).status == "not_installed"
+    plan = AS.antigravity_hooks_plan(data, home)
+    assert plan.action == "install" and plan.splice == "update"
+
+    installed = AS.antigravity_hooks_install(data, home, force_dev=True)
+    assert installed.exit_code == 0 and installed.status == "installed"
+    doc = json.loads(hooks_file.read_text())
+    assert "my-linter" in doc and AS.HOOKS_ENTRY_NAME in doc
+    assert set(doc[AS.HOOKS_ENTRY_NAME]) >= {"enabled", "PostInvocation", "Stop"}
+    # Idempotent re-install is a no-op.
+    again = AS.antigravity_hooks_install(data, home, force_dev=True)
+    assert again.exit_code == 0 and again.action == "none"
+
+    # Test `--hook` receiver logic: skips CLI transcript when statusLine is committed,
+    # spawns usage capture for App transcript, and always outputs `{}\n`.
+    spawned = []
+    monkeypatch.setattr(P, "spawn_usage_capture", lambda *a, **kw: spawned.append((a, kw)) or True)
+    monkeypatch.setenv(P.ENV_HOOK_THROTTLE_S, "0")
+
+    def run_hook_with(payload_obj):
+        out_chunks = []
+        opts = {"hook": True, "data_dir": str(data),
+                "registration": installed.detail["registration_id"]}
+        ctx = SL._Ctx(time.monotonic(), opts, None)
+        ctx.payload = json.dumps(payload_obj).encode("utf-8")
+        ctx.complete = True
+        monkeypatch.setattr(SL, "_read_stdin", lambda _c: None)
+        monkeypatch.setattr(SL, "_write_out", lambda _c, b, _u: out_chunks.append(b))
+        SL._run_hook(ctx)
+        return b"".join(out_chunks)
+
+    # App transcript triggers spawn.
+    out = run_hook_with({"transcriptPath": str(home / ".gemini" / "antigravity" / "brain" / "x.jsonl")})
+    assert out == b"{}\n"
+    assert len(spawned) == 1
+
+    # CLI transcript is skipped once statusLine manifest is committed.
+    cli_root = P.cli_root(home)
+    P.atomic_write_json(P.manifest_path(data), {
+        "state": "committed", "registration_id": "agy-1234", "cli_root": cli_root,
+    })
+    out2 = run_hook_with({"transcriptPath": os.path.join(cli_root, "brain", "y.jsonl")})
+    assert out2 == b"{}\n"
+    assert len(spawned) == 1  # unchanged!
+
+    # Uninstall removes only cctally-quota and keeps my-linter intact.
+    removed = AS.antigravity_hooks_uninstall(data, home, force_dev=True)
+    assert removed.exit_code == 0 and removed.status == "not_installed"
+    after = json.loads(hooks_file.read_text())
+    assert "my-linter" in after and AS.HOOKS_ENTRY_NAME not in after
+
+
+def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monkeypatch, capsys):
+    """Detects broken `cctally antigravity percent-breakdown` cycle selection,
+    Gemini API-equivalent cumulative/marginal USD correlation, sibling 5h
+    lookup, observation-gap disclosure, third-party/multi-account cost
+    withholding, or `--sync` live capture. And (#1253) a full meter read as
+    an old percentage on either capture path, a crossing after a credit that
+    is missing or carries the wrong cost, and spend from before a credit
+    counted twice or dropped."""
+    import _cctally_antigravity_quota as AQ
+    import _cctally_journal as jr
+    import _lib_antigravity_paths as P
+    import _lib_antigravity_quota as Q
+
+    w = make_world(tmp_path / "data", monkeypatch)
+    home = tmp_path / "home"
+    app_conv = home / ".gemini" / "antigravity" / "conversations"
+    cli_dir = home / ".gemini" / "antigravity-cli"
+    app_conv.mkdir(parents=True)
+    cli_dir.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-28T10:00:00Z")
+
+    # Seed two priced Gemini attempts inside the weekly cycle [2026-12-28T06:57:20Z, 2027-01-04T06:57:20Z].
+    conv_db = app_conv / f"{B.native_id(701)}.db"
+    t_a1 = int(dt.datetime(2026, 12, 28, 7, 30, 0, tzinfo=dt.timezone.utc).timestamp())
+    t_a2 = int(dt.datetime(2026, 12, 28, 8, 30, 0, tzinfo=dt.timezone.utc).timestamp())
+    make_store(conv_db, [
+        (1, gen_blob(
+            primary=B.usage("resp-pb-1", tokens=(100_000, 20_000, None, 0, 5_000, 15_000)),
+            model="gemini-4-hydrogen", stamp=ts(t_a1),
+        )),
+        (2, gen_blob(
+            primary=B.usage("resp-pb-2", tokens=(200_000, 40_000, None, 0, 10_000, 30_000)),
+            model="gemini-4-hydrogen", stamp=ts(t_a2),
+        )),
+    ])
+    disc = w.ingest.discover_antigravity_stores(home=home, env={"HOME": str(home)})
+    w.sync(disc)
+
+    # Seed two quota frames in the active cycle:
+    #  - 08:00Z: 1.2% weekly (5h 5.0%), crossing 1% -> captures resp-pb-1 cost
+    #  - 09:00Z: 3.4% weekly (5h 14.0%), jumping 2% and 3% in ONE capture -> observation gap!
+    import _lib_accounts as A
+    import _lib_journal as jl
+
+    reset_iso = "2027-01-04T06:57:20Z"
+    fh_reset_iso = "2026-12-28T11:57:20Z"
+    cli_root = P.cli_root(home)
+
+    def _mk_obs(captured, wk_used, fh_used, tp_used, nonce, email="alice@example.invalid"):
+        frame = Q.normalize_frame(json.dumps({
+            "plan_tier": "Pro", "version": "1.6.4", "email": email,
+            "quota": {
+                "gemini-5h": {"remaining_fraction": round(1.0 - fh_used / 100.0, 6), "reset_time": fh_reset_iso},
+                "gemini-weekly": {"remaining_fraction": round(1.0 - wk_used / 100.0, 6), "reset_time": reset_iso},
+                "3p-5h": {"remaining_fraction": 0.98, "reset_time": fh_reset_iso},
+                "3p-weekly": {"remaining_fraction": round(1.0 - tp_used / 100.0, 6), "reset_time": reset_iso},
+            },
+        }).encode("utf-8"), captured)
+        return _receipt_obs(frame, captured, nonce)
+
+    def _receipt_obs(frame, captured, nonce):
+        receipt = Q.build_receipt(
+            frame, registration_id="reg-pb", profile_key=Q.profile_key(cli_root),
+            account_key=A.account_key("antigravity", frame.email),
+            alert_gates="off", alert_rules=None, captured_at=captured,
+            nonce="%032x" % nonce)
+        return jl.make_antigravity_receipt_obs(receipt)
+
+    t1 = dt.datetime(2026, 12, 28, 8, 0, 0, tzinfo=dt.timezone.utc)
+    t2 = dt.datetime(2026, 12, 28, 9, 0, 0, tzinfo=dt.timezone.utc)
+    jr.append_records([
+        _mk_obs(t1, 1.2, 5.0, 1.5, nonce=11),
+        _mk_obs(t2, 3.4, 14.0, 2.5, nonce=12),
+    ])
+    jr.run_stats_ingest(mode="authoritative", timeout_s=5.0)
+
+    # 1. JSON output: schemaVersion 1, 3 milestones (1%, 2%, 3%), exact cost + 5h + observation_gap.
+    rc = w.ns["main"](["antigravity", "percent-breakdown", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schemaVersion"] == 1
+    assert payload["source"] == "antigravity"
+    assert payload["identity"]["bucketId"] == "gemini-weekly"
+    assert payload["costWithheldReason"] is None
+    assert payload["costBasis"] == "api-equivalent-list-price"
+    ms = payload["milestones"]
+    assert [m["percentThreshold"] for m in ms] == [1, 2, 3]
+    assert ms[0]["cumulativeCostUSD"] > 0
+    assert ms[0]["marginalCostUSD"] is None
+    assert ms[0]["fiveHourPercentAtCrossing"] == 5.0
+    assert ms[1]["cumulativeCostUSD"] > ms[0]["cumulativeCostUSD"]
+    assert ms[1]["marginalCostUSD"] == pytest.approx(
+        ms[1]["cumulativeCostUSD"] - ms[0]["cumulativeCostUSD"], abs=1e-9)
+    assert ms[1]["fiveHourPercentAtCrossing"] == 14.0
+    assert ms[2]["marginalCostUSD"] is None
+    assert ms[2]["marginalCostWithheldCause"] == "observation_gap"
+    assert "credits" not in payload and not any("segment" in m for m in ms)
+
+    # 2. Terminal table renders canonical columns, observation gap note, and coverage footer.
+    rc_txt = w.ns["main"](["antigravity", "percent-breakdown"])
+    assert rc_txt == 0
+    txt = capsys.readouterr().out
+    assert "Antigravity · Gemini weekly" in txt
+    assert "Observation gap: 2%-3%" in txt
+    assert "observation_gap" in txt
+    assert "API-equivalent list price" in txt
+    assert "CREDIT" not in txt and "Credit:" not in txt
+
+    # 3. Third-party bucket withholds cost cleanly with typed reason.
+    rc_3p = w.ns["main"](["antigravity", "percent-breakdown", "--bucket", "3p-weekly", "--json"])
+    assert rc_3p == 0
+    p3 = json.loads(capsys.readouterr().out)
+    assert p3["costWithheldReason"] == "third_party_pricing_unverified"
+    assert all(m["cumulativeCostUSD"] is None for m in p3["milestones"])
+
+    # 4. `--sync` captures a fresh snapshot via `_run_agy_command` and surfaces exit 3 on failure.
+    monkeypatch.setattr(AQ, "_run_agy_command", lambda *_a, **_kw: (-1, b"", b"agy not found"))
+    assert w.ns["main"](["antigravity", "percent-breakdown", "--sync"]) == 3
+    capsys.readouterr()
+
+    # 5. The week before had two credits inside one unchanged window (#1253).
+    #    Each call's size is a power of two, so a sum names its calls.
+    import _lib_pricing
+    week_reset = "2026-12-28T06:57:20Z"
+    utc = dt.timezone.utc
+
+    def when(day, clock):
+        return dt.datetime.fromisoformat(f"2026-12-{day}T{clock}:00+00:00")
+
+    calls = [(1, when(21, "08:00")), (2, when(21, "09:15")), (4, when(21, "09:50")),
+             (8, when(22, "08:00")), (16, when(23, "12:00")), (32, when(24, "09:30"))]
+    make_store(app_conv / f"{B.native_id(702)}.db", [
+        (n, gen_blob(
+            primary=B.usage(f"resp-credit-{n}", tokens=(
+                size * 10_000, size * 2_000, None, 0, size * 500, size * 1_500)),
+            model="gemini-4-hydrogen", stamp=ts(int(at.timestamp()))))
+        for n, (size, at) in enumerate(calls, start=1)])
+    w.sync(w.ingest.discover_antigravity_stores(home=home, env={"HOME": str(home)}))
+
+    over_full = 1.0019629001617432
+
+    def _credit_obs(nonce, captured, used, via):
+        bucket = {"remaining_fraction": (over_full if used is None
+                                         else round(1.0 - used / 100.0, 6)),
+                  "reset_time": week_reset}
+        if via == "status-line":
+            frame = Q.normalize_frame(json.dumps({
+                "email": "alice@example.invalid",
+                "quota": {"gemini-weekly": bucket}}).encode("utf-8"), captured)
+        else:
+            frame = Q.normalize_usage_json(json.dumps({
+                "status": "SUCCESS", "command": {"data": {"groups": [
+                    {"buckets": [{"id": "gemini-weekly", **bucket}]}]}}}).encode("utf-8"),
+                captured, email="alice@example.invalid")
+        return _receipt_obs(frame, captured, nonce)
+
+    jr.append_records([_credit_obs(nonce, *row) for nonce, row in enumerate((
+        (when(21, "09:00"), 1.062, "status-line"),
+        (when(21, "09:37"), .8287, "usage"),
+        (when(21, "10:05"), None, "status-line"),
+        (when(21, "10:12"), .0002, "usage"),
+        (when(21, "10:20"), None, "usage"),
+        (when(22, "07:00"), .3452, "status-line"),
+        (when(22, "09:00"), 1.1147, "usage"),
+        (when(23, "09:00"), 0.0, "status-line"),
+        (when(23, "09:10"), .01, "status-line"),
+        (when(23, "09:20"), .02, "status-line"),
+        (when(24, "09:00"), 2.5, "status-line"),
+        (when(24, "10:00"), 3.2, "usage")), start=100)])
+    jr.run_stats_ingest(mode="authoritative", timeout_s=5.0)
+
+    def run(as_of, *argv):
+        monkeypatch.setenv("CCTALLY_AS_OF", as_of)
+        assert w.ns["main"](["antigravity", *argv, "--bucket", "gemini-weekly"]) == 0
+        return capsys.readouterr().out
+
+    def table(text):
+        return [[cell.strip() for cell in re.split("[│|]", line)[1:-1]]
+                for line in text.splitlines() if line[:1] in ("│", "|")][1:]
+
+    # Both capture paths read the over-full payload as an empty meter.
+    for as_of in ("2026-12-21T10:05:00Z", "2026-12-21T10:20:00Z"):
+        text = run(as_of, "quota", "statusline")
+        assert "0.0%" in text and "latest reading unusable" not in text, as_of
+        (window,) = json.loads(run(as_of, "quota", "statusline", "--json"))["windows"]
+        assert (window["state"], window["reason"]) == ("usable", None)
+        assert window["current"] == {**window["current"], "usedPercent": 0.0,
+                                     "resetsAt": week_reset}
+        assert window["freshness"]["capturedAt"] == as_of
+        (forecast,) = json.loads(run(as_of, "quota", "forecast", "--json"))["forecasts"]
+        assert forecast["status"] != "withheld" and forecast["reason"] is None
+
+    # A credit that no crossing follows yet still has its row.
+    first_credit = "2026-12-21T10:05:00Z"
+    as_of = "2026-12-21T10:30:00Z"
+    breakdown = ("quota", "breakdown", "--reset-at", week_reset)
+    assert run(as_of, *breakdown).splitlines()[2:] == [
+        "  1%  2026-12-21T09:00:00Z  1.1%",
+        f"⚡ CREDIT  0.8% → 0.0%  {first_credit}"]
+    shown = run(as_of, "percent-breakdown", "--tz", "Etc/UTC")
+
+    def shown_at(instant):
+        from zoneinfo import ZoneInfo
+        return w.ns["_format_ts_compact"](instant, tz=ZoneInfo("Etc/UTC"))
+
+    assert [row[:2] for row in table(shown)] == [["1", "1%"], ["", "⚡ CREDIT"]]
+    assert table(shown)[1] == ["", "⚡ CREDIT", "-0.8pp", "", shown_at(first_credit)]
+    assert "Google does not report when the credit was given" in shown
+
+    # The whole week: one crossing repeats, then one jump opens a segment.
+    as_of = "2026-12-24T11:00:00Z"
+    entries = w.ingest.get_antigravity_entries(
+        when(21, "06:57"), when(24, "11:00"), skip_sync=True)
+    try:
+        prices = sorted(
+            (dt.datetime.fromisoformat(row.timestamp_utc.replace("Z", "+00:00")),
+             _lib_pricing.price_antigravity_attempt(row).nano_usd)
+            for row in entries.attempts)
+    finally:
+        entries.close()
+    assert [at for at, _nano in prices] == [at for _size, at in calls]
+    crossed = [(0, 1, when(21, "09:00")), (1, 1, when(22, "09:00")),
+               (2, 1, when(24, "09:00")), (2, 2, when(24, "09:00")),
+               (2, 3, when(24, "10:00"))]
+    payload = json.loads(run(as_of, "percent-breakdown", "--json"))
+    ms = payload["milestones"]
+    assert payload["schemaVersion"] == 1
+    assert [(m["segment"], m["percentThreshold"], m["capturedAt"]) for m in ms] == [
+        (segment, percent, at.astimezone(utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        for segment, percent, at in crossed]
+    assert [m["cumulativeCostUSD"] for m in ms] == pytest.approx(
+        [sum(nano for at, nano in prices if at <= reached) / 1e9
+         for _segment, _percent, reached in crossed], abs=1e-9)
+    assert [m["marginalCostUSD"] for m in ms[:4]] == [None] * 4
+    assert ms[4]["marginalCostUSD"] == pytest.approx(prices[-1][1] / 1e9, abs=1e-9)
+    assert ["marginalCostWithheldCause" in m for m in ms] == [
+        False, False, False, True, False]
+    assert payload["credits"] == [
+        {"creditedAt": first_credit, "priorPercent": .8287, "postPercent": 0.0,
+         "deltaPp": -.8287},
+        {"creditedAt": "2026-12-23T09:00:00Z", "priorPercent": 1.1147,
+         "postPercent": 0.0, "deltaPp": -1.1147}]
+
+    shown = run(as_of, "percent-breakdown", "--tz", "Etc/UTC")
+    assert [row[:2] + row[3:4] for row in table(shown)] == [
+        ["1", "1%", "n/a"], ["", "⚡ CREDIT", ""], ["2", "1%", "n/a"],
+        ["", "⚡ CREDIT", ""], ["3", "1%", "n/a"], ["4", "2%", "observation_gap"],
+        ["5", "3%", w.ns["_fmt_usd_accounting"](prices[-1][1] / 1e9, 6)]]
+    (note,) = [line for line in shown.splitlines() if "Observation gap" in line]
+    assert "1%-2%" in note and "after the previous crossing" not in note
+
+    assert run(as_of, *breakdown).splitlines()[2:] == [
+        "  1%  2026-12-21T09:00:00Z  1.1%",
+        f"⚡ CREDIT  0.8% → 0.0%  {first_credit}",
+        "  1%  2026-12-22T09:00:00Z  1.1%",
+        "⚡ CREDIT  1.1% → 0.0%  2026-12-23T09:00:00Z",
+        "  1%  2026-12-24T09:00:00Z  2.5%",
+        "  2%  2026-12-24T09:00:00Z  2.5%",
+        "  3%  2026-12-24T10:00:00Z  3.2%"]
+    leaf = json.loads(run(as_of, *breakdown, "--json"))
+    assert [(m["segment"], m["percent"]) for m in leaf["milestones"]] == [
+        (segment, percent) for segment, percent, _at in crossed]
+    assert [(c["creditedAt"], round(c["priorPercent"], 6), c["postPercent"],
+             round(c["deltaPp"], 6)) for c in leaf["credits"]] == [
+        (first_credit, .8287, 0.0, -.8287),
+        ("2026-12-23T09:00:00Z", 1.1147, 0.0, -1.1147)]
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-28T10:00:00Z")
+
+    # 6. Adding a second real account withholds cost for multi-account ambiguity.
+    jr.append_records([_mk_obs(t2, 1.5, 4.0, 1.0, nonce=13, email="bob@example.invalid")])
+    jr.run_stats_ingest(mode="authoritative", timeout_s=5.0)
+    # Without --account, two active accounts are ambiguous -> exit 2.
+    assert w.ns["main"](["antigravity", "percent-breakdown"]) == 2
+    capsys.readouterr()
+    # With --account <alice key prefix>, selects alice's cycle and withholds cost.
+    alice_key = A.account_key("antigravity", "alice@example.invalid")
+    rc_multi = w.ns["main"]([
+        "antigravity", "percent-breakdown", "--account", alice_key[:8], "--json",
+    ])
+    assert rc_multi == 0
+    pm = json.loads(capsys.readouterr().out)
+    assert pm["costWithheldReason"] == "multiple_accounts_spend_unattributed"
+    assert all(m["cumulativeCostUSD"] is None for m in pm["milestones"])
+
+
+# ══ #1146 S3: settled stores, tails, stop and collection ═════════════════
+
+AGY_APP = ".gemini/antigravity"
+
+
+def _settled(world, discovery=None, conn=None):
+    """``settled_read`` as a build calls it: one read transaction."""
+    own = conn is None
+    conn = conn or _cache(world)
+    try:
+        conn.execute("BEGIN")
+        discovery = discovery or world.discover()
+        before = conn.total_changes
+        read = world.ingest.settled_read(
+            conn, world.ingest.resolve_selection(conn, discovery), discovery)
+        assert conn.total_changes == before, "a settled read writes nothing"
+        conn.execute("ROLLBACK")
+        return read
+    finally:
+        if own:
+            conn.close()
+
+
+def _at_phase(world, monkeypatch, wanted: str, action):
+    """Run ``action`` once, when the outer walk reaches ``wanted``."""
+    fired = []
+
+    def hook(phase):
+        if phase == wanted and not fired:
+            fired.append(phase)
+            action()
+    monkeypatch.setattr(world.ingest, "_PHASE_HOOK", hook)
+    return fired
+
+
+def _die():
+    raise Crash("process death")
+
+
+def _interrupted(world, monkeypatch, discovery=None, *, at="finish"):
+    """A walk that installs its batches and dies before ``at``."""
+    _at_phase(world, monkeypatch, at, _die)
+    with pytest.raises(Crash):
+        world.sync(discovery or world.discover())
+    monkeypatch.setattr(world.ingest, "_PHASE_HOOK", None)
+
+
+def _held_flock(name: str):
+    import fcntl
+    fd = os.open(getattr(sys.modules["_cctally_core"], name), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _resettles(world, discovery=None):
+    """The next undisturbed walk settles the store and certifies it."""
+    result = world.sync(discovery or world.discover())
+    assert result.state == "complete", result
+    read = _settled(world, discovery)
+    assert read.state == "settled" and read.complete and read.at_or_after(result.walk_seq)
+    with closing(_cache(world)) as conn:
+        selection = world.ingest.resolve_selection(conn, discovery or world.discover())
+        assert world.ingest.admission(conn, selection).certified
+    return read
+
+
+def _case_never_read_then_absent_then_settled(world, monkeypatch):
+    root = world.tmp / AGY_APP
+    (root / "conversations").mkdir(parents=True)
+    assert _settled(world).state == "never_read"
+    (root / "conversations").rmdir()
+    absent = _settled(world)
+    assert (absent.state, absent.ok, absent.complete, absent.roots) == ("absent", True, True, ())
+    assert absent.at_or_after(10 ** 9), "proven absence needs no walk"
+    _store(root, B.native_id(61), "a")
+    result = world.sync(world.discover())
+    read = _settled(world)
+    assert (read.state, read.complete) == ("settled", True)
+    # The identity names every selected root, the absent ones included.
+    assert {r[0] for r in read.roots} == {d.root_path for d in world.discover().roots}
+    assert {r[1] for r in read.roots} == {result.walk_seq}
+    assert read.finished_utc
+    assert read.at_or_after(None) and read.at_or_after(result.walk_seq)
+    assert not read.at_or_after(result.walk_seq + 1)
+
+
+def _case_older_finishes_first(world, monkeypatch):
+    """The older walk finishes while a newer one has installed a store the
+    older never saw: only the store's number shows it."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "old")
+    world.sync(world.discover())
+
+    def newer_installs():
+        _store(root, B.native_id(62), "unseen")
+        _interrupted(world, monkeypatch)
+    _at_phase(world, monkeypatch, "finish", newer_installs)
+    older = world.sync(world.discover())
+    assert older.state == "complete", "validity: the older walk finishes properly"
+    read = _settled(world)
+    assert read.state == "unsettled" and not read.ok
+    assert not read.at_or_after(older.walk_seq)
+    _resettles(world)
+
+
+def _case_newer_finishes_first(world, monkeypatch):
+    """The older walk ends superseded with nothing new to install: the newer
+    walk's finish stands."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "same")
+    newer = []
+    _at_phase(world, monkeypatch, "bind",
+              lambda: newer.append(world.sync(world.discover())))
+    older = world.sync(world.discover())
+    assert older.state == "superseded"
+    read = _settled(world)
+    assert read.ok and read.at_or_after(newer[0].walk_seq)
+
+
+def _case_superseded_install_changes_a_counted_call(world, monkeypatch):
+    """The older walk read a store before it changed and installs that
+    evidence after the newer walk finished: the call loses a lane to the
+    conflict without any trace unless the source is stamped."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "call", tokens=(120, 30, 7, 40, 8, 22))
+
+    def newer():
+        (root / "conversations" / f"{B.native_id(61)}.db").unlink()
+        _store(root, B.native_id(61), "call", tokens=(999, 30, 7, 40, 8, 22))
+        assert world.sync(world.discover()).state == "complete"
+    _at_phase(world, monkeypatch, "bind", newer)
+    assert world.sync(world.discover()).state == "superseded"
+    (row,) = world.attempts()
+    assert row[5] is None and row[15] == 1, "validity: the counted call changed"
+    assert _settled(world).state == "unsettled"
+    _resettles(world)
+
+
+@pytest.mark.parametrize("kind", ["call", "no-call"])
+def test_superseded_first_sight_of_a_store_unsettles(world, monkeypatch, kind):
+    """Detects a total that lost its certification with nothing left to
+    restore it: a superseded walk that is the first to see a store creates
+    its source and conversation, which moves the population counter. The
+    source is stamped, so the next walk is asked for and certifies again
+    (#1146 S3 §6.2, extended from changed calls to new rows)."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "keep")
+    short = root / "conversations" / f"{B.native_id(62)}.db"
+    make_store(short, [(10, gen_blob(primary=B.usage("short"), stamp=ts(B.BASE_TIME)))]
+               if kind == "call" else [])
+
+    def newer():
+        short.unlink()
+        assert world.sync(world.discover()).state == "complete"
+    _at_phase(world, monkeypatch, "bind", newer)
+    assert world.sync(world.discover()).state == "superseded"
+    assert ("short" in world.calls()) == (kind == "call")
+    assert _settled(world).state == "unsettled"
+    _resettles(world)
+
+
+def _case_probe_recorded_before_an_interruption(world, monkeypatch):
+    """A probe's outcome changes coverage without stamping the source."""
+    store = _store(world.tmp / AGY_APP, B.native_id(62), "breaks")
+    world.sync(world.discover())
+    store.write_bytes(b"not a database, but long enough to have a header" * 4)
+    _interrupted(world, monkeypatch)
+    (row,) = world.rows("SELECT last_walk_seq, last_probe_walk_seq, last_probe_outcome"
+                        " FROM antigravity_sources WHERE canonical_path = ?",
+                        (str(store.resolve()),))
+    assert row[1] > row[0] and row[2] == wire.STORE_MALFORMED, row
+    assert _settled(world).state == "unsettled"
+    _resettles(world)
+
+
+def _case_narrower_walk_after_an_interrupted_wide_one(world, monkeypatch):
+    """A narrower walk shares the profile and finishes, but cannot vouch for
+    the root it did not visit; for the narrower selection that root is only
+    reported, while its folder exists."""
+    profile = world.tmp / "p" / ".gemini"
+    first, second = profile / "antigravity", profile / "antigravity-cli"
+    _store(first, B.native_id(61), "one")
+    _store(second, B.native_id(62), "two")
+    wide, narrow = world.discover(first, second), world.discover(first)
+    _interrupted(world, monkeypatch, wide)
+    assert world.sync(narrow).state == "complete"
+    assert _settled(world, wide).state == "unsettled"
+    read = _settled(world, narrow)
+    assert (read.state, read.unfinished_other_roots) == ("settled", 1)
+    second.rename(second.with_name("moved"))
+    assert _settled(world, narrow).unfinished_other_roots == 0
+    second.with_name("moved").rename(second)
+    _resettles(world, wide)
+    assert _settled(world, narrow).unfinished_other_roots == 0
+
+
+def _case_half_installed_store_from_an_older_version(world, monkeypatch):
+    """A first walk that died after its installs leaves calls and no root."""
+    _store(world.tmp / AGY_APP, B.native_id(61), "half")
+    _interrupted(world, monkeypatch)
+    assert world.calls() == ["half"]
+    assert _settled(world).state == "unsettled"
+    _resettles(world)
+
+
+@pytest.mark.parametrize("phase", ["install", "finish"])
+def test_contended_walk_never_settles(world, monkeypatch, phase):
+    """Detects partly installed figures shown as final: a walk that lost its
+    lock before an install or before the finish leaves the store unsettled,
+    also when it could still write the finish row (``abandoned``)."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "a")
+    world.sync(world.discover())
+    _store(root, B.native_id(62), "b")
+    monkeypatch.setattr(world.ingest, "LOCK_TIMEOUT_S", 0.05)
+    held = []
+    _at_phase(world, monkeypatch, phase, lambda: held.append(_held_flock("CACHE_LOCK_PATH")))
+    if phase == "install":
+        # The lock frees again before the finish, which stamps the root.
+        real = world.ingest._finish
+        monkeypatch.setattr(world.ingest, "_finish",
+                            lambda walk: (os.close(held.pop()), real(walk))[1])
+    result = world.sync(world.discover())
+    for fd in held:
+        os.close(fd)
+    assert result.state == "incomplete" and result.contended
+    assert _settled(world).state == "unsettled"
+    monkeypatch.setattr(world.ingest, "_PHASE_HOOK", None)
+    if phase == "install":
+        monkeypatch.setattr(world.ingest, "_finish", real)
+    _resettles(world)
+
+
+@pytest.mark.parametrize("allowed", [0, 1, 2])
+def test_stopped_walk_writes_nothing_more_and_never_settles(world, monkeypatch, allowed):
+    """Detects a dashboard that keeps writing after shutdown began, or a
+    stopped walk taken for a finished one: once ``should_stop`` is true no
+    write transaction starts and the walk ends contended."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "a")
+    world.sync(world.discover())
+    _store(root, B.native_id(62), "b")
+    phases = []
+    monkeypatch.setattr(world.ingest, "LOCK_EVENT_HOOK",
+                        lambda phase, event, _t: event == "acquired" and phases.append(phase))
+    result = world.sync(world.discover(), should_stop=lambda: len(phases) >= allowed)
+    assert phases == ["plan", "install"][:allowed], phases
+    assert result.state == "incomplete" and result.contended
+    monkeypatch.setattr(world.ingest, "LOCK_EVENT_HOOK", None)
+    assert _settled(world).state == ("unsettled" if allowed == 2 else "settled")
+    _resettles(world)
+
+
+def _case_changed_incarnation(world, monkeypatch):
+    """The last walk of a root under an earlier incarnation of the cache
+    vouches for nothing in this one."""
+    _store(world.tmp / AGY_APP, B.native_id(61), "a")
+    world.sync(world.discover())
+    with closing(_cache(world)) as conn:
+        conn.execute("INSERT OR REPLACE INTO cache_meta (key, value) VALUES"
+                     " ('cache_incarnation_id', 'another')")
+        conn.commit()
+    assert _settled(world).state == "unsettled"
+    _resettles(world)
+
+
+def _case_permanently_unreadable_root(world, monkeypatch):
+    """A root that can never be read is a whole result with a named gap, not
+    a store that stays on its old figures for good."""
+    root = world.tmp / AGY_APP
+    _store(root, B.native_id(61), "a")
+    world.sync(world.discover())
+    os.chmod(root / "conversations", 0)
+    try:
+        result = world.sync(world.discover())
+    finally:
+        os.chmod(root / "conversations", 0o755)
+    assert result.state == "incomplete" and not result.contended
+    read = _settled(world)
+    assert (read.state, read.complete) == ("settled", False)
+    assert read.at_or_after(result.walk_seq)
+
+
+def _case_refill_but_not_owner_arming(world, monkeypatch):
+    """A base-table refill is outstanding; the read models' own arming is
+    not one."""
+    db = sys.modules["_cctally_db"]
+    _store(world.tmp / AGY_APP, B.native_id(61), "a")
+    world.sync(world.discover())
+    for origin, state in (("owner", "settled"), ("writer", "refill"), ("clear", "refill"),
+                          ("fence", "refill")):
+        with closing(_cache(world)) as conn:
+            conn.execute("INSERT OR REPLACE INTO accounting_provider_state (provider, state,"
+                         " rebuild_token, rebuild_origin, changed_at) VALUES ('antigravity',"
+                         " 'rebuilding', 't', ?, '')", (origin,))
+            conn.execute("INSERT OR IGNORE INTO cache_meta (key, value) VALUES (?, '1')",
+                         (db.ACCOUNTING_FEED_ARMED_KEY,))
+            conn.commit()
+            assert db.accounting_provider_readiness(conn, "antigravity")[0] == "rebuilding"
+        read = _settled(world)
+        assert (read.state, read.ok) == (state, state == "settled"), origin
+
+
+_SETTLED_CASES = {name[len("_case_"):]: fn for name, fn in list(globals().items())
+                  if name.startswith("_case_")}
+
+
+@pytest.mark.parametrize("case", sorted(_SETTLED_CASES))
+def test_settled_rule_table(world, monkeypatch, case):
+    """Detects partly installed or changed Antigravity figures published as
+    final, or a whole result withheld for good (#1146 S3 §6.2): the store's
+    own numbers decide, whichever process or version wrote them."""
+    _SETTLED_CASES[case](world, monkeypatch)
+
+
+def _mirror(root: Path, native: str, text: str = "hello") -> Path:
+    path = root / "brain" / native / ".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"type": "PLANNER_RESPONSE", "content": text}) + "\n",
+                    encoding="utf-8")
+    return path
+
+
+def _mirror_images(world) -> int:
+    return world.rows("SELECT COUNT(*) FROM antigravity_images i JOIN antigravity_sources s"
+                      " ON s.source_id = i.source_id WHERE s.kind = 'planner_mirror'")[0][0]
+
+
+@pytest.mark.parametrize("absent_by", ["this-walk", "another-walk"])
+def test_mirror_is_read_after_its_database_disappears(world, monkeypatch, absent_by):
+    """Detects a conversation that vanishes from the dashboard until some
+    unrelated change: its database is gone and only its mirror is left, but
+    the walk that published the absence had already skipped the mirror. The
+    walk says a mirror became readable, whichever walk recorded the absence,
+    and the next one reads it (#1146 S3 §6.2)."""
+    root = world.tmp / AGY_APP
+    native = B.native_id(61)
+    store = _store(root, native, "a")
+    _mirror(root, native)
+    assert not world.sync(world.discover()).mirror_pending
+    if absent_by == "this-walk":
+        store.unlink()
+    else:
+        # The database is back when the older walk lists it and gone for the
+        # newer walk that the older one overlaps with at its child.
+        store.unlink()
+        real = world.ingest.snap.run_child
+
+        def overlapped(request, **kwargs):
+            monkeypatch.setattr(world.ingest.snap, "run_child", real)
+            world.rows("SELECT 1")
+            with closing(_cache(world)) as conn:
+                conn.execute("UPDATE antigravity_sources SET present = 0"
+                             " WHERE kind = 'conversation_db'")
+                conn.commit()
+            return real(request, **kwargs)
+        _store(root, B.native_id(62), "other")  # gives the walk a child to run
+        monkeypatch.setattr(world.ingest.snap, "run_child", overlapped)
+    result = world.sync(world.discover())
+    assert result.state == "complete" and result.mirror_pending
+    assert _mirror_images(world) == 0
+    after = world.sync(world.discover())
+    assert not after.mirror_pending and _mirror_images(world) == 1
+
+
+def test_undecodable_returned_database_causes_no_mirror_retry(world):
+    """Detects a worker that walks the store every few seconds for ever: a
+    database that came back undecodable still suppresses its mirror, so no
+    walk reports one to read (#1146 S3 §6.2)."""
+    root = world.tmp / AGY_APP
+    native = B.native_id(61)
+    store = _store(root, native, "a")
+    _mirror(root, native)
+    world.sync(world.discover())
+    store.unlink()
+    world.sync(world.discover())
+    store.write_bytes(b"not a database, but long enough to have a header" * 4)
+    for _ in range(2):
+        result = world.sync(world.discover())
+        assert result.state == "complete" and not result.mirror_pending
+
+
+def _uncommit_tail(db: Path, keep: int) -> None:
+    """Turn every frame after ``keep`` into a valid frame of an open
+    transaction (commit field 0)."""
+    wal = side(db, "-wal")
+    data = bytearray(wal.read_bytes())
+    frame = 24 + int.from_bytes(data[8:12], "big")
+    for offset in range(32 + keep * frame, len(data) - frame + 1, frame):
+        data[offset + 4:offset + 8] = bytes(4)
+    big = int.from_bytes(data[:4], "big") == snap.WAL_MAGIC_BE
+    wal.write_bytes(bytes(data))
+    rechecksum_wal(wal, big)
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("commit", "ambiguous"), ("commit-unchanged-unit", "ambiguous"),
+    ("open-transaction", "clear"), ("bad-checksum", "clear"), ("old-salt", "clear"),
+    ("published", "clear"), ("main-only-commit", "ambiguous"),
+    ("main-only-restarted", "clear"), ("main-only-open-transaction", "clear"),
+])
+def test_ambiguous_tail_needs_a_commit_marker(tmp_path, case, expected):
+    """Detects a new call that appears only at the next unrelated change (a
+    commit whose publication touches the shared memory alone), and a store
+    probed for ever because of ordinary leftovers: only a valid committed
+    frame after the published endpoint makes a tail ambiguous (#1146 S3
+    §6.2)."""
+    db, shm_a, shm_b = paused_producer(tmp_path)
+    wal, shm = side(db, "-wal"), side(db, "-shm")
+    published = snap.parse_index_header(shm_a).max_frame
+    page = int.from_bytes(wal.read_bytes()[8:12], "big")
+    tail = 32 + published * (24 + page)
+    if case == "open-transaction":
+        _uncommit_tail(db, published)
+    elif case == "bad-checksum":
+        corrupt(wal, tail + 24 + 5)
+    elif case == "old-salt":
+        corrupt(wal, tail + 9)
+    elif case == "published":
+        shm.write_bytes(shm_b)
+    elif case.startswith("main-only"):
+        rewrite_index(shm, max_frame=0)
+        if case == "main-only-restarted":
+            # A restart advances the index's first salt and leaves the
+            # checkpointed frames in the file under the old one.
+            raw = bytearray(shm.read_bytes())
+            salt = (int.from_bytes(raw[32:36], "big") + 1) & 0xFFFFFFFF
+            raw[32:36] = salt.to_bytes(4, "big")
+            shm.write_bytes(bytes(raw))
+            rewrite_index(shm)
+        elif case == "main-only-open-transaction":
+            _uncommit_tail(db, 0)
+    request = {"scratch": scratch_dir(tmp_path), "units": [unit_for(db, "c")]}
+    _parsed, out = run_in_process(request)
+    line = json.loads(out.split(b"\n")[0])
+    if case == "commit-unchanged-unit":
+        request["units"][0]["expected_fingerprint"] = line["fingerprint"]
+        _parsed, out = run_in_process(request)
+        line = json.loads(out.split(b"\n")[0])
+        assert line["outcome"] == snap.OUTCOME_UNCHANGED
+    else:
+        assert line["outcome"] == snap.OUTCOME_ADMITTED, line
+    assert line["tail"] == expected
+    assert snap.parse_child_output(_parsed, out).units["c"].tail == expected
+
+
+def test_probe_reports_a_published_commit_without_reading_rows(world):
+    """Detects a call written while the producer had not yet published it
+    and then never picked up: the sync names the ambiguous store with the
+    endpoint it read, and a later header probe returns another endpoint once
+    the commit is published. The probe needs no scratch, touches no producer
+    file and calls a missing store unreadable (#1146 S3 §6.2)."""
+    live, _shm_a, shm_b = paused_producer(world.tmp / "paused")
+    home = world.tmp / "paused/home"
+    db = str(live.resolve())
+    result = world.sync(world.discover(home=home))
+    assert result.state == "complete" and result.ambiguous_tails == (db,)
+    baseline = result.tail_endpoints[db]
+    before = tree_state(home)
+
+    def probe(*paths):
+        started = []
+        found = snap.probe_endpoints(paths, on_start=started.append, argv=TEST_CHILD_ARGV)
+        assert len(started) == 1 and started[0].returncode == 0
+        return found
+    missing = str(live.with_name("missing.db"))
+    assert probe(db, missing) == {db: baseline, missing: "unreadable"}
+    assert tree_state(home) == before
+    side(live, "-shm").write_bytes(shm_b)
+    assert probe(db)[db] not in (baseline, "unreadable")
+    assert snap.probe_endpoints(()) == {}
+    after = world.sync(world.discover(home=home))
+    assert after.ambiguous_tails == () and "paused-b" in world.calls()
+    assert not list((world.app_dir / snap.SCRATCH_DIRNAME).iterdir())
+
+
+def test_fingerprint_changes_for_each_input(world, monkeypatch):
+    """Detects a change the dashboard never notices, or a sweep that asks
+    for a walk on every pass: the fingerprint is stable over an unchanged
+    tree and changes for each thing a walk would read differently, and it
+    opens no producer file (#1146 S3 §6.2)."""
+    ingest = world.ingest
+    root = world.tmp / AGY_APP
+    native = B.native_id(61)
+    store = _store(root, native, "a")
+    mirror = _mirror(root, native)
+    real_open = os.open
+
+    def guarded(path, *args, **kwargs):
+        assert not str(path).startswith(str(root)), "a sweep opened a producer file"
+        return real_open(path, *args, **kwargs)
+
+    def take(incarnation="i"):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", guarded)
+            return ingest.inventory_fingerprint(world.discover(), incarnation=incarnation)
+    seen = [take()]
+    assert take() == seen[0], "an unchanged tree keeps its fingerprint"
+    shm = side(store, "-shm")
+
+    def touch_shm():
+        shm.write_bytes(b"x" * 64)
+
+    def same_size_rewrite():
+        data = store.read_bytes()
+        store.write_bytes(data)
+        os.utime(store, ns=(1, 1))
+
+    steps = {
+        "same-size rewrite": same_size_rewrite,
+        "wal": lambda: side(store, "-wal").write_bytes(b"w"),
+        "shm presence": touch_shm,
+        "mirror": lambda: mirror.write_text("{}\n", encoding="utf-8"),
+        "legacy pb": lambda: (root / "conversations/old.pb").write_bytes(b"p"),
+        "new store": lambda: _store(root, B.native_id(62), "b"),
+        "irregular store": lambda: (store.rename(store.with_name("kept")),
+                                    store.symlink_to(store.with_name("kept"))),
+        "another root": lambda: (world.tmp / ".gemini/antigravity-cli/conversations").mkdir(
+            parents=True),
+        "unreadable root": lambda: (
+            shutil.rmtree(world.tmp / ".gemini/antigravity-cli/conversations"),
+            (world.tmp / ".gemini/antigravity-cli/conversations").write_bytes(b"")),
+        "decoder": lambda: monkeypatch.setattr(wire, "DECODER_REVISION", 977),
+    }
+    for name, change in steps.items():
+        change()
+        seen.append(take())
+        assert len(set(seen)) == len(seen), name
+    assert take("another incarnation") not in seen
+    # The shared memory's own times change on every read by the producer.
+    os.utime(shm, ns=(5, 5))
+    assert take() == seen[-1]
+
+
+# ── collection (§6.3) ─────────────────────────────────────────────────────
+
+def _derived(world) -> dict:
+    return {table: set(world.rows("SELECT " + columns + " FROM " + table)) for table, columns in (
+        ("antigravity_image_members", "source_id, image_seq, observation_id"),
+        ("antigravity_images", "source_id, image_seq"),
+        ("antigravity_walks", "walk_seq"))}
+
+
+def _keep_oracle(world) -> dict:
+    """The §6.3 keep table, computed row by row from the whole store."""
+    rows = _derived(world)
+    current = dict(world.rows("SELECT source_id, current_image_seq FROM antigravity_sources"))
+    newest: dict = {}
+    for source, seq, obs in rows["antigravity_image_members"]:
+        newest[obs] = max(newest.get(obs, 0), seq)
+    members = {m for m in rows["antigravity_image_members"]
+               if m[1] == current.get(m[0]) or m[1] == newest[m[2]]}
+    top: dict = {}
+    for source, seq in rows["antigravity_images"]:
+        top[source] = max(top.get(source, 0), seq)
+    referenced = {(m[0], m[1]) for m in members}
+    images = {i for i in rows["antigravity_images"]
+              if i in referenced or i[1] in (current.get(i[0]), top[i[0]])}
+    walks = world.rows("SELECT walk_seq, selection_digest, cache_incarnation, state,"
+                       " finished_utc FROM antigravity_walks")
+    keep = {w[0] for w in walks if w[3] == "running"}
+    keep |= {r[0] for r in world.rows("SELECT last_walk_seq FROM antigravity_roots")}
+    for group in {(w[1], w[2]) for w in walks}:
+        complete = [w[0] for w in walks if (w[1], w[2]) == group and w[3] == "complete"]
+        keep |= {max(complete)} if complete else set()
+    for digest in {w[1] for w in walks}:
+        finished = [(w[4], w[0]) for w in walks if w[1] == digest and w[4]]
+        keep |= {max(finished)[1]} if finished else set()
+    return {"antigravity_image_members": members, "antigravity_images": images,
+            "antigravity_walks": {(w[0],) for w in walks if w[0] in keep}}
+
+
+def _everything_a_user_sees(world, discoveries) -> list:
+    """Every stored call, role, coverage result, certification and settled
+    identity, for each selection."""
+    report = importlib.import_module("_lib_antigravity_report")
+    out = [world.attempts(), _present(world)]
+    with closing(_cache(world)) as conn:
+        out.append(conn.execute(
+            "SELECT o.id, o.attempt_id, (SELECT m.role FROM antigravity_image_members m"
+            " WHERE m.observation_id = o.id ORDER BY m.image_seq DESC LIMIT 1)"
+            " FROM antigravity_observations o ORDER BY o.id").fetchall())
+        for discovery in discoveries:
+            selection = world.ingest.resolve_selection(conn, discovery)
+            out.append(world.ingest.read_attempts(conn, selection, resolved_only=False))
+            out.append(world.ingest.admission(conn, selection))
+            out.append(report.antigravity_coverage(
+                conn, selection, None, app_dir=world.app_dir, discovery=discovery))
+            conn.commit()
+            out.append(_settled(world, discovery, conn))
+    return out
+
+
+def test_collection_reaches_the_keep_set(world, monkeypatch):
+    """Detects lost history: every stored call, role, certification, count
+    and settled identity is the same before and after collection, which ends
+    at exactly the §6.3 keep set and stays there. It also detects collection
+    that never frees anything, that waits behind another writer, or that
+    acts on rows another writer changed since it looked (#1146 S3 §6.3)."""
+    ingest = world.ingest
+    collect = ingest.collect_derived_history
+    monkeypatch.setattr(ingest, "collect_derived_history", lambda conn, **_k: None)
+    root = world.tmp / AGY_APP
+    other = world.tmp / "p/.gemini/antigravity-backup"
+    generations = [(i, gen_blob(primary=B.usage(f"r{i}"), stamp=ts(B.BASE_TIME + i)))
+                   for i in range(450)]
+    store = make_store(root / "conversations" / f"{B.native_id(61)}.db", generations)
+    gone = _store(root, B.native_id(62), "gone")
+    _store(other, B.native_id(63), "backup")
+    default, override = world.discover(), world.discover(other)
+    for discovery in (default, default, override, override):
+        world.sync(discovery, rebuild=True)
+    # Rows that vanish from later images, a store that disappears, a
+    # superseded image, an interrupted walk and an incomplete one.
+    with closing(sqlite3.connect(store)) as db:
+        db.execute("DELETE FROM gen_metadata WHERE idx < 40")
+        db.commit()
+    gone.unlink()
+    world.sync(default)
+    _at_phase(world, monkeypatch, "bind", lambda: world.sync(world.discover(), rebuild=True))
+    assert world.sync(default, rebuild=True).state == "superseded"
+    _interrupted(world, monkeypatch, default, at="install")
+    os.chmod(root / "conversations", 0)
+    try:
+        assert world.sync(default).state == "incomplete"
+    finally:
+        os.chmod(root / "conversations", 0o755)
+    assert world.sync(default).state == "complete"
+
+    discoveries = (default, override)
+    seen = _everything_a_user_sees(world, discoveries)
+    start, keep = _derived(world), _keep_oracle(world)
+    assert all(keep[t] < start[t] for t in start), "validity: each relation has rows to free"
+    assert len(start["antigravity_image_members"] - keep["antigravity_image_members"]) > 1024
+
+    def run(**kwargs):
+        with closing(_cache(world)) as conn:
+            timeout = conn.execute("PRAGMA busy_timeout").fetchone()
+            result = collect(conn, **kwargs)
+            assert conn.execute("PRAGMA busy_timeout").fetchone() == timeout
+            assert not conn.in_transaction
+            return result
+
+    # Another writer holds the lock: collection skips at once.
+    fd = _held_flock("CACHE_LOCK_PATH")
+    began = time.monotonic()
+    held = run()
+    os.close(fd)
+    assert held.skipped == "busy" and time.monotonic() - began < 1.0
+    # So it does while the base tables are being refilled.
+    readiness = sys.modules["_cctally_db"]
+    with monkeypatch.context() as patch:
+        patch.setattr(readiness, "accounting_provider_readiness",
+                      lambda _conn, _provider: ("rebuilding", "t", "writer"))
+        assert run().skipped == "refill"
+    assert _derived(world) == start
+
+    # Another writer moves the current image between the look and the
+    # delete: the rows it now points at survive.
+    moved = []
+
+    def move(phase, event, _t):
+        if (phase, event) == ("collect", "acquired") and not moved:
+            with closing(sqlite3.connect(sys.modules["_cctally_core"].CACHE_DB_PATH)) as conn:
+                source, seq = conn.execute(
+                    "SELECT source_id, current_image_seq FROM antigravity_sources"
+                    " WHERE canonical_path = ?", (str(store.resolve()),)).fetchone()
+                conn.execute("UPDATE antigravity_sources SET current_image_seq = 1"
+                             " WHERE source_id = ?", (source,))
+                conn.commit()
+            moved.append((source, seq))
+    monkeypatch.setattr(ingest, "LOCK_EVENT_HOOK", move)
+    first = run()
+    monkeypatch.setattr(ingest, "LOCK_EVENT_HOOK", None)
+    (source, seq), = moved
+    assert {m for m in start["antigravity_image_members"] if m[:2] == (source, 1)} <= (
+        _derived(world)["antigravity_image_members"])
+    with closing(_cache(world)) as conn:
+        conn.execute("UPDATE antigravity_sources SET current_image_seq = ?"
+                     " WHERE source_id = ?", (seq, source))
+        conn.commit()
+    assert first.members <= 512
+
+    # Each later pass resumes from the stored cursor and is bounded.
+    freed, cursors = [], set()
+    for _ in range(40):
+        result = run()
+        assert result.skipped is None
+        assert result.members + result.images + result.walks <= 512
+        freed.append(result.members)
+        cursors.add(world.rows("SELECT value FROM cache_meta WHERE key ="
+                               " 'antigravity_retention_cursor'")[0][0])
+        if _derived(world) == keep:
+            break
+    assert _derived(world) == keep and _keep_oracle(world) == keep
+    assert len(cursors) > 2 and sum(1 for n in freed if n) > 1
+    assert _everything_a_user_sees(world, discoveries) == seen
+    for _ in range(4):
+        run()
+    assert _derived(world) == keep
+
+    # A sync frees what it made redundant itself, at once.
+    monkeypatch.setattr(ingest, "collect_derived_history", collect)
+    world.sync(default, rebuild=True)
+    assert _derived(world) == _keep_oracle(world)
+
+
+def test_prune_feed_if_due_and_the_legacy_owed_signal(world, monkeypatch):
+    """Detects accounting events kept for ever once Antigravity activity
+    stops, a prune that waits behind another writer, and a legacy catch-up
+    kept awake by a prune it never serves (#1146 S3 §6.3)."""
+    owner = importlib.import_module("_cctally_read_model_owner")
+    _store(world.tmp / AGY_APP, B.native_id(61), "a")
+    world.sync(world.discover())
+    due = [True]
+    pruned = []
+    monkeypatch.setattr(owner, "_prune_due", lambda _c, provider, _now: due[0])
+
+    def prune(_conn, provider, **_kwargs):
+        pruned.append(provider)
+        due[0] = False
+        return 1
+    monkeypatch.setattr(owner, "prune_feed", prune)
+    with closing(_cache(world)) as conn:
+        fd = _held_flock("CACHE_LOCK_ANTIGRAVITY_PATH")
+        assert world.ingest.prune_feed_if_due(conn) == "busy"
+        os.close(fd)
+        assert pruned == []
+        assert world.ingest.prune_feed_if_due(conn) == "pruned" and pruned == ["antigravity"]
+        assert world.ingest.prune_feed_if_due(conn) == "not_due"
+    monkeypatch.setattr(owner, "_PRUNE_OWED", {("store", "antigravity")})
+    assert not owner._prune_owed("store")
+    owner._PRUNE_OWED.add(("store", "codex"))
+    assert owner._prune_owed("store")

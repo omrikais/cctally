@@ -15,10 +15,12 @@ function vBinding() {
 }
 
 describe("global `v` — cycle source (§5.4)", () => {
-  it('cycles claude → codex → all → claude', () => {
+  it('cycles claude → codex → antigravity → all → claude', () => {
     expect(getState().activeSource).toBe('claude');
     cycleActiveSource();
     expect(getState().activeSource).toBe('codex');
+    cycleActiveSource();
+    expect(getState().activeSource).toBe('antigravity');
     cycleActiveSource();
     expect(getState().activeSource).toBe('all');
     cycleActiveSource();
@@ -48,5 +50,6 @@ describe("global `v` — cycle source (§5.4)", () => {
     const row = HELP_ROWS.find((r) => r.keys.includes('v'));
     expect(row).toBeDefined();
     expect(row?.desc.toLowerCase()).toContain('cycle source');
+    expect(row?.desc).toContain('Antigravity');
   });
 });

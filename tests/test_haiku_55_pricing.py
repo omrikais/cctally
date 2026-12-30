@@ -5,18 +5,22 @@ A request whose prompt (input + FLAT cache creation + cache read) exceeds
 ``*_above_100k_tokens`` card; at or under 100,000 it bills the base card. The
 1-hour cache write is always the SELECTED input rate x 2.0. The four Claude
 Sonnet 4/4.5 identifiers follow the same rule at 200,000 tokens and their
-``*_above_200k_tokens`` rates (#930). Every expected
+``*_above_200k_tokens`` rates (#930), and the three Claude 4.6 identifiers did
+until the premium ended on 13 March 2026 (#1231). Every expected
 value here is independently written vendor arithmetic; none is computed by
 calling the kernel.
 
 Acceptance rows: A1, A2, A3, A5, A10, A11, A13, A14 of
-docs/superpowers/specs/2026-10-07-929-s1-haiku-55-pricing.md, and A1, A2, A3,
+docs/superpowers/specs/2026-10-07-929-s1-haiku-55-pricing.md; A1, A2, A3,
 A6 and A8 of
-docs/superpowers/specs/2026-12-22-930-sonnet-200k-whole-request-design.md.
+docs/superpowers/specs/2026-12-22-930-sonnet-200k-whole-request-design.md; and
+A1, A2, A3, A6, A7u and A8 of
+docs/superpowers/specs/2026-12-29-1231-dated-claude-46-long-context-design.md.
 """
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
 import pathlib
 import sys
@@ -49,12 +53,17 @@ def vendor(card, *, inp=0, out=0, cc=0, h=0, cr=0):
             + h * (card["i"] * 2.0) + cr * card["r"])
 
 
-def cost(model=HAIKU, prompt_tokens_for_tier=None, **kw):
+def cost(model=HAIKU, prompt_tokens_for_tier=None, request_at=None, **kw):
     usage = pricing.claude_usage_dict(
         cache_1h_tokens=kw.pop("h", None), speed=kw.pop("speed", None), **kw)
     return pricing._calculate_entry_cost(
         model, usage, mode="calculate",
-        prompt_tokens_for_tier=prompt_tokens_for_tier)
+        prompt_tokens_for_tier=prompt_tokens_for_tier, request_at=request_at)
+
+
+def select(card, *, request_at=None, speed=None, **kw):
+    return pricing._select_claude_request_card(
+        card, request_at=request_at, speed=speed, **kw)
 
 
 def _stored_card():
@@ -204,7 +213,15 @@ def test_each_class_and_output_only():
 
 # --- A5 ---------------------------------------------------------------------
 
-@pytest.mark.parametrize("model", [HAIKU, "claude-sonnet-4-5"])
+# The last microsecond of the Claude 4.6 long-context premium, and its end.
+BEFORE_END = "2026-03-13T17:19:00.999999Z"
+AT_END = "2026-03-13T17:19:01Z"
+
+
+# The Claude 4.6 rows are #1231 A8: a request that would take the dated premium
+# keeps its recorded amount.
+@pytest.mark.parametrize("model", [HAIKU, "claude-sonnet-4-5",
+                                   "claude-opus-4-6", "claude-sonnet-4-6"])
 def test_recorded_cost_bypasses_selection(monkeypatch, model):
     def boom(*_a, **_k):
         raise AssertionError("selection must not run for a recorded cost")
@@ -219,10 +236,14 @@ def test_recorded_cost_bypasses_selection(monkeypatch, model):
         cache_creation_tokens=40_000, cache_read_tokens=20_000,
         output_tokens=1_000)
     calc = pricing._calculate_entry_cost
-    assert calc(model, long_usage, mode="auto", cost_usd=1.25) == 1.25
-    assert calc(model, long_usage, mode="auto", cost_usd=0.0) == 0.0
-    assert calc(model, long_usage, mode="display", cost_usd=0.75) == 0.75
-    assert calc(model, long_usage, mode="display") == 0.0
+    at = BEFORE_END
+    assert calc(model, long_usage, mode="auto", cost_usd=1.25,
+                request_at=at) == 1.25
+    assert calc(model, long_usage, mode="auto", cost_usd=0.0,
+                request_at=at) == 0.0
+    assert calc(model, long_usage, mode="display", cost_usd=0.75,
+                request_at=at) == 0.75
+    assert calc(model, long_usage, mode="display", request_at=at) == 0.0
 
 
 # --- A13 --------------------------------------------------------------------
@@ -244,7 +265,7 @@ def test_selector_purity_and_malformed_matrix():
     assert stored == stored_before
     assert snap_card == snap_before
 
-    sel = pricing._select_claude_request_card
+    sel = select
     high = sel(stored, input_tokens=100_001, cache_creation_tokens=0,
                cache_read_tokens=0)
     assert high is not stored
@@ -277,7 +298,7 @@ def test_selector_purity_and_malformed_matrix():
 
 
 def test_selected_card_carries_no_tier_field():
-    sel = pricing._select_claude_request_card
+    sel = select
     high = sel(_stored_card(), input_tokens=100_001, cache_creation_tokens=0,
                cache_read_tokens=0)
     assert [k for k in high
@@ -289,7 +310,8 @@ def test_selected_card_carries_no_tier_field():
 def test_mixed_ttl_direct_expression_witness():
     usage = pricing.claude_usage_dict(
         cache_1h_tokens=123_456, speed=None, cache_creation_tokens=555_205)
-    got = pricing._calculate_entry_cost(HAIKU, usage, mode="calculate")
+    got = pricing._calculate_entry_cost(HAIKU, usage, mode="calculate",
+        request_at=None)
     assert got.hex() == "0x1.92bd017dae819p-2"
 
 
@@ -366,6 +388,7 @@ SONNET_TIER = {
     "cache_read_input_token_cost_above_200k_tokens": 6e-07,
 }
 SONNET_CARD = {**SONNET_FLAT, **SONNET_TIER, MARKER: 200_000}
+ENDS_AT = "whole_request_premium_ends_at"
 
 
 @pytest.mark.parametrize("model", SONNETS)
@@ -402,7 +425,7 @@ def test_sonnet_selector_contract():
     instead of its source request's."""
     stored = pricing.CLAUDE_MODEL_PRICING[SONNET]
     before = copy.deepcopy(stored)
-    sel = pricing._select_claude_request_card
+    sel = select
     at = dict(input_tokens=100_000, cache_creation_tokens=60_000,
               cache_read_tokens=40_000)
     assert sel(stored, **at) is stored
@@ -447,6 +470,15 @@ SONNET_MALFORMED = [
     ("only a field of no tier",
      {**SONNET_FLAT, "input_cost_per_token_above_300k_tokens": 6e-06},
      [MARKER, "input_cost_per_token_above_300k_tokens"]),
+    # #1231: the end of a tier that no longer applies.
+    ("end without a tier", {**SONNET_FLAT, ENDS_AT: AT_END},
+     [MARKER, ENDS_AT]),
+    ("end with three of four rates",
+     {**_without(SONNET_CARD, READ_200K), ENDS_AT: AT_END}, [READ_200K]),
+    ("end an integer", {**SONNET_CARD, ENDS_AT: 1773422341}, [ENDS_AT]),
+    ("end without an offset",
+     {**SONNET_CARD, ENDS_AT: "2026-03-13T17:19:01"}, [ENDS_AT]),
+    ("end not a time", {**SONNET_CARD, ENDS_AT: "not-a-time"}, [ENDS_AT]),
 ]
 
 
@@ -457,7 +489,8 @@ def test_malformed_sonnet_declaration_is_refused_everywhere(
     """Detects a half-declared 200K tier that prices silently at its base card
     in the cost kernel or the cache report, or that the shape check lets into
     the table (#930 A6). The request is short, so nothing but the declaration
-    can refuse it."""
+    can refuse it. The dated rows detect an end that no comparison could use,
+    which would decide a month of Claude 4.6 amounts by accident (#1231 A6)."""
     problems = pricing.claude_whole_request_declaration_problems(card)
     words = set(" ".join(problems).replace(",", " ").split())
     assert not set(named) - words, problems
@@ -466,15 +499,15 @@ def test_malformed_sonnet_declaration_is_refused_everywhere(
         for p in pc.check_table_shapes({SONNET: card}, {}, set())}
 
     with pytest.raises(ValueError, match="malformed whole-request"):
-        pricing._select_claude_request_card(
-            card, input_tokens=1, cache_creation_tokens=0,
-            cache_read_tokens=0)
+        select(card, input_tokens=1, cache_creation_tokens=0,
+               cache_read_tokens=0)
     monkeypatch.setitem(pricing.CLAUDE_MODEL_PRICING, SONNET, card)
     with pytest.raises(ValueError, match="malformed whole-request"):
         cost(SONNET, input_tokens=1)
     with pytest.raises(ValueError, match="malformed whole-request"):
         crk._compute_entry_cache_dollars(
-            SONNET, 0, 1, input_tokens=1, pricing={SONNET: card})
+            SONNET, 0, 1, input_tokens=1, pricing={SONNET: card},
+            request_at=None)
 
 
 def test_zero_base_rate_is_not_a_declaration_problem():
@@ -485,3 +518,91 @@ def test_zero_base_rate_is_not_a_declaration_problem():
     # Without a tier, a missing base rate is the shape check's, not this one's.
     assert pricing.claude_whole_request_declaration_problems(
         _without(SONNET_FLAT, "output_cost_per_token")) == []
+
+
+# --- #1231: Claude 4.6, whole request over 200,000 until 13 March 2026 -------
+
+OPUS_46 = dict(i=5e-06, o=2.5e-05, w5=6.25e-06, r=5e-07)
+OPUS_46_LONG = dict(i=1e-05, o=3.75e-05, w5=1.25e-05, r=1e-06)
+CLAUDE_46 = {
+    "claude-opus-4-6": (OPUS_46, OPUS_46_LONG),
+    "claude-opus-4-6-20260205": (OPUS_46, OPUS_46_LONG),
+    "claude-sonnet-4-6": (SONNET_BASE, SONNET_HIGH),
+}
+
+
+@pytest.mark.parametrize("model", CLAUDE_46)
+def test_claude_46_bills_the_long_context_card_until_it_ended(model):
+    """Detects a Claude 4.6 request of early 2026 reported at about half of
+    what it cost, a later one charged the retired premium, and a request of
+    exactly 200,000 tokens charged it (#1231 A1)."""
+    base, long = CLAUDE_46[model]
+    for inp, at, card in ((100_000, BEFORE_END, base),
+                          (100_001, BEFORE_END, long),
+                          (100_000, AT_END, base), (100_001, AT_END, base)):
+        got = cost(model, request_at=at, input_tokens=inp,
+                   cache_creation_tokens=60_000, h=20_000,
+                   cache_read_tokens=40_000, output_tokens=1_000)
+        assert abs(got - vendor(card, inp=inp, out=1_000, cc=60_000, h=20_000,
+                                cr=40_000)) < 1e-12, (inp, at)
+
+
+@pytest.mark.parametrize("model, before, after, fast", [
+    ("claude-opus-4-6", 1.975, 1.05, 6.30),
+    ("claude-sonnet-4-6", 1.185, 0.63, None)])
+def test_claude_46_worked_example(model, before, after, fast):
+    """Detects a 250,000-token request priced per token class, and fast Opus
+    billed for long context as well: Anthropic excluded one from the other
+    (#1231 A2, A3)."""
+    usage = dict(input_tokens=150_000, cache_read_tokens=100_000,
+                 output_tokens=10_000)
+    assert abs(cost(model, request_at=BEFORE_END, **usage) - before) < 1e-12
+    assert abs(cost(model, request_at=AT_END, **usage) - after) < 1e-12
+    if fast is not None:
+        for at in (BEFORE_END, AT_END):
+            assert abs(cost(model, request_at=at, speed="fast", **usage)
+                       - fast) < 1e-12, at
+
+
+def test_claude_46_request_times_that_select_the_card():
+    """Detects a timestamp form the stores and callers really use choosing the
+    wrong card or raising: an offset, a `datetime`, a naive one (UTC), and a
+    time that is missing or unreadable, which keeps the standard card
+    (#1231 A7u). The returned premium card carries only rates."""
+    stored = pricing.CLAUDE_MODEL_PRICING["claude-opus-4-6"]
+    before = copy.deepcopy(stored)
+    long_kw = dict(input_tokens=200_001, cache_creation_tokens=0,
+                   cache_read_tokens=0)
+    end = dt.datetime(2026, 3, 13, 17, 19, 1)
+    tick = dt.timedelta(microseconds=1)
+    east = dt.timezone(dt.timedelta(hours=2))
+    for at in (None, "", "not-a-time", AT_END, "2026-03-13T17:19:01+00:00",
+               "2026-03-13T19:19:01+02:00", end,
+               end.replace(tzinfo=dt.timezone.utc),
+               end.replace(tzinfo=dt.timezone.utc).astimezone(east)):
+        assert select(stored, request_at=at, **long_kw) is stored, at
+    for at in (BEFORE_END, "2026-03-13T19:19:00.999999+02:00", end - tick,
+               (end - tick).replace(tzinfo=dt.timezone.utc),
+               (end - tick).replace(tzinfo=dt.timezone.utc).astimezone(east)):
+        assert select(stored, request_at=at, **long_kw) == {
+            "input_cost_per_token": 1e-05,
+            "output_cost_per_token": 3.75e-05,
+            "cache_creation_input_token_cost": 1.25e-05,
+            "cache_read_input_token_cost": 1e-06,
+        }, at
+    assert select(stored, request_at=BEFORE_END, speed="fast",
+                  **long_kw) is stored
+    assert stored == before
+    # A card with no end keeps its tier at every time and speed.
+    sonnet_45 = pricing.CLAUDE_MODEL_PRICING[SONNET]
+    for at, speed in ((AT_END, None), (None, None), (AT_END, "fast")):
+        assert select(sonnet_45, request_at=at, speed=speed,
+                      **long_kw)["input_cost_per_token"] == 6e-06
+
+
+def test_dated_tier_is_declared_on_the_three_claude_46_cards_only():
+    """Detects the premium reaching a model Anthropic never charged it on, or
+    one of the two Opus 4.6 names left at the flat card (#1231 §3)."""
+    dated = {m: c[ENDS_AT] for m, c in pricing.CLAUDE_MODEL_PRICING.items()
+             if ENDS_AT in c}
+    assert dated == dict.fromkeys(CLAUDE_46, AT_END)

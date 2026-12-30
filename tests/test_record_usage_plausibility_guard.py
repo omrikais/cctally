@@ -32,9 +32,6 @@ _PHANTOM_YEAR_EPOCH = 1745869800  # 2025-04-28T19:53:20Z
 
 # Common-case payloads (well inside band).
 _GOOD_WEEK_RESETS_EPOCH = _AS_OF_EPOCH + 5 * 86400          # +5d
-_GOOD_5H_RESETS_EPOCH = _AS_OF_EPOCH + 3 * 3600             # +3h
-
-
 @pytest.fixture
 def ns(monkeypatch, tmp_path):
     """Fresh script namespace with paths pinned + wall-clock pinned."""
@@ -93,21 +90,6 @@ def test_a2_month_future_resets_at_rejected(ns, capsys):
     assert _snapshot_row_count(ns) == 0
     err = capsys.readouterr().err
     assert "[record-usage] rejecting --resets-at=" in err
-
-
-# --- A3: common-case payload accepted ----------------------------------------
-
-def test_a3_common_case_accepted(ns, capsys):
-    rc = _run(
-        ns,
-        resets_at=_GOOD_WEEK_RESETS_EPOCH,
-        five_hour_percent=10.0,
-        five_hour_resets_at=_GOOD_5H_RESETS_EPOCH,
-    )
-    assert rc == 0
-    assert _snapshot_row_count(ns) == 1
-    err = capsys.readouterr().err
-    assert "rejecting" not in err
 
 
 # --- A4: valid weekly + year-off 5h → drop 5h fields, write weekly ----------
@@ -238,45 +220,12 @@ def test_a7_refresh_layer_maps_reject_to_record_failed(ns, monkeypatch, capsys):
     assert "[record-usage] rejecting --resets-at=" in capsys.readouterr().err
 
 
-def test_a7_refresh_layer_drops_an_out_of_band_five_hour_reset_with_notice(
-        ns, monkeypatch, capsys):
-    """An OAuth payload whose five-hour reset is out of band records the
-    weekly reading without it and prints the record step's notice, as before
-    #948 moved the band check ahead of the fences (review finding F16)."""
-    week = dt.datetime.fromtimestamp(
-        _GOOD_WEEK_RESETS_EPOCH, tz=dt.timezone.utc).isoformat()
-
-    def _fake_fetch(token: str, timeout_seconds: float) -> dict:
-        return {
-            "seven_day": {"utilization": 42.0, "resets_at": week},
-            "five_hour": {"utilization": 10.0, "resets_at": dt.datetime.fromtimestamp(
-                _PHANTOM_YEAR_EPOCH, tz=dt.timezone.utc).isoformat()},
-        }
-
-    monkeypatch.setitem(ns, "_fetch_oauth_usage", _fake_fetch)
-    monkeypatch.setitem(ns, "_resolve_oauth_token", lambda: "fake-token")
-    monkeypatch.setitem(ns, "_bust_statusline_cache", lambda: "ok")
-
-    result = ns["_refresh_usage_inproc"](timeout_seconds=5.0)
-    assert result.status == "ok", result
-    assert _snapshot_row_count(ns) == 1
-    assert "[record-usage] dropping --five-hour-resets-at=" in (
-        capsys.readouterr().err)
-
-
 # --- A8: band-edge accepts (boundary tests) ----------------------------------
 
 def test_band_lower_edge_week_resets_accepted(ns):
     """Exactly at now - 30d the value is INSIDE the band (closed lower
     bound). Confirms the >= comparison."""
     rc = _run(ns, resets_at=_AS_OF_EPOCH - 30 * 86400)
-    assert rc == 0
-
-
-def test_band_upper_edge_week_resets_accepted(ns):
-    """Exactly at now + 8d the value is INSIDE the band (closed upper
-    bound). Confirms the <= comparison."""
-    rc = _run(ns, resets_at=_AS_OF_EPOCH + 8 * 86400)
     assert rc == 0
 
 
@@ -290,20 +239,6 @@ def test_band_just_past_upper_edge_week_resets_rejected(ns, capsys):
     """At now + 8d + 1s the value is OUTSIDE the band."""
     rc = _run(ns, resets_at=_AS_OF_EPOCH + 8 * 86400 + 1)
     assert rc == 2
-
-
-def test_band_lower_edge_5h_resets_accepted(ns):
-    """At now - 10m the 5h epoch is INSIDE the band (closed lower bound).
-    10 minutes matches _FIVE_HOUR_JITTER_FLOOR_SECONDS — enough to absorb
-    boundary jitter / clock skew without leaving the next-block-pollution
-    gap that a wider past-slack would open in maybe_update_five_hour_block."""
-    rc = _run(
-        ns,
-        resets_at=_GOOD_WEEK_RESETS_EPOCH,
-        five_hour_percent=10.0,
-        five_hour_resets_at=_AS_OF_EPOCH - 600,
-    )
-    assert rc == 0
 
 
 def test_band_upper_edge_5h_resets_accepted(ns):

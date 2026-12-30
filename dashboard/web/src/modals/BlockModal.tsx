@@ -16,6 +16,11 @@ import type { BlockDetail } from '../types/envelope';
 // while-revalidate semantics, 404-grace, bound-id stability, and the
 // `data == null` interrupt-and-retry guard. See SessionModal for the
 // canonical comments — this file repeats only the load-bearing ones.
+//
+// #1168: the block can also stop matching the listing it was opened from
+// (409). What was loaded then stays, without the parts that look live, under
+// a note that says so, until a later answer replaces it.
+const STALE_BLOCK = "This block's details no longer match the listing. Check the updated Blocks panel.";
 
 function useGeneratedAt(): string {
   return useSyncExternalStore(
@@ -51,20 +56,30 @@ function fmtWindow(start: string, end: string, ctx: FmtCtx): string {
 export function BlockModal() {
   const startAt = useSyncExternalStore(subscribeStore,
                                         () => getState().openBlockStartAt);
+  const blockKey = useSyncExternalStore(subscribeStore,
+                                         () => getState().openBlockKey);
+  // The start and the listing's key together identify the block.
+  const url = startAt
+    ? `/api/block/${encodeURIComponent(startAt)}${
+      blockKey ? `?key=${encodeURIComponent(blockKey)}` : ''}`
+    : null;
   const generatedAt = useGeneratedAt();
   const display = useDisplayTz();
   const ctx: FmtCtx = { tz: display.resolvedTz, offsetLabel: display.offsetLabel };
   const [data, setData] = useState<BlockDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
+  // The snapshot instant of the last successful answer.
+  const [loadedAt, setLoadedAt] = useState('');
   const lastResolvedIdRef = useRef<string | null>(null);
   const consecutive404Ref = useRef(false);
   const resolvedIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    resolvedIdRef.current = startAt ?? null;
+    resolvedIdRef.current = url;
     consecutive404Ref.current = false;
-  }, [startAt]);
+  }, [url]);
 
   useEffect(() => {
     const id = resolvedIdRef.current;
@@ -82,10 +97,11 @@ export function BlockModal() {
     if (isInitialFetch) {
       setLoading(true);
       setError(null);
+      setStale(false);
       setData(null);
     }
     const ctl = new AbortController();
-    fetch(`/api/block/${encodeURIComponent(id)}`, { signal: ctl.signal })
+    fetch(id, { signal: ctl.signal })
       .then(async (r) => {
         if (r.status === 404) {
           if (isInitialFetch || consecutive404Ref.current) {
@@ -96,10 +112,22 @@ export function BlockModal() {
           consecutive404Ref.current = true;
           return;
         }
+        if (r.status === 409) {
+          consecutive404Ref.current = false;
+          if (isInitialFetch) {
+            setLoading(false);
+            setError(STALE_BLOCK);
+          } else {
+            setStale(true);
+          }
+          return;
+        }
         if (!r.ok) throw new Error('HTTP ' + r.status);
         const json = (await r.json()) as BlockDetail;
         consecutive404Ref.current = false;
         setData(json);
+        setLoadedAt(generatedAt);
+        setStale(false);
         setError(null);
         setLoading(false);
       })
@@ -112,7 +140,7 @@ export function BlockModal() {
         }
       });
     return () => ctl.abort();
-  }, [startAt, generatedAt]);
+  }, [url, generatedAt]);
 
   const title = data ? (
     <>
@@ -141,7 +169,14 @@ export function BlockModal() {
         ) : null}
         {error ? <div className="modal-error">{error}</div> : null}
         {!loading && !error && data
-          ? <BlockContent detail={data} generatedAt={generatedAt} ctx={ctx} />
+          ? (
+            <BlockContent
+              detail={data}
+              stale={stale}
+              generatedAt={stale ? loadedAt : generatedAt}
+              ctx={ctx}
+            />
+          )
           : null}
       </section>
     </Modal>
@@ -149,10 +184,11 @@ export function BlockModal() {
 }
 
 function BlockContent({
-  detail, generatedAt, ctx,
+  detail, stale, generatedAt, ctx,
 }: {
-  detail: BlockDetail; generatedAt: string; ctx: FmtCtx;
+  detail: BlockDetail; stale: boolean; generatedAt: string; ctx: FmtCtx;
 }) {
+  const live = detail.is_active && !stale;
   // The note describes the retained headline/token facts, independently of
   // whether the block is currently active. Active retained blocks can expose
   // computed projection detail beside those frozen figures, so the note is
@@ -164,8 +200,11 @@ function BlockContent({
 
   return (
     <div className="modal-content">
+      {stale ? (
+        <p className="mblock-stale-note" role="status">{STALE_BLOCK}</p>
+      ) : null}
       <div className="m-chipstrip">
-        {detail.is_active ? (
+        {live ? (
           <span className="m-pill accent-green">● Active</span>
         ) : null}
         {detail.anchor === 'heuristic' ? (
@@ -181,7 +220,7 @@ function BlockContent({
         </span>
       </div>
 
-      <div className={'m-hero ' + (detail.is_active ? 'cols-4' : 'cols-3')}>
+      <div className={'m-hero ' + (live ? 'cols-4' : 'cols-3')}>
         <div
           className="m-kv kv-cost"
           role="group"
@@ -221,7 +260,7 @@ function BlockContent({
             <div className="lbl">Total tokens</div>
           </div>
         </div>
-        {detail.is_active ? (
+        {live ? (
           <div className="m-kv kv-proj">
             <svg className="icon" aria-hidden="true">
               <use href="/static/icons.svg#crystal-ball" />
@@ -245,7 +284,9 @@ function BlockContent({
 
       <BlockCostNote text={costNote} />
 
-      <BlockTimeline detail={detail} />
+      <BlockTimeline
+        detail={stale ? { ...detail, is_active: false, projection: null } : detail}
+      />
 
       <h3 className="m-sec sec-tok">
         <svg className="icon" aria-hidden="true">
@@ -329,7 +370,7 @@ function BlockContent({
         </>
       ) : null}
 
-      {detail.is_active && detail.burn_rate && detail.projection ? (
+      {live && detail.burn_rate && detail.projection ? (
         <>
           <h3 className="m-sec sec-burn">
             <svg className="icon" aria-hidden="true">

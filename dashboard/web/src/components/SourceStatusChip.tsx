@@ -4,7 +4,9 @@ import { useSnapshot } from '../hooks/useSnapshot';
 import { useAccountScope } from '../hooks/useScopedSnapshot';
 import { useClaudeWeek } from '../hooks/useClaudeWeek';
 import { resolveSourceView } from '../store/sourceView';
-import { combinedPresentation, warningForSource } from '../lib/sourceGating';
+import {
+  combinedPresentation, isOrdinaryPartial, isOrdinaryWarning, warningForSource,
+} from '../lib/sourceGating';
 import { hasFailedRead } from '../lib/dashboardPresentation';
 import type { AllSourceData, SourceEntry } from '../types/envelope';
 
@@ -28,8 +30,11 @@ export function SourceStatusChip() {
   if (sview.hydrating || entry == null) return null;
 
   const noSuccessYet = entry.last_success_at == null;
-  const degraded = entry.availability === 'partial' || entry.availability === 'unavailable';
-  const warning = warningForSource(entry.warnings);
+  const degraded = !isOrdinaryPartial(env, active)
+    && (entry.availability === 'partial' || entry.availability === 'unavailable');
+  // A fault outranks a note that some calls have no price (#1146).
+  const warning = warningForSource(entry.warnings.filter((w) => !isOrdinaryWarning(w)))
+    ?? warningForSource(entry.warnings);
   const stale = entry.freshness === 'stale';
   // #556 S1 §4.4 — on the All selection the combined figure's own state comes
   // from the one authoritative predicate, never from `entry.freshness` (a
@@ -95,6 +100,7 @@ const WARNING_DOMAIN_LABELS: Record<string, string> = {
   monthly: 'Monthly unavailable',
   sessions: 'Sessions unavailable',
   projects: 'Projects unavailable',
+  accounting: 'Usage unavailable',
   quota: 'Quota unavailable',
   budget: 'Budget unavailable',
   forensics: 'Forensics unavailable',
@@ -110,6 +116,8 @@ const WARNING_DOMAIN_LABELS: Record<string, string> = {
 
 function conciseWarningLabel(domain: string | undefined, code?: string): string {
   if (domain === 'projects' && code === 'codex_metadata_incomplete') return 'Projects partial';
+  if (code === 'antigravity_not_read') return 'Not read yet';
+  if (code === 'antigravity_coverage_incomplete') return 'Usage partial';
   // #556 S1 §4.2 — the `combined_totals_stale` mapping is gone with the code
   // itself. The server can no longer emit it, and the combined figure's state
   // now reaches this chip through `combinedPresentation` above.

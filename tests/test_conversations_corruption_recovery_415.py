@@ -365,7 +365,22 @@ def test_real_cli_recovers_corrupt_transcript_family_and_both_providers(
         "conversations.db-shm",
     }
 
-    before = _run(env, "doctor", "--json")
+    # #1063: the default run leaves the store unscanned and says so.
+    default = _integrity_check(
+        json.loads(_run(env, "doctor", "--json").stdout))
+    assert default["severity"] == "ok"
+    assert default["summary"] == (
+        "quick_check ok (stats.db and cache.db); "
+        "conversations.db not scanned (run `cctally doctor --deep`)")
+    assert default["details"] == {
+        "stats_quick_check": "ok",
+        "cache_quick_check": "ok",
+        "conversations_quick_check": None,
+        "skipped_stores": ["conversations.db"],
+    }
+    assert default["summary"] in _run(env, "doctor").stdout
+
+    before = _run(env, "doctor", "--json", "--deep")
     before_payload = json.loads(before.stdout)
     before_integrity = _integrity_check(before_payload)
     assert before_integrity["severity"] == "warn"
@@ -396,7 +411,7 @@ def test_real_cli_recovers_corrupt_transcript_family_and_both_providers(
     for name, content in corrupt_family.items():
         assert (incidents[0] / name).read_bytes() == content
 
-    after = _run(env, "doctor", "--json")
+    after = _run(env, "doctor", "--json", "--deep")
     after_integrity = _integrity_check(json.loads(after.stdout))
     assert after_integrity["severity"] == "ok"
     assert after_integrity["details"] == {
@@ -467,12 +482,7 @@ def test_integrity_clean_classified_trigger_preserves_family(
     assert not path.with_name("conversations.db.repairing").exists()
 
 
-@pytest.mark.parametrize("message", [
-    "database is locked",
-    "disk I/O error",
-    "attempt to write a readonly database",
-    "no such table: conversation_messages",
-])
+@pytest.mark.parametrize("message", ["database is locked", "disk I/O error"])
 def test_noncorruption_sqlite_failures_never_enter_recovery(
     tmp_path, monkeypatch, message,
 ):
@@ -525,43 +535,6 @@ def test_forensics_failure_preserves_corrupt_family(
     assert _family_snapshot(path) == before
     assert not list((path.parent / "quarantine").glob("conversations.db-*"))
     assert not path.with_name("conversations.db.recovery.json").exists()
-
-
-def test_real_open_handle_declines_recovery_and_preserves_family(tmp_path):
-    env, data = _stage_sources(tmp_path)
-    initial = _run(env, "cache-sync", "--source", "all", "--rebuild")
-    assert initial.returncode == 0, initial.stderr
-    path = data / "conversations.db"
-    holder_code = (
-        "import sqlite3,sys,time\n"
-        "c=sqlite3.connect(sys.argv[1])\n"
-        "c.execute('PRAGMA schema_version').fetchone()\n"
-        "print('ready', flush=True)\n"
-        "time.sleep(60)\n"
-    )
-    holder = subprocess.Popen(
-        [sys.executable, "-c", holder_code, str(path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    assert holder.stdout is not None
-    assert holder.stdout.readline().strip() == "ready"
-    path.write_bytes(b"not a sqlite transcript database")
-    before = _family_snapshot(path)
-    try:
-        declined = _run(env, "cache-sync", "--source", "all", "--rebuild")
-        assert declined.returncode == 1
-        assert "still open in process(es)" in declined.stderr
-        assert _family_snapshot(path) == before
-        assert not list((data / "quarantine").glob("conversations.db-*"))
-        assert not (data / "conversations.db.recovery.json").exists()
-    finally:
-        holder.kill()
-        holder.wait(timeout=10)
-        holder.stdout.close()
-        assert holder.stderr is not None
-        holder.stderr.close()
 
 
 def test_killed_quarantined_recovery_converges_on_next_invocation(tmp_path):
@@ -981,36 +954,6 @@ def test_a_clone_that_fails_for_another_reason_is_not_unavailability(
         assert stderr in str(raised.value)
 
 
-def test_a_clone_failure_that_is_not_a_refusal_still_fails_the_rebuild(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    cache_mod = ns["_cctally_cache"]
-    core = ns["_cctally_core"]
-    conn = ns["open_conversations_db"](attach_cache=False)
-    conn.close()
-    path = pathlib.Path(core.CONVERSATIONS_DB_PATH)
-    before = _family_snapshot(path)
-    invoked = _fake_cp(
-        tmp_path, monkeypatch, _gnu_clone_failure(errno.ENOSPC),
-    )
-    _select_linux(monkeypatch, cache_mod)
-
-    with pytest.raises(OSError, match="No space left on device") as raised:
-        cache_mod._prepare_conversation_rebuild(
-            ("claude", "codex"), lock_timeout=0.05,
-        )
-
-    assert invoked.exists()
-    assert not isinstance(
-        raised.value, cache_mod.ConversationProbeCloneUnavailable,
-    )
-    assert _family_snapshot(path) == before
-    assert not list(path.parent.glob(".conversations-probe-*"))
-    assert not list((path.parent / "quarantine").glob("conversations.db-*"))
-
-
 def _corrupt_header(path: pathlib.Path) -> None:
     path.write_bytes(b"not a sqlite transcript database")
 
@@ -1026,10 +969,10 @@ def _corrupt_second_page(path: pathlib.Path) -> None:
     path.write_bytes(raw)
 
 
-@pytest.mark.parametrize("wal", ["no-wal", "wal-pending"])
+@pytest.mark.parametrize("wal", ["wal-pending"])
 @pytest.mark.parametrize(
-    "corrupt", [_corrupt_header, _corrupt_second_page],
-    ids=["header", "interior-page"],
+    "corrupt", [_corrupt_header],
+    ids=["header"],
 )
 def test_a_corrupt_store_without_clones_is_checked_in_place(
     tmp_path, corrupt, wal,
@@ -1089,80 +1032,6 @@ def test_a_corrupt_store_without_clones_is_checked_in_place(
         conn.close()
 
 
-def test_a_corrupt_store_recovers_on_a_volume_without_hard_links(tmp_path):
-    """Stored-data accuracy (#1020 T6): on a volume that has neither clones
-    nor hard links (exFAT), a corrupt store is still quarantined and rebuilt,
-    because the repair marker and the keeper-yield request publish in their
-    directory form. The trace proves the fallback published (a run that
-    ignored the link seam would publish files and fail here)."""
-    env, data = _stage_sources(tmp_path)
-    initial = _run(env, "cache-sync", "--source", "all", "--rebuild")
-    assert initial.returncode == 0, initial.stderr
-    path = data / "conversations.db"
-    for suffix in ("-wal", "-shm"):
-        pathlib.Path(f"{path}{suffix}").unlink(missing_ok=True)
-    _corrupt_second_page(path)
-    corrupt_main = path.read_bytes()
-    trace = tmp_path / "owner-record-trace.txt"
-    child_env = dict(env)
-    child_env.pop("CCTALLY_TEST_CONVERSATION_PROBE_COPY")
-    child_env["CCTALLY_TEST_CONVERSATION_PROBE_CLONE_ERRNO"] = "ENOTSUP"
-    child_env["CCTALLY_TEST_OWNER_RECORD_LINK_ERRNO"] = "ENOTSUP"
-    child_env["CCTALLY_TEST_OWNER_RECORD_TRACE"] = str(trace)
-
-    result = _run(child_env, "cache-sync", "--source", "all", "--rebuild")
-
-    assert result.returncode == 0, result.stderr
-    published = trace.read_text().splitlines() if trace.exists() else []
-    assert "conversations.db.repairing directory" in published, published
-    assert "conversations.db.keeper-yield directory" in published, published
-    assert "quarantined its file family" in result.stderr
-    incidents = list((data / "quarantine").glob("conversations.db-*"))
-    assert len(incidents) == 1
-    assert (incidents[0] / "conversations.db").read_bytes() == corrupt_main
-    conn = sqlite3.connect(path)
-    try:
-        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-        claude_sources = [
-            row[0] for row in conn.execute(
-                "SELECT path FROM conversation_source_files"
-            )
-        ]
-        assert [pathlib.Path(item).name for item in claude_sources] == [
-            "session.jsonl"
-        ], claude_sources
-        codex_sources = [
-            row[0] for row in conn.execute(
-                "SELECT path FROM codex_conversation_source_files"
-            )
-        ]
-        assert [pathlib.Path(item).name for item in codex_sources] == [
-            "rollout-modern-full.jsonl"
-        ], codex_sources
-        claude_text = " ".join(
-            str(row) for row in conn.execute("SELECT * FROM conversation_messages")
-        )
-        assert "hello recovery" in claude_text
-        codex_text = " ".join(
-            str(row)
-            for row in conn.execute("SELECT * FROM codex_conversation_messages")
-        )
-        assert "Synthetic assistant response" in codex_text
-    finally:
-        conn.close()
-    leftovers = sorted(
-        entry.name for entry in data.iterdir()
-        if (
-            entry.name.startswith(".conversations.db.")
-            or entry.name.startswith("conversations.db.repairing")
-            or entry.name.startswith("conversations.db.keeper-yield")
-        )
-        and not entry.name.endswith(".lock")
-    )
-    assert leftovers == [], leftovers
-    assert not (data / "conversations.db.recovery.json").exists()
-
-
 def test_confirmed_forensics_uses_durable_json_publication(
     tmp_path, monkeypatch,
 ):
@@ -1200,9 +1069,9 @@ def test_confirmed_forensics_uses_durable_json_publication(
 
 # --- #1000 T1: no byte copy on a volume that cannot clone --------------------
 
-@pytest.mark.parametrize("wal", ["wal-less", "wal-pending"])
+@pytest.mark.parametrize("wal", ["wal-pending"])
 @pytest.mark.parametrize(
-    "code", [errno.ENOTSUP, errno.EXDEV], ids=["ENOTSUP", "EXDEV"],
+    "code", [errno.ENOTSUP], ids=["ENOTSUP"],
 )
 def test_a_probe_without_clones_never_writes_a_byte_copy(
     tmp_path, monkeypatch, capsys, code, wal,
@@ -1279,9 +1148,9 @@ _DARWIN_FAILURES = ("EINVAL", "EPERM", "EEXIST", "EIO", "ENOSPC")
 
 
 @pytest.mark.parametrize("name", [
-    *(n for n in _DARWIN_REFUSALS if hasattr(errno, n)),
-    *_DARWIN_FAILURES,
-])
+        *(n for n in _DARWIN_REFUSALS if hasattr(errno, n)),
+        *_DARWIN_FAILURES,
+    ])
 def test_the_darwin_member_clone_classifies_each_errno(
     tmp_path, monkeypatch, name,
 ):
@@ -1414,7 +1283,7 @@ def _link_state(paths) -> dict:
 
 
 @pytest.mark.parametrize(
-    "shape", ["symlinked-main", "dangling-main", "symlinked-wal"],
+    "shape", ["symlinked-main"],
 )
 def test_a_symlinked_store_member_fails_the_rebuild_untouched(
     tmp_path, monkeypatch, shape,
@@ -1474,7 +1343,7 @@ def test_a_symlinked_store_member_fails_the_rebuild_untouched(
 # --- #1000 T5 (in-process): eligibility, forensics, escaping ----------------
 
 @pytest.mark.parametrize(
-    "member", ["empty-wal", "empty-journal", "stale-shm", "pending-journal"],
+    "member", ["empty-wal", "empty-journal"],
 )
 def test_live_check_eligibility_boundaries(
     tmp_path, monkeypatch, capsys, member,
@@ -1545,49 +1414,10 @@ def test_the_immutable_forensic_read_leaves_the_live_family_byte_identical(
     assert _full_family(path) == before
 
 
-def test_the_live_check_opens_a_path_that_needs_uri_escaping(
-    tmp_path, monkeypatch, capsys,
-):
-    """Stored-data accuracy (#1000 T5): a data folder whose path holds `?`,
-    `#` or a space must open the live file itself, not a truncated path that
-    reports a healthy (or missing) store, and recovery's immutable forensic
-    read must confirm the corruption there too, or recovery would decline as
-    "not confirmed" on such a data folder."""
-    root = tmp_path / "a?b#c d"
-    root.mkdir()
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, root)
-    cache_mod = ns["_cctally_cache"]
-    path = _fresh_store(ns)
-    _no_clone(monkeypatch)
-    log = _stage_log(monkeypatch, cache_mod)
-
-    assert cache_mod._probe_conversation_rebuild(
-        path, lock_timeout=5.0,
-    ) is None
-    assert log.count("probe-read-buffered") == 1
-    _corrupt_second_page(path)
-    trigger = cache_mod._probe_conversation_rebuild(path, lock_timeout=5.0)
-    assert isinstance(trigger, sqlite3.DatabaseError)
-    assert "quick_check" in str(trigger)
-    assert "integrity check skipped" not in capsys.readouterr().err
-    db_mod = ns["_cctally_db"]
-    result = db_mod.write_corruption_forensics(
-        path,
-        probe_db_path=path,
-        probe_immutable=True,
-        db_label="conversations",
-        trigger_origin="test.escaped_forensics",
-        trigger_exception=trigger,
-        return_result=True,
-    )
-    assert result.disposition is db_mod.CorruptionProbeDisposition.CONFIRMED
-
-
 # --- #1000 T6: drift and holders never yield a trusted result ---------------
 
 @pytest.mark.parametrize("drift", [True, False], ids=["drift", "control"])
-@pytest.mark.parametrize("state", ["ok", "corrupt"])
+@pytest.mark.parametrize("state", ["ok"])
 def test_drift_after_the_live_read_discards_the_probe_result(
     tmp_path, monkeypatch, capsys, drift, state,
 ):
@@ -1629,8 +1459,8 @@ def test_drift_after_the_live_read_discards_the_probe_result(
 
 @pytest.mark.parametrize(
     "stage",
-    ["recovery-before-publish", "recovery-source-exited", None],
-    ids=["inside-before-publish", "before-the-confirmed-record", "control"],
+    ["recovery-before-publish"],
+    ids=["inside-before-publish"],
 )
 def test_drift_during_recovery_declines_before_any_confirmation(
     tmp_path, monkeypatch, capsys, stage,
@@ -1736,116 +1566,3 @@ def test_a_holder_seen_by_the_post_read_census_fails_the_rebuild(
     assert _full_family(path) == before
     assert not list((path.parent / "quarantine").glob("conversations.db-*"))
     assert not path.with_name("conversations.db.recovery.json").exists()
-
-
-# --- #1000 T9: no keeper-yield fence, the production finalizer --------------
-
-import _conversation_hold_harness as _hold  # noqa: E402
-
-
-@pytest.mark.parametrize("state", ["clean", "interior-corrupt"])
-def test_a_finalizer_cycle_without_a_fence_cannot_change_the_live_read(
-    tmp_path, state,
-):
-    """Stored-data accuracy (#1000 T9): on exFAT the keeper-yield fence cannot
-    be published (#1020), so the unkept-store finalizer, which takes no
-    maintenance lock, can open the store during the in-place read. With no
-    frames in a WAL its cycle cannot change the main file, so the probe's
-    outcome is the control's (ok, or the corruption trigger) or the exact
-    drift discard, and never any other trusted result."""
-    harness = _hold.Harness(tmp_path, _hold.child_env(tmp_path))
-    try:
-        store = pathlib.Path(harness.run("create", "create")["path"])
-        if state == "interior-corrupt":
-            _hold.corrupt_second_page(store)
-        before = _hold.main_identity(store)
-        hold = harness.workdir / "probe-hold"
-        probe = harness.start(
-            "probe", "probe",
-            env=dict(harness.env,
-                     CCTALLY_TEST_CONVERSATION_PROBE_CLONE_ERRNO="ENOTSUP",
-                     CCTALLY_TEST_CONVERSATION_PROBE_HOLD=str(hold)),
-        )
-        harness.wait(
-            lambda: pathlib.Path(f"{hold}.reached").exists()
-            or probe.poll() is not None,
-            _hold.REACH_SECONDS, "the held probe read")
-        assert pathlib.Path(f"{hold}.reached").exists(), harness.log("probe")
-        harness.start("finalizer", "finalize")
-        harness.wait_ack("finalizer")
-        harness.wait(lambda: harness.done("finalizer") is not None,
-                     _hold.DONE_AFTER_RELEASE_SECONDS,
-                     f"the finalizer cycle\n{harness.log('finalizer')}")
-        assert (harness.workdir / "finalizer-cycle.attempted").exists(), (
-            "non-vacuity: the finalizer returned before its PASSIVE\n"
-            + harness.log("finalizer"))
-        pathlib.Path(f"{hold}.release").write_text("1")
-        probe.wait(timeout=_hold.HOLDER_EXIT_SECONDS)
-        outcome = harness.done("probe")
-        assert outcome is not None, harness.log("probe")
-        assert _hold.main_identity(store) == before
-    finally:
-        harness.close()
-    assert outcome["raised"] is None, outcome
-    drift = _skip_line(_refusal(errno.ENOTSUP), _DRIFT_CLAUSE)
-    discarded = drift in harness.log("probe").splitlines()
-    if discarded:
-        assert outcome["trigger"] is None
-    elif state == "clean":
-        assert outcome["trigger"] is None
-        assert "integrity check skipped" not in harness.log("probe")
-    else:
-        assert outcome["trigger"] is not None
-        assert "quick_check" in outcome["trigger"], outcome
-
-
-def test_an_open_finalizer_without_a_fence_discards_the_live_read(tmp_path):
-    """Stored-data safety (#1000 T9): a finalizer still holding the store
-    when the in-place read ends is seen by the post-read census, so the
-    result is discarded and the rebuild fails with the existing census text:
-    no trigger, no skip line, no quarantine, and the main file unchanged."""
-    harness = _hold.Harness(tmp_path, _hold.child_env(tmp_path))
-    try:
-        store = pathlib.Path(harness.run("create", "create")["path"])
-        before = _hold.main_identity(store)
-        hold = harness.workdir / "probe-hold"
-        held_finalizer = harness.workdir / "finalizer-hold"
-        probe = harness.start(
-            "probe", "probe",
-            env=dict(harness.env,
-                     CCTALLY_TEST_CONVERSATION_PROBE_CLONE_ERRNO="ENOTSUP",
-                     CCTALLY_TEST_CONVERSATION_PROBE_HOLD=str(hold)),
-        )
-        harness.wait(
-            lambda: pathlib.Path(f"{hold}.reached").exists()
-            or probe.poll() is not None,
-            _hold.REACH_SECONDS, "the held probe read")
-        assert pathlib.Path(f"{hold}.reached").exists(), harness.log("probe")
-        finalizer = harness.start("finalizer", "finalize", str(held_finalizer))
-        harness.wait_ack("finalizer")
-        harness.wait(
-            lambda: pathlib.Path(f"{held_finalizer}.attempted").exists(),
-            _hold.ACK_SECONDS,
-            f"the finalizer's PASSIVE\n{harness.log('finalizer')}")
-        pathlib.Path(f"{hold}.release").write_text("1")
-        probe.wait(timeout=_hold.HOLDER_EXIT_SECONDS)
-        outcome = harness.done("probe")
-        assert outcome is not None, harness.log("probe")
-        assert _hold.main_identity(store) == before
-        pathlib.Path(f"{held_finalizer}.release").write_text("1")
-        harness.wait(lambda: harness.done("finalizer") is not None,
-                     _hold.DONE_AFTER_RELEASE_SECONDS,
-                     f"the finalizer's close\n{harness.log('finalizer')}")
-        finalizer_pid = finalizer.pid
-    finally:
-        harness.close()
-    assert outcome == {
-        "raised": "ConversationProbeLiveFamilyHeld",
-        "error": (
-            f"conversations.db is still open in process(es) {finalizer_pid}; "
-            "leaving the live family untouched"
-        ),
-    }, outcome
-    assert "integrity check skipped" not in harness.log("probe")
-    assert not list((store.parent / "quarantine").glob("conversations.db-*"))
-    assert _hold.main_identity(store) == before

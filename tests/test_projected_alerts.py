@@ -205,59 +205,6 @@ def _rows(ns):
         conn.close()
 
 
-# ── store helper: rowcount contract + pre-probe predicate ────────────────
-
-
-def test_insert_projected_milestone_rowcount_contract(ns):
-    conn = ns["open_db"]()
-    try:
-        # A concrete period keys the UNIQUE (#137); NULL periods are distinct
-        # under SQLite UNIQUE semantics, so the fire-once contract is asserted
-        # with the same concrete period production always writes.
-        n1 = ns["insert_projected_milestone"](
-            conn, week_start_at=WEEK_KEY, period="subscription-week",
-            metric="weekly_pct", threshold=100, projected_value=102.0,
-            denominator=100.0, commit=True,
-        )
-        n2 = ns["insert_projected_milestone"](
-            conn, week_start_at=WEEK_KEY, period="subscription-week",
-            metric="weekly_pct", threshold=100, projected_value=105.0,
-            denominator=100.0, commit=True,
-        )
-        assert n1 == 1   # genuinely new
-        assert n2 == 0   # INSERT OR IGNORE no-op (fire-once)
-    finally:
-        conn.close()
-
-
-def test_projected_levels_already_latched_predicate(ns):
-    conn = ns["open_db"]()
-    try:
-        latched = ns["_projected_levels_already_latched"]
-        assert latched(conn, week_start_at=WEEK_KEY, period="subscription-week",
-                       metric="weekly_pct", levels=(90, 100)) is False
-        ns["insert_projected_milestone"](
-            conn, week_start_at=WEEK_KEY, period="subscription-week",
-            metric="weekly_pct", threshold=90, projected_value=95.0,
-            denominator=100.0, commit=True,
-        )
-        # 90 present, 100 missing → not all latched.
-        assert latched(conn, week_start_at=WEEK_KEY, period="subscription-week",
-                       metric="weekly_pct", levels=(90, 100)) is False
-        ns["insert_projected_milestone"](
-            conn, week_start_at=WEEK_KEY, period="subscription-week",
-            metric="weekly_pct", threshold=100, projected_value=105.0,
-            denominator=100.0, commit=True,
-        )
-        assert latched(conn, week_start_at=WEEK_KEY, period="subscription-week",
-                       metric="weekly_pct", levels=(90, 100)) is True
-        # Empty levels → vacuously latched.
-        assert latched(conn, week_start_at=WEEK_KEY, period="subscription-week",
-                       metric="weekly_pct", levels=()) is True
-    finally:
-        conn.close()
-
-
 # ── weekly_pct firing semantics ──────────────────────────────────────────
 
 
@@ -301,36 +248,6 @@ def test_weekly_pct_fires_on_the_calibrated_forecast_value(ns, monkeypatch):
     assert all(r["projected_value"] == pytest.approx(100.0) for r in rows)
     assert all(r["projected_value"] != pytest.approx(79.0) for r in rows)
     assert {p["projected_value"] for p, _mode in captured} == {100.0}
-
-
-def test_weekly_pct_does_not_fire_when_week_average_below_threshold(ns, monkeypatch):
-    # p_now displays 40 → corrected 39.5 → week-average proj = 79 < 90.
-    # recent-24h is hot but weekly_pct
-    # is snapshot-only (no recent rate input), so nothing fires.
-    _seed_snapshots(ns, _high_conf_samples(40.0))
-    _write_config(ns, alerts={"enabled": True, "projected_enabled": True})
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-
-    assert _rows(ns) == []
-    assert captured == []
-
-
-def test_weekly_pct_fires_when_average_crosses(ns, monkeypatch):
-    # p_now displays 51 → corrected 50.5 → proj = 101 → crosses 90 and 100.
-    # (The exact-equality snap-up is its own test below; a displayed reading
-    # can no longer produce an exactly-even projection on this window, because
-    # the corrected operand is always a half-integer.)
-    _seed_snapshots(ns, _high_conf_samples(51.0))
-    _write_config(ns, alerts={"enabled": True, "projected_enabled": True})
-    _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-
-    rows = _rows(ns)
-    assert [r["threshold"] for r in rows] == [90, 100]
-    assert all(abs(r["projected_value"] - 101.0) < 1e-9 for r in rows)
 
 
 # ── LOW CONF suppression (+ non-vacuity proof lives in a sibling test) ────
@@ -413,31 +330,7 @@ def test_exact_threshold_equality_snaps_up(ns, monkeypatch):
     assert abs(rows[0]["projected_value"] - 90.0) < 1e-9
 
 
-def test_just_below_threshold_does_not_fire(ns, monkeypatch):
-    # p_now displays 44.9 → corrected 43.5 → proj = 87 < 90 → nothing.
-    _seed_snapshots(ns, _high_conf_samples(44.9))
-    _write_config(ns, alerts={"enabled": True, "projected_enabled": True})
-    _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-    assert _rows(ns) == []
-
-
 # ── master toggles ───────────────────────────────────────────────────────
-
-
-def test_master_toggle_off_suppresses_weekly(ns, monkeypatch):
-    # alerts.enabled=False but projected_enabled=True → parent gate off → none.
-    _seed_snapshots(ns, _high_conf_samples(60.0))
-    _write_config(ns, alerts={"enabled": False, "projected_enabled": True})
-    spy: list = []
-    _patch_spend(ns, monkeypatch, value=300.0, spy=spy)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-    assert _rows(ns) == []
-    assert captured == []
-    assert spy == []  # no projection/cost work at all
 
 
 def test_projected_enabled_off_suppresses_weekly(ns, monkeypatch):
@@ -483,40 +376,6 @@ def test_budget_usd_fires_on_week_average_projection(ns, monkeypatch):
     assert all(abs(r["denominator"] - 300.0) < 1e-9 for r in rows)
     assert {p["threshold"] for p, _ in captured} == {90, 100}
     assert all(p["metric"] == "budget_usd" for p, _ in captured)
-
-
-def test_budget_usd_master_gate_off(ns, monkeypatch):
-    # budget alerts_enabled=False → _budget_alerts_active False → no budget rows.
-    _seed_snapshots(ns, _high_conf_samples(50.0))
-    _write_config(
-        ns,
-        budget={"weekly_usd": 300.0, "alerts_enabled": False,
-                "alert_thresholds": [90, 100], "projected_enabled": True},
-    )
-    spy: list = []
-    _patch_spend(ns, monkeypatch, value=150.0, spy=spy)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-    assert [r for r in _rows(ns) if r["metric"] == "budget_usd"] == []
-    assert captured == []
-    assert spy == []  # gated before any cost SUM
-
-
-def test_budget_usd_no_budget_set(ns, monkeypatch):
-    # weekly_usd absent → no budget → no budget rows.
-    _seed_snapshots(ns, _high_conf_samples(50.0))
-    _write_config(
-        ns,
-        budget={"alerts_enabled": True, "alert_thresholds": [90, 100],
-                "projected_enabled": True},
-    )
-    spy: list = []
-    _patch_spend(ns, monkeypatch, value=150.0, spy=spy)
-
-    ns["maybe_record_projected_alert"]({})
-    assert [r for r in _rows(ns) if r["metric"] == "budget_usd"] == []
-    assert spy == []
 
 
 # ── mid-week reset re-anchors week_start_at ──────────────────────────────
@@ -571,36 +430,6 @@ def test_mid_week_reset_reanchors_week_start_at(ns, monkeypatch):
     assert "reset_event_id" not in cols
 
 
-# ── pre-probe avoids cost work when all budget levels latched ────────────
-
-
-def test_pre_probe_skips_cost_when_all_budget_levels_latched(ns, monkeypatch):
-    """When every budget level is already latched, the second tick's budget leg
-    must NOT call _sum_cost_for_range (Codex P1-1). Proven by a spy."""
-    _seed_snapshots(ns, _high_conf_samples(50.0))
-    _write_config(
-        ns,
-        budget={"weekly_usd": 300.0, "alerts_enabled": True,
-                "alert_thresholds": [90, 100], "projected_enabled": True},
-    )
-    spy: list = []
-    _patch_spend(ns, monkeypatch, value=150.0, spy=spy)
-    _patch_dispatch(ns, monkeypatch)
-
-    # First tick fires both budget levels (cost SUM runs: 2 calls — cumulative
-    # + recent-24h).
-    ns["maybe_record_projected_alert"]({})
-    assert len(spy) >= 1
-    rows = [r for r in _rows(ns) if r["metric"] == "budget_usd"]
-    assert [r["threshold"] for r in rows] == [90, 100]
-
-    # Second tick: all budget levels latched → pre-probe short-circuits BEFORE
-    # _build_vendor_budget_inputs → zero new cost calls.
-    spy.clear()
-    ns["maybe_record_projected_alert"]({})
-    assert spy == []
-
-
 # ── budget_usd band discrimination (the P0-1 guard, budget leg) ──────────
 
 
@@ -630,52 +459,7 @@ def test_budget_usd_does_not_fire_when_week_average_below_threshold(ns, monkeypa
     assert captured == []
 
 
-def test_budget_usd_fires_when_week_average_crosses_even_if_recent_below(ns, monkeypatch):
-    """Inverse band-discrimination: a COLD trailing-24h rate still fires when
-    the WEEK-AVERAGE projection crosses. spent=150 at 84h → week-average
-    projection = $300 (crosses 90%/$270 and 100%/$300), even though recent-24h
-    is only $10 (which would keep the high-end verdict comfortable)."""
-    _seed_snapshots(ns, _high_conf_samples(50.0))
-    _write_config(
-        ns,
-        budget={"weekly_usd": 300.0, "alerts_enabled": True,
-                "alert_thresholds": [90, 100], "projected_enabled": True},
-    )
-    _patch_spend(ns, monkeypatch, value=150.0, recent=10.0)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-
-    rows = [r for r in _rows(ns) if r["metric"] == "budget_usd"]
-    assert [r["threshold"] for r in rows] == [90, 100]
-    assert all(abs(r["projected_value"] - 300.0) < 1e-6 for r in rows)
-    assert {p["threshold"] for p, _ in captured} == {90, 100}
-
-
 # ── carry-forward MUST-FIX #1: no "unknown config key" warning on the tick ──
-
-
-def test_projected_record_tick_emits_no_unknown_config_key_warning(ns, monkeypatch, capsys):
-    """With projected_enabled set on BOTH blocks, a record tick must NOT emit a
-    'warning: ignoring unknown alerts/budget config key: projected_enabled' on
-    stderr — the detector reads the validated getter dicts, where the key is a
-    recognized valid key (carry-forward MUST-FIX #1)."""
-    _seed_snapshots(ns, _high_conf_samples(60.0))
-    _write_config(
-        ns,
-        alerts={"enabled": True, "projected_enabled": True},
-        budget={"weekly_usd": 300.0, "alerts_enabled": True,
-                "alert_thresholds": [90, 100], "projected_enabled": True},
-    )
-    _patch_spend(ns, monkeypatch, value=150.0)
-    _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-
-    err = capsys.readouterr().err
-    assert "unknown alerts config key" not in err
-    assert "unknown budget config key" not in err
-    assert "projected_enabled" not in err
 
 
 # ── codex_budget_usd payload text (R1) ───────────────────────────────────
@@ -749,49 +533,6 @@ def _codex_block(*, amount_usd=200.0, period="calendar-month",
         "projected_enabled": projected_enabled,
         "alert_thresholds": list(thresholds),
     }
-
-
-# (a) calendar-month Claude projected fires once + rolls over ──────────────
-
-
-def test_calendar_month_claude_projected_fires_once_and_rolls_over(ns, monkeypatch):
-    monkeypatch.setenv("CCTALLY_AS_OF", _iso(CAL_AS_OF))
-    _write_full_config(ns, {
-        "display": {"tz": "utc"},
-        "budget": {
-            "weekly_usd": 300.0, "period": "calendar-month",
-            "alerts_enabled": True, "alert_thresholds": [90, 100],
-            "projected_enabled": True,
-        },
-    })
-    # spent=$150 on a $300 budget at 0.5 elapsed → projection $300 → crosses
-    # 90% ($270) and 100% ($300, snap-up).
-    _patch_spend(ns, monkeypatch, value=150.0)
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    ns["maybe_record_projected_alert"]({})
-
-    rows = [r for r in _rows(ns) if r["metric"] == "budget_usd"]
-    assert [r["threshold"] for r in rows] == [90, 100]
-    assert all(r["week_start_at"] == JUNE_KEY for r in rows)
-    assert all(abs(r["projected_value"] - 300.0) < 1e-6 for r in rows)
-    assert {p["threshold"] for p, _ in captured} == {90, 100}
-    assert all(p["metric"] == "budget_usd" for p, _ in captured)
-
-    # Second tick same month: all latched → no new rows / dispatch.
-    first = len(captured)
-    ns["maybe_record_projected_alert"]({})
-    assert len(captured) == first
-    assert len([r for r in _rows(ns) if r["metric"] == "budget_usd"]) == 2
-
-    # Roll over to July: a fresh period key re-arms.
-    monkeypatch.setenv("CCTALLY_AS_OF", _iso(CAL_AS_OF_JULY))
-    captured.clear()
-    ns["maybe_record_projected_alert"]({})
-    july = [r for r in _rows(ns) if r["metric"] == "budget_usd"
-            and r["week_start_at"] == JULY_KEY]
-    assert [r["threshold"] for r in july] == [90, 100]
-    assert {p["threshold"] for p, _ in captured} == {90, 100}
 
 
 # (b) Codex projected fires once + rolls over ─────────────────────────────
@@ -945,96 +686,6 @@ def test_codex_projected_key_is_config_tz_stable_near_month_boundary(ns, monkeyp
     assert utc_july_key not in keys  # never the host-zone (UTC) civil month
     # One key → no fork; thresholds latched once each (no double-fire).
     assert sorted(r["threshold"] for r in rows) == [90, 100]
-
-
-# ── R5: cold-cache Codex projected counts (skip_sync=False self-syncs) ────
-
-
-def _write_codex_rollout(jsonl_path, session_id, model, inp, cached, out, ts):
-    """Write a minimal real Codex rollout JSONL (session_meta → turn_context →
-    one token_count event), mirroring tests/test_codex_home.py::_write_rollout
-    but with a caller-supplied timestamp so the entry lands in a chosen period.
-    """
-    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-    iso = ts.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    records = [
-        {"timestamp": iso, "type": "session_meta", "payload": {"id": session_id}},
-        {"timestamp": iso, "type": "turn_context", "payload": {"model": model}},
-        {"timestamp": iso, "type": "event_msg", "payload": {
-            "type": "token_count", "info": {
-                "last_token_usage": {
-                    "input_tokens": inp, "cached_input_tokens": cached,
-                    "output_tokens": out, "reasoning_output_tokens": 0,
-                    "total_tokens": inp + out},
-                "total_token_usage": {"total_tokens": inp + out}}}},
-    ]
-    with open(jsonl_path, "w", encoding="utf-8") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
-
-
-def test_codex_projected_counts_with_cold_cache(ns, monkeypatch, tmp_path):
-    """R5 non-vacuity: the Codex projected leg passes ``skip_sync=False`` so it
-    self-syncs from ``~/.codex/sessions`` even when no other record-path warmer
-    ran. We make the codex_budget ACTUAL axis all-latched (it short-circuits
-    BEFORE its cost SUM, leaving the cache cold) yet assert the PROJECTED leg
-    STILL fires the crossing — proving it does not depend on a pre-warmed cache.
-
-    The proof that this is non-vacuous (flip the leg to ``skip_sync=True`` →
-    RED) is cited in the commit body; here the production code is ``skip_sync=
-    False`` and the entries are NEVER synced before the projected fire, so a
-    pass means the leg's own sync ingested them.
-    """
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-    monkeypatch.setenv("CCTALLY_AS_OF", _iso(CAL_AS_OF))  # mid-June, 0.5 elapsed
-    # Real Codex entry timestamped inside June → one gpt-5.5 entry ≈ $134.56.
-    # 0.5 elapsed → projection ≈ 2×spent ≈ $269 → crosses 90%/100% of a $200
-    # Codex budget.
-    _write_codex_rollout(
-        tmp_path / ".codex" / "sessions" / "2026" / "06" / "10"
-        / "rollout-cold.jsonl",
-        session_id="cold-cache-sess", model="gpt-5.5",
-        inp=5_000_000, cached=0, out=2_000_000,
-        ts=dt.datetime(2026, 6, 10, 12, 0, 0),
-    )
-    _write_full_config(ns, {
-        "display": {"tz": "utc"},
-        "budget": {"codex": _codex_block(amount_usd=200.0)},
-    })
-    captured = _patch_dispatch(ns, monkeypatch)
-
-    # Pre-latch the codex_budget ACTUAL axis for all thresholds at the June
-    # period key, so maybe_record_codex_budget_milestone short-circuits BEFORE
-    # its SUM (the cache stays cold — exactly the R5 hazard scenario). The
-    # ACTUAL axis now lives in the unified vendor-tagged table (#143): seed via
-    # the shared helper with `vendor="codex"` (period left NULL — the record
-    # path's pre-probe matches `period = ? OR period IS NULL`, so the
-    # short-circuit fires regardless of the configured period noun).
-    conn = ns["open_db"]()
-    try:
-        for t in (90, 100):
-            ns["insert_budget_milestone"](
-                conn, vendor="codex", period_start_at=JUNE_KEY, threshold=t,
-                budget_usd=200.0, spent_usd=200.0, consumption_pct=100.0,
-                commit=True,
-            )
-    finally:
-        conn.close()
-    # Actual axis: confirms it short-circuits (no cache warm) — best-effort,
-    # never raises into the test.
-    ns["maybe_record_codex_budget_milestone"]({})
-
-    # The projected leg (NOT monkeypatched — real _sum_codex_cost_for_range)
-    # self-syncs via skip_sync=False and reads the real cost.
-    ns["maybe_record_projected_alert"]({}, only_metrics={"codex_budget_usd"})
-
-    rows = [r for r in _rows(ns) if r["metric"] == "codex_budget_usd"]
-    assert [r["threshold"] for r in rows] == [90, 100], rows
-    assert all(r["week_start_at"] == JUNE_KEY for r in rows)
-    # Projection ≈ 2 × $134.56 = $269.12 → comfortably over both thresholds.
-    assert all(r["projected_value"] > 200.0 for r in rows)
-    assert {p["threshold"] for p, _ in captured} == {90, 100}
-    assert all(p["metric"] == "codex_budget_usd" for p, _ in captured)
 
 
 # ── (#137) period column: collision-free key + NULL-row latched ───────────

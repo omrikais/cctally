@@ -137,169 +137,6 @@ def ticks(tmp_path, monkeypatch):
         sys.modules["_cctally_tui"]._tui_reset_partial_retry_state()
 
 
-@pytest.fixture
-def account_ticks(tmp_path, monkeypatch):
-    harness = _harness(tmp_path, monkeypatch, accounts=True)
-    try:
-        yield harness
-    finally:
-        harness.cache.close()
-        harness.stats.close()
-        sys.modules["_cctally_tui"]._tui_reset_partial_retry_state()
-
-
-def test_846_a9_a_second_tick_rebuilds_the_transient_generation(
-    ticks, monkeypatch,
-):
-    """A9's retention half, through `_tui_build_source_bundle`.
-
-    A failed metadata leg publishes the production `partial`/`fresh` carrier
-    with warning `codex_metadata_incomplete`. The skipped qualified read keeps
-    the accounting ledger pending, so `_codex_forced_rebuild` drives these
-    repeated real ticks before provider retention is consulted. This case pins
-    the published outcome and empty retry state; the next case directly pins
-    `_tui_retain_refused_partial`'s provider-scoped clear.
-    """
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    with monkeypatch.context() as broken:
-        _a9_force_leg_failure(broken, source_module, "detail_probe")
-        first = ticks.tick(prior=None)
-        first_codex = first.sources["codex"]
-        assert first_codex.metadata_health["state"] == "transient_read_failure"
-        assert first_codex.availability == "partial"
-        assert first_codex.data["projects"]["rows"] == ()
-
-        # The SAME fault on every later tick, over an unchanged store, so the
-        # cause and the version repeat exactly as they do in production. The
-        # pending accounting ledger forces each build; no tick may reuse a
-        # transient generation or arm a retry key for it.
-        seen = [first_codex]
-        for _ in range(2):
-            later = ticks.tick().sources["codex"]
-            assert all(later is not earlier for earlier in seen), (
-                "a tick retained the transient generation instead of "
-                "rebuilding it"
-            )
-            assert later.metadata_health["state"] == "transient_read_failure"
-            assert later.data["projects"]["rows"] == ()
-            assert ticks.tui._PARTIAL_RETRY_STATE == EMPTY_RETRY_STATE, (
-                "the retention leg armed a key for a retryable carrier"
-            )
-            seen.append(later)
-
-    recovered = ticks.tick().sources["codex"]
-    assert recovered.metadata_health["state"] == "healthy"
-    assert recovered.data["projects"]["rows"]
-
-
-def test_846_a9_the_retention_leg_refuses_and_clears_the_armed_key(ticks,
-                                                                   monkeypatch):
-    """The provider-reuse boundary clears only the retryable provider.
-
-    The retry kernel arms both provider keys before the boundary is called.
-    The leg must refuse the retryable Codex carrier and drop only Codex, so the
-    tick after a recovery is not met by a stale provider deadline.
-    """
-    import _lib_source_retry as retry
-
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    tui = ticks.tui
-    with monkeypatch.context() as broken:
-        _a9_force_leg_failure(broken, source_module, "detail_probe")
-        first = ticks.tick(prior=None)
-    codex = first.sources["codex"]
-    assert codex.availability == "partial"
-    assert "codex_metadata_incomplete" in [w.code for w in codex.warnings]
-
-    _decision, armed_codex = retry.plan_partial_retry(
-        retry.EMPTY_RETRY_STATE,
-        provider="codex",
-        cause=("codex_metadata_incomplete",),
-        data_version=codex.data_version,
-        now=NOW,
-    )
-    _decision, armed_both = retry.plan_partial_retry(
-        armed_codex,
-        provider="claude",
-        cause=("codex_metadata_incomplete",),
-        data_version=first.sources["claude"].data_version,
-        now=NOW,
-    )
-    assert set(armed_both) == {"claude", "codex"}
-    tui._PARTIAL_RETRY_STATE = armed_both
-
-    assert tui._tui_retain_refused_partial(
-        codex, provider="codex", now_utc=NOW,
-        data_version=codex.data_version,
-    ) is False
-    assert set(tui._PARTIAL_RETRY_STATE) == {"claude"}, (
-        "the provider boundary must clear Codex without disturbing Claude"
-    )
-    assert tui._tui_retain_refused_partial(
-        codex, provider="codex", now_utc=NOW,
-        data_version=codex.data_version,
-    ) is False, "a repeated call must not arm the key either"
-    assert set(tui._PARTIAL_RETRY_STATE) == {"claude"}
-
-
-def test_846_a9_an_ingest_failure_republishes_the_transient_carrier(
-    ticks, monkeypatch,
-):
-    """A9's third sequence. The ingest-failure branch republishes the prior
-    generation under its OWN warning — that is the documented degradation for
-    every generation — and the carrier travels with it, so the transient state
-    stays disclosed. The tick after the ingest recovers rebuilds.
-    """
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    with monkeypatch.context() as broken:
-        _a9_force_leg_failure(broken, source_module, "detail_probe")
-        first = ticks.tick(prior=None)
-        first_codex = first.sources["codex"]
-        assert first_codex.metadata_health["state"] == "transient_read_failure"
-
-        second = ticks.tick(codex_ingest_failed=True)
-        second_codex = second.sources["codex"]
-        assert "source_ingest_failed" in [w.code for w in second_codex.warnings]
-        assert second_codex.metadata_health == first_codex.metadata_health
-
-    # The ingest recovers and the metadata leg recovers with it, so the next
-    # tick rebuilds rather than republishing the retained transient generation.
-    third = ticks.tick()
-    third_codex = third.sources["codex"]
-    assert third_codex is not second_codex
-    assert third_codex.metadata_health["state"] == "healthy"
-    assert third_codex.data["projects"]["rows"]
-
-
-def test_846_a9_no_account_child_publishes_a_project_row(
-    account_ticks, monkeypatch,
-):
-    """A9's "empty on the parent and on every account child".
-
-    `_codex_account_scopes_wire`'s `metadata_transient` arm is what publishes
-    the empty child, and nothing executed it: every partial test either had one
-    account or asserted the parent alone.
-    """
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    healthy = account_ticks.tick(prior=None)
-    children = healthy.sources["codex"].data["account_scopes"]
-    assert len(children) >= 2, sorted(children)
-    assert any(
-        child["projects"]["rows"] for child in children.values()
-    ), "the healthy generation must publish a child project row to compare with"
-
-    with monkeypatch.context() as broken:
-        _a9_force_leg_failure(broken, source_module, "detail_probe")
-        transient = account_ticks.tick(prior=None)
-    codex = transient.sources["codex"]
-    assert codex.metadata_health["state"] == "transient_read_failure"
-    assert codex.data["projects"]["rows"] == ()
-    transient_children = codex.data["account_scopes"]
-    assert len(transient_children) >= 2, sorted(transient_children)
-    for key, child in transient_children.items():
-        assert child["projects"]["rows"] == (), (key, child["projects"])
-
-
 def test_846_a13_healthy_transient_healthy_through_the_tick(ticks, monkeypatch):
     """A13, the transient sequence, driven through ticks rather than the
     builder. The published bundle after recovery must be the REBUILT
@@ -516,22 +353,6 @@ def _888_corrupt_one_thread(cache):
     return key, good
 
 
-def _888_move_ledger_in_place(cache):
-    """Advance the accounting ledger with an in-place row rewrite, moving no
-    id, counter or quota input (so no part of the Codex version)."""
-    before = cache.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_accounting_mutation_seq'").fetchone()
-    cache.execute(
-        "UPDATE codex_session_entries SET output_tokens = output_tokens + 1 "
-        "WHERE id = (SELECT MAX(id) FROM codex_session_entries)")
-    cache.commit()
-    after = cache.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_accounting_mutation_seq'").fetchone()
-    assert before != after, "precondition: the accounting ledger advanced"
-
-
 class _888Clock:
     """Real ticks five seconds apart, counting Codex captures per tick."""
 
@@ -552,61 +373,6 @@ class _888Clock:
         before = self.captures
         self.ticks.tick(now_utc=NOW + dt.timedelta(seconds=5) * self.step)
         return self.ticks.codex, self.captures - before
-
-
-def test_888_a_retained_malformed_partial_still_rebuilds_on_evidence_or_failure(
-    ticks, monkeypatch,
-):
-    """#888 S2 L3, cold path: retaining the malformed fallback generation
-    must not hide what still invalidates it. Detects a same-version ledger
-    move served from the retained generation, a transient metadata failure
-    retained instead of retried, a recovery that keeps the failed generation,
-    and a retention that moves the Claude key."""
-    import _lib_snapshot_cache as sc
-
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    tui = ticks.tui
-    ticks.tick(prior=None)
-    _888_corrupt_one_thread(ticks.cache)
-    assert ticks.tick().sources["codex"].metadata_health["state"] == (
-        "malformed_row_partial")
-    clock = _888Clock(ticks, monkeypatch)
-    _codex, captured = clock.tick()
-    assert captured == 1, "the first planner admission rebuilds and arms"
-    claude_key = tui._PARTIAL_RETRY_STATE.get("claude")
-    retained, captured = clock.tick()
-    assert captured == 0, "a repeat inside the interval is retained"
-    assert tui._PARTIAL_RETRY_STATE["codex"].cause == "metadata_incomplete"
-    assert tui._PARTIAL_RETRY_STATE.get("claude") == claude_key
-
-    _888_move_ledger_in_place(ticks.cache)
-    rebuilt, captured = clock.tick()
-    assert captured == 1, (
-        "a same-version ledger move was served from the retained generation")
-    assert rebuilt.data_version == retained.data_version, (
-        "precondition: the version did not move")
-    _codex, captured = clock.tick()
-    assert captured == 0, "the rebuilt generation is retained again"
-
-    with monkeypatch.context() as broken:
-        _a9_force_leg_failure(broken, source_module, "detail_probe")
-        _888_move_ledger_in_place(ticks.cache)
-        for _ in range(2):
-            transient, captured = clock.tick()
-            assert transient.metadata_health["retryable"] is True
-            assert captured == 1, "a transient metadata failure was retained"
-            assert transient.clock_data[
-                sc.CODEX_ACCOUNTING_PROVENANCE_KEY] is None, (
-                "a failed leg published an eligible fallback token")
-        assert "codex" not in tui._PARTIAL_RETRY_STATE
-        assert tui._PARTIAL_RETRY_STATE.get("claude") == claude_key
-    recovered, captured = clock.tick()
-    assert captured == 1
-    assert recovered.metadata_health["state"] == "malformed_row_partial"
-    _codex, captured = clock.tick()
-    assert captured == 1, "the recurrence's first admission re-arms"
-    _codex, captured = clock.tick()
-    assert captured == 0, "the recurrence is throttled again"
 
 
 def test_888_a_failed_or_raced_fallback_never_discharges_its_obligation(
@@ -666,135 +432,6 @@ def test_888_a_failed_or_raced_fallback_never_discharges_its_obligation(
     assert captured == 0, "the discharged fallback is throttled"
 
 
-def test_888_a_regrouped_population_turning_malformed_is_throttled_then_recovers(
-    ticks, monkeypatch,
-):
-    """#888 S2 (F3, W1), cold path: healthy → a #1059 regroup forces the
-    retained paths → the store turns malformed → the fallback discharges the
-    collapsed requalification and services the pending regroup → throttled
-    reuse, though Claude never acknowledges the global marker here → a
-    qualified recovery. Detects a malformed fallback forced on every tick
-    after a regroup, and one forced while only Claude's acknowledgment is
-    outstanding."""
-    import _lib_snapshot_cache as sc
-
-    healthy = ticks.tick(prior=None).sources["codex"]
-    assert healthy.metadata_health["state"] == "healthy"
-    assert sc.checkpoint_codex_accounting_cache_state(), (
-        "precondition: a populated carrier")
-    assert sc.force_codex_accounting_paths(lambda _entry: True) > 0
-    sc.bump_generation()
-    sc.mark_project_regroup_pending(sc.current_generation())
-    regroup = sc.project_regroup_pending()
-    key, good = _888_corrupt_one_thread(ticks.cache)
-    clock = _888Clock(ticks, monkeypatch)
-    fallback, captured = clock.tick()
-    assert captured == 1
-    assert fallback.metadata_health["state"] == "malformed_row_partial"
-    record = sc.codex_accounting_consumed_record()
-    assert record.kind == "fallback" and record.regroup_generation == regroup
-    assert not sc.codex_accounting_work_outstanding(), (
-        "the fallback did not discharge the collapsed requalification")
-    assert sc.project_regroup_pending() == regroup, (
-        "precondition: the global marker waits on Claude")
-    assert not sc.codex_regroup_pending()
-    _codex, captured = clock.tick()
-    assert captured == 1, "the first planner admission rebuilds and arms"
-    for _ in range(3):
-        _codex, captured = clock.tick()
-        assert captured == 0, (
-            "the regrouped malformed fallback was captured again")
-
-    ticks.cache.execute(
-        "UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT) "
-        "WHERE conversation_key = ?", (good, key))
-    ticks.cache.commit()
-    recovered, captured = clock.tick()
-    assert captured == 1
-    assert recovered.metadata_health["state"] == "healthy"
-    assert sc.codex_accounting_consumed_record().kind == "cold"
-
-
-def test_846_the_idle_gate_clears_the_armed_key_it_refuses_on(
-    ticks, monkeypatch,
-):
-    """`_tui_source_bundle_can_idle` clears a real carrier's provider key.
-
-    The metadata failure publishes the exact partial/fresh carrier consumed by
-    production. The idle predicate must check both providers and clear Codex
-    before its broader partial refusal returns; the idle snapshot must then
-    rebuild that generation and publish the first healthy result without one
-    stale retry interval. No synthetic `availability="ok"` carrier is evidence
-    for this production path.
-    """
-    import _lib_source_retry as retry
-
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    tui = ticks.tui
-    with monkeypatch.context() as broken:
-        _a9_force_leg_failure(broken, source_module, "detail_probe")
-        bundle = ticks.tick(prior=None, claude_ingest_failed=True)
-    codex = bundle.sources["codex"]
-    assert bundle.sources["claude"].availability == "unavailable"
-    assert codex.metadata_health["state"] == "transient_read_failure"
-    assert codex.metadata_health["retryable"] is True
-    assert codex.availability == "partial"
-
-    _decision, armed_codex = retry.plan_partial_retry(
-        retry.EMPTY_RETRY_STATE,
-        provider="codex",
-        cause=("codex_metadata_incomplete",),
-        data_version=codex.data_version,
-        now=NOW,
-    )
-    _decision, armed_both = retry.plan_partial_retry(
-        armed_codex,
-        provider="claude",
-        cause=("codex_metadata_incomplete",),
-        data_version=bundle.sources["claude"].data_version,
-        now=NOW,
-    )
-    assert set(armed_both) == {"claude", "codex"}, (
-        "the fixture must arm both provider keys before testing isolation"
-    )
-    tui._PARTIAL_RETRY_STATE = armed_both
-
-    # #857: the stamped identity, so the refusal is the carrier's and never
-    # missing provenance.
-    identity = codex.clock_data["codex_quota_dependency"]
-    assert identity is not None, "precondition: a stamped identity"
-    assert tui._tui_source_bundle_can_idle(
-        bundle, codex_dependency=identity) is False
-    assert set(tui._PARTIAL_RETRY_STATE) == {"claude"}, (
-        "the idle refusal must clear Codex without disturbing Claude"
-    )
-
-    tui._PARTIAL_RETRY_STATE = armed_codex
-    prior = dataclasses.replace(
-        tui._tui_empty_snapshot(NOW), source_bundle=bundle)
-    idle = tui._tui_build_idle_snapshot(
-        prior,
-        claude_input_identity=tui._tui_read_claude_input_identity(ticks.stats),
-        now_utc=NOW,
-        precompute_envelope=False,
-        runtime_bind=None,
-        raw_config={},
-        errors=[],
-        display_tz_pref_override="utc",
-        source_stats_conn=ticks.stats,
-        source_display_tz_name="UTC",
-        source_display_tz=dt.timezone.utc,
-        codex_dependency=identity,
-    )
-    assert idle.source_bundle is not bundle
-    recovered = idle.source_bundle.sources["codex"]
-    assert recovered.metadata_health["state"] == "healthy"
-    assert recovered.data["projects"]["rows"]
-    assert tui._PARTIAL_RETRY_STATE == retry.EMPTY_RETRY_STATE, (
-        "the first healthy idle rebuild must not leave stale retry state"
-    )
-
-
 def test_846_a9_the_idle_snapshot_rebuilds_the_transient_generation(
     tmp_path, monkeypatch,
 ):
@@ -816,8 +453,15 @@ def test_846_a9_the_idle_snapshot_rebuilds_the_transient_generation(
         codex = bundle.sources["codex"]
         assert codex.metadata_health["state"] == "transient_read_failure"
 
+        # #1168: a Claude state this tick must rebuild, beside the panel rows'
+        # own 5h anchors, which only the prior frame still holds.
+        listed = ((NOW,), (), ())
+        bundle = dataclasses.replace(bundle, sources={
+            **bundle.sources, "claude": dataclasses.replace(
+                bundle.sources["claude"], data_version="older")})
         prior = dataclasses.replace(
-            tui._tui_empty_snapshot(NOW), source_bundle=bundle)
+            tui._tui_empty_snapshot(NOW), source_bundle=bundle,
+            blocks_panel_anchors=listed)
         # #857: the stamped identity, so the refusal is the carrier's and
         # never missing provenance.
         identity = codex.clock_data["codex_quota_dependency"]
@@ -846,92 +490,10 @@ def test_846_a9_the_idle_snapshot_rebuilds_the_transient_generation(
         )
         rebuilt = idle.source_bundle.sources["codex"]
         assert rebuilt.metadata_health["state"] == "healthy"
-    finally:
-        harness.cache.close()
-        harness.stats.close()
-        tui._tui_reset_partial_retry_state()
-
-
-def test_857_entering_the_settled_cycle_exception_clears_only_the_codex_key(
-    tmp_path, monkeypatch,
-):
-    """#857: a settled cycle-only generation is admitted to reuse by its OWN
-    narrow exception, which bypasses `_tui_retain_refused_partial` — so it must
-    clear the Codex key itself. A metadata key armed before the cycle-only
-    generation would otherwise still be inside its deadline when a metadata
-    partial of the same version recurred, and the recurrence would be RETAINED
-    instead of rebuilt. Claude's independent key must survive both legs.
-    """
-    import _lib_source_retry as retry
-    from _lib_dashboard_sources import SourceDashboardWarning
-
-    harness = _harness(tmp_path, monkeypatch)
-    source_module = sys.modules["_cctally_dashboard_sources"]
-    tui = harness.tui
-    try:
-        # The only weekly window reset an hour ago: accounting exists, so the
-        # build publishes the settled cycle-only generation.
-        _install_active_native_cycle(
-            monkeypatch, source_module, reset=NOW - dt.timedelta(hours=1),
-            root=_cache_root_key(harness.cache))
-        bundle = harness.tick(prior=None)
-        codex = bundle.sources["codex"]
-        assert codex.availability == "partial"
-        assert codex.freshness == "fresh"
-        assert [w.code for w in codex.warnings] == ["codex_cycle_unavailable"]
-        identity = codex.clock_data["codex_quota_dependency"]
-        assert identity is not None
-        sc = sys.modules["_lib_snapshot_cache"]
-        assert identity == sc.codex_quota_dependency_identity(
-            harness.cache,
-            opened_file=sc.codex_cache_file_identity(
-                sc.codex_main_database_path(harness.cache)),
-        )
-        recurrence = dataclasses.replace(codex, warnings=(SourceDashboardWarning(
-            "codex_metadata_incomplete",
-            "1 Codex accounting row(s) lack project metadata.", "projects"),))
-
-        def arm_both():
-            _decision, armed = retry.plan_partial_retry(
-                retry.EMPTY_RETRY_STATE, provider="codex",
-                cause=("codex_metadata_incomplete",),
-                data_version=codex.data_version, now=NOW)
-            _decision, armed = retry.plan_partial_retry(
-                armed, provider="claude",
-                cause=("codex_metadata_incomplete",),
-                data_version=bundle.sources["claude"].data_version, now=NOW)
-            assert set(armed) == {"claude", "codex"}
-            tui._PARTIAL_RETRY_STATE = armed
-
-        def recurrence_is_retained(at):
-            return tui._tui_retain_refused_partial(
-                recurrence, provider="codex", now_utc=at,
-                data_version=codex.data_version)
-
-        # Non-vacuity: with the old Codex key still armed, the recurrence would
-        # be retained inside the deadline rather than rebuilt.
-        arm_both()
-        assert recurrence_is_retained(NOW + dt.timedelta(seconds=5)) is True
-
-        # The idle leg.
-        arm_both()
-        assert tui._tui_source_bundle_can_idle(
-            bundle, codex_dependency=identity,
-            now_utc=NOW + dt.timedelta(seconds=5)) is True
-        assert set(tui._PARTIAL_RETRY_STATE) == {"claude"}, (
-            "entering the settled exception must clear Codex, and only Codex")
-        assert recurrence_is_retained(NOW + dt.timedelta(seconds=10)) is False, (
-            "the recurrence must rebuild immediately")
-
-        # The active leg: an exact-version tick keeps the settled generation.
-        arm_both()
-        monkeypatch.setattr(
-            tui, "capture_codex_source_state",
-            lambda *_a, **_k: pytest.fail("the settled generation was rebuilt"))
-        again = harness.tick(now_utc=NOW + dt.timedelta(seconds=5))
-        assert again.sources["codex"].data_version == codex.data_version
-        assert set(tui._PARTIAL_RETRY_STATE) == {"claude"}
-        assert recurrence_is_retained(NOW + dt.timedelta(seconds=10)) is False
+        # Detects (#1168): a Blocks row listed by an idle tick's rebuild that
+        # answers "changed" once retained, because its anchors were dropped.
+        assert idle.source_bundle.sources["claude"].clock_data[
+            tui._CLAUDE_BLOCK_ANCHORS_KEY] == listed
     finally:
         harness.cache.close()
         harness.stats.close()

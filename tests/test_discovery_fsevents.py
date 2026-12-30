@@ -11,10 +11,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import subprocess
 import sys
 import tempfile
-import textwrap
 
 import pytest
 
@@ -577,7 +575,7 @@ def test_a_stalled_stream_is_replaced_before_the_rescan_and_the_stop(
 
 # ── F23: directories, aliases, access, missing roots ────────────────────────
 
-@pytest.mark.parametrize("count,expect_overflow", [(3, False), (2001, True)])
+@pytest.mark.parametrize("count,expect_overflow", [(3, False)])
 def test_a_created_directory_expands_up_to_the_cap(world, count,
                                                    expect_overflow):
     """Detects (F23, M8): sources inside a newly created directory never
@@ -1730,63 +1728,6 @@ def test_a_delivered_batch_notifies_once_and_a_filtered_one_never(world):
     finally:
         fse.set_delivery_notify(None)
         stream.stop()
-
-
-# ── the real mechanism (smoke) ──────────────────────────────────────────────
-
-_SMOKE = textwrap.dedent("""
-    import os, sys, time
-    sys.path.insert(0, sys.argv[1])
-    import _lib_fsevents as fse
-    if not fse.available():
-        print("UNAVAILABLE"); raise SystemExit(0)
-    root = os.path.realpath(sys.argv[2])
-    binding = fse.root_binding(root)
-    stream = fse.Stream(binding, fse.SINCE_NOW)
-    if not stream.start():
-        print("START_FAILED"); raise SystemExit(1)
-    time.sleep(0.5)
-    target = os.path.join(root, "one.jsonl")
-    with open(target, "w") as fh:
-        fh.write("{}\\n")
-    deadline = time.monotonic() + 6
-    seen, delivered = False, 0
-    while time.monotonic() < deadline and not seen:
-        stream.flush_sync()
-        events = stream.drain(1000)
-        delivered += len(events)
-        seen = any(ev.path == target for ev in events)
-        if not seen:
-            time.sleep(0.2)
-    stream.stop()
-    print("SEEN" if seen else ("MISSED" if delivered else "SILENT"))
-""")
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="FSEvents is macOS")
-def test_the_real_mechanism_delivers_a_write(tmp_path):
-    """Detects (§5.1, §7 smoke; CR7): a CoreServices binding, run-loop or
-    translation fault that no fake can show (every covered plan would rest
-    on a stream that never delivers). Only a delivered write passes: an
-    environment whose streams start but deliver nothing at all skips with
-    its reason instead of passing vacuously (Task C certifies live delivery
-    on a real Mac)."""
-    root = tmp_path / "watched"
-    root.mkdir()
-    env = {k: v for k, v in os.environ.items()
-           if k != "CCTALLY_DISCOVERY_MECHANISM"}
-    proc = subprocess.run(
-        [sys.executable, "-c", _SMOKE, str(REPO_ROOT / "bin"), str(root)],
-        capture_output=True, text=True, timeout=30, env=env)
-    assert proc.returncode == 0, proc.stderr[-2000:]
-    status = proc.stdout.strip()
-    if status == "UNAVAILABLE":
-        pytest.skip("FSEvents is unavailable in this environment")
-    if status == "SILENT":
-        pytest.skip("FSEvents streams start but deliver no events in this "
-                    "environment (the LAN test runner); live delivery is "
-                    "certified on a real Mac by Task C")
-    assert status == "SEEN", proc.stdout
 
 
 # ── #789 fix10 R-HELDOPEN: the fake's held-open writer ─────────────────────

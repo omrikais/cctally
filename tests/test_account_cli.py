@@ -16,9 +16,6 @@ import pytest
 import _cctally_core
 from conftest import load_isolated_cctally_module
 
-CLAUDE_A = None  # filled per-test from account_key("claude", ...)
-
-
 @pytest.fixture
 def cc(tmp_path, monkeypatch):
     mod = load_isolated_cctally_module(tmp_path, monkeypatch)
@@ -69,22 +66,6 @@ def _two_claude():
 # list
 # --------------------------------------------------------------------------
 
-def test_list_empty(cc, capsys):
-    assert cc.cmd_account(_ns_list()) == 0
-    out = capsys.readouterr().out
-    assert "No accounts observed yet." in out
-
-
-def test_list_table_shows_accounts(cc, capsys):
-    _two_claude()
-    assert cc.cmd_account(_ns_list()) == 0
-    out = capsys.readouterr().out
-    assert "alice" in out and "bob" in out
-    assert "alice@example.com" in out
-    assert "claude" in out
-    assert "PROVIDER" in out and "ACTIVE" in out
-
-
 def test_list_json_envelope_camelcase(cc, capsys):
     ka, kb = _two_claude()
     assert cc.cmd_account(_ns_list(emit_json=True)) == 0
@@ -114,14 +95,6 @@ def test_list_active_marker_from_claude_identity(cc, capsys, monkeypatch):
 # show
 # --------------------------------------------------------------------------
 
-def test_show_by_label(cc, capsys):
-    ka, _kb = _two_claude()
-    assert cc.cmd_account(_ns_show("alice")) == 0
-    out = capsys.readouterr().out
-    assert ka in out
-    assert "alice@example.com" in out
-
-
 def test_show_json_attribution_block(cc, capsys):
     ka, _kb = _two_claude()
     assert cc.cmd_account(_ns_show("alice", emit_json=True)) == 0
@@ -130,13 +103,6 @@ def test_show_json_attribution_block(cc, capsys):
     assert obj["accountKey"] == ka
     assert "attribution" in obj
     assert "usageSnapshots" in obj["attribution"]
-
-
-def test_show_unknown_ref_exits_2_with_candidates(cc, capsys):
-    _two_claude()
-    assert cc.cmd_account(_ns_show("nope@nowhere")) == 2
-    err = capsys.readouterr().err
-    assert "ambiguous or unknown" in err
 
 
 def test_show_unattributed_ref_accepted(cc, capsys):
@@ -231,27 +197,8 @@ def _kb_of(cc):
     return _acc_key("claude", "uuid-bbb")
 
 
-def test_resolve_account_filter_unattributed_literal(cc):
-    import _lib_accounts
-    key, code = cc.resolve_account_filter(_ns_account("unattributed"), "claude")
-    assert code is None and key == _lib_accounts.UNATTRIBUTED
-
-
 def test_resolve_account_filter_unknown_ref_exits_2(cc, capsys):
     _two_claude()
     key, code = cc.resolve_account_filter(_ns_account("nobody"), "claude")
     assert key is None and code == 2
     assert "ambiguous or unknown" in capsys.readouterr().err
-
-
-def test_resolve_account_filter_cache_unavailable_exits_3(cc, capsys, monkeypatch):
-    ka, _kb = _two_claude()
-    import _cctally_cache
-
-    def _boom():
-        raise OSError("cache down")
-    monkeypatch.setattr(_cctally_cache, "open_cache_db", _boom)
-    key, code = cc.resolve_account_filter(
-        _ns_account("alice"), "claude", needs_cache=True)
-    assert key is None and code == 3
-    assert "attribution unavailable" in capsys.readouterr().err

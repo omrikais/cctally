@@ -306,6 +306,8 @@ describe('alerts store (T8)', () => {
       codex_budget_configured: false,
       codex_budget_alerts_enabled: false,
       codex_projected_enabled: false,
+      antigravity_budget_configured: false,
+      antigravity_budget_alerts_enabled: false,
       // #513 S2 §5.1: the mirrored Claude weekly budget amount. `null` is the
       // canonical "no budget configured" value, and the pre-tick default must
       // agree with what `normalizeAlertsSettings` produces for an envelope

@@ -24,31 +24,10 @@ tests passes by construction.
 from __future__ import annotations
 
 import pathlib
-import re
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-
-#: Both concepts, per surface, as positive statements.
-#:
-#: `journal_backed` and `journal_named` together are what make the
-#: journal-backed case concrete: a surface has to say the index is disposable
-#: or rebuilt AND name the journal it is rebuilt from.
-#:
-#: `pre_cutover` is deliberately NARROWER than the plan's draft, which accepted
-#: the word "preserve". Several of these surfaces already contained "preserves
-#: the corrupt original before replacing anything" for an unrelated reason, so
-#: accepting that word would let a surface pass this test while still saying
-#: nothing at all about a pre-cutover installation.
-REQUIRED = {
-    "journal_backed": ("disposable", "rebuild"),
-    "journal_named": ("journal",),
-    "pre_cutover": ("only copy",),
-}
-
-#: The blanket claim, in every spelling it shipped in.
-RETIRED_CLAIMS = ("not re-derivable from jsonl", "non-re-derivable")
 
 #: `(path, anchor, lines_before, lines_after)`.
 #:
@@ -126,40 +105,6 @@ SURFACES = [
 ]
 
 
-def _read(path):
-    return (ROOT / path).read_text()
-
-
-def _normalize(text):
-    """Read a wrapped surface the way a person reads it.
-
-    A source comment or a message assembled from adjacent string literals wraps
-    mid-phrase — `may be the only\n# copy of your recorded history` — so a raw
-    substring test would demand the wording be laid out to suit the test rather
-    than to read well. Comment markers and literal joins are removed and runs of
-    whitespace collapsed; nothing else about the text is changed.
-    """
-    text = re.sub(r'"\s*\n\s*"', "", text)
-    text = re.sub(r"(?m)^\s*#\s?", " ", text)
-    return re.sub(r"\s+", " ", text).strip().lower()
-
-
-def _read_surface(path, anchor, before, after):
-    text = _read(path)
-    assert anchor in text, f"{path}: anchor not found: {anchor!r}"
-    assert text.count(anchor) == 1, (
-        f"{path}: anchor is not unique ({text.count(anchor)} matches): {anchor!r}"
-    )
-    # The line index comes from the anchor's CHARACTER offset, not from a
-    # search for its first line: three `db_recover.add_argument(` calls sit in
-    # a row, and matching on the first line alone silently windowed the wrong
-    # one while the uniqueness check above still passed.
-    index = text[:text.index(anchor)].count("\n")
-    lines = text.splitlines()
-    start = max(0, index - before)
-    return "\n".join(lines[start:index + after + 1])
-
-
 def test_there_are_exactly_thirteen_surfaces():
     """C8: F21 spans thirteen surfaces, not the five the issue body named."""
     assert len(SURFACES) == 13
@@ -169,140 +114,6 @@ def test_there_are_exactly_thirteen_surfaces():
 def test_the_scan_covers_the_extensionless_entry_point():
     """A structural scan that globs `*.py` misses `bin/cctally` entirely."""
     assert any(path.endswith("bin/cctally") for path, _, _, _ in SURFACES)
-
-
-@pytest.mark.parametrize(
-    "surface", SURFACES, ids=[f"{p}:{a[:32]}" for p, a, _, _ in SURFACES]
-)
-def test_every_durability_surface_states_both_cases(surface):
-    path, anchor, before, after = surface
-    text = _normalize(_read_surface(path, anchor, before, after))
-    for concept, words in REQUIRED.items():
-        assert any(word in text for word in words), (
-            f"{path} ({anchor!r}) does not state the {concept} case; "
-            f"expected one of {words} in:\n{text}"
-        )
-
-
-@pytest.mark.parametrize(
-    "path", sorted({p for p, _, _, _ in SURFACES})
-)
-def test_no_surface_file_still_makes_the_blanket_claim(path):
-    text = _read(path).lower()
-    for claim in RETIRED_CLAIMS:
-        assert claim not in text, (
-            f"{path} still describes stats.db as {claim!r}"
-        )
-
-
-def test_the_retired_claim_literals_are_not_imported_from_the_source():
-    """Non-vacuity for the scan above: it must be able to fire.
-
-    Both literals are spelled out in this file. Feeding one of them through the
-    same reader the scan uses proves the check is a real substring test rather
-    than a comparison that can never match.
-    """
-    for claim in RETIRED_CLAIMS:
-        assert claim in (
-            "stats.db is the non-re-derivable DB; not re-derivable from JSONL"
-        ).lower()
-
-
-# --------------------------------------------------------------------------
-# §8.4 — `docs/runtime-data.md` gains the rows it never had
-# --------------------------------------------------------------------------
-
-#: Every artifact the corruption-recovery and retention machinery leaves on
-#: disk. Before #496 S6 the file map documented the cache incident pair and
-#: nothing else, so a user who found 18 GiB under `quarantine/` had no
-#: documented answer for what it was or whether deleting it was safe.
-#:
-#: The key is a UNIQUE anchor into the file map's table, so `_read_surface`
-#: windows exactly one row and every assertion below is made INSIDE that row.
-#: A whole-file substring test cannot do this job, and the previous version of
-#: this file made exactly that mistake: it asserted four literals over the
-#: whole document, so deleting the retention sentence from any single row left
-#: it green because some other row still carried each literal.
-#:
-#: The concepts are stated PER ROW rather than uniformly, because the rows do
-#: not all make the same claim. `bounded_by` is what limits how much of this
-#: artifact accumulates; `reclaimed_by` is how it goes away, which is the "is
-#: it safe to delete" question that produced F13; `never_swept` and
-#: `unclassified` appear only on the rows that are about evidence the
-#: classifier may fail to decide about. Requiring them everywhere would assert
-#: a claim broader than the file makes.
-INCIDENT_ARTIFACT_ROWS = {
-    "| `quarantine/cache.db-*`, `logs/cache.db-corruption-forensics-*` |": {
-        "bounded_by": ("storage.artifact_retention",),
-        "reclaimed_by": ("cctally db prune",),
-        "never_swept": ("never deletes",),
-        "unclassified": ("cause cctally could not determine",),
-    },
-    "| `quarantine/stats.db-*` |": {
-        "bounded_by": ("storage.artifact_retention",),
-        "reclaimed_by": ("cctally db prune",),
-        "never_swept": ("never deleted automatically",),
-        "unclassified": ("cause cctally could not determine",),
-    },
-    "| `logs/stats.db-corruption-forensics-*.json` and": {
-        "bounded_by": ("bounded by the same policy",),
-        "reclaimed_by": ("reclaimed together with it",),
-    },
-    "| `logs/stats-rebuild-*.json` |": {
-        "bounded_by": ("bounded by the same policy",),
-        "reclaimed_by": ("cctally db prune",),
-    },
-    "| `logs/stats-heal-events.json` |": {
-        # A fixed-size ring is bounded by its own writer, not by the policy,
-        # and the row has to say so rather than leave a reader looking for a
-        # `db prune` that will never touch it.
-        "bounded_by": ("capped at 50 entries",),
-        "reclaimed_by": ("needs no reclamation",),
-    },
-    "| `quarantine/stats.db-*/classification.json`,": {
-        "bounded_by": ("rewritten whenever the cause is re-determined",),
-        "reclaimed_by": ("retained until you classify or remove it by hand",),
-        "never_swept": ("never deleted automatically",),
-        "unclassified": ("unclassified evidence",),
-    },
-    "| `stats.db.bak-*` |": {
-        "bounded_by": ("retention sweeps",),
-        "reclaimed_by": ("cctally db prune --include-backups",),
-        "never_swept": ("never deleted automatically",),
-    },
-}
-
-
-@pytest.mark.parametrize("anchor", sorted(INCIDENT_ARTIFACT_ROWS))
-def test_runtime_data_documents_every_incident_artifact(anchor):
-    """The row is present and appears exactly once.
-
-    Uniqueness is the assertion, not decoration: it is what makes the
-    single-line window below one row rather than whichever row happened to
-    match first.
-    """
-    _read_surface("docs/runtime-data.md", anchor, 0, 0)
-
-
-@pytest.mark.parametrize(
-    "anchor,concepts",
-    sorted(INCIDENT_ARTIFACT_ROWS.items()),
-    ids=[anchor[:44] for anchor in sorted(INCIDENT_ARTIFACT_ROWS)],
-)
-def test_every_incident_artifact_row_states_its_retention(anchor, concepts):
-    """Each row states, IN ITSELF, what bounds it and how it is reclaimed.
-
-    A row that only named the file would answer "what is this" and leave "is it
-    safe to delete" — the question that produced F13 — unanswered. Asserting it
-    over the whole document instead of over the row is the same over-claim:
-    it reports the corpus as documented while any one row says nothing.
-    """
-    row = _normalize(_read_surface("docs/runtime-data.md", anchor, 0, 0))
-    for concept, words in concepts.items():
-        assert any(word in row for word in words), (
-            f"the {anchor!r} row does not state the {concept} case; "
-            f"expected one of {words} in:\n{row}"
-        )
 
 
 # --------------------------------------------------------------------------

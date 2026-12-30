@@ -670,6 +670,11 @@ def cmd_pricing_check(args: argparse.Namespace) -> int:
         },
     }
 
+    # #1185: additive, and absent while price updates are off.
+    facts = c._cctally_pricing_pack.facts()
+    if facts is not None:
+        payload["revision"] = facts
+
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
@@ -689,6 +694,12 @@ def _render_pricing_check_text(payload: dict, *, offline: bool, actionable: bool
             f"({', '.join(payload['degraded_components'])} unavailable)\n")
     else:
         out("  status: ok\n")
+    facts = payload.get("revision")
+    downloaded = facts is not None and facts["source"] == "downloaded"
+    if downloaded:
+        revision = facts["revision"]
+        out(f"  prices: downloaded (Claude and Codex {revision['claudeCodex']}, "
+            f"Antigravity {revision['antigravity']})\n")
 
     cov = payload["coverage"]
     if cov:
@@ -720,7 +731,8 @@ def _render_pricing_check_text(payload: dict, *, offline: bool, actionable: bool
             for m in mu:
                 out(f"    • {m}\n")
         if not vd and not mu and "litellm" not in payload["degraded_components"]:
-            out("\n  Drift: embedded pricing matches LiteLLM.\n")
+            kind = "downloaded" if downloaded else "embedded"
+            out(f"\n  Drift: {kind} pricing matches LiteLLM.\n")
         ex = payload["existence"]
         if ex["status"] == "ok":
             gap = ex["unpriced_vendor_models"]

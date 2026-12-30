@@ -1,7 +1,7 @@
 """#661 S1 — three kernel behaviours the mutation probe found unpinned.
 
-`tests/quota-mutations.json` declares each kernel mutation with the test node
-ids that must fail when it is applied, and running that list found three
+A declared mutation list (deleted in #1249) named each kernel mutation with the
+test node ids that must fail when it is applied, and running it found three
 mutations of `bin/_lib_quota_model.py` that the whole suite survived. Spec
 section 21 says a mutation no test catches is a coverage gap, reported as
 such; this module closes the three.

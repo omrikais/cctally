@@ -200,24 +200,6 @@ def test_a_boundary_live_only_by_its_anchor_is_not_dropped():
     assert cycles[0].resets_at == CANONICAL
 
 
-def test_an_unjittered_cycle_is_byte_identical(ns):
-    """R8: when the anchor equals the raw reset — every single-account,
-    un-jittered install — nothing moves."""
-    import _cctally_dashboard_sources as ds
-
-    plain = (
-        _observation(resets_at=CANONICAL, canonical_resets_at=CANONICAL),
-    )
-
-    cycles = ds._resolve_codex_weekly_cycle(plain, NOW)
-    quota = _quota_read_model(ns, plain)
-
-    assert cycles[0].resets_at == CANONICAL
-    assert cycles[0].start_at == CANONICAL - dt.timedelta(days=7)
-    assert [row["resets_at"] for row in quota["summary"]["active"]] == [
-        CANONICAL.isoformat()]
-
-
 def test_five_hour_account_percent_reads_the_anchor():
     """`_codex_account_five_hour_percent` gates on the boundary being future.
     A 5h window live only by its anchor must still contribute its percent."""

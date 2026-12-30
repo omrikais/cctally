@@ -46,9 +46,14 @@ export const ACCOUNT_STORAGE_PREFIX = 'cctally:dashboard:account:';
 // provider has two slots.
 export type AccountFocusSlot = 'provider' | 'all';
 
+// #1146 — the providers that publish `accounts[]`, so the only ones with a
+// selector. Antigravity's quota carries account labels, but its spend belongs to
+// no account, so there is nothing a focus could narrow.
+export type AccountProvider = Exclude<SourceName, 'antigravity'>;
+
 export type AccountFocusState = {
-  provider: Record<SourceName, string>;
-  all: Record<SourceName, string>;
+  provider: Record<AccountProvider, string>;
+  all: Record<AccountProvider, string>;
 };
 
 export function focusSlotFor(selection: DashboardSelection): AccountFocusSlot {
@@ -125,6 +130,7 @@ export function storedFocusFor(
   selection: DashboardSelection,
   provider: SourceName,
 ): string {
+  if (provider === 'antigravity') return ALL_ACCOUNTS;
   if (selection !== 'all' && selection !== provider) return ALL_ACCOUNTS;
   return focus[focusSlotFor(selection)][provider] ?? ALL_ACCOUNTS;
 }
@@ -194,10 +200,10 @@ export function providerIsDecorated(
 export function decoratedProvidersFor(
   env: Envelope | null,
   selection: DashboardSelection,
-): SourceName[] {
-  const candidates: SourceName[] = selection === 'all'
+): AccountProvider[] {
+  const candidates: AccountProvider[] = selection === 'all'
     ? ['claude', 'codex']
-    : [selection];
+    : selection === 'antigravity' ? [] : [selection];
   return candidates.filter((provider) => providerIsDecorated(env, provider));
 }
 

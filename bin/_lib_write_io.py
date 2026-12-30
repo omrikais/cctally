@@ -251,6 +251,8 @@ class _State:
         self.hysteresis = _budget.HysteresisState()
         self.last_hysteresis_ns = None
         self.local_instance = None
+        # #938: a `--no-sync` dashboard; it publishes no statistic.
+        self.sync_disabled = False
         # #901 Q9: the latest reclaim attempt the planner refused, in memory
         # only (a refusal writes nothing durable); None after a chunk runs.
         self.reclaim_refusal = None
@@ -547,6 +549,12 @@ def _deletions_locked(now_ns):
 
 def _steady_locked(now_ns):
     state = _STATE
+    if state.sync_disabled and state.last_status == "ok":
+        # #938: no loop publishes regularly in this mode, but a refresh by
+        # hand, a settings save and the settle loop's retries still do. Enough
+        # of them qualify the statistic below, which is not a steady rate.
+        return _budget.SteadyStatistic(
+            "insufficient", (_budget.SYNC_DISABLED,))
     return _budget.steady_statistic(
         _samples_locked(), _deletions_locked(now_ns), now_ns=now_ns,
         warm_admitted_ns=state.warm_admitted_ns,
@@ -625,6 +633,13 @@ def register_local_instance(*, instance_id, host, port, pid=None) -> None:
 def clear_local_instance() -> None:
     with _LOCK:
         _STATE.local_instance = None
+
+
+def set_sync_disabled(disabled: bool) -> None:
+    """#938: whether this process is a `--no-sync` dashboard, whose statistic
+    is withheld as `sync_disabled` for as long as it runs."""
+    with _LOCK:
+        _STATE.sync_disabled = bool(disabled)
 
 
 def local_instance() -> "dict | None":

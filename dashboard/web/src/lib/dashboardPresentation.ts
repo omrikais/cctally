@@ -1,9 +1,20 @@
+import { allComposition, allProviders, unreadProviders } from './allComposition';
+import {
+  POOL_LABEL, addDays, cacheReadPercent, isLowerBound, localDate, NOT_ATTRIBUTED, zonedMidnight,
+} from './antigravity';
+import { fmt } from './fmt';
+import { PROVIDER_LABEL } from './providers';
+import type { AccountProvider } from '../store/accountFocus';
+import { isHydratingEntry } from '../store/sourceView';
 import type {
   AggregateOutcome,
   BudgetPresentation,
   AggregateQualification,
   AggregateRange,
   AllSourceData,
+  AntigravityBlockRow,
+  AntigravityRow,
+  AntigravitySourceData,
   BlocksPanelRow,
   CacheReportEnvelope,
   ClaudeBudgetDomain,
@@ -46,6 +57,7 @@ export interface PresentationProviders {
   selection: DashboardSelection;
   claude: AllSourceData['providers']['claude'];
   codex: CodexSourceData | null;
+  antigravity: AntigravitySourceData | null;
   hydrating: boolean;
   warnings: SourceWarning[];
 }
@@ -54,7 +66,7 @@ export type ProviderSectionStatus = 'available' | 'degraded' | 'empty' | 'unavai
 
 export interface ProviderPresentationSection<T> {
   source: SourceName;
-  label: 'Claude' | 'Codex';
+  label: string;
   status: ProviderSectionStatus;
   reason: string | null;
   value: T | null;
@@ -63,10 +75,6 @@ export interface ProviderPresentationSection<T> {
 export interface ProviderPresentationComposition<T> {
   selection: DashboardSelection;
   sections: ProviderPresentationSection<T>[];
-}
-
-function providerLabel(source: SourceName): 'Claude' | 'Codex' {
-  return source === 'claude' ? 'Claude' : 'Codex';
 }
 
 function providerEntry(
@@ -174,11 +182,11 @@ export function panelReadState(
   claudeKey: string | null = selection === 'claude' ? accountKey : null,
 ): ProviderReadState[] {
   // One read answers for both providers' rate changes, whatever the view.
-  const sources = panel === 'meter-rate-changes'
+  const sources: readonly SourceName[] = panel === 'meter-rate-changes'
     ? ['claude' as const]
-    : compositionSources(selection);
+    : compositionSources(env, selection);
   return sources.map((source) => {
-    const failures = env?.panel_read_failures?.[source];
+    const failures = source === 'antigravity' ? undefined : env?.panel_read_failures?.[source];
     const state = (status: ProviderReadState['status']): ProviderReadState => ({
       source, status, retrying: failures?.retrying ?? false,
     });
@@ -200,6 +208,11 @@ export function panelReadState(
         return state('failed');
       }
       return state(pending ? 'loading' : 'ok');
+    }
+
+    // One read supplies every Antigravity surface; there is no list per panel.
+    if (source === 'antigravity') {
+      return state(wholeFailed ? 'failed' : pending ? 'loading' : 'ok');
     }
 
     if (claudeKey != null && CLAUDE_CYCLE_READS.includes(panel)) {
@@ -235,10 +248,13 @@ const PANEL_READ_IDS = Object.keys({
 // shows them; with no focus the hero shows every account's cycle.
 export function hasFailedRead(
   env: Envelope | null, selection: DashboardSelection,
-  focus: Record<SourceName, string | null>,
+  focus: Record<AccountProvider, string | null>,
 ): boolean {
   const failed = (view: DashboardSelection, id: PanelReadId, accountKey: string | null) =>
     failedSources(panelReadState(env, view, id, accountKey));
+  // One read answers for its whole tab. The rate-change list is Claude's, so it
+  // says nothing about Antigravity.
+  if (selection === 'antigravity') return failed(selection, 'current-week', null).length > 0;
   const cardFailed = selection !== 'codex' && focus.claude == null
     && Object.keys(env?.claude_current_weeks ?? {}).some(
       (key) => selectClaudeAccountWeek(env, key).state === 'failed');
@@ -280,7 +296,7 @@ function providerSection<T>(
       : 'unavailable';
     return {
       source,
-      label: providerLabel(source),
+      label: PROVIDER_LABEL[source],
       status,
       reason: relevantWarning?.message
         ?? (unsupportedDomain ? entry?.capabilities[unsupportedDomain]?.semantics : null)
@@ -292,13 +308,13 @@ function providerSection<T>(
   if (relevantWarning != null || staleDomain != null || unsupportedDomain != null) {
     return {
       source,
-      label: providerLabel(source),
+      label: PROVIDER_LABEL[source],
       status: 'degraded',
       reason: relevantWarning?.message
         ?? (staleDomain != null
           ? entry?.domain_freshness == null
-            ? `${providerLabel(source)} data is stale.`
-            : `${providerLabel(source)} ${staleDomain} data is stale.`
+            ? `${PROVIDER_LABEL[source]} data is stale.`
+            : `${PROVIDER_LABEL[source]} ${staleDomain} data is stale.`
           : entry?.capabilities[unsupportedDomain!]?.semantics ?? unavailableCopy),
       value,
     };
@@ -306,15 +322,31 @@ function providerSection<T>(
 
   return {
     source,
-    label: providerLabel(source),
+    label: PROVIDER_LABEL[source],
     status: 'available',
     reason: null,
     value,
   };
 }
 
-function compositionSources(selection: DashboardSelection): SourceName[] {
-  return selection === 'all' ? ['claude', 'codex'] : [selection];
+/** The providers a view is made of. */
+export function compositionSources(
+  env: Envelope | null, selection: DashboardSelection,
+): readonly SourceName[] {
+  return selection === 'all' ? allProviders(env) : [selection];
+}
+
+// The compositions below share one value shape between Claude and Codex.
+// Antigravity's forecast, budget and cache report answer other questions, so its
+// section is its own component and never one of these (#1146).
+function sharedShapeSources(
+  selection: DashboardSelection,
+): Array<Exclude<SourceName, 'antigravity'>> {
+  switch (selection) {
+    case 'all': return ['claude', 'codex'];
+    case 'antigravity': return [];
+    default: return [selection];
+  }
 }
 
 // #556 S2 §3.7 — the discriminated aggregate result.
@@ -379,7 +411,7 @@ function aggregateOutcomeFor(
   env: Envelope | null,
   domain: 'projects' | 'daily',
 ): { withheld: AggregateWithheld } | { available: AggregateAvailable<never>['qualifications'] } {
-  const aggregates = env?.sources?.all?.data?.aggregates;
+  const aggregates = allComposition(env?.sources?.all).aggregates;
   const outcome = aggregates?.[domain];
   if (aggregates == null || outcome == null || typeof outcome.state !== 'string') {
     return { withheld: ROWS_ABSENT };
@@ -389,7 +421,7 @@ function aggregateOutcomeFor(
 }
 
 function aggregateRange(env: Envelope | null): AggregateRange | null {
-  return env?.sources?.all?.data?.aggregates?.range ?? null;
+  return allComposition(env?.sources?.all).aggregates?.range ?? null;
 }
 
 export function presentationProviders(
@@ -401,6 +433,7 @@ export function presentationProviders(
       selection,
       claude: env?.sources?.claude?.data ?? null,
       codex: null,
+      antigravity: null,
       hydrating: env == null || !!env.hydrating,
       warnings: env?.sources?.claude?.warnings ?? [],
     };
@@ -411,7 +444,19 @@ export function presentationProviders(
       selection,
       claude: null,
       codex: entry?.data ?? null,
+      antigravity: null,
       hydrating: env == null || (entry?.data == null && entry?.last_success_at == null && (entry?.warnings.length ?? 0) === 0),
+      warnings: entry?.warnings ?? [],
+    };
+  }
+  if (selection === 'antigravity') {
+    const entry = env?.sources?.antigravity ?? null;
+    return {
+      selection,
+      claude: null,
+      codex: null,
+      antigravity: entry?.data ?? null,
+      hydrating: env == null || isHydratingEntry(entry),
       warnings: entry?.warnings ?? [],
     };
   }
@@ -423,6 +468,8 @@ export function presentationProviders(
     // day be absent; guarding only `data` threw a TypeError inside this render.
     claude: data?.providers?.claude ?? env?.sources?.claude?.data ?? null,
     codex: data?.providers?.codex ?? env?.sources?.codex?.data ?? null,
+    antigravity: allProviders(env).includes('antigravity')
+      ? env?.sources?.antigravity?.data ?? null : null,
     hydrating: env == null || (data == null && entry?.last_success_at == null && (entry?.warnings.length ?? 0) === 0),
     warnings: entry?.warnings ?? [],
   };
@@ -431,7 +478,7 @@ export function presentationProviders(
 function sourceModels(cost: number, source: SourceName): ModelCostRow[] {
   return cost > 0 ? [{
     model: source,
-    display: source === 'claude' ? 'Claude' : 'Codex',
+    display: PROVIDER_LABEL[source],
     chip: source === 'claude' ? 'opus' : 'other',
     cost_usd: cost,
     cost_pct: 100,
@@ -500,6 +547,68 @@ function codexPeriodRow(
 }
 
 
+// The calls behind these rows are all priced or all counted only sometimes, so a
+// chart gets the priced models and the row keeps the wire row for the rest.
+function antigravityModels(row: AntigravityRow): ModelCostRow[] {
+  return row.models.flatMap((item): ModelCostRow[] => item.cost_usd == null ? [] : [{
+    model: item.model,
+    display: item.model,
+    chip: modelChipClass(item.model),
+    cost_usd: item.cost_usd,
+    cost_pct: row.cost_usd ? item.cost_usd / row.cost_usd * 100 : 0,
+  }]);
+}
+
+function antigravityTokens(row: AntigravityRow) {
+  return {
+    input_tokens: row.input_tokens,
+    output_tokens: row.output_tokens,
+    cache_creation_tokens: row.cache_creation_tokens,
+    cache_read_tokens: row.cache_read_tokens,
+    total_tokens: row.total_tokens,
+  };
+}
+
+function antigravityPeriodRows(
+  env: Envelope | null,
+  data: AntigravitySourceData | null,
+  period: 'weekly' | 'monthly',
+): PeriodRow[] {
+  const tz = env?.display?.resolved_tz ?? 'Etc/UTC';
+  const today = localDate(env?.generated_at, tz);
+  // The wire is oldest first and leaves out a period without calls.
+  const rows = [...(data?.periods?.[period].rows ?? [])].reverse();
+  return rows.map((row, index) => {
+    const previous = rows[index + 1];
+    const adjacent = previous != null && (period === 'weekly'
+      ? addDays(previous.label, 7) === row.label
+      : addDays(`${previous.label}-01`, 31).slice(0, 7) === row.label);
+    // Two lower bounds say nothing about how much the cost changed.
+    const comparable = adjacent && previous.cost_usd && row.cost_usd != null
+      && !isLowerBound(row) && !isLowerBound(previous);
+    return {
+      source: 'antigravity' as const,
+      label: period === 'weekly' ? row.label.slice(5) : row.label,
+      cost_usd: row.cost_usd,
+      ...antigravityTokens(row),
+      used_pct: null,
+      dollar_per_pct: null,
+      delta_cost_pct: comparable
+        ? (row.cost_usd! - previous.cost_usd!) / previous.cost_usd! : null,
+      is_current: period === 'weekly'
+        ? row.label <= today && today < addDays(row.label, 7)
+        : today.slice(0, 7) === row.label,
+      models: antigravityModels(row),
+      antigravity: row,
+      ...(period === 'weekly' ? {
+        week_start_at: zonedMidnight(row.label, tz),
+        // The last second of the week, so its end names the week's last day.
+        week_end_at: zonedMidnight(addDays(row.label, 7), tz, -1000),
+      } : {}),
+    };
+  });
+}
+
 export function presentationPeriodRows(
   env: Envelope | null,
   selection: DashboardSelection,
@@ -519,9 +628,10 @@ export function presentationPeriodRows(
     .map((row, index, allRows) => ({
       ...row,
       delta_cost_pct: allRows[index + 1]?.cost_usd
-        ? (row.cost_usd - allRows[index + 1].cost_usd) / allRows[index + 1].cost_usd
+        ? (row.cost_usd! - allRows[index + 1].cost_usd!) / allRows[index + 1].cost_usd!
         : null,
     }));
+  const antigravity = antigravityPeriodRows(env, providers.antigravity, period);
   if (selection === 'all') {
     // #556 S2 §5.1 — MONTHLY IS UNMERGED, so both period kinds take this
     // branch. Independent reset axes do not share a join key. Keep each
@@ -536,9 +646,11 @@ export function presentationPeriodRows(
     // split across two providers' families. #294 S5 §6.2 says buckets are
     // never merged, and #312 §7.4 supersedes that for DAILY only.
     const cap = PERIOD_HISTORY_CAP[period];
-    return [...legacy.slice(0, cap), ...codex.slice(0, cap)];
+    return [
+      ...legacy.slice(0, cap), ...codex.slice(0, cap), ...antigravity.slice(0, cap),
+    ];
   }
-  const rows = selection === 'codex' ? codex : legacy;
+  const rows = { claude: legacy, codex, antigravity }[selection];
   return rows.slice(0, PERIOD_HISTORY_CAP[period]);
 }
 
@@ -549,11 +661,12 @@ function dailyDate(label: string): string {
 }
 
 function intensityRows(rows: DailyPanelRow[]): DailyPanelRow[] {
-  const positive = rows.map((row) => row.cost_usd).filter((cost) => cost > 0).sort((a, b) => a - b);
+  const positive = rows.map((row) => row.cost_usd ?? 0).filter((cost) => cost > 0).sort((a, b) => a - b);
   return rows.map((row) => {
-    const rank = positive.length === 0 || row.cost_usd <= 0
+    const cost = row.cost_usd ?? 0;
+    const rank = positive.length === 0 || cost <= 0
       ? 0
-      : Math.min(5, Math.max(1, Math.ceil((positive.indexOf(row.cost_usd) + 1) / positive.length * 5)));
+      : Math.min(5, Math.max(1, Math.ceil((positive.indexOf(cost) + 1) / positive.length * 5)));
     return { ...row, intensity_bucket: rank };
   });
 }
@@ -585,7 +698,31 @@ function codexDailyRow(row: CodexPeriodBucket): DailyPanelRow {
   };
 }
 
+function antigravityDailyRow(row: AntigravityRow & { label: string }): DailyPanelRow {
+  return {
+    source: 'antigravity',
+    date: row.label,
+    label: row.label.slice(5),
+    cost_usd: row.cost_usd,
+    is_today: false,
+    intensity_bucket: 0,
+    models: antigravityModels(row),
+    ...antigravityTokens(row),
+    cache_hit_pct: cacheReadPercent(row),
+    ...(row.cost_usd == null || isLowerBound(row) ? { cost_partial: true } : {}),
+    antigravity: row,
+  };
+}
+
 function emptyDailyRow(template: DailyPanelRow, source = template.source): DailyPanelRow {
+  if (source === 'antigravity') {
+    // No call was seen that day, which is not a measured zero.
+    return {
+      source, date: template.date, label: template.label, is_today: template.is_today,
+      intensity_bucket: 0, models: [], cost_usd: null, input_tokens: null, output_tokens: null,
+      cache_creation_tokens: null, cache_read_tokens: null, total_tokens: null, cache_hit_pct: null,
+    };
+  }
   return {
     source,
     date: template.date,
@@ -635,12 +772,31 @@ export function presentationDailyRows(
   const codexRows = [...(providers.codex?.periods?.daily?.rows ?? [])]
     .sort((a, b) => b.label.localeCompare(a.label))
     .map(codexDailyRow);
+  const antigravityRows = (providers.antigravity?.periods?.daily.rows ?? []).map(antigravityDailyRow);
   if (selection === 'claude') {
     return {
       state: 'available',
       range: null,
       qualifications: [],
       rows: (env?.daily?.rows ?? []).slice(0, DAILY_HISTORY_CAP),
+    };
+  }
+  // The calendar both single-provider tabs without one of their own are shaped to.
+  const calendar = () => {
+    const legacyShape = env?.daily?.rows ?? [];
+    return legacyShape.length === 0
+      && panelReadState(env, 'claude', 'daily')[0].status === 'failed'
+      ? env?.sources?.claude?.data?.periods.daily_aggregate?.rows ?? []
+      : legacyShape;
+  };
+  if (selection === 'antigravity') {
+    return {
+      state: 'available',
+      range: null,
+      qualifications: [],
+      rows: antigravityRows.length === 0 ? [] : intensityRows(
+        gapFillDailyRows(antigravityRows, calendar(), 'antigravity'),
+      ).slice(0, DAILY_HISTORY_CAP),
     };
   }
   if (selection === 'codex') {
@@ -653,17 +809,12 @@ export function presentationDailyRows(
     // shape (§6.3a leaves this branch alone); only the All path stops. When that
     // Claude list could not be read, its All projection states the same days, so
     // a Claude failure does not drop the idle days from the Codex calendar.
-    const legacyShape = env?.daily?.rows ?? [];
-    const shape = legacyShape.length === 0
-      && panelReadState(env, 'claude', 'daily')[0].status === 'failed'
-      ? env?.sources?.claude?.data?.periods.daily_aggregate?.rows ?? []
-      : legacyShape;
     return {
       state: 'available',
       range: null,
       qualifications: [],
       rows: intensityRows(
-        gapFillDailyRows(codexRows, shape, 'codex'),
+        gapFillDailyRows(codexRows, calendar(), 'codex'),
       ).slice(0, DAILY_HISTORY_CAP),
     };
   }
@@ -689,22 +840,26 @@ export function presentationDailyRows(
   if (claudeRows == null || codexDaily == null) return ROWS_ABSENT;
   const canonicalShape = claudeRows;
   const merged = new Map<string, DailyPanelRow>();
-  for (const row of [...claudeRows, ...codexRows].filter(hasDailyActivity)) {
+  for (const row of [...claudeRows, ...codexRows, ...antigravityRows].filter(hasDailyActivity)) {
     const old = merged.get(row.date);
     if (!old) {
       merged.set(row.date, { ...row, models: [...row.models] });
       continue;
     }
-    const cost = old.cost_usd + row.cost_usd;
+    // A token total with an unverified part would be a third kind of number, so
+    // the merged row has none (#1146).
+    const total = (row.antigravity?.unverified_calls ?? 0) > 0 ? null
+      : sumOrNull(old.total_tokens, row.total_tokens);
     merged.set(row.date, {
       ...old,
       source: 'all',
-      cost_usd: cost,
-      input_tokens: old.input_tokens + row.input_tokens,
-      output_tokens: old.output_tokens + row.output_tokens,
-      cache_creation_tokens: old.cache_creation_tokens + row.cache_creation_tokens,
-      cache_read_tokens: old.cache_read_tokens + row.cache_read_tokens,
-      total_tokens: old.total_tokens + row.total_tokens,
+      cost_usd: old.cost_usd == null ? row.cost_usd : old.cost_usd + (row.cost_usd ?? 0),
+      ...(old.cost_partial || row.cost_partial ? { cost_partial: true } : {}),
+      input_tokens: sumOrNull(old.input_tokens, row.input_tokens),
+      output_tokens: sumOrNull(old.output_tokens, row.output_tokens),
+      cache_creation_tokens: sumOrNull(old.cache_creation_tokens, row.cache_creation_tokens),
+      cache_read_tokens: sumOrNull(old.cache_read_tokens, row.cache_read_tokens),
+      total_tokens: total,
       // §6.1 — WITHHELD, not computed. Claude's ratio is cache-read over input
       // plus cache creation and read; Codex's input is ALREADY cache-inclusive.
       // No ratio over their sum describes anything, and the compensation this
@@ -748,30 +903,39 @@ export function presentationDailyRows(
 // with no activity on that date contributes `null` rather than a zero row, so
 // the detail can say "Codex had no activity" instead of showing a $0.00 leg
 // that looks like a measurement.
-export interface DailyProviderLegs {
-  claude: DailyPanelRow | null;
-  codex: DailyPanelRow | null;
+export interface DailyProviderLeg {
+  source: SourceName;
+  row: DailyPanelRow | null;
+  /** Never read, so nobody knows whether it had activity. */
+  unread?: boolean;
 }
 
 function hasDailyActivity(row: DailyPanelRow): boolean {
   return row.cost_usd !== 0 || row.total_tokens !== 0 || row.models.length !== 0;
 }
 
+/** A sum of known parts, or null as soon as one part is unknown. */
+function sumOrNull(a: number | null, b: number | null): number | null {
+  return a == null || b == null ? null : a + b;
+}
+
 export function presentationDailyLegs(
   env: Envelope | null,
   date: string | null | undefined,
-): DailyProviderLegs {
-  if (date == null || date === '') return { claude: null, codex: null };
+): DailyProviderLeg[] {
   const providers = presentationProviders(env, 'all');
-  const claude = (providers.claude?.periods.daily_aggregate?.rows ?? [])
-    .find((row) => row.date === date) ?? null;
-  const codex = (providers.codex?.periods.daily.rows ?? [])
-    .map(codexDailyRow)
-    .find((row) => row.date === date) ?? null;
-  return {
-    claude: claude != null && hasDailyActivity(claude) ? { ...claude, source: 'claude' } : null,
-    codex: codex != null && hasDailyActivity(codex) ? codex : null,
+  const rows: Record<SourceName, () => DailyPanelRow[]> = {
+    claude: () => providers.claude?.periods.daily_aggregate?.rows ?? [],
+    codex: () => (providers.codex?.periods.daily.rows ?? []).map(codexDailyRow),
+    antigravity: () => (providers.antigravity?.periods?.daily.rows ?? []).map(antigravityDailyRow),
   };
+  return allProviders(env).map((source) => {
+    const row = date ? rows[source]().find((item) => item.date === date) : undefined;
+    return {
+      source, row: row != null && hasDailyActivity(row) ? { ...row, source } : null,
+      ...(unreadProviders(env).includes(source) ? { unread: true } : {}),
+    };
+  });
 }
 
 export interface TrendPresentation {
@@ -785,7 +949,7 @@ export interface TrendPresentation {
 
 export interface TrendProviderSection {
   source: SourceName;
-  label: 'Claude' | 'Codex';
+  label: string;
   rows: TrendRow[];
   historyRows: TrendRow[];
 }
@@ -813,7 +977,7 @@ function trendSection(
 ): TrendProviderSection {
   return {
     source,
-    label: providerLabel(source),
+    label: PROVIDER_LABEL[source],
     rows: rows.map((row) => ({ ...row, source })),
     historyRows: historyRows.map((row) => ({ ...row, source })),
   };
@@ -852,13 +1016,15 @@ export function presentationTrend(env: Envelope | null, selection: DashboardSele
       title: '$/1% Trend', chartLabel: '$/1% trend:', valueLabel: '$/1%', source: selection,
     };
   }
-  const rows = periodRowsToTrend(
+  // Antigravity spend is not matched to a quota pool, so it has no rate and no
+  // section; its surfaces say so (#1146).
+  const rows = selection === 'antigravity' ? [] : periodRowsToTrend(
     presentationPeriodRows(env, 'codex', 'weekly'),
     'codex',
   );
   return {
     rows,
-    sections: [trendSection('codex', rows, rows)],
+    sections: selection === 'antigravity' ? [] : [trendSection('codex', rows, rows)],
     title: '$/1% Trend',
     chartLabel: '$/1% trend:',
     valueLabel: '$/1%',
@@ -1014,7 +1180,8 @@ export function codexDollarsPerPercent(
 }
 
 export function presentationForecast(
-  env: Envelope | null, selection: SourceName, focused: FocusedClaudeWeek | null = null,
+  env: Envelope | null, selection: Exclude<SourceName, 'antigravity'>,
+  focused: FocusedClaudeWeek | null = null,
 ): ForecastPresentation {
   if (selection === 'claude') {
     const fc = focused ? focused.forecast : env?.forecast ?? env?.sources?.claude?.data?.hero.forecast;
@@ -1189,7 +1356,7 @@ export function presentationBudgetComposition(
   const providers = presentationProviders(env, selection);
   return {
     selection,
-    sections: compositionSources(selection).map((source) => {
+    sections: sharedShapeSources(selection).map((source) => {
       // Under a Codex account focus the envelope handed in is already SCOPED,
       // so `providers.codex` is the focused child and its `budget` is
       // `account_scopes[key].budget` — never the parent vendor-wide status
@@ -1203,7 +1370,7 @@ export function presentationBudgetComposition(
         data == null ? null : budgetPresentationOf(data.budget),
         ['budget'],
         [],
-        `${providerLabel(source)} budget is unavailable.`,
+        `${PROVIDER_LABEL[source]} budget is unavailable.`,
       );
     }),
   };
@@ -1216,7 +1383,7 @@ export function presentationForecastComposition(
 ): ProviderPresentationComposition<ForecastPresentation> {
   return {
     selection,
-    sections: compositionSources(selection).map((source) => {
+    sections: sharedShapeSources(selection).map((source) => {
       const value = presentationForecast(env, source, focused);
       if (source === 'claude' && focused) {
         // The provider's hero, quota freshness and budget belong to different
@@ -1228,7 +1395,7 @@ export function presentationForecastComposition(
             .filter(Boolean).join(' ') || null
           : claudeWeekReason(focused) ?? `No forecast data for ${focused.accountLabel}’s current cycle.`;
         return {
-          source, label: providerLabel(source),
+          source, label: PROVIDER_LABEL[source],
           status: !available ? 'unavailable' : reason ? 'degraded' : 'available',
           reason, value: available ? value : null,
         } satisfies ProviderPresentationSection<ForecastPresentation>;
@@ -1250,7 +1417,7 @@ export function presentationForecastComposition(
         hasForecast ? value : null,
         source === 'claude' ? ['hero', 'quota', 'budget'] : ['quota', 'budget'],
         source === 'claude' ? ['hero', 'quota'] : ['quota'],
-        `${providerLabel(source)} forecast is unavailable.`,
+        `${PROVIDER_LABEL[source]} forecast is unavailable.`,
       );
       if (source === 'codex' && section.value != null && nativeForecast?.status !== 'ok') {
         const statusCopy = nativeForecast?.status === 'stale'
@@ -1269,8 +1436,11 @@ export interface ProjectPresentationRow {
   key: string;
   source: SourceName;
   label: string;
-  cost: number;
+  /** Null when no call of an Antigravity project has a price. */
+  cost: number | null;
   pct: number | null;
+  /** The wire row behind an Antigravity project. */
+  antigravity?: AntigravityRow;
   sessionsCount: number;
   firstSeenAt: string | null;
   lastSeenAt: string | null;
@@ -1298,15 +1468,34 @@ function codexProjectRows(
   })) ?? [];
 }
 
+function antigravityProjectRows(data: AntigravitySourceData | null): ProjectPresentationRow[] {
+  return (data?.projects?.rows ?? []).map((row) => ({
+    key: row.key,
+    source: 'antigravity' as const,
+    label: row.label,
+    cost: row.cost_usd,
+    pct: null,
+    sessionsCount: row.session_count,
+    firstSeenAt: row.first_seen,
+    lastSeenAt: row.last_seen,
+    drillable: true,
+    antigravity: row,
+  }));
+}
+
 function rankByCostShare(rows: ProjectPresentationRow[]): ProjectPresentationRow[] {
   // §4.2 — the percentage is a SHARE OF COST, not a share of quota, and the
   // panel legend names it as one. This applies to Codex as well as All: the
   // recomputation was never All-specific.
-  const total = rows.reduce((sum, row) => sum + row.cost, 0);
+  const total = rows.reduce((sum, row) => sum + (row.cost ?? 0), 0);
   return rows
     .slice()
-    .sort((a, b) => b.cost - a.cost)
-    .map((row) => ({ ...row, pct: total > 0 ? row.cost / total * 100 : null }));
+    // An unknown cost is not a small one: those rows follow the priced ones.
+    .sort((a, b) => a.cost == null || b.cost == null
+      ? Number(a.cost == null) - Number(b.cost == null) : b.cost - a.cost)
+    .map((row) => ({
+      ...row, pct: total > 0 && row.cost != null ? row.cost / total * 100 : null,
+    }));
 }
 
 export function presentationProjects(
@@ -1353,6 +1542,16 @@ export function presentationProjects(
     };
   }
 
+  if (selection === 'antigravity') {
+    if (providers.antigravity?.projects == null) return { state: 'unavailable' };
+    return {
+      state: 'available',
+      range: aggregateRange(env),
+      qualifications: [],
+      rows: rankByCostShare(antigravityProjectRows(providers.antigravity)),
+    };
+  }
+
   const outcome = aggregateOutcomeFor(env, 'projects');
   if ('withheld' in outcome) return outcome.withheld;
 
@@ -1381,14 +1580,19 @@ export function presentationProjects(
     state: 'available',
     range: aggregateRange(env),
     qualifications: outcome.available,
-    rows: rankByCostShare([...claudeRows, ...codexProjectRows(providers)]),
+    rows: rankByCostShare([
+      ...claudeRows, ...codexProjectRows(providers),
+      ...antigravityProjectRows(providers.antigravity),
+    ]),
   };
 }
 
-export interface BlockPresentationRow extends BlocksPanelRow {
+export interface BlockPresentationRow extends Omit<BlocksPanelRow, 'cost_usd'> {
   key: string;
   source: SourceName;
-  value: number;
+  // Null on an Antigravity row: its spend is not matched to a quota pool.
+  cost_usd: number | null;
+  value: number | null;
   valueLabel: string;
   // Present only on a decorated Codex row (#416); `null` everywhere else.
   accountKey?: string | null;
@@ -1397,6 +1601,8 @@ export interface BlockPresentationRow extends BlocksPanelRow {
   // on a Claude row.
   usedPct?: number | null;
   modelPool?: string | null;
+  // Which account an Antigravity row belongs to, only when more than one is known.
+  accountLabel?: string | null;
 }
 
 function codexBlock(row: CodexQuotaBlockRow): BlockPresentationRow {
@@ -1422,6 +1628,32 @@ function codexBlock(row: CodexQuotaBlockRow): BlockPresentationRow {
   };
 }
 
+function antigravityBlock(
+  row: AntigravityBlockRow, env: Envelope | null,
+): BlockPresentationRow {
+  const display = env?.display;
+  const ctx = {
+    tz: display?.resolved_tz ?? 'Etc/UTC', offsetLabel: display?.offset_label ?? 'UTC',
+  };
+  return {
+    key: row.key,
+    source: 'antigravity',
+    start_at: row.nominal_start_at,
+    end_at: row.ends_at,
+    anchor: 'recorded',
+    is_active: Date.parse(row.ends_at) > Date.parse(env?.generated_at ?? ''),
+    cost_usd: null,
+    models: [],
+    label: `${fmt.timeHHmm(row.nominal_start_at, ctx, { noSuffix: true })} ${
+      fmt.dateShort(row.nominal_start_at, ctx)}`,
+    value: null,
+    valueLabel: NOT_ATTRIBUTED,
+    usedPct: row.current_percent,
+    modelPool: POOL_LABEL[row.pool_id],
+    accountLabel: row.account_label ?? null,
+  };
+}
+
 export function presentationBlocks(env: Envelope | null, selection: DashboardSelection): BlockPresentationRow[] {
   const providers = presentationProviders(env, selection);
   const claudeRows = (selection === 'claude' ? env?.blocks?.rows : providers.claude?.quota.blocks) ?? [];
@@ -1441,6 +1673,9 @@ export function presentationBlocks(env: Envelope | null, selection: DashboardSel
     .map(codexBlock);
   if (selection === 'claude') return claude;
   if (selection === 'codex') return codex;
+  const antigravity = (providers.antigravity?.quota.blocks.rows ?? [])
+    .map((row) => antigravityBlock(row, env));
+  if (selection === 'antigravity') return antigravity;
   // #556 S2 §6.4 — one time-ordered list, not one provider's list stacked on
   // the other's. `[...claude, ...codex]` put every Claude window above every
   // Codex window regardless of when either happened, so a block from this
@@ -1449,7 +1684,7 @@ export function presentationBlocks(env: Envelope | null, selection: DashboardSel
   //
   // A STABLE merge: equal instants tie-break on source then opaque key, so the
   // rendered order cannot flip between two snapshots that carry the same rows.
-  return [...claude, ...codex].sort((a, b) => {
+  return [...claude, ...codex, ...antigravity].sort((a, b) => {
     const left = Date.parse(a.start_at);
     const right = Date.parse(b.start_at);
     const byTime = (Number.isNaN(right) ? 0 : right) - (Number.isNaN(left) ? 0 : left);
@@ -1469,25 +1704,27 @@ export function presentationBlocks(env: Envelope | null, selection: DashboardSel
 // "current provider cycles" in the plural.
 export interface BlocksFooterLeg {
   source: SourceName;
-  label: 'Claude' | 'Codex';
+  label: string;
   count: number;
-  // Null when the provider's read failed and left no rows (see `ProviderLeg`).
+  // Null when the provider's read failed and left no rows (see `ProviderLeg`),
+  // and always for Antigravity, whose windows carry no cost.
   cost: number | null;
 }
 
 export function blocksFooterLegs(
   rows: BlockPresentationRow[],
+  sources: readonly SourceName[],
   failed: readonly SourceName[] = [],
 ): BlocksFooterLeg[] {
-  return (['claude', 'codex'] as const).map((source) => {
+  return sources.map((source) => {
     const own = rows.filter((row) => row.source === source);
     return {
       source,
-      label: providerLabel(source),
+      label: PROVIDER_LABEL[source],
       count: own.length,
-      cost: own.length === 0 && failed.includes(source)
+      cost: source === 'antigravity' || (own.length === 0 && failed.includes(source))
         ? null
-        : own.reduce((sum, row) => sum + row.value, 0),
+        : own.reduce((sum, row) => sum + (row.value ?? 0), 0),
     };
   });
 }
@@ -1521,7 +1758,7 @@ export function presentationCacheReportComposition(
 ): ProviderPresentationComposition<CacheReportEnvelope> {
   return {
     selection,
-    sections: compositionSources(selection).map((source) => {
+    sections: sharedShapeSources(selection).map((source) => {
       const value = source === 'claude'
         ? env?.cache_report ?? null
         : presentationProviders(env, source).codex?.cache_report ?? null;
@@ -1531,7 +1768,7 @@ export function presentationCacheReportComposition(
         value,
         ['forensics'],
         ['sessions'],
-        `${providerLabel(source)} cache report is unavailable.`,
+        `${PROVIDER_LABEL[source]} cache report is unavailable.`,
       );
       if (section.value?.is_empty && section.status === 'available') {
         return {
@@ -1543,7 +1780,7 @@ export function presentationCacheReportComposition(
           // consumers already have a `report == null` branch. Deliberately
           // NOT applied to `degraded`, which keeps its value.
           value: null,
-          reason: `No ${providerLabel(source)} cache activity is available for this window.`,
+          reason: `No ${PROVIDER_LABEL[source]} cache activity is available for this window.`,
         };
       }
       return section;

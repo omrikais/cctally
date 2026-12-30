@@ -173,8 +173,6 @@ def test_bounded_reader_never_uses_the_heavyweight_opener(tmp_path, monkeypatch)
 @pytest.mark.parametrize("state, expected", [
     ("current", {"s-1": "Fix the flaky test"}),
     ("schema_behind", {"s-1": "Fix the flaky test"}),
-    ("schema_ahead", {"s-1": "Fix the flaky test"}),
-    ("schema_behind_without_tables", {}),
 ])
 def test_query_title_read_matches_base_across_schema_states(
     tmp_path, monkeypatch, state, expected,

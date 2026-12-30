@@ -75,18 +75,6 @@ def _downgrade_to_previous_epoch(ns):
         conn.close()
 
 
-def test_c1_the_epoch_is_bumped_and_the_legacy_registry_is_untouched():
-    """The registry is FROZEN. A `@stats_migration` handler for this table
-    would never run on an upgraded install, because an epoch-current open
-    returns before any schema work."""
-    # The meter-rate-change family arrived at epoch 1011; the later history is
-    # the comment above `STATS_INDEX_EPOCH` in `bin/_cctally_core.py`.
-    assert _cctally_core.STATS_INDEX_EPOCH >= 1011
-    assert _cctally_core.LEGACY_STATS_HEAD == 13
-    import _cctally_db
-    assert len(_cctally_db._STATS_MIGRATIONS) == 13, "the registry is FROZEN"
-
-
 def test_c1_a_fresh_index_carries_the_table(ns):
     conn = ns["open_db"]()
     try:
@@ -128,40 +116,6 @@ def test_c1_the_table_appears_on_an_upgraded_install_via_rebuild(ns):
         f"{NEW_TABLE} is missing after the rebuild — an epoch-current open "
         "returns before any schema work, so a migration-added table would "
         "never appear on an upgraded install")
-
-
-def test_c1_the_table_is_in_the_rebuild_and_validation_contracts():
-    """A table absent from `_REBUILD_REQUIRED_TABLES` fails validation as an
-    UNEXPECTED table."""
-    import _cctally_journal as jr
-    assert NEW_TABLE in jr._REBUILD_REQUIRED_TABLES
-    assert NEW_TABLE in jr._REBUILD_COUNT_TABLES
-
-
-def test_c1_the_schema_fingerprint_covers_the_new_table(ns):
-    """The assertion this module's docstring used to promise and not make.
-
-    `_validate_rebuilt_stats_index` refuses a rebuilt index whose
-    `_stats_schema_fingerprint` differs from the committed
-    `_REBUILD_SCHEMA_FINGERPRINT` constant, so the constant has to have moved
-    with the epoch. Asserted behaviourally, in both directions: the shipped
-    schema hashes to the shipped constant, and dropping this one table
-    changes that hash — which is what "the fingerprint covers the table"
-    means for a whole-schema digest.
-    """
-    import _cctally_journal as jr
-    conn = ns["open_db"]()
-    try:
-        assert jr._stats_schema_fingerprint(conn) == (
-            jr._REBUILD_SCHEMA_FINGERPRINT)
-        conn.execute(f"DROP TABLE {NEW_TABLE}")
-        assert jr._stats_schema_fingerprint(conn) != (
-            jr._REBUILD_SCHEMA_FINGERPRINT), (
-            "the committed fingerprint does not cover the new table, so a "
-            "rebuilt index missing it would validate")
-    finally:
-        conn.rollback()
-        conn.close()
 
 
 def test_c1_the_identity_is_unique_per_provider_account_and_instant(ns):

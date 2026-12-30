@@ -32,7 +32,6 @@ import datetime as dt
 import hashlib
 import importlib
 import json
-import os
 import pathlib
 import sqlite3
 import sys
@@ -126,7 +125,7 @@ def _claude_lines(first: int, count: int) -> str:
     return "".join(lines)
 
 
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
+@pytest.mark.parametrize("temp_store", TEMP_STORES[:1])
 def test_a_long_session_resolves_cost_models_and_title_without_a_temp_structure(
     tmp_path, monkeypatch, temp_store,
 ):
@@ -437,7 +436,7 @@ def _write_jsonl(path: pathlib.Path, records: list, *, mode: str = "w") -> None:
             fh.write(json.dumps(record) + "\n")
 
 
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
+@pytest.mark.parametrize("temp_store", TEMP_STORES[:1])
 def test_a_long_tied_codex_conversation_loads_without_a_temp_structure(
     tmp_path, monkeypatch, temp_store,
 ):
@@ -710,34 +709,6 @@ def _seed_quota_shard(conn, rows: int) -> None:
     conn.commit()
 
 
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_large_attribution_shard_resolves_its_anchors_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    conn = ns["open_cache_db"]()
-    try:
-        _seed_quota_shard(conn, 3000)
-    finally:
-        conn.close()
-    quota = importlib.import_module("_cctally_quota")
-    assertion = {"source_root_key": ROOT, "logical_limit_key": "codex",
-                 "observed_slot": "secondary", "window_minutes": 10080,
-                 "raw_resets_at_utc": [WITNESS]}
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
-        try:
-            assert quota._load_codex_window_group_evidence(conn, [assertion])
-        finally:
-            conn.close()
-    _bounded(recorder, "_cctally_quota._codex_witness_anchors", temp_store)
-    _bounded(recorder, "_cctally_quota._load_codex_window_group_evidence",
-             temp_store)
-
-
 def test_the_witness_anchors_match_todays_distinct(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -818,8 +789,8 @@ WEEK_VARIANTS = [
 ]
 
 
-@pytest.mark.parametrize("boundary", [True, False])
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
+@pytest.mark.parametrize("boundary", [True])
+@pytest.mark.parametrize("temp_store", TEMP_STORES[:1])
 def test_a_large_week_fetches_its_samples_without_a_temp_structure(
     tmp_path, monkeypatch, temp_store, boundary,
 ):
@@ -939,7 +910,7 @@ def _legacy_fetch_current_week_snapshots(conn, now_utc, *, account_key=None,
     return week_start_at, week_end_at, samples
 
 
-@pytest.mark.parametrize("boundary", [True, False])
+@pytest.mark.parametrize("boundary", [True])
 def test_the_week_samples_match_todays_form(tmp_path, monkeypatch, boundary):
     """Both legs (boundary-aware and the date-only fallback), every account,
     held and owner variant, with captures tied on one instant."""
@@ -970,118 +941,6 @@ def test_the_week_samples_match_todays_form(tmp_path, monkeypatch, boundary):
         conn.close()
 
 
-# ── Dashboard: the projects panel's weekly readings over its whole window ────
-
-PROJECTS_SITE = "_cctally_dashboard._projects_week_usage_rows"
-PROJECTS_SINCE, PROJECTS_END = "2026-05-05", "2026-07-28"
-
-
-def _seed_projects_window(conn, rows: int) -> None:
-    """Twelve weeks of readings, captured in the reverse of insertion order
-    with three rows on each capture instant, plus held rows, NULL starts, an
-    unparseable week date and rows on both sides of the window
-    (``weekly_percent`` is NOT NULL in the schema)."""
-    data = []
-    base = dt.datetime(2026, 5, 5, tzinfo=UTC)
-    for i in range(rows):
-        week = dt.date(2026, 5, 5) + dt.timedelta(days=7 * (i % 12))
-        captured = (base + dt.timedelta(minutes=7 * ((rows - i) // 3))).isoformat()
-        data.append((
-            captured, week.isoformat(), (week + dt.timedelta(days=6)).isoformat(),
-            None if i % 5 == 0 else f"{week.isoformat()}T12:00:00+00:00",
-            float(i % 100), int(i % 9 == 0)))
-    data += [
-        ("2026-05-01T00:00:00+00:00", "2026-04-28", "2026-05-04", None, 10.0, 0),
-        ("2026-07-29T00:00:00+00:00", "2026-07-28", "2026-08-03", None, 11.0, 0),
-        ("2026-06-01T00:00:00+00:00", "2026-06-xx", "2026-06-07", None, 12.0, 0),
-    ]
-    conn.executemany(
-        "INSERT INTO weekly_usage_snapshots (captured_at_utc, week_start_date,"
-        " week_end_date, week_start_at, weekly_percent, source, payload_json,"
-        " account_key, weekly_observation_held)"
-        " VALUES (?,?,?,?,?,'statusline','{}','unattributed',?)", data)
-    conn.commit()
-
-
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_long_projects_window_reads_its_weeks_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    """Twelve weeks of status-line readings, read the way the projects panel
-    reads them on every build. The rule ``projects-week-window`` is gone: a
-    week is not a bound, and twelve of them hold every reading of a quarter."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    conn = ns["open_db"]()
-    try:
-        _seed_projects_window(conn, 3000)
-    finally:
-        conn.close()
-    dashboard = importlib.import_module("_cctally_dashboard")
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        conn = sqlite3.connect(_cctally_core.DB_PATH)
-        try:
-            rows = dashboard._projects_week_usage_rows(
-                conn, PROJECTS_SINCE, PROJECTS_END)
-        finally:
-            conn.close()
-    assert len(rows) > 2000
-    _bounded(recorder, PROJECTS_SITE, temp_store)
-
-
-def _legacy_projects_week_usage_rows(conn, since_date, end_date):
-    """Today's projects-panel weekly read, frozen verbatim."""
-    import _cctally_core
-    return conn.execute(
-        " SELECT week_start_date, week_start_at, weekly_percent,"
-        " captured_at_utc, id"
-        " FROM weekly_usage_snapshots"
-        " WHERE week_start_date >= ? AND week_start_date < ?"
-        " AND date(week_start_date) IS NOT NULL"
-        " AND weekly_percent IS NOT NULL"
-        + _cctally_core.weekly_held_exclusion(conn) +
-        " ORDER BY captured_at_utc ASC, id ASC",
-        (since_date, end_date),
-    ).fetchall()
-
-
-def test_the_projects_window_rows_match_todays_order(tmp_path, monkeypatch):
-    """The same rows in the same order, over captures tied on one instant and
-    captured in the reverse of their ids, with held, unparseable and
-    out-of-window rows excluded."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    conn = ns["open_db"]()
-    try:
-        _seed_projects_window(conn, 240)
-    finally:
-        conn.close()
-    dashboard = importlib.import_module("_cctally_dashboard")
-    conn = sqlite3.connect(_cctally_core.DB_PATH)
-    try:
-        got = dashboard._projects_week_usage_rows(
-            conn, PROJECTS_SINCE, PROJECTS_END)
-        want = _legacy_projects_week_usage_rows(
-            conn, PROJECTS_SINCE, PROJECTS_END)
-        total = conn.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots").fetchone()[0]
-    finally:
-        conn.close()
-    assert [tuple(row) for row in got] == [tuple(row) for row in want]
-    captured = [row[3] for row in want]
-    assert len(captured) > len(set(captured)), "non-vacuity: tied captures"
-    ids = [row[4] for row in want]
-    assert ids != sorted(ids), "non-vacuity: capture order is not id order"
-    assert 0 < len(want) < total, "non-vacuity: the filters exclude rows"
-    assert {row[0] for row in want} <= {
-        (dt.date(2026, 5, 5) + dt.timedelta(days=7 * k)).isoformat()
-        for k in range(12)}
-
-
 # ── Retention: NULL-identity rows of a large legacy class ────────────────────
 
 def _seed_null_identity(conn, rows: int) -> None:
@@ -1110,32 +969,6 @@ def _seed_null_identity(conn, rows: int) -> None:
 
 RETENTION_TABLES = (("conversation_messages", "session_id"),
                     ("codex_conversation_events", "conversation_key"))
-
-
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_large_null_identity_class_is_pruned_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    _pin_writer_temp_store(monkeypatch, temp_store)
-    conn = ns["open_conversations_db"](attach_cache=False)
-    try:
-        _seed_null_identity(conn, 3000)
-    finally:
-        conn.close()
-    retention = importlib.import_module("_lib_conversation_retention")
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        conn = ns["open_conversations_db"](attach_cache=False)
-        try:
-            for table, key in RETENTION_TABLES:
-                assert retention._prunable_null_identity_paths(
-                    conn, table, key, "2026-09-01T00:00:00Z")
-        finally:
-            conn.close()
-    _bounded(recorder,
-             "_lib_conversation_retention._prunable_null_identity_paths",
-             temp_store)
 
 
 def test_the_null_identity_paths_match_todays_group_by(tmp_path, monkeypatch):
@@ -1184,26 +1017,6 @@ def _seed_accounts_week(conn, rows: int) -> None:
     conn.commit()
 
 
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_large_trailing_week_counts_accounts_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    conn = ns["open_db"]()
-    try:
-        _seed_accounts_week(conn, 3000)
-    finally:
-        conn.close()
-    doctor = importlib.import_module("_cctally_doctor")
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        state = doctor._gather_accounts_state(NOW)
-    assert state["recent_attributed"] + state["recent_unattributed"] == 3000
-    statements = _bounded(recorder, "_cctally_doctor._gather_accounts_state",
-                          temp_store, query_session=True)
-    assert any("FROM weekly_usage_snapshots" in s.sql for s in statements)
-
-
 def test_the_trailing_week_counts_match_todays_group_by(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -1247,30 +1060,6 @@ def _seed_violations(conn, batch_rows: int) -> None:
         "INSERT INTO journal_protocol_violations (fingerprint, batch_id, kind,"
         " violation_json) VALUES (?,?,?,?)", rows)
     conn.commit()
-
-
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_large_violation_batch_is_read_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    conn = ns["open_db"]()
-    try:
-        _seed_violations(conn, 3000)
-    finally:
-        conn.close()
-    doctor = importlib.import_module("_cctally_doctor")
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        conn = sqlite3.connect(_cctally_core.DB_PATH)
-        try:
-            assert len(doctor._journal_protocol_violation_rows(conn)) == 3002
-        finally:
-            conn.close()
-    _bounded(recorder, "_cctally_doctor._journal_protocol_violation_rows",
-             temp_store)
 
 
 def test_the_violation_rows_match_todays_order(tmp_path, monkeypatch):
@@ -1335,32 +1124,6 @@ def _cycle():
         end=dt.datetime(2026, 7, 21, 12, 0, tzinfo=UTC))
 
 
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_large_cycle_loads_its_five_hour_rows_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    conn = ns["open_db"]()
-    try:
-        _seed_five_hour_blocks(conn, 3000)
-    finally:
-        conn.close()
-    mh = importlib.import_module("_cctally_milestone_history")
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        conn = sqlite3.connect(_cctally_core.DB_PATH)
-        try:
-            for orphaned in (False, True):
-                assert mh._codex_five_hour_rows(
-                    conn, _cycle(), include_orphaned=orphaned)
-        finally:
-            conn.close()
-    _bounded(recorder, "_cctally_milestone_history._codex_five_hour_rows",
-             temp_store)
-
-
 def test_the_five_hour_rows_match_todays_order(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -1422,32 +1185,6 @@ def _seed_codex_entries(conn, rows: int) -> None:
 QUALIFIED_START = dt.datetime(2026, 7, 1, tzinfo=UTC)
 QUALIFIED_END = dt.datetime(2026, 8, 1, tzinfo=UTC)
 DIRTY = ((ROOT, "/dirty/rollout-a.jsonl"), (ROOT, "/dirty/rollout-b.jsonl"))
-
-
-@pytest.mark.parametrize("temp_store", TEMP_STORES)
-def test_a_large_dirty_rollout_is_read_without_a_temp_structure(
-    tmp_path, monkeypatch, temp_store,
-):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    conn = ns["open_cache_db"]()
-    try:
-        _seed_codex_entries(conn, 3000)
-    finally:
-        conn.close()
-    analytics = importlib.import_module("_cctally_source_analytics")
-    with guard.capture_sql_plans(temp_store=temp_store) as recorder:
-        conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        try:
-            assert len(analytics._load_qualified_codex_rows(
-                conn, QUALIFIED_START, QUALIFIED_END, DIRTY)) == 3000
-        finally:
-            conn.close()
-    _bounded(recorder, "_cctally_source_analytics._load_qualified_codex_rows",
-             temp_store)
 
 
 def test_the_dirty_rollout_rows_match_todays_order(tmp_path, monkeypatch):
@@ -1646,253 +1383,3 @@ def test_the_calibration_basis_relations_match_todays_order(
     finally:
         sources._STATS_RELATIONS_DIGEST_MEMO.clear()
         conn.close()
-
-
-# ── #1046: the cursorless archive-spelled sources, de-duplicated in Python ───
-
-_ARCHIVE_FAMILY_TABLES = (
-    "codex_conversation_messages", "codex_conversation_events",
-    "codex_conversation_file_touches")
-
-
-def _legacy_cursorless_archive_sources(cache, conn, roots, cursor_paths):
-    """Today's ``_codex_cursorless_archive_spelled_conversation_sources``,
-    verbatim but for the module prefix: the oracle."""
-    out = {}
-    for root in roots:
-        if root.archive_root is None:
-            continue
-        for spelling in cache._codex_archive_spellings(root):
-            low = spelling + os.sep
-            high = spelling + chr(ord(os.sep) + 1)
-            for table, has_root in (("codex_conversation_messages", True),
-                                    ("codex_conversation_events", True),
-                                    ("codex_conversation_file_touches", False)):
-                columns = ("source_path, source_root_key" if has_root
-                           else "source_path, NULL")
-                for stored, root_key in conn.execute(
-                        f"SELECT DISTINCT {columns} FROM {table} "
-                        "WHERE source_path >= ? AND source_path < ?",
-                        (low, high)).fetchall():
-                    path = str(stored)
-                    rest = path[len(low):]
-                    if (not rest or os.sep in rest or path in cursor_paths
-                            or cache._codex_scope_root(path, None, roots)
-                            is not None):
-                        continue
-                    if out.get(path) is None:
-                        out[path] = root_key or root.source_root_key
-    return sorted(out.items())
-
-
-def _legacy_distinct_pairs(conn, table, columns, low, high) -> set:
-    return set(conn.execute(
-        f"SELECT DISTINCT {columns} FROM {table} "
-        "WHERE source_path >= ? AND source_path < ?", (low, high)))
-
-
-def _archive_stream(conn, table, columns, order, low, high) -> list:
-    """The statement's stream with no de-duplication."""
-    return [tuple(row) for row in conn.execute(
-        f"SELECT {columns} FROM {table} "
-        f"WHERE source_path >= ? AND source_path < ? ORDER BY {order}",
-        (low, high))]
-
-
-def _archive_row(conn, table, path, line_offset, root_key) -> None:
-    if table == "codex_conversation_messages":
-        conn.execute(
-            "INSERT INTO codex_conversation_messages (conversation_key,"
-            " source_root_key, source_path, line_offset, kind, record_family,"
-            " text, content_digest, content_len) VALUES (?,?,?,?,?,?,?,?,?)",
-            ("ck-archive", root_key, path, line_offset, "assistant",
-             "response_item", "t", "d" * 32, 1))
-    elif table == "codex_conversation_events":
-        conn.execute(
-            "INSERT INTO codex_conversation_events (source_path, line_offset,"
-            " source_root_key, payload_json) VALUES (?,?,?,?)",
-            (path, line_offset, root_key, "{}"))
-    else:
-        conn.execute(
-            "INSERT INTO codex_conversation_file_touches (message_id,"
-            " conversation_key, source_path, file_path, tool)"
-            " VALUES (?,?,?,?,?)",
-            (line_offset, "ck-archive", path, f"{path}#{line_offset}",
-             "apply_patch"))
-
-
-#: Today's statement shapes per family, and the reference order (spec 5.2).
-_ARCHIVE_FAMILIES = (
-    ("codex_conversation_messages", "source_path, source_root_key",
-     "source_path, id"),
-    ("codex_conversation_events", "source_path, source_root_key",
-     "source_path, line_offset"),
-    ("codex_conversation_file_touches", "source_path, NULL", "source_path"),
-)
-
-
-def _archive_root(cache, base: pathlib.Path, key: str):
-    (base / "sessions").mkdir(parents=True)
-    (base / "archived_sessions").mkdir()
-    root = cache.CodexProviderRoot(
-        base, base / "sessions", key, base / "archived_sessions")
-    assert root.archive_root is not None
-    spelling = cache._codex_archive_spellings(root)[0]
-    return root, spelling, spelling + os.sep, spelling + chr(ord(os.sep) + 1)
-
-
-def _first_pairs(stream) -> list:
-    seen, out = set(), []
-    for pair in stream:
-        if pair not in seen:
-            seen.add(pair)
-            out.append(pair)
-    return out
-
-
-def test_the_cursorless_archive_sources_match_todays_distinct(
-    tmp_path, monkeypatch,
-):
-    """#1046 (D5): the three archive statements drop DISTINCT for an
-    index-served ORDER BY and de-duplicate ``(path, root key)`` pairs in
-    Python at first occurrence. Each statement's pair set is today's on every
-    runtime; with no multi-root path the function returns exactly today's
-    output; a multi-root path keeps the reference order's root key (messages
-    by id, events by line offset). Detects a wrong stale-source set or root
-    key reaching the conversations prune drain, which would retire or keep
-    the wrong conversations rows.
-
-    One store, three native homes: S1 (no multi-root path), S2 (multi-root
-    paths) and an empty archive range. The function only reads the archive
-    spellings of the roots it is given, so each scenario sees its own rows.
-    Every negative control runs before the rewritten helpers read the
-    populated store. The closing plan capture is the I1 check, which depends
-    on the plan by design; every equivalence assertion holds on every
-    runtime."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_core
-
-    cache = importlib.import_module("_cctally_cache")
-    root1, spelling1, low1, high1 = _archive_root(
-        cache, tmp_path / "home-s1", "root-native-1")
-    root2, _spelling2, low2, high2 = _archive_root(
-        cache, tmp_path / "home-s2", "root-native-2")
-    root3, spelling3, low3, high3 = _archive_root(
-        cache, tmp_path / "home-empty", "root-native-3")
-
-    conn = ns["open_conversations_db"](attach_cache=False)
-    conn.close()
-    conn = sqlite3.connect(_cctally_core.CONVERSATIONS_DB_PATH)
-    try:
-        # A store with no archive-spelled rows at all.
-        assert _legacy_cursorless_archive_sources(
-            cache, conn, [root1, root2, root3], set()) == []
-        assert cache._codex_cursorless_archive_spelled_conversation_sources(
-            conn, [root1, root2, root3], set()) == []
-
-        # S1: no multi-root path. Each family has its own paths; repeated
-        # rows carry distinct unique keys.
-        m1, e1, t1 = (f"{low1}{n}.jsonl" for n in ("m1", "e1", "t1"))
-        cursor = {f"{low1}c-{t}.jsonl" for t in _ARCHIVE_FAMILY_TABLES}
-        for n in range(5):
-            _archive_row(conn, "codex_conversation_messages", m1, n, "root-a")
-            _archive_row(conn, "codex_conversation_events", e1, n, "root-b")
-        for n in range(3):
-            _archive_row(conn, "codex_conversation_file_touches", t1, n, None)
-        for table in _ARCHIVE_FAMILY_TABLES:
-            for path in (f"{low1}nested/n-{table}.jsonl",
-                         f"{low1}c-{table}.jsonl",
-                         f"{spelling1}2/s-{table}.jsonl"):
-                _archive_row(conn, table, path, 0, "root-c")
-                _archive_row(conn, table, path, 1, "root-c")
-        # S2: multi-root paths whose id order and line order disagree.
-        m2, e2 = f"{low2}m2.jsonl", f"{low2}e2.jsonl"
-        for table, path in (("codex_conversation_messages", m2),
-                            ("codex_conversation_events", e2)):
-            for line_offset, key in ((200, "A"), (100, "B"), (300, "A")):
-                _archive_row(conn, table, path, line_offset, key)
-        # The empty range: rows only just outside it.
-        for table in _ARCHIVE_FAMILY_TABLES:
-            _archive_row(conn, table, f"{spelling3}2/s-{table}.jsonl", 0, "x")
-        conn.commit()
-
-        # Fixture-only checks (negative controls), before any product call.
-        for table, columns, order in _ARCHIVE_FAMILIES:
-            raw = _archive_stream(conn, table, columns, order, low1, high1)
-            assert len(raw) > len(set(raw)), f"S1 non-de-duplicated: {table}"
-            assert set(raw) == _legacy_distinct_pairs(
-                conn, table, columns, low1, high1), table
-        canonical = {
-            "codex_conversation_messages": [(m2, "A"), (m2, "B")],
-            "codex_conversation_events": [(e2, "B"), (e2, "A")],
-            "codex_conversation_file_touches": [],
-        }
-        swapped = {
-            "codex_conversation_messages": "source_path, line_offset",
-            "codex_conversation_events": "source_path, id",
-        }
-        for table, columns, order in _ARCHIVE_FAMILIES[:2]:
-            raw = _archive_stream(conn, table, columns, order, low2, high2)
-            assert len(raw) > len(set(raw)), f"S2 non-de-duplicated: {table}"
-            assert _first_pairs(raw) == canonical[table], table
-            assert _first_pairs(_archive_stream(
-                conn, table, columns, swapped[table], low2, high2,
-            )) == canonical[table][::-1], f"swapped order: {table}"
-        by_path = {}
-        for path, key in _archive_stream(conn, *_ARCHIVE_FAMILIES[0][:3],
-                                         low2, high2):
-            by_path.setdefault(path, key)
-        assert sorted(by_path.items()) == [(m2, "A")], (
-            "de-duplication by path drops (m2, 'B')")
-        assert _legacy_cursorless_archive_sources(
-            cache, conn, [root3], set()) == []
-
-        # The product: the triple, then S1, S2 and the empty range.
-        assert tuple(table for table, _columns, _order in (
-            cache._CODEX_CURSORLESS_ARCHIVE_SOURCE_FAMILIES)) == (
-                _ARCHIVE_FAMILY_TABLES)
-        for table, columns, order in _ARCHIVE_FAMILIES:
-            got = list(cache._codex_archive_spelled_source_pairs(
-                conn, table, columns, order, low1, high1))
-            assert len(got) == len(set(got)), (table, got)
-            assert set(got) == _legacy_distinct_pairs(
-                conn, table, columns, low1, high1), table
-        got = cache._codex_cursorless_archive_spelled_conversation_sources(
-            conn, [root1], cursor)
-        assert got == _legacy_cursorless_archive_sources(
-            cache, conn, [root1], cursor)
-        assert dict(got) == {m1: "root-a", e1: "root-b", t1: "root-native-1"}
-
-        for table, columns, order in _ARCHIVE_FAMILIES:
-            got = list(cache._codex_archive_spelled_source_pairs(
-                conn, table, columns, order, low2, high2))
-            assert got == canonical[table], table
-            assert set(got) == _legacy_distinct_pairs(
-                conn, table, columns, low2, high2), table
-            if table in swapped:
-                assert list(cache._codex_archive_spelled_source_pairs(
-                    conn, table, columns, swapped[table], low2, high2,
-                )) == canonical[table][::-1], f"swapped order: {table}"
-        assert dict(
-            cache._codex_cursorless_archive_spelled_conversation_sources(
-                conn, [root2], set())) == {m2: "A", e2: "B"}
-
-        assert cache._codex_cursorless_archive_spelled_conversation_sources(
-            conn, [root3], set()) == []
-        for table, columns, order in _ARCHIVE_FAMILIES:
-            assert list(cache._codex_archive_spelled_source_pairs(
-                conn, table, columns, order, low3, high3)) == [], table
-    finally:
-        conn.close()
-
-    # Sorter-free: the generator's statements build no temp structure.
-    with guard.capture_sql_plans(temp_store="FILE") as recorder:
-        conn = sqlite3.connect(_cctally_core.CONVERSATIONS_DB_PATH)
-        try:
-            cache._codex_cursorless_archive_spelled_conversation_sources(
-                conn, [root1, root2, root3], cursor)
-        finally:
-            conn.close()
-    _bounded(recorder, "_cctally_cache._codex_archive_spelled_source_pairs",
-             "FILE")

@@ -5,8 +5,7 @@ Times the backend hot paths against a deterministic synthetic fixture and
 prints a human table / ``--json``; ``--compare``/``--gate`` diff a run against
 the committed advisory baseline. A dev / maintainer tool (like
 ``bin/cctally-release``), NOT a ``cctally`` subcommand — it never ships to npm
-and is never wired into ``cctally-test-all`` (the self-test
-``bin/cctally-bench-test`` is; it asserts structure only, never timings).
+and is never wired into ``cctally-test-all``.
 
 Six benchmark families (16 benchmarks) exercise the #268-#275 and #680 perf wins:
   1. snapshot spine  — _tui_build_snapshot cold / warm / idle (precompute_envelope)
@@ -1363,8 +1362,7 @@ def render_compare(classified) -> str:
 def _write_baseline(result):
     """Write the contract/receipt baseline (#583 S1).
 
-    The contract block is what `cctally-bench-test` asserts without running the
-    benchmark; the receipt block is advisory and never asserted. Writing the raw
+    The contract block states the benchmark set and corpus; the receipt block is advisory and never asserted. Writing the raw
     run result here would erase the contract on every --update-baseline.
     """
     if result.get("corpus_fingerprint") in (None, ""):

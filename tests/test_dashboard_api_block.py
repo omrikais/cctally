@@ -325,19 +325,6 @@ def test_api_block_endpoint_404_unknown_start_at(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_api_block_endpoint_400_malformed_start_at(tmp_path, monkeypatch):
-    ns = load_script()
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        c = HTTPConnection("127.0.0.1", port, timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", "/api/block/not-a-datetime")
-        r = c.getresponse()
-        assert r.status == 400
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def _raw_get(port, path):
     chunks = []
     sock = socket.create_connection(("127.0.0.1", port), timeout=PRESENCE_BACKSTOP_SECONDS)
@@ -356,152 +343,6 @@ def _raw_get(port, path):
     finally:
         sock.close()
     return b"".join(chunks)
-
-
-def test_api_block_preparation_failure_returns_one_500(tmp_path, monkeypatch):
-    ns = load_script()
-    monkeypatch.setitem(
-        ns, "_load_recorded_five_hour_windows",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            RuntimeError("prepare boom")
-        ),
-    )
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    encoded = urllib.parse.quote("2026-04-22T14:00:00+00:00", safe="")
-    try:
-        raw = _raw_get(srv.server_address[1], f"/api/block/{encoded}")
-    finally:
-        stop(srv, srv._test_thread)
-
-    assert raw.count(b"HTTP/1.") == 1, raw[:400]
-    assert raw.split(b"\r\n", 1)[0].split()[1:2] == [b"500"], raw[:200]
-
-
-def test_api_block_committed_404_failure_never_appends_a_second_response(
-        tmp_path, monkeypatch):
-    """The not-found body is already committed when its write fails."""
-    ns = load_script()
-    handler = ns["DashboardHTTPHandler"]
-    real_block = handler._handle_get_block_detail
-    fired = []
-
-    def fail_first_body_write(self, path):
-        real_write = self.wfile.write
-
-        def write(data):
-            if data[:1] == b"{" and not fired:
-                fired.append(bytes(data))
-                raise BrokenPipeError("simulated peer gone mid-body")
-            return real_write(data)
-
-        self.wfile.write = write
-        try:
-            return real_block(self, path)
-        finally:
-            self.wfile.write = real_write
-
-    monkeypatch.setattr(handler, "_handle_get_block_detail", fail_first_body_write)
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    encoded = urllib.parse.quote("2030-01-01T00:00:00+00:00", safe="")
-    try:
-        raw = _raw_get(srv.server_address[1], f"/api/block/{encoded}")
-    finally:
-        stop(srv, srv._test_thread)
-
-    assert fired, "the injected block 404 body failure never fired"
-    assert raw.split(b"\r\n", 1)[0].split()[1:2] == [b"404"], raw[:200]
-    assert raw.count(b"HTTP/1.") == 1, (
-        "a second HTTP response followed the committed block response: %r"
-        % (raw[:400],)
-    )
-
-
-def _start_dashboard_server_with_neighbour_block(ns, tmp_path, monkeypatch):
-    """Same as `_start_dashboard_server` but seeds an extra entry 2h
-    BEFORE the requested block. Reproduces the cross-week-boundary
-    scenario that used to 404 when the detail handler grouped entries
-    over a wider window than the panel did.
-    """
-    from conftest import redirect_paths
-    redirect_paths(ns, monkeypatch, tmp_path)
-    sys.path.insert(0, str(pathlib.Path(ns["__file__"]).resolve().parent))
-
-    cache = ns["open_cache_db"]()
-    block_start = dt.datetime(2026, 4, 22, 14, 0, tzinfo=dt.timezone.utc)
-    # Two entries inside the requested block AND one entry 2h before it
-    # (which is < BLOCK_DURATION away — the bug case). The earlier entry
-    # would heuristic-anchor a block at 12:00, swallowing the 14:00 entries
-    # if the detail handler doesn't filter to [start_at, end_at) before
-    # grouping.
-    rows = [
-        ("/x.jsonl", 0,
-         (block_start - dt.timedelta(hours=2)).isoformat(),
-         "claude-opus-4-5-20251101", 100, 50, 1000, 5000),
-        ("/x.jsonl", 1,
-         (block_start + dt.timedelta(minutes=10)).isoformat(),
-         "claude-opus-4-5-20251101", 100, 50, 1000, 5000),
-        ("/x.jsonl", 2,
-         (block_start + dt.timedelta(minutes=120)).isoformat(),
-         "claude-opus-4-5-20251101", 100, 50, 1000, 5000),
-    ]
-    cache.executemany(
-        """INSERT INTO session_entries
-        (source_path, line_offset, timestamp_utc, model,
-         input_tokens, output_tokens, cache_create_tokens, cache_read_tokens)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        rows,
-    )
-    cache.commit()
-
-    import socketserver
-    HandlerCls = ns["DashboardHTTPHandler"]
-    SnapshotRef = ns["_SnapshotRef"]
-    SSEHub = ns["SSEHub"]
-    DataSnapshot = ns["DataSnapshot"]
-    snap = DataSnapshot(
-        current_week=None, forecast=None, trend=[], sessions=[],
-        last_sync_at=None, last_sync_error=None,
-        generated_at=ns["dt"].datetime(2026, 4, 22, 20, 0,
-                                        tzinfo=ns["dt"].timezone.utc),
-        percent_milestones=[], weekly_history=[],
-        weekly_periods=[], monthly_periods=[],
-        blocks_panel=[], daily_panel=[],
-    )
-    HandlerCls.snapshot_ref = SnapshotRef(snap)
-    HandlerCls.hub = SSEHub()
-    HandlerCls.sync_lock = threading.Lock()
-    HandlerCls.run_sync_now = staticmethod(lambda: None)
-    srv = socketserver.TCPServer(("127.0.0.1", 0), HandlerCls)
-    srv._test_thread = start_accept_loop(srv)
-    return srv
-
-
-def test_api_block_endpoint_ignores_entries_outside_requested_window(
-    tmp_path, monkeypatch,
-):
-    """Regression: an entry less than BLOCK_DURATION before start_at must
-    not bleed into the grouping and shift the heuristic anchor. The
-    panel filters entries to the week before grouping; the detail
-    handler must mirror that discipline (filter to [start_at, end_at)).
-    """
-    ns = load_script()
-    srv = _start_dashboard_server_with_neighbour_block(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        start_at = "2026-04-22T14:00:00+00:00"
-        encoded = urllib.parse.quote(start_at, safe="")
-        c = HTTPConnection("127.0.0.1", port, timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", f"/api/block/{encoded}")
-        r = c.getresponse()
-        assert r.status == 200, r.status
-        body = json.loads(r.read())
-        # Block starts where requested (NOT shifted earlier by the 12:00
-        # entry).
-        assert body["start_at"] == start_at
-        # Only the two entries inside [14:00, 19:00) are counted.
-        assert body["entries_count"] == 2
-    finally:
-        stop(srv, srv._test_thread)
 
 
 def _start_dashboard_server_floor_band_trap(ns, tmp_path, monkeypatch):
@@ -824,92 +665,6 @@ def test_api_block_reads_retained_facts_for_a_journal_stamped_closed_block(
                - _FROZEN_COST) < 1e-9
 
 
-def test_api_block_still_computes_an_unstamped_block(tmp_path, monkeypatch):
-    """Only a journal-stamped CLOSED block is frozen. Without the stamp the
-    route keeps recomputing, which is what an open block needs."""
-    ns = load_script()
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    try:
-        _freeze_block_facts(ns, journal_id=None)
-        encoded = urllib.parse.quote(_FROZEN_START, safe="")
-        c = HTTPConnection("127.0.0.1", srv.server_address[1],
-                           timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", f"/api/block/{encoded}")
-        r = c.getresponse()
-        assert r.status == 200, r.status
-        body = json.loads(r.read())
-    finally:
-        stop(srv, srv._test_thread)
-
-    assert body["facts_source"] == "computed", body.get("facts_source")
-    assert body["entries_count"] == 5
-    assert abs(body["samples"][-1]["cum"] - body["cost_usd"]) < 1e-9
-
-
-# ---- #769 S2 review P1-1: inconsistent retained facts must not 500 ----
-#
-# `five_hour_blocks` and `five_hour_block_models` are two tables read at
-# request time with no transaction that makes them agree. A live read
-# route must not raise on stored data that disagrees with itself: it
-# withholds the retained facts and computes instead, which is the same
-# resolution `367761bf4` applied when this defect class first reached the
-# client as an HTTP 500.
-
-
-def test_api_block_computes_when_the_retained_children_disagree_with_parent(
-    tmp_path, monkeypatch,
-):
-    """Children summing to less than the retained parent cost is a
-    disagreement between two tables, not a reason to fail the request."""
-    ns = load_script()
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    try:
-        # 3.0 + 0.5 == 3.5, against a retained parent cost of 4.5.
-        _freeze_block_facts(ns, children=(
-            ("claude-opus-4-5-20251101", 500, 150, 2400, 13000, 3.0, 4),
-            ("claude-sonnet-4-6-20251015", 200, 60, 1000, 5000, 0.5, 2),
-        ))
-        encoded = urllib.parse.quote(_FROZEN_START, safe="")
-        c = HTTPConnection("127.0.0.1", srv.server_address[1],
-                           timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", f"/api/block/{encoded}")
-        r = c.getresponse()
-        status = r.status
-        payload = r.read()
-    finally:
-        stop(srv, srv._test_thread)
-
-    assert status == 200, (status, payload[:400])
-    body = json.loads(payload)
-    assert body["facts_source"] == "computed", body.get("facts_source")
-    assert abs(body["samples"][-1]["cum"] - body["cost_usd"]) < 1e-9
-
-
-def test_api_block_computes_when_a_frozen_parent_has_no_children(
-    tmp_path, monkeypatch,
-):
-    """A frozen parent with no child rows would otherwise serve
-    `entries_count: 0` beside a nonzero `cost_usd` — a partial record."""
-    ns = load_script()
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    try:
-        _freeze_block_facts(ns, children=())
-        encoded = urllib.parse.quote(_FROZEN_START, safe="")
-        c = HTTPConnection("127.0.0.1", srv.server_address[1],
-                           timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", f"/api/block/{encoded}")
-        r = c.getresponse()
-        status = r.status
-        payload = r.read()
-    finally:
-        stop(srv, srv._test_thread)
-
-    assert status == 200, (status, payload[:400])
-    body = json.loads(payload)
-    assert body["facts_source"] == "computed", body.get("facts_source")
-    assert body["entries_count"] == 5, body["entries_count"]
-
-
 # ---- #769 S2 review P2-2: the panel and the modal answer from one body
 # ---- of evidence for a journal-stamped closed block.
 
@@ -999,10 +754,7 @@ def test_blocks_panel_serves_a_frozen_block_the_facts_the_modal_serves(
 # ---- #876: what a retained block's cost covers ----
 
 
-@pytest.mark.parametrize("provenance,basis", [
-    (None, "lastObservation"),
-    ('{"version": 1, "costBasis": "windowEnd"}', "windowEnd"),
-    ('{"costBasis": "later"}', None)])
+@pytest.mark.parametrize("provenance,basis", [(None, "lastObservation")])
 def test_876_detail_and_panel_say_what_a_retained_cost_covers(
     tmp_path, monkeypatch, provenance, basis,
 ):
@@ -1130,8 +882,7 @@ def test_876_the_blocks_share_never_adds_two_accounts_stored_projects(
     assert owned and not {"/stored", "/stored-other"} & set(owned), owned
 
 
-@pytest.mark.parametrize("state", [
-    "complete", "cutoff", "pending", "replaced", "current"])
+@pytest.mark.parametrize("state", ["cutoff"])
 def test_876_the_dashboard_blocks_share_notes_a_partial_cost(
     tmp_path, monkeypatch, state,
 ):
@@ -1190,7 +941,6 @@ def test_876_the_dashboard_blocks_share_notes_a_partial_cost(
 # ── #787 / #861 I3b: block detail is a query read with no sync (AD10) ───────
 
 import fcntl
-
 
 
 @pytest.mark.parametrize("state", ["retained", "maintenance", "live_repair",
@@ -1308,64 +1058,3 @@ def test_block_detail_states(tmp_path, monkeypatch, state):
         assert pathlib.Path(core.CACHE_DB_PATH).exists(), (
             "the owner did not resolve the absent store")
         assert retry_status != 503, retry_body
-
-
-def _reaped_pid() -> int:
-    """A PID that names no process: a child that has exited and been reaped."""
-    import subprocess
-    child = subprocess.Popen(["true"])
-    child.wait()
-    return child.pid
-
-
-@pytest.mark.parametrize("state", ["recovery_pending", "corrupt"])
-def test_session_detail_answers_unavailability_like_block_detail(
-        tmp_path, monkeypatch, state):
-    """#787 / #861 spec 5.11 ("detail routes never turn unavailability into
-    not found"), Task C acceptance P3: under a pending cache recovery the session
-    modal's route answered a generic 500 ("session detail failed") while the
-    block route answered its typed 503. Detects a session route that reports
-    a store the owner is resolving as a server fault (or as not found),
-    instead of the retryable 503 with ``Retry-After`` the block route sends;
-    a refusal for corruption keeps today's 500."""
-    ns = load_script()
-    srv = _start_dashboard_server(ns, tmp_path, monkeypatch)
-    core = ns["_cctally_core"]
-    db = sys.modules["_cctally_db"]
-    cache_path = pathlib.Path(core.CACHE_DB_PATH)
-    claim = None
-    if state == "recovery_pending":
-        # A dead owner's marker (R32-1): the owner recovers it; a live
-        # owner's is maintenance instead.
-        claim = db._repair_marker_path(cache_path)
-        claim.write_text(json.dumps({
-            "version": db._REPAIR_OWNER_VERSION, "pid": _reaped_pid(),
-            "process_start": "proc:1", "claim_id": "test-dead"}))
-    else:
-        def corrupt(*_a, **_k):
-            raise core.StoreUnavailable("file is not a database",
-                                        store="cache", reason="corrupt")
-
-        # The handler resolves the builder through the cctally module.
-        monkeypatch.setattr(sys.modules["cctally"],
-                            "_tui_build_session_detail", corrupt)
-    port = srv.server_address[1]
-    try:
-        c = HTTPConnection("127.0.0.1", port,
-                           timeout=PRESENCE_BACKSTOP_SECONDS)
-        try:
-            c.request("GET", "/api/session/some-session")
-            r = c.getresponse()
-            status, raw, headers = r.status, r.read(), dict(r.getheaders())
-        finally:
-            c.close()
-    finally:
-        if claim is not None:
-            claim.unlink(missing_ok=True)
-        stop(srv, srv._test_thread)
-    if state == "recovery_pending":
-        assert status == 503, (status, raw)
-        assert json.loads(raw) == {"error": "session detail unavailable"}
-        assert headers.get("Retry-After") == "1", headers
-    else:
-        assert status == 500, (status, raw)

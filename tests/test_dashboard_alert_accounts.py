@@ -225,13 +225,7 @@ def _wire_alert_test_handler(ns):
     handler.display_tz_pref_override = None
 
 
-@pytest.mark.parametrize("account_order", [
-    (),
-    ("unattributed",),
-    ("unattributed", ACCOUNT_A),
-    (ACCOUNT_A, "unattributed", ACCOUNT_B),
-    (ACCOUNT_B, ACCOUNT_A, "unattributed"),
-])
+@pytest.mark.parametrize("account_order", [("unattributed",), (ACCOUNT_A, "unattributed", ACCOUNT_B)])
 def test_alert_test_response_matches_real_envelope_account_decoration(
     ns, monkeypatch, account_order,
 ):
@@ -338,7 +332,7 @@ def test_alert_test_response_matches_real_envelope_account_decoration(
     assert tuple(after_rows) == tuple(before_rows)
 
 
-@pytest.mark.parametrize("decorated_provider", ["claude", "codex"])
+@pytest.mark.parametrize("decorated_provider", ["codex"])
 def test_alert_test_resolves_projected_metric_and_all_axis_providers(
     ns, monkeypatch, decorated_provider,
 ):

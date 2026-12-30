@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #583 S3 §7 — the first-frame watchdog.
 //
 // The bootstrap `fetch('/api/data')` is gone, so the EventSource is the only

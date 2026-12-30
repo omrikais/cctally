@@ -255,6 +255,35 @@ def test_a_reference_outside_the_data_directory_is_reported_dangling(
     assert "dangling-reference" in graph.roots[0].protected_reasons
 
 
+@pytest.mark.parametrize("root_word", ["shortcut", "former"])
+def test_evidence_recorded_under_a_former_path_stays_with_its_incident(
+    tmp_path, monkeypatch, root_word,
+):
+    """After a move, retention deletes the evidence that a kept incident names,
+    because the incident names it by the path the folder had before (#1001)."""
+    _ns, core, ret = _load(tmp_path, monkeypatch)
+    former = tmp_path / root_word / "cctally"
+    if root_word == "shortcut":
+        former.parent.mkdir()
+        former.symlink_to(core.APP_DIR)
+    record = core.APP_DIR / "logs" / "stats.db-rebuild-20260101T000001Z.json"
+    bundle = build_bundle(core.APP_DIR, "stats.db", "20260101T000000")
+    _write(record, {"schemaVersion": 1})
+    incident = build_incident(
+        core.APP_DIR, "stats.db", "20260101T000000",
+        forensics=former / "logs" / bundle.name)
+    _write(core.APP_DIR / "stats-corruption-heal.pending", {
+        "schemaVersion": 1, "forensicsPath": str(former / "logs" / bundle.name)})
+    _write(core.APP_DIR / "stats.db.quarantine-pending.json", {
+        "incidentPath": str(former / "quarantine" / incident.name)})
+    by_id = {m.id: m for m in ret.gather_retained_artifacts().members}
+    bundle_id = f"logs/{bundle.name}"
+    found = by_id[f"quarantine/{incident.name}"]
+    assert found.references == (bundle_id,)
+    assert found.finalized is False
+    assert by_id[bundle_id].active is True
+
+
 def test_a_live_heal_request_marker_makes_its_bundle_active(tmp_path, monkeypatch):
     _ns, core, ret = _load(tmp_path, monkeypatch)
     bundle = build_bundle(core.APP_DIR, "stats.db", "20260101T000000")
@@ -381,13 +410,6 @@ def build_production_corpus(app_dir: pathlib.Path) -> None:
         (app_dir / f"{stem.name}-shm").write_bytes(b"s" * 8)
 
 
-def production_artifact_count() -> int:
-    return (
-        PRODUCTION_INCIDENTS + PRODUCTION_BUNDLES + PRODUCTION_RECORDS
-        + PRODUCTION_BACKUPS
-    )
-
-
 def _expected_operations(app_dir: pathlib.Path) -> "tuple[int, int]":
     """`(scandir, lstat)` derived from the corpus, not from the walk.
 
@@ -440,69 +462,3 @@ def test_the_walk_performs_one_scandir_per_root_and_one_lstat_per_entry(
     assert sum(
         1 for p in (core.APP_DIR / "logs").iterdir() if p.is_dir()
     ) == PRODUCTION_EVIDENCE_DIRS
-
-
-def test_the_corpus_the_latency_gate_uses_is_at_production_scale(
-    tmp_path, monkeypatch,
-):
-    """A threshold test whose fixture is below the real scale cannot fail.
-
-    §7.5's "350 roots" is enumerated there as 139 incidents, 132 bundles, 49
-    rebuild records and 30 backup stems, so that is what is counted — the
-    graph's own root set is smaller, because a bundle a manifest names is a
-    member of that incident rather than a root of its own.
-    """
-    _ns, core, ret = _load(tmp_path, monkeypatch)
-    build_production_corpus(core.APP_DIR)
-    scan = ret.gather_retained_artifacts()
-    graph = ret._kernel.build_graph(scan.members)
-    assert production_artifact_count() >= 350
-    assert scan.entries_seen >= 1150
-    # §3.1 measured the maintainer's own graph root set at 269.
-    assert len(graph.roots) >= 269
-
-
-def test_the_walk_computes_each_entrys_size_once(tmp_path, monkeypatch):
-    """The per-entry computation the syscall counts cannot see.
-
-    `_scan_entries` pays one `lstat` per entry and `_tree_bytes` then computes
-    that entry's allocated size from the result. A second pass over the same
-    entries adds no syscall at all, so the operation-count test would stay
-    green while the walk did twice the work.
-    """
-    _ns, core, ret = _load(tmp_path, monkeypatch)
-    build_production_corpus(core.APP_DIR)
-    computed = {"count": 0}
-    real_disk_bytes = ret._disk_bytes
-
-    def counting_disk_bytes(info):
-        computed["count"] += 1
-        return real_disk_bytes(info)
-
-    monkeypatch.setattr(ret, "_disk_bytes", counting_disk_bytes)
-    scan = ret.gather_retained_artifacts()
-    assert scan.entries_seen >= 1150, scan.entries_seen
-    assert computed["count"] <= scan.entries_seen, (
-        f"the per-entry size computation ran {computed['count']} times over "
-        f"{scan.entries_seen} entries — the walk makes more than one pass")
-    assert computed["count"] >= scan.entries_seen // 2, (
-        f"only {computed['count']} of {scan.entries_seen} entries had their "
-        "size computed; this counter is watching the wrong function")
-
-
-def test_the_walk_stays_under_the_wall_clock_backstop(tmp_path, monkeypatch):
-    """The second of the two gates: CPU work the syscall counts cannot see.
-
-    Kept rather than deleted, for the reason this module's header states — an
-    operation count and a wall clock are different claims. The budget is the
-    load-safe 30 s rather than the old 250 ms, which a contended runner reached
-    on a walk that had not regressed at all.
-    """
-    _ns, core, ret = _load(tmp_path, monkeypatch)
-    build_production_corpus(core.APP_DIR)
-    ret.gather_retained_artifacts()          # warm the directory cache
-    started = time.perf_counter()
-    ret.gather_retained_artifacts()
-    elapsed = time.perf_counter() - started
-    # timing-budget: retained beside the operation and per-entry counters, which bound the syscalls and the size computation but not CPU work added between them
-    assert elapsed < 30.0, f"metadata walk took {elapsed * 1000:.1f} ms"

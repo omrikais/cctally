@@ -353,11 +353,13 @@ const FALLBACK_ALERTS_SETTINGS = {
   codex_budget_configured: false,
   codex_budget_alerts_enabled: false,
   codex_projected_enabled: false,
+  antigravity_budget_configured: false,
+  antigravity_budget_alerts_enabled: false,
 };
 
 function ingestAlerts(snap: Envelope): void {
-  // #294 S5 §6.7 — feed the source-aware toast pipeline from the two provider
-  // projections (`sources.claude` + `sources.codex` data.alerts) ONLY. The
+  // #294 S5 §6.7 — feed the source-aware toast pipeline from the provider
+  // projections (`sources.<provider>` data.alerts) ONLY. The
   // legacy top-level `alerts` array is deliberately NOT consumed here, so a
   // codex_budget row present in both feeds can't double-toast. The panel/modal
   // read the active source's projection directly through the seam. On a pre-S4
@@ -366,6 +368,8 @@ function ingestAlerts(snap: Envelope): void {
   const read: Record<AlertFeed, boolean> = {
     claude: panelReadState(snap, 'claude', 'alerts')[0].status === 'ok',
     codex: panelReadState(snap, 'codex', 'alerts')[0].status === 'ok',
+    // Its panels explain an unread source in words, so only its data says it was read.
+    antigravity: snap.sources?.antigravity?.data != null,
     'rate-changes': panelReadState(snap, 'claude', 'meter-rate-changes')[0].status === 'ok',
   };
   const feeds = Object.keys(read) as AlertFeed[];

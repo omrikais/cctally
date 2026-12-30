@@ -31,7 +31,6 @@ import os
 import pathlib
 import shutil
 import sqlite3
-import struct
 
 import _sqlite_write_accounting as acct
 
@@ -180,18 +179,6 @@ def attach_database(conn, path, schema: str = "fx_aux") -> None:
     conn.execute("ATTACH DATABASE ? AS " + schema, (str(path),))
 
 
-def force_spills(monkeypatch, retention, kib: int = 8192) -> None:
-    """#1136 §7.1: a whole-group cache smaller than a large deletion's dirty
-    set, so pages spill to the WAL mid-transaction. A page spilled early and
-    dirtied again is rewritten in place, and the commit rewrites the checksum
-    of every frame after it. At this size a 6000-unit group spills late:
-    few in-place overwrites (o) each force a long checksum suffix (r), the
-    shape where 24r exceeds o(P + 24) and only the 48 covers. A much smaller
-    cache spills early and often, so o grows and L' covers again (measured
-    on the runner: 64 KiB gave o=1444, r=1768 for 3000 units)."""
-    monkeypatch.setattr(retention, "DELETION_GROUP_CACHE_KIB", int(kib))
-
-
 @contextlib.contextmanager
 def write_accounting():
     """The wrapper is the default VFS for the fixture's lifetime: activated
@@ -276,19 +263,6 @@ def build_scattered_codex_group(conn, *, key="q8-expire", ts, keeper_ts,
     return _build_codex_group(conn, key=key, ts=ts, keeper_ts=keeper_ts,
                               events=events, payload_bytes=payload_bytes,
                               regions=regions, scatter=True)
-
-
-def build_clustered_codex_group(conn, *, key="q8-expire", ts, keeper_ts,
-                                events=SCATTER_EVENTS,
-                                payload_bytes=SCATTER_PAYLOAD_BYTES,
-                                regions=SCATTER_REGIONS) -> dict:
-    """Revision 7k's negative fixture: `build_scattered_codex_group` without
-    the per-region freeing, so the freelist holds no scattered page and each
-    event's overflow chain is allocated contiguously at the end of the file.
-    The filler, the events, the payloads and the keeper are the same."""
-    return _build_codex_group(conn, key=key, ts=ts, keeper_ts=keeper_ts,
-                              events=events, payload_bytes=payload_bytes,
-                              regions=regions, scatter=False)
 
 
 def _build_codex_group(conn, *, key, ts, keeper_ts, events, payload_bytes,
@@ -435,16 +409,6 @@ def overflow_regions(db_path, page_size: int, *,
     return len(regions)
 
 
-def read_frame_pages(db_path, frames):
-    """Page numbers of the given `(offset, pgno, commit)` frames."""
-    return [pgno for _offset, pgno, _commit in frames]
-
-
-def header_page_count(db_path) -> int:
-    with open(db_path, "rb") as fh:
-        return struct.unpack(">I", fh.read(100)[28:32])[0]
-
-
 # ── Q9 reclaim fixtures: fragmented files that force relocations ──────────
 
 def page_count(conn) -> int:
@@ -488,42 +452,6 @@ def build_interior_tail(conn, *, gap_pages=20, max_rows=4000) -> dict:
             "freelist": int(conn.execute("PRAGMA freelist_count").fetchone()[0])}
 
 
-def build_overflow_tail(conn, *, rows=160, payload_bytes=9000, gap_pages=8,
-                        normalize=None) -> dict:
-    """Rows whose payload spills into a two-page overflow chain (the first
-    page non-terminal), interleaved with gap pages, plus an index b-tree, so
-    the tail holds table leaves with overflow heads, first and second
-    overflow pages, index pages and free pages. `normalize(conn)` runs last
-    while the freelist is still empty, so the #780 record's own leaf is
-    allocated at the end of the file (the first chunk relocates it).
-
-    The gaps are freed top first: the first page freed becomes a trunk near
-    the end of the file, and once it holds a full page of leaves a later
-    freed page becomes the new first trunk, so the tail also holds a trunk
-    with leaves and a predecessor."""
-    page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-    conn.execute("CREATE TABLE g3v_overflow(id INTEGER PRIMARY KEY, "
-                 "tag TEXT, pad BLOB)")
-    conn.execute("CREATE INDEX g3v_overflow_tag ON g3v_overflow(tag)")
-    conn.execute("CREATE TABLE g3v_gap2(pad BLOB)")
-    for i in range(rows):
-        conn.executemany("INSERT INTO g3v_gap2(pad) VALUES (?)",
-                         ((os.urandom(page_size - 200),)
-                          for _ in range(gap_pages)))
-        conn.execute("INSERT INTO g3v_overflow(id, tag, pad) VALUES (?, ?, ?)",
-                     (i, os.urandom(40).hex(), os.urandom(payload_bytes)))
-    conn.commit()
-    if normalize is not None:
-        normalize(conn)
-    top = int(conn.execute("SELECT MAX(rowid) FROM g3v_gap2").fetchone()[0])
-    conn.execute("DELETE FROM g3v_gap2 WHERE rowid > ?", (top - 30,))
-    conn.commit()
-    conn.execute("DELETE FROM g3v_gap2")
-    conn.commit()
-    return {"page_count": page_count(conn),
-            "freelist": int(conn.execute("PRAGMA freelist_count").fetchone()[0])}
-
-
 def frames_between(db_path, start_offset: int):
     """`(new_offset, [pgno, ...])`: the frames of the current generation
     appended at or after `start_offset`."""
@@ -557,7 +485,6 @@ EXPIRED_SESSION = "965-expired-claude"
 RECENT_SESSION = "965-recent-claude"
 CODEX_CORPUS = (REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1"
                 / "rollouts" / "modern-full.jsonl")
-_IGNORE = shutil.ignore_patterns("__pycache__", "cctally-*-test")
 #: Hang bounds, all under pytest's 120 s per-test timeout (bin/cctally-test-all,
 #: CCTALLY_PYTEST_TIMEOUT) with margin, module-fixture setup included: no node
 #: makes more than two sequential cache-sync launches.
@@ -691,39 +618,3 @@ def fork(template: Staged, root: pathlib.Path) -> Staged:
     env["CCTALLY_DATA_DIR"] = str(data)
     return Staged(env=env, data=data)
 
-
-def copy_layout(kind: str, root: pathlib.Path) -> pathlib.Path:
-    """A physical copy of bin/ shaped as ``kind``; returns the path to launch.
-
-    ``packaged``: a bare copy (no .git). ``npm``: the npm package layout; the
-    launch is the command bin/cctally-npm-shim.js spawns (`python3
-    <package>/bin/cctally`), because the pytest leg has no guaranteed node.
-    ``brew``: a Cellar libexec copy reached through a bin/ symlink, as the
-    formula installs it. ``checkout`` / ``worktree``: checkout-form layouts with
-    a .git directory / a .git file; these stand for a checkout, not for a copied
-    install (spec I8 governs copied installs, which stay production-like).
-    """
-    if kind == "packaged":
-        shutil.copytree(BIN, root / "bin", ignore=_IGNORE)
-        return root / "bin" / "cctally"
-    if kind == "npm":
-        package = root / "lib" / "node_modules" / "cctally"
-        shutil.copytree(BIN, package / "bin", ignore=_IGNORE)
-        return package / "bin" / "cctally"
-    if kind == "brew":
-        libexec = root / "Cellar" / "cctally" / "0.0.0" / "libexec"
-        shutil.copytree(BIN, libexec / "bin", ignore=_IGNORE)
-        link = root / "bin" / "cctally"
-        link.parent.mkdir(parents=True)
-        link.symlink_to(libexec / "bin" / "cctally")
-        return link
-    if kind == "checkout":
-        shutil.copytree(BIN, root / "bin", ignore=_IGNORE)
-        (root / ".git").mkdir()
-        return root / "bin" / "cctally"
-    if kind == "worktree":
-        shutil.copytree(BIN, root / "bin", ignore=_IGNORE)
-        (root / ".git").write_text("gitdir: /nonexistent/.git/worktrees/965\n",
-                                   encoding="utf-8")
-        return root / "bin" / "cctally"
-    raise ValueError(f"unknown layout {kind!r}")

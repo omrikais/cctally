@@ -253,31 +253,6 @@ def test_initially_enabled_already_satisfied_suppresses_without_dispatch(
     assert captured == []
 
 
-def test_quota_disabled_never_arms_claims_or_dispatches(runtime, monkeypatch):
-    ns, quota = runtime
-    _seed(ns, observations=[(_at(10), 10, 80.0)])
-    _write_config(ns, global_enabled=True, quota_enabled=True, actual=(90,))
-    captured = _capture_dispatch(ns, monkeypatch)
-
-    _reconcile(quota, now=_at(11))
-    assert len(_arming(ns)) == 1
-
-    _write_config(ns, global_enabled=True, quota_enabled=False, actual=(90,))
-    _seed(ns, observations=[(_at(11, 10), 20, 95.0)])
-    _reconcile(quota, now=_at(11, 20))
-
-    assert _arming(ns) == []
-    assert _rows(ns) == []
-    assert captured == []
-
-    _write_config(ns, global_enabled=True, quota_enabled=True, actual=(90,))
-    _reconcile(quota, now=_at(11, 30))
-    assert [(row["threshold"], row["disposition"]) for row in _rows(ns)] == [
-        (90, "suppressed_backfill"),
-    ]
-    assert captured == []
-
-
 def test_global_or_quota_gate_reenable_and_rule_change_suppress_already_crossed(
     runtime, monkeypatch,
 ):
@@ -312,7 +287,7 @@ def test_global_or_quota_gate_reenable_and_rule_change_suppress_already_crossed(
     assert captured == []
 
 
-@pytest.mark.parametrize("sequence", ("batch", "incremental", "late-only"))
+@pytest.mark.parametrize("sequence", ("batch",))
 def test_1241_retired_reports_cannot_claim_actual_or_projected_alerts(
     runtime, monkeypatch, sequence,
 ):

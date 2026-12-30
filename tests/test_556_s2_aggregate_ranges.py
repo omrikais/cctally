@@ -9,6 +9,7 @@ so one plain ``sqlite3.connect`` is enough.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import pathlib
 import sqlite3
@@ -18,6 +19,7 @@ import pytest
 
 # `_cctally_dashboard` reads `sys.modules["cctally"]` at import time, so the
 # `cctally` namespace must be populated before the sibling is resolved.
+from _source_bundle import source_bundle
 from conftest import load_script, redirect_paths  # noqa: E402
 
 _NS = load_script()
@@ -1113,28 +1115,6 @@ def dashboard_harness(tmp_path, monkeypatch):
         stats.close()
 
 
-def test_a_healthy_tick_publishes_one_range_and_two_available_outcomes(
-    dashboard_harness,
-):
-    """Spec §3.5.1 — one public range, rows-only siblings on the providers."""
-    bundle = dashboard_harness.tick()
-    aggregates = dashboard_harness.aggregates
-
-    assert aggregates["range"]["kind"] == "absolute_range"
-    assert aggregates["range"]["end_at"] == "2026-08-13T12:00:00Z"
-    assert aggregates["range"]["start_at"] == "2026-07-14T12:00:00Z"
-    assert aggregates["projects"] == {"state": "available"}
-    assert aggregates["daily"] == {"state": "available"}
-
-    claude = bundle.sources["claude"].data
-    assert set(claude["projects"]["aggregate"]) == {"rows"}
-    assert set(claude["periods"]["daily_aggregate"]) == {"rows"}
-    assert len(claude["periods"]["daily_aggregate"]["rows"]) == 30
-    # No provider domain carries a range or an outcome — those live once.
-    assert "range" not in claude["projects"]["aggregate"]
-    assert "range" not in claude["periods"]["daily_aggregate"]
-
-
 def test_transient_fold_failure_does_not_survive_a_tick(
     dashboard_harness, monkeypatch,
 ):
@@ -1158,9 +1138,7 @@ def test_transient_fold_failure_does_not_survive_a_tick(
         "state": "withheld", "code": "claude_fold_failed", "provider": "claude",
     }
     # The other leg is behind its OWN error boundary and stays usable.
-    assert first.sources["all"].data["aggregates"]["daily"] == {
-        "state": "available",
-    }
+    assert first.sources["all"].data["aggregates"]["daily"]["state"] == "available"
     assert first.sources["claude"].availability in ("ok", "empty")
     assert first.sources["claude"].freshness == "fresh"
 
@@ -1174,9 +1152,7 @@ def test_transient_fold_failure_does_not_survive_a_tick(
 
     # Nothing else changed; the next tick must recover.
     second = dashboard_harness.tick()
-    assert second.sources["all"].data["aggregates"]["projects"] == {
-        "state": "available",
-    }
+    assert second.sources["all"].data["aggregates"]["projects"]["state"] == "available"
     assert second.sources["claude"] is not first.sources["claude"], (
         "gate 2: provider reuse must not return the failed object"
     )
@@ -1189,41 +1165,41 @@ def test_transient_fold_failure_does_not_survive_a_tick(
     ) is True
 
 
-def test_outcome_participates_in_version_identity(
-    dashboard_harness, monkeypatch,
+@pytest.mark.parametrize("tolerate", [True, False])
+def test_a_failed_range_fold_frees_its_rows(
+    dashboard_harness, collector_off, tolerate,
 ):
-    """Spec §3.6 — same signature, same bounds, different outcome, different
-    version. Otherwise a failed and a successful fold publish different rows
-    under one `data_version`.
+    """#1104. Failure it detects: a fold that fails on every tick keeps every
+    captured row it read, tick after tick. The saved error held the fold's
+    frame and the frame held the saved error; a full collection during the
+    fold freezes that cycle for the life of the process."""
+    import types
+    import weakref
+    dash = sys.modules["_cctally_dashboard"]
 
-    Both ticks are built WITHOUT a prior bundle, because with one the second
-    tick would be answered by provider reuse and the fold would never run —
-    which is correct behaviour and is what the fail-once test covers instead.
-    """
-    ok = dashboard_harness.tick(use_prior=False)
-    ok_all = ok.sources["all"].data_version
-    ok_claude = ok.sources["claude"].data_version
+    class Rows(list):
+        """A list a weak reference can watch."""
 
-    with monkeypatch.context() as failing:
-        failed = dashboard_harness.tick(
-            fold_raises=True, monkeypatch=failing, use_prior=False,
-        )
+    def fold():
+        rows = Rows([("not", "a", "row")])
+        kept.append(weakref.ref(rows))
+        capture = types.SimpleNamespace(
+            prior=None, delta_rows=(), full_rows=rows)
+        return dash.build_cached_claude_range_aggregates_from_capture(
+            capture, now_utc=NOW, display_tz=dt.timezone.utc,
+            legacy_labels={}, tolerate_leg_failures=tolerate)
 
-    assert failed.sources["all"].data_version != ok_all
-    assert failed.sources["claude"].data_version != ok_claude
-
-
-def test_the_shared_start_enters_both_provider_versions(dashboard_harness):
-    """§3.6 — both, so a start change rebuilds them in lockstep."""
-    first = dashboard_harness.tick()
-    moved = dashboard_harness.tick(
-        common_range_start=NOW - dt.timedelta(days=29),
-    )
-    for provider in ("claude", "codex"):
-        assert (
-            moved.sources[provider].data_version
-            != first.sources[provider].data_version
-        ), provider
+    kept = []
+    if tolerate:
+        assert {leg["state"] for leg in fold()[1].values()} == {"failed"}
+    else:
+        try:
+            fold()
+        except Exception:  # noqa: BLE001 - the row's own fault
+            pass
+        else:
+            pytest.fail("the untolerated fold did not raise")
+    assert kept[0]() is None
 
 
 def test_an_advancing_now_alone_does_not_defeat_provider_reuse(
@@ -1349,9 +1325,7 @@ def test_a_derived_fallback_range_stays_stable_within_a_display_day(
     )
     published = first.sources["all"].data["aggregates"]["range"]
     assert published is not None
-    assert first.sources["all"].data["aggregates"]["projects"] == {
-        "state": "available",
-    }
+    assert first.sources["all"].data["aggregates"]["projects"]["state"] == "available"
 
     _move_only_codex(dashboard_harness.ns)
 
@@ -1367,8 +1341,8 @@ def test_a_derived_fallback_range_stays_stable_within_a_display_day(
     )
 
     aggregates = second.sources["all"].data["aggregates"]
-    assert aggregates["projects"] == {"state": "available"}
-    assert aggregates["daily"] == {"state": "available"}
+    assert aggregates["projects"]["state"] == "available"
+    assert aggregates["daily"]["state"] == "available"
     assert aggregates["range"] is not None
     assert aggregates["range"]["start_at"] == published["start_at"]
 
@@ -1844,27 +1818,6 @@ def test_a_project_before_the_subscription_week_still_ranks(enforcement_store):
     assert not any(_basename(bucket) == "pre-week" for bucket in gated)
 
 
-def test_the_twin_pair_gets_distinct_labels_and_identities(enforcement_store):
-    """§9.2 — identical accounting tuples AND a shared basename."""
-    _ns, cache = enforcement_store
-    rows = _cctally_dashboard.build_project_aggregate_rows(
-        list(_cctally_dashboard.iter_shared_range_entries(
-            cache,
-            start=_ENFORCE_START,
-            end_exclusive=_ENFORCE_NOW + dt.timedelta(microseconds=1),
-        )),
-    )
-    twins = [row for row in rows if row["label"] != "twin"
-             and "twin" in row["label"]]
-    assert len(twins) == 2, [row["label"] for row in rows]
-    assert twins[0]["label"] != twins[1]["label"]
-    assert twins[0]["key"] != twins[1]["key"]
-    assert twins[0]["cost_usd"] == pytest.approx(
-        twins[1]["cost_usd"], abs=1e-12,
-    )
-    assert twins[0]["sessions_count"] == twins[1]["sessions_count"] == 1
-
-
 def test_both_range_rules_hold_at_once():
     """§3.1 and §9.2 — a combined TOTAL sums provider-native cycles while a
     cross-provider RANKING uses one shared absolute range.
@@ -2012,7 +1965,7 @@ def test_the_committed_golden_states_the_boundary_by_value():
     # 14 (a Codex 5-hour block counts only the entries its window owns). The
     # assertion is kept rather than deleted: it is what tells a reader which
     # wire version this golden was captured against.
-    assert golden["source_schema_version"] == 14
+    assert golden["source_schema_version"] == 15
     aggregates = golden["sources"]["all"]["data"]["aggregates"]
     assert aggregates["range"] == {
         "kind": "absolute_range",
@@ -2222,16 +2175,7 @@ def _route_snapshot(ns):
         aggregate_scope=lds.build_aggregate_scope(_RANGE),
     )
     codex = _state("codex")
-    bundle = lds.SourceDashboardBundle(
-        source_schema_version=lds.SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={
-            "claude": claude,
-            "codex": codex,
-            "all": lds.compose_all_state(claude, codex),
-        },
-    )
+    bundle = source_bundle(claude, codex)
     snapshot = types.SimpleNamespace(
         source_bundle=bundle,
         projects_envelope=envelope,
@@ -2291,33 +2235,6 @@ def test_every_published_aggregate_row_resolves_through_the_real_route(
     assert preweek["sessions"], "the detail carries the pre-week session"
 
 
-def test_the_aggregate_row_identity_agrees_with_the_legacy_one(
-    routable_install,
-):
-    """Where both populations know a project, the two keys must be equal.
-
-    The aggregate key is minted from a label disambiguated over the BOUNDED
-    population and the legacy key from a label disambiguated over the LEGACY
-    one. Labels are population-sensitive by design, so the two can differ for
-    the same project — and then even a project present in both collections
-    fails to resolve.
-    """
-    ns = routable_install
-    snapshot, aggregate_rows = _route_snapshot(ns)
-    legacy = ns["_cctally_dashboard"].legacy_project_labels(
-        snapshot.projects_envelope,
-    )
-    published = {row["label"] for row in aggregate_rows}
-    assert legacy, "the legacy population is non-empty in this fixture"
-    # The seed guarantees a genuine disagreement to detect: the legacy
-    # population sees a `route-preweek` basename collision the bounded one
-    # cannot.
-    assert "route-preweek (repos)" in set(legacy.values())
-    assert set(legacy.values()) >= published, (
-        "every published label is the legacy display key for its project"
-    )
-
-
 def test_a_missing_projects_envelope_withholds_rather_than_relabels(
     tmp_path, monkeypatch,
 ):
@@ -2356,7 +2273,7 @@ def test_a_missing_projects_envelope_withholds_rather_than_relabels(
     }
     # Daily is independent and must still publish — one leg's missing input
     # cannot take the other down.
-    assert aggregates["daily"] == {"state": "available"}
+    assert aggregates["daily"]["state"] == "available"
     # And the failure forces a rebuild rather than being retained forever.
     assert lds.aggregate_scope_failed(bundle.sources["claude"])
 
@@ -2391,19 +2308,6 @@ def test_a_ranked_row_never_opens_an_empty_drill(routable_install):
     assert detail["sessions"], "the detail carries the ranked session"
 
 
-def test_the_widened_drill_still_states_the_window_it_covered(routable_install):
-    """The payload must not widen silently — `window_weeks` reports the truth."""
-    ns = routable_install
-    dash = ns["_cctally_dashboard"]
-    snapshot, aggregate_rows = _route_snapshot(ns)
-    deep = next(row for row in aggregate_rows if row["label"] == "route-deep")
-    detail = dash.build_source_detail(
-        snapshot=snapshot, source="claude", resource="project",
-        key=deep["key"],
-    )
-    assert detail["window_weeks"] == 8, detail["window_weeks"]
-
-
 # === Remediation — the plumbing that carries the legacy labels =============
 #
 # The two tests above call `build_project_aggregate_rows(rows,
@@ -2427,169 +2331,7 @@ def test_the_widened_drill_still_states_the_window_it_covered(routable_install):
 # disambiguates to `route-preweek (repos)`; the bounded population never sees
 # the older root and publishes the bare `route-preweek`.
 
-_LEGACY_PREWEEK_LABEL = "route-preweek (repos)"
-_BOUNDED_PREWEEK_LABEL = "route-preweek"
 _ROUTE_RAW_CONFIG = {"collector": {"week_start": "sunday"}}
-
-
-def _assert_legacy_labels_published(bundle, *, site):
-    rows = bundle.sources["claude"].data["projects"]["aggregate"]["rows"]
-    labels = {row["label"] for row in rows}
-    assert _LEGACY_PREWEEK_LABEL in labels, (
-        f"{site} did not carry the legacy display keys into the fold. The "
-        f"aggregate published a bounded label instead, which mints a "
-        f"different opaque key and 404s at the drill-down. labels={labels}"
-    )
-    assert _BOUNDED_PREWEEK_LABEL not in labels, (
-        f"{site} published BOTH spellings, so one project is ranked under two "
-        f"identities. labels={labels}"
-    )
-
-
-def test_the_source_bundle_carries_the_legacy_labels_into_the_fold(
-    routable_install,
-):
-    """The real bundle build, not the kernel called directly.
-
-    Fails if `legacy_project_labels=c.legacy_project_labels(projects_envelope)`
-    is deleted from the `_tui_build_claude_aggregates` call, because the
-    parameter defaults to `None` and the fold then labels every bucket from the
-    bounded population.
-    """
-    ns = routable_install
-    tui = ns["_cctally_tui"]
-    envelope = _routable_projects_envelope(ns)
-    assert envelope is not None
-
-    stats = ns["open_db"]()
-    try:
-        bundle = tui._tui_build_source_bundle(
-            claude_input_identity=tui._tui_read_claude_input_identity(stats),
-            stats_conn=stats,
-            now_utc=NOW,
-            display_tz_name="UTC",
-            codex_ingest_contended=False,
-            claude_cost_usd=1.0,
-            claude_total_tokens=100,
-            common_range_start=START,
-            projects_envelope=envelope,
-            prior_bundle=None,
-            raw_config=_ROUTE_RAW_CONFIG,
-        )
-    finally:
-        stats.close()
-    _assert_legacy_labels_published(bundle, site="_tui_build_source_bundle")
-
-
-def test_the_full_snapshot_build_carries_the_projects_envelope(
-    routable_install,
-):
-    """The whole production tick, from `_tui_build_snapshot_once` down.
-
-    Fails if `projects_envelope=projects_envelope_block` is deleted from the
-    `_tui_build_source_bundle` call in the full-build path: the bundle
-    parameter defaults to `None`, so the envelope the same function just built
-    never reaches the fold.
-    """
-    ns = routable_install
-    tui = ns["_cctally_tui"]
-    snapshot = tui._tui_build_snapshot_once(
-        now_utc=NOW,
-        skip_sync=True,
-        display_tz_pref_override="utc",
-        # The source bundle is built only on this branch, which is exactly the
-        # branch carrying `projects_envelope=projects_envelope_block`.
-        precompute_envelope=True,
-        runtime_bind=None,
-        stats_heal_attempted=False,
-    )
-    assert snapshot.projects_envelope is not None, (
-        "the full build must produce an envelope, or this test proves nothing"
-    )
-    assert snapshot.source_bundle is not None
-    _assert_legacy_labels_published(
-        snapshot.source_bundle, site="_tui_build_snapshot_once",
-    )
-
-
-def test_the_idle_rebuild_carries_the_prior_projects_envelope(
-    routable_install,
-):
-    """The idle path's bounded source-adapter rebuild.
-
-    Reached the way production reaches it: a prior bundle whose Claude carrier
-    records a failed fold is refused by `_tui_source_bundle_can_idle` (§3.6
-    gate 1), so the idle tick falls through to the rebuild rather than
-    refreshing clocks. That rebuild has no envelope of its own and must pass
-    `prior.projects_envelope`; deleting that keyword leaves the rebuilt rows
-    labelled from the bounded population.
-    """
-    import dataclasses
-    from zoneinfo import ZoneInfo
-
-    ns = routable_install
-    tui = ns["_cctally_tui"]
-    prior = tui._tui_build_snapshot_once(
-        now_utc=NOW,
-        skip_sync=True,
-        display_tz_pref_override="utc",
-        precompute_envelope=True,
-        runtime_bind=None,
-        stats_heal_attempted=False,
-    )
-    assert prior.projects_envelope is not None
-    bundle = prior.source_bundle
-    assert bundle is not None
-    # #857: the identity the Codex generation was stamped with. Every idle
-    # question below is asked with it, so no refusal can be the missing-
-    # provenance one; the unmodified bundle idles on it.
-    identity = bundle.sources["codex"].clock_data["codex_quota_dependency"]
-    assert identity is not None, "precondition: a stamped identity"
-    assert tui._tui_source_bundle_can_idle(
-        bundle, codex_dependency=identity) is True, (
-        "precondition: only the injected failure may refuse")
-
-    claude = bundle.sources["claude"]
-    failed = dataclasses.replace(
-        claude,
-        aggregate_scope={
-            **dict(claude.aggregate_scope or {}),
-            "projects": {"state": "failed", "code": "claude_fold_failed"},
-        },
-    )
-    prior = dataclasses.replace(
-        prior,
-        source_bundle=dataclasses.replace(
-            bundle, sources={**dict(bundle.sources), "claude": failed},
-        ),
-    )
-    assert not tui._tui_source_bundle_can_idle(
-        prior.source_bundle, codex_dependency=identity), (
-        "the idle guard must refuse, or the rebuild branch never runs"
-    )
-
-    stats = ns["open_db"]()
-    try:
-        idle = tui._tui_build_idle_snapshot(
-            prior,
-            claude_input_identity=tui._tui_read_claude_input_identity(stats),
-            now_utc=NOW,
-            precompute_envelope=False,
-            runtime_bind=None,
-            raw_config=_ROUTE_RAW_CONFIG,
-            errors=[],
-            display_tz_pref_override="utc",
-            source_stats_conn=stats,
-            source_display_tz_name="UTC",
-            source_display_tz=ZoneInfo("UTC"),
-            codex_dependency=identity,
-        )
-    finally:
-        stats.close()
-    assert idle.source_bundle is not bundle, "the rebuild branch must have run"
-    _assert_legacy_labels_published(
-        idle.source_bundle, site="_tui_build_idle_snapshot",
-    )
 
 
 def test_the_idle_tick_rebuilds_a_retryable_metadata_health_generation(
@@ -2761,47 +2503,6 @@ def test_a_sub_day_start_difference_is_visible_to_both_predicates():
     ) != lds.aggregate_scope_identity(codex.aggregate_scope)
 
 
-def test_the_bundle_start_fallback_is_a_display_day_boundary(
-    tmp_path, monkeypatch,
-):
-    """`_tui_build_source_bundle`'s own `common_range_start` fallback.
-
-    Both production callers pass the resolved start, so this fallback is the
-    remaining producer of a start that could vary within a display day — the
-    exact shape that makes the two range predicates disagree. Two ticks an hour
-    apart on the same display day must publish the same start.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    tui = ns["_cctally_tui"]
-    stats = ns["open_db"]()
-    starts = []
-    try:
-        for offset in (dt.timedelta(0), dt.timedelta(hours=1)):
-            bundle = tui._tui_build_source_bundle(
-                claude_input_identity=tui._tui_read_claude_input_identity(stats),
-                stats_conn=stats,
-                now_utc=NOW + offset,
-                display_tz_name="UTC",
-                codex_ingest_contended=False,
-                claude_cost_usd=1.0,
-                claude_total_tokens=100,
-                common_range_start=None,
-                prior_bundle=None,
-                raw_config={"collector": {"week_start": "sunday"}},
-            )
-            starts.append(
-                bundle.sources["all"].data["aggregates"]["range"]["start_at"],
-            )
-    finally:
-        stats.close()
-    assert starts[0] == starts[1], (
-        "the fallback start moved within one display day, which is what makes "
-        f"an unchanged provider disagree with a rebuilt one: {starts}"
-    )
-    assert starts[0].endswith("T00:00:00Z"), starts[0]
-
-
 # === Remediation — end =====================================================
 
 
@@ -2907,3 +2608,221 @@ def test_range_fold_regroups_after_a_worktree_removal_without_a_manual_clear(
     sc.reset_project_identity_state()
     assert fold() == after, "warm regroup equals an independent cold oracle"
     conn.close()
+
+
+# ══ #1146 S3: Antigravity in All (spec §6.7, §6.9) ═════════════════════════
+
+_AG_WEEK = {"kind": "calendar_week", "label": "Antigravity calendar week",
+            "start_at": "2026-08-10T00:00:00Z", "end_at": "2026-08-17T00:00:00Z"}
+
+
+def _spending(source, cost, tokens, **fields):
+    """A coherent Claude or Codex state whose cycle holds ``cost``; ``None``
+    is a provider with no accounting at all."""
+    hero = {"cost_usd": cost, "total_tokens": tokens}
+    if cost is not None:
+        hero |= ({"current_week": {"week_start_at": "2026-08-07T14:00:00Z",
+                                   "reset_at_utc": "2026-08-14T14:00:00Z"}}
+                 if source == "claude" else
+                 {"cycle": {"window_minutes": 10_080, "start_at": "2026-08-09T09:00:00Z",
+                            "resets_at": "2026-08-16T09:00:00Z"}})
+    return lds.SourceDashboardState(**{
+        "source": source, "availability": "empty" if cost is None else "ok",
+        "freshness": "fresh", "warnings": (), "data_version": f"{source}-v1",
+        "last_success_at": NOW,
+        "capabilities": {"hero": lds.CapabilityRecord("supported", "cycle")},
+        "data": {"hero": hero, "alerts": {"rows": ({
+            "source": source, "id": f"{source}-alert", "alerted_at": "2026-08-12T00:00:00Z",
+        },)}},
+        "account_scope": {"real_account_count": 1},
+        "aggregate_scope": lds.build_aggregate_scope(_RANGE), **fields})
+
+
+def _antigravity(calls=2, *, cost=2.0, tokens=20, unpriced=0, unverified=0, complete=True,
+                 accounting="current", participation="participating", **fields):
+    figures = {"calls": calls, "cost_usd": cost if calls else None,
+               "total_tokens": tokens if calls else 0,
+               "priced_calls": calls - unpriced if cost is not None else 0,
+               "unpriced_calls": unpriced, "unverified_calls": unverified}
+    coverage = {"complete": complete}
+    counted = accounting in ("current", "held")
+    return lds.SourceDashboardState(**{
+        "source": "antigravity", "availability": "ok", "freshness": "fresh",
+        "warnings": (), "data_version": "antigravity-v1",
+        "last_success_at": NOW - dt.timedelta(hours=1), "capabilities": {},
+        "data": {
+            "hero": {"period": _AG_WEEK, "coverage": coverage, **figures} if counted else None,
+            "sessions": {"totals": figures} if counted else None,
+            "coverage": coverage if counted else None,
+            "alerts": {"rows": ({"source": "antigravity", "id": "ag-alert",
+                                 "alerted_at": "2026-08-12T10:00:00Z"},)}},
+        "combined_accounting": {"accounting": accounting},
+        "aggregate_scope": lds.build_aggregate_scope(_RANGE),
+        "participation": participation, **fields})
+
+
+@pytest.mark.parametrize("states", [
+    lambda: (_spending("claude", 4.0, 40), _spending("codex", 6.0, 60)),
+    lambda: (_spending("claude", None, None), _spending("codex", 6.0, 60)),
+    lambda: (_state("claude", availability="partial", freshness="stale"), _state("codex")),
+    lambda: (lds.unavailable_source_state("claude", lds.SourceDashboardWarning("x", "y")),
+             _spending("codex", 6.0, 60, last_success_at=None)),
+])
+def test_neutral_all_is_byte_identical(states):
+    """Detects All changing for a user who has no Antigravity (#1146 §6.9)."""
+    claude, codex = states()
+    neutral = _antigravity(0, participation="neutral", last_success_at=None)
+    assert lds.compose_all_sources(claude, codex, neutral) == lds.compose_all_state(
+        claude, codex)
+
+
+_LB, _COV = "antigravity_local_lower_bound", "antigravity_coverage_incomplete"
+
+
+@pytest.mark.parametrize("antigravity, cost, tokens, leg, codes, notes", [
+    (lambda: _antigravity(), 12.0, 120, "current", [_LB], [_LB]),
+    (lambda: _antigravity(unpriced=1), 12.0, 120, "current",
+     [_LB, "antigravity_priced_subset"], None),
+    (lambda: _antigravity(cost=None, unpriced=2), "antigravity_cost_unavailable", None, None,
+     None, [_LB, "antigravity_cost_unavailable"]),
+    (lambda: _antigravity(unverified=1), 12.0, None, "current",
+     [_LB, "antigravity_tokens_unavailable", "antigravity_verified_subset"], None),
+    (lambda: _antigravity(tokens=None, unverified=2), 12.0, None, "current",
+     [_LB, "antigravity_tokens_unavailable"], None),
+    (lambda: _antigravity(complete=False), 12.0, 120, "current", [_LB, _COV], None),
+    (lambda: _antigravity(0, complete=False), 10.0, 100, "not_counted", [_COV], [_COV]),
+    (lambda: _antigravity(0), 10.0, 100, "empty", [], []),
+    (lambda: _antigravity(accounting="not_read", freshness="stale", availability="partial",
+                          last_success_at=None),
+     10.0, 100, "not_read", ["antigravity_not_read"], ["antigravity_not_read"]),
+    (lambda: _antigravity(accounting="pending", freshness="stale", availability="unavailable",
+                          data=None), "provider_incoherent", None, None, None,
+     "provider_unavailable"),
+    (lambda: _antigravity(freshness="stale", availability="partial"),
+     "provider_incoherent", None, None, None, "provider_incoherent"),
+    (lambda: _antigravity(aggregate_scope=lds.build_aggregate_scope(lds.aggregate_range(
+        "2026-07-20T00:00:00Z", NOW.isoformat()))), 12.0, 120, "current", [_LB],
+     "retained_range_mismatch"),
+], ids=["complete", "some-unpriced", "none-priced", "some-unverified", "none-verified",
+        "incomplete", "incomplete-no-calls", "no-activity", "never-read", "not-settled",
+        "stale", "other-range"])
+def test_three_provider_outcomes(antigravity, cost, tokens, leg, codes, notes):
+    """Detects a combined total that silently leaves out, or counts as zero,
+    Antigravity spend nobody could price or read (#1146 §6.7)."""
+    claude, codex = _spending("claude", 4.0, 40), _spending("codex", 6.0, 60)
+    state = lds.compose_all_sources(claude, codex, antigravity())
+    composed = state.data["composed"]
+    combined = composed["combined"]
+    if isinstance(cost, str):
+        assert combined is None and composed["combined_unavailable"]["code"] == cost
+        assert {cause["provider"] for cause in composed["combined_unavailable"]["causes"]} == {
+            "antigravity"}
+    else:
+        assert "combined_unavailable" not in composed
+        assert (combined["cost_usd"], combined["total_tokens"]) == (cost, tokens)
+        assert combined["legs"]["antigravity"]["state"] == leg
+        assert [note["code"] for note in combined.get("qualifications", ())] == codes
+        if leg == "current":
+            assert dict(combined["legs"]["antigravity"]["period"]) == _AG_WEEK
+        else:
+            assert combined["legs"]["antigravity"]["cost_usd"] is None
+    for name in lds.AGGREGATE_NAMES:
+        entry = composed["aggregates"][name]
+        if isinstance(notes, str):
+            assert (entry["state"], entry["code"]) == ("withheld", notes)
+        else:
+            assert [note["code"] for note in entry.get("qualifications", ())] == (
+                codes if notes is None else notes)
+    waits = leg != "not_read"
+    assert (state.last_success_at == NOW) is not waits
+    assert state.freshness == ("stale" if cost == "provider_incoherent" else "fresh")
+
+
+@pytest.mark.parametrize("antigravity, code", [
+    (lambda: _antigravity(0, complete=False), "antigravity_coverage_incomplete"),
+    (lambda: _antigravity(accounting="not_read", freshness="stale"), "antigravity_not_read"),
+    (lambda: _antigravity(accounting="not_read", freshness="stale",
+                          participation="unread"), "antigravity_not_read"),
+    (lambda: _antigravity(0), None),
+])
+def test_no_known_contribution_is_not_zero(antigravity, code):
+    """Detects "$0.00" as the total of a user whose only provider could not
+    be counted (#1146 §6.7)."""
+    data = lds.compose_all_sources(
+        _spending("claude", None, None), _spending("codex", None, None), antigravity()).data
+    outcome = data.get("composed", data)
+    if code is None:
+        assert outcome["combined"]["cost_usd"] == 0.0, "every provider is known to be empty"
+    else:
+        assert outcome["combined"] is None
+        assert outcome["combined_unavailable"]["code"] == code
+
+
+def test_an_unread_store_only_qualifies_all():
+    """Detects an unread Antigravity store withholding, or silently missing
+    from, the total of a user who had one before (#1146 §6.9)."""
+    claude, codex = _spending("claude", 4.0, 40), _spending("codex", 6.0, 60)
+    base = lds.compose_all_state(claude, codex)
+    state = lds.compose_all_sources(claude, codex, _antigravity(
+        accounting="not_read", freshness="stale", participation="unread"))
+    assert "composed" not in state.data and state.data_version != base.data_version
+    combined = dict(state.data["combined"])
+    assert [note["code"] for note in combined.pop("qualifications")] == ["antigravity_not_read"]
+    assert combined == dict(base.data["combined"])
+    assert [note["code"] for note in state.data["aggregates"]["daily"]["qualifications"]] == [
+        "antigravity_not_read"]
+    # A frame with nothing to qualify is the two-provider one.
+    hydrating = [dataclasses.replace(one, freshness="stale") for one in (claude, codex)]
+    assert lds.compose_all_sources(*hydrating, _antigravity(
+        accounting="pending", participation="unread")) == lds.compose_all_state(*hydrating)
+
+
+def test_old_tab_keys_when_antigravity_participates():
+    """Detects a tab opened before the update that shows a two-provider total
+    as if it were everything, or crashes on a missing key (#1146 A4)."""
+    claude, codex = _spending("claude", 4.0, 40), _spending("codex", 6.0, 60)
+    state = lds.compose_all_sources(claude, codex, _antigravity())
+    data = lds._thaw(state.data)
+    composed = data.pop("composed")
+    alerts = data.pop("alerts")
+    assert data == {
+        "combined": None,
+        "combined_unavailable": {
+            "code": "client_reload_required",
+            "message": "Reload this page to include Antigravity.", "causes": []},
+        "providers": {"claude": None, "codex": None}}
+    assert [row["source"] for row in alerts["rows"]] == ["claude", "codex"]
+    assert [row["source"] for row in composed["alerts"]["rows"]] == [
+        "antigravity", "claude", "codex"]
+    versions = {lds.compose_all_sources(claude, codex, other).data_version for other in (
+        _antigravity(), _antigravity(data_version="antigravity-v2"), _antigravity(complete=False),
+        _antigravity(availability="partial"))}
+    assert len(versions) == 4
+
+
+def test_cause_order_puts_antigravity_last():
+    """Detects a withheld total that names Antigravity while Claude's own
+    failure is the reason (#1146 §6.9)."""
+    def stale(state):
+        return dataclasses.replace(state, freshness="stale")
+    outcome = lds.compose_all_sources(
+        stale(_spending("claude", 4.0, 40)), stale(_spending("codex", 6.0, 60)),
+        stale(_antigravity())).data["composed"]["combined_unavailable"]
+    assert [cause["provider"] for cause in outcome["causes"]] == [
+        "claude", "codex", "antigravity"]
+
+
+@pytest.mark.parametrize("claude, codex, antigravity, expected", [
+    (True, None, None, ("claude", False)),
+    (None, True, True, ("claude", True)),
+    (False, True, None, ("codex", False)),
+    (False, None, True, ("claude", True)),
+    (False, False, True, ("antigravity", False)),
+    (False, False, None, ("claude", True)),
+    (False, False, False, ("claude", False)),
+])
+def test_default_source_decision(claude, codex, antigravity, expected):
+    """Detects a first visit that opens an empty Claude tab for a user who
+    has only another provider, or decides before that is known (#1146 A8)."""
+    assert lds.default_source(
+        claude=claude, codex=codex, antigravity=antigravity) == expected

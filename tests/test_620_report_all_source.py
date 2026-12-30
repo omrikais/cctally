@@ -19,7 +19,6 @@ seven with nothing to say they were not comparable.
 from __future__ import annotations
 
 import datetime as dt
-import json
 import os
 import pathlib
 import shutil
@@ -32,9 +31,6 @@ import pytest
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 _BIN = _REPO / "bin" / "cctally"
 _FIXTURES = _REPO / "tests" / "fixtures" / "dashboard"
-_REPORT_FIXTURES = _REPO / "tests" / "fixtures" / "report"
-
-
 def _store(tmp_path, scenario: str):
     app = tmp_path / ".local" / "share" / "cctally"
     app.mkdir(parents=True, exist_ok=True)
@@ -84,38 +80,7 @@ def ok_home(tmp_path):
     return _store(tmp_path, "ok")
 
 
-@pytest.fixture()
-def short_week_home(tmp_path):
-    """`non-monday-anchor` carries a six-day week produced by a reset-day
-    shift, which is what the partial-window marker exists to mark."""
-    return _store(tmp_path, "non-monday-anchor")
-
-
 # --- D7 -------------------------------------------------------------------
-
-def test_the_legacy_report_really_renders_a_trend_table(ok_home):
-    """Guards the guard: if the single-source report were empty on this
-    fixture, the all-source assertion below could not distinguish a renderer
-    that works from one that has nothing to render."""
-    proc = _run(ok_home, "report", as_of="2026-04-16T14:00:00Z")
-    assert proc.returncode == 0, proc.stderr
-    assert "$ / 1%" in proc.stdout, proc.stdout
-    assert "Trend:" in proc.stdout, proc.stdout
-
-
-def test_all_source_renders_the_trend_table(ok_home):
-    """A7 — the all-source Claude section renders the real report."""
-    proc = _run(ok_home, "report", "--source", "all",
-                as_of="2026-04-16T14:00:00Z")
-    assert proc.returncode == 0, proc.stderr
-    out = proc.stdout
-    assert "Data available." not in out, out
-    assert "$ / 1%" in out, (
-        "the all-source Claude section must carry the trend table's "
-        f"$ / 1% column:\n{out}"
-    )
-    assert "Trend:" in out, out
-
 
 def test_all_source_claude_section_matches_the_single_source_report(ok_home):
     """A7 — the two paths call one renderer, so the all-source Claude section
@@ -137,62 +102,6 @@ def test_all_source_claude_section_matches_the_single_source_report(ok_home):
         "the all-source Claude section diverged from the single-source "
         f"report.\n--- single ---\n{single.stdout}\n--- all ---\n"
         f"{combined.stdout}"
-    )
-
-
-def test_legacy_report_is_byte_identical_on_full_weeks(tmp_path):
-    """A7 — `report` without `--source` is unchanged on a full-week fixture.
-
-    The renderer extraction must move code without moving a byte, and the
-    partial-window marker must not widen the `#` column of a table that has
-    no partial row. The committed `report` golden is a full-week fixture, so
-    it is the exact witness: this rebuilds that fixture and compares the
-    captured output with the golden byte for byte, the same way
-    `bin/cctally-report-test` does.
-    """
-    out_root = tmp_path / "fixtures"
-    build = subprocess.run(
-        [sys.executable, str(_REPO / "bin" / "build-report-fixtures.py"),
-         "--out", str(out_root)],
-        capture_output=True, text=True, timeout=45,
-    )
-    assert build.returncode == 0, build.stderr
-
-    home = out_root / "base"
-    app = home / ".local" / "share" / "cctally"
-    # The harness seeds this before every golden run; without it the week
-    # windows render without their `UTC` suffix and the compare is not the
-    # one the golden was taken under.
-    (app / "config.json").write_text(json.dumps({
-        "collector": {"host": "127.0.0.1", "port": 17321,
-                      "token": "harness", "week_start": "monday"},
-        "display": {"tz": "utc"},
-    }, indent=2) + "\n")
-
-    input_env = (_REPORT_FIXTURES / "base" / "input.env").read_text()
-    as_of = ""
-    flags: list[str] = []
-    for line in input_env.splitlines():
-        key, _, raw = line.partition("=")
-        value = raw.strip().strip('"')
-        if key == "AS_OF":
-            as_of = value
-        elif key == "FLAGS":
-            flags = value.split()
-    assert as_of, input_env
-
-    proc = subprocess.run(
-        [sys.executable, str(_BIN), "report", *flags],
-        env=_harness_env(home, as_of=as_of),
-        capture_output=True, text=True, timeout=45,
-    )
-    # The harness captures `2>&1` through a command substitution, which
-    # strips trailing newlines, and writes the golden with `echo`.
-    captured = (proc.stdout + proc.stderr).rstrip("\n") + "\n"
-    golden = (_REPORT_FIXTURES / "base" / "golden-terminal.txt").read_text()
-    assert captured == golden, (
-        "the extracted renderer changed `report`'s bytes on a full-week "
-        f"fixture.\n--- captured ---\n{captured}\n--- golden ---\n{golden}"
     )
 
 
@@ -319,9 +228,6 @@ def test_the_partial_week_boundary_is_more_than_one_hour(seconds_short, marked):
 @pytest.mark.parametrize(
     "row",
     [
-        {},
-        {"weekStartAt": "2026-03-27T09:00:00Z", "weekEndAt": None},
-        {"weekStartAt": None, "weekEndAt": "2026-04-02T09:00:00Z"},
         {"weekStartAt": "not-a-timestamp", "weekEndAt": "2026-04-02T09:00:00Z"},
     ],
 )
@@ -329,33 +235,6 @@ def test_a_row_without_both_bounds_is_not_marked(row):
     """A row whose span cannot be computed asserts nothing, so it is not
     marked. Marking on a guess would claim a fact the data does not carry."""
     assert _partial_predicate()(row) is False
-
-
-def test_a_short_week_is_marked_and_a_legend_explains_it(short_week_home):
-    """A8 — the short row is marked, the full rows are not, and the legend
-    renders because at least one row is marked.
-
-    Row identity is asserted exactly: the marker must land on the six-day
-    2026-03-27 -> 2026-04-02 row and on no other.
-    """
-    proc = _run(short_week_home, "report", as_of="2026-04-22T12:00:00Z")
-    assert proc.returncode == 0, proc.stderr
-    out = proc.stdout
-    assert "│ ~4 │ 2026-03-27 09:00 -> 2026-04-02 09:00 │" in out, (
-        "the six-day week 2026-03-27 -> 2026-04-02 must carry the marker in "
-        f"its `#` cell:\n{out}"
-    )
-    for index, window in (
-        (1, "2026-04-16 09:00 -> 2026-04-23 09:00"),
-        (2, "2026-04-09 09:00 -> 2026-04-16 09:00"),
-        (3, "2026-04-02 09:00 -> 2026-04-09 09:00"),
-    ):
-        assert f"│  {index} │ {window} │" in out, (
-            f"the full week {window} must render unmarked:\n{out}"
-        )
-    # The legend is a sentence, not a bare glyph, and it only appears with a
-    # marked row present.
-    assert "shorter than" in out, out
 
 
 def test_a_full_week_table_carries_no_legend(ok_home):

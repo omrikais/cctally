@@ -429,7 +429,7 @@ def register(config):
 
 
 # --- nested launches (#963 spec 5.4, J4) ------------------------------------
-_SUITE_DIR = re.compile(r"^cs\.[A-Za-z0-9]{6}$")
+_SUITE_DIR = re.compile(r"^cs\.[a-z0-9_]{8}$")
 
 
 def nested_basetemp_args(parent, name="nested-bt"):
@@ -451,8 +451,7 @@ def child_aggregator_env(env, parent):
     refuses to run unless its TMPDIR lies inside that run directory, which
     ``parent`` does.
     The outer run's owner-only variables are removed too (spec 4.3, #966(c)):
-    the child never inherits the parent's outcome record, run id or evidence
-    store. Apply the caller's explicit overrides AFTER this call; they may
+    the child never inherits the parent's outcome record or run id. Apply the caller's explicit overrides AFTER this call; they may
     still name a child-local outcome destination.
     """
     child = dict(env)
@@ -466,25 +465,3 @@ def child_aggregator_env(env, parent):
     for name in ("TMPDIR", "TMP", "TEMP"):
         child[name] = str(root)
     return child
-
-
-def reclaim_child_suite_dirs(parent):
-    """Remove, through the kernel, every suite directory a test-launched child
-    aggregator left under ``parent``/child-tmp, once the caller has consumed
-    the child's results. A child removes its own at exit; one is left only
-    when its removal was refused or the child was killed. A refusal fails the
-    caller."""
-    root = pathlib.Path(parent) / "child-tmp"
-    results = []
-    if not root.is_dir():
-        return results
-    for path in sorted(root.iterdir()):
-        if not _SUITE_DIR.match(path.name):
-            continue
-        res = T.remove(str(path))
-        results.append(res)
-        if res.refusals or not res.removed:
-            pytest.fail("could not remove child suite directory %s: %s" % (
-                path, "; ".join("%s: %s" % (f.detail, f.path) for f in res.findings)),
-                pytrace=False)
-    return results

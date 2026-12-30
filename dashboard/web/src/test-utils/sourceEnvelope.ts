@@ -13,10 +13,18 @@
 // basket fixture builders).
 import type {
   AccountCard,
+  AllComposition,
   AllCombined,
   AllCombinedLeg,
   AllCombinedPeriod,
   AllSourceData,
+  AntigravityAlertRow,
+  AntigravityFigures,
+  AntigravityModelRow,
+  AntigravityQuotaWindow,
+  AntigravitySourceData,
+  AntigravitySourceEntry,
+  AntigravityWeekCoverage,
   ClaudeAccountWeekEnvelope,
   ClaudeBudgetDomain,
   ClaudeSourceData,
@@ -1320,6 +1328,342 @@ export function makeClaudeSourceEntry(
   } satisfies SourceEntry<ClaudeSourceData>;
 }
 
+// ---- Antigravity (#1146) ----------------------------------------------
+//
+// The states the server publishes at schema 15, in the shapes of its own
+// goldens (`sourceWireShape.test.ts` compares the keys). An unknown figure is
+// null, never 0.
+
+const AG_ZERO: AntigravityFigures = {
+  calls: 0, input_tokens: null, output_tokens: null, cache_creation_tokens: null,
+  cache_read_tokens: null, thinking_tokens: null, visible_output_tokens: null,
+  total_tokens: 0, cost_usd: null, priced_calls: 0, unpriced_calls: 0, unverified_calls: 0,
+};
+
+// One Gemini call with a price, and one Claude call that has none.
+const AG_PRICED: AntigravityFigures = {
+  calls: 3, input_tokens: 3600, output_tokens: 900, cache_creation_tokens: null,
+  cache_read_tokens: 1200, thinking_tokens: 240, visible_output_tokens: 660,
+  total_tokens: 5700, cost_usd: 2.5, priced_calls: 3, unpriced_calls: 0, unverified_calls: 0,
+};
+const AG_UNPRICED: AntigravityFigures = {
+  calls: 1, input_tokens: 1200, output_tokens: 300, cache_creation_tokens: null,
+  cache_read_tokens: 400, thinking_tokens: 80, visible_output_tokens: 220,
+  total_tokens: null, cost_usd: null, priced_calls: 0, unpriced_calls: 1, unverified_calls: 1,
+};
+const AG_MIXED: AntigravityFigures = {
+  calls: 4, input_tokens: 4800, output_tokens: 1200, cache_creation_tokens: null,
+  cache_read_tokens: 1600, thinking_tokens: 320, visible_output_tokens: 880,
+  total_tokens: 5700, cost_usd: 2.5, priced_calls: 3, unpriced_calls: 1, unverified_calls: 1,
+};
+const AG_GEMINI_MODEL: AntigravityModelRow = {
+  ...AG_PRICED, model: 'gemini-4-hydrogen', unpriced_reason: null,
+};
+const AG_CLAUDE_MODEL: AntigravityModelRow = {
+  ...AG_UNPRICED, model: 'claude-sonnet-4-6',
+  unpriced_reason: 'third_party_token_relation_unverified',
+};
+
+function agCoverage(state: AntigravityWeekCoverage['state']): AntigravityWeekCoverage {
+  const partial = state === 'partial';
+  return {
+    state, complete: true, cost_complete: !partial, total_tokens_complete: !partial,
+    lower_bound: true,
+    last_sync_utc: state === 'absent' ? null : '2026-04-24T13:00:00Z',
+    notes: [],
+    reasons: [], warnings: state === 'absent' ? ['antigravity_store_absent'] : [],
+    ledger_loss: { before_date: null, lost_calls: 0, state: 'none' },
+    lineage_warnings: [], observations: {}, undated_observations: {},
+    price_basis: 'api-equivalent-list-price', pricing_snapshot_date: '2026-04-01',
+    retained_without_source: 0, unfinished_other_roots: 0, unresolved_calls: 0,
+    stores: {
+      changed_during_sync: 0, discovered: state === 'absent' ? 0 : 1, not_reached: 0,
+      read: 0, skipped_unchanged: 0, unreadable: {}, unstable: 0, unsupported: {},
+    },
+  };
+}
+
+export function makeAntigravityWindow(
+  bucket: 'gemini-5h' | 'gemini-weekly' | '3p-5h' | '3p-weekly',
+  over: Partial<AntigravityQuotaWindow> = {},
+): AntigravityQuotaWindow {
+  const gemini = bucket.startsWith('gemini');
+  const weekly = bucket.endsWith('weekly');
+  const percent = { 'gemini-5h': 27.5, 'gemini-weekly': 34, '3p-5h': 8, '3p-weekly': 12 }[bucket];
+  const resets = weekly ? '2026-04-27T16:00:00Z' : '2026-04-24T16:30:00Z';
+  return {
+    key: `quota:${bucket}`, bucket_id: bucket, pool_id: gemini ? 'gemini' : 'third-party',
+    profile_key: 'profile-a', window_minutes: weekly ? 10080 : 300,
+    label: `${gemini ? 'Gemini' : 'Third-party'} ${weekly ? 'weekly' : '5h'}`,
+    state: 'usable', reason: null, current: true, used_percent: percent, resets_at: resets,
+    freshness: { state: 'fresh', captured_at: '2026-04-24T12:55:00Z', stale_after_seconds: 1800 },
+    reading: { captured_at: '2026-04-24T12:55:00Z', resets_at: resets, used_percent: percent },
+    ...over,
+  };
+}
+
+const AG_SUPPORTED = {
+  hero: 'calendar-week', daily: 'calendar-day', weekly: 'calendar-week',
+  monthly: 'calendar-month', sessions: 'conversations', projects: 'git-root',
+  forensics: 'cache-read-share', budget: 'calendar-period', alerts: 'budget-only',
+  diagnosis: 'calendar-week',
+};
+
+function agData(kind: 'empty' | 'priced' | 'mixed'): AntigravitySourceData {
+  const none = kind === 'empty';
+  const figures = none ? AG_ZERO : kind === 'priced' ? AG_PRICED : AG_MIXED;
+  const models = none ? [] : kind === 'priced' ? [AG_GEMINI_MODEL] : [AG_GEMINI_MODEL, AG_CLAUDE_MODEL];
+  const period = (label: string) => ({
+    rows: none ? [] : [{ ...figures, models, label }], totals: { ...figures, models },
+  });
+  const windows = (['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly'] as const)
+    .map((bucket) => makeAntigravityWindow(bucket));
+  return {
+    hero: {
+      ...figures, models, coverage: agCoverage(none ? 'absent' : kind === 'mixed' ? 'partial' : 'ok'),
+      period: {
+        kind: 'calendar_week', label: 'Antigravity calendar week',
+        start_at: '2026-04-20T00:00:00Z', end_at: '2026-04-27T00:00:00Z',
+      },
+    },
+    periods: { daily: period('2026-04-24'), weekly: period('2026-04-20'), monthly: period('2026-04') },
+    sessions: {
+      total_sessions: none ? 0 : 1, totals: { ...figures, models },
+      rows: none ? [] : [{
+        ...figures, models, key: 'session:ag-1', source: 'antigravity',
+        project_key: 'project:ag-alpha', project: 'alpha',
+        started_at: '2026-04-24T11:00:00Z', last_activity: '2026-04-24T12:00:00Z', duration_min: 60,
+      }],
+    },
+    projects: {
+      totals: { ...figures, models },
+      rows: none ? [] : [{
+        ...figures, models, key: 'project:ag-alpha', source: 'antigravity', label: 'alpha',
+        session_count: 1, first_seen: '2026-04-24T11:00:00Z', last_seen: '2026-04-24T12:00:00Z',
+      }],
+    },
+    cache_report: {
+      rows: [],
+      totals: {
+        ...figures,
+        measures: {
+          verified_calls: figures.priced_calls, input_tokens: none ? 0 : 3600,
+          cache_read_tokens: none ? 0 : 1200, cache_creation_tokens: null,
+          cache_read_percent: none ? null : 25, cache_read_savings_usd: none ? null : 0.2,
+          cache_read_savings_priced_calls: figures.priced_calls, cache_read_savings_unpriced_calls: 0,
+        },
+      },
+      not_applicable: ['cacheWritePremiumUsd', 'netCacheUsd'],
+    },
+    coverage: agCoverage(none ? 'absent' : kind === 'mixed' ? 'partial' : 'ok'),
+    quota: {
+      installation_state: none ? 'integration_not_installed' : 'current',
+      last_reading_at: none ? null : '2026-04-24T12:55:00Z',
+      message: none ? 'Run cctally setup --antigravity to record its quota.' : null,
+      sets: none ? [] : [{ key: 'quota_set:a', label: null, profile_key: 'profile-a', windows }],
+      forecasts: [], blocks: { rows: [], total: 0, withheld: [] }, milestones: [],
+    },
+    budget: { status: null, not_configured: true, status_unavailable: false },
+    alerts: { rows: [], projected_thresholds: [], actual_thresholds: [] },
+  };
+}
+
+/** `agData('mixed')` plus everything a recorded quota and budget publish. */
+export function makeRecordedAntigravityData(
+  over: Partial<AntigravitySourceData> = {},
+): AntigravitySourceData {
+  const data = agData('mixed');
+  const identity = (bucket: 'gemini-5h' | 'gemini-weekly' | '3p-5h' | '3p-weekly') => {
+    const { profile_key, pool_id, bucket_id, window_minutes, label } = makeAntigravityWindow(bucket);
+    return { profile_key, pool_id, bucket_id, window_minutes, label };
+  };
+  return {
+    ...data,
+    cache_report: {
+      ...data.cache_report!,
+      rows: [{ ...AG_MIXED, date: '2026-04-24', measures: data.cache_report!.totals.measures }],
+    },
+    quota: {
+      ...data.quota,
+      forecasts: (['gemini-weekly', '3p-weekly'] as const).map((bucket) => ({
+        ...identity(bucket), key: `quota:${bucket}`, status: 'ok' as const, reason: null,
+        current_percent: bucket === 'gemini-weekly' ? 34 : 12,
+        projected_percent: bucket === 'gemini-weekly' ? 61 : 23,
+        rate_percent_per_hour: 0.3, resets_at: '2026-04-27T16:00:00Z', remaining_seconds: 270_000,
+        sample_count: 9, sample_span_seconds: 90_000, confidence: 'medium' as const,
+      })),
+      blocks: {
+        rows: [{
+          ...identity('gemini-5h'), key: 'block:ag-1', source: 'antigravity',
+          current_percent: 27.5, first_percent: 3,
+          nominal_start_at: '2026-04-24T11:30:00Z', first_observed_at: '2026-04-24T11:35:00Z',
+          last_observed_at: '2026-04-24T12:55:00Z', reset_at: '2026-04-24T16:30:00Z',
+          ends_at: '2026-04-24T16:30:00Z',
+        }],
+        total: 1, withheld: [],
+      },
+      milestones: [{
+        ...identity('gemini-weekly'), key: 'milestones:ag-1',
+        cycle: {
+          reset_at: '2026-04-27T16:00:00Z', nominal_start_at: '2026-04-20T16:00:00Z',
+          ends_at: '2026-04-27T16:00:00Z',
+        },
+        milestones: [{ percent: 30, captured_at: '2026-04-23T09:00:00Z', used_percent: 30.4 }],
+      }],
+    },
+    budget: {
+      not_configured: false, status_unavailable: false,
+      status: {
+        amount_usd: 5, period: 'calendar-week', period_start_at: '2026-04-20T00:00:00Z',
+        period_end_at: '2026-04-27T00:00:00Z', priced_lower_bound_usd: 2.5, consumption_pct: 50,
+        verdict: 'ok', coverage: { state: 'partial', reason: null }, as_of: '2026-04-24T13:00:00Z',
+        alerts_enabled: true, alert_thresholds: [50, 90], alerts_latched: [50],
+        not_applicable: ['trailing_24h', 'pace', 'projection'],
+      },
+    },
+    alerts: {
+      rows: [makeAntigravityAlert()], projected_thresholds: [], actual_thresholds: [50, 90],
+    },
+    ...over,
+  };
+}
+
+export function makeAntigravityAlert(over: Partial<AntigravityAlertRow> = {}): AntigravityAlertRow {
+  return {
+    key: 'alert:ag-50', id: 'antigravity_budget:2026-04-20:50', source: 'antigravity',
+    axis: 'antigravity_budget', period: 'calendar-week', period_start_at: '2026-04-20T00:00:00Z',
+    threshold: 50, value: 50, budget_usd: 5, spent_usd: 2.5,
+    created_at: '2026-04-24T12:30:00Z', alerted_at: '2026-04-24T12:30:00Z',
+    ...over,
+  };
+}
+
+export type AntigravityFixtureState = 'neutral' | 'participating' | 'partial' | 'unavailable' | 'unread';
+
+/**
+ * One Antigravity entry: `neutral` (no store on this Mac), `participating`
+ * (every call priced), `partial` (ordinary use of a Claude model, whose calls
+ * have no price), `unavailable` (never read, nothing else recorded) and
+ * `unread` (never read, but its quota is known).
+ */
+export function makeAntigravityEntry(
+  state: AntigravityFixtureState = 'participating',
+  overrides?: Partial<AntigravitySourceEntry>,
+): AntigravitySourceEntry {
+  const quotaKnown = state !== 'neutral';
+  const missing = state === 'unavailable' || state === 'unread';
+  const warnings = state === 'neutral'
+    ? [{ code: 'antigravity_store_absent', domain: 'accounting', message: 'No Antigravity history was found on this Mac.' }]
+    : state === 'partial'
+      ? [
+        { code: 'antigravity_priced_subset', domain: 'accounting', message: 'Some Antigravity calls have no price and are not in the cost.' },
+        { code: 'antigravity_verified_subset', domain: 'accounting', message: 'Some Antigravity calls have unverified token counts and are not in the token total.' },
+      ]
+      : missing
+        ? [{ code: 'antigravity_not_read', domain: 'accounting', message: 'Antigravity data has not been read yet.' }]
+        : [];
+  const data = agData(state === 'neutral' ? 'empty' : state === 'partial' ? 'mixed' : 'priced');
+  return {
+    availability: state === 'neutral' ? 'empty'
+      : state === 'partial' || state === 'unread' ? 'partial'
+        : state === 'unavailable' ? 'unavailable' : 'ok',
+    freshness: missing ? 'stale' : 'fresh',
+    domain_freshness: {
+      hero: missing ? 'stale' : 'fresh', quota: 'fresh', sessions: missing ? 'stale' : 'fresh',
+    },
+    warnings,
+    data_version: `antigravity:${state}`,
+    last_success_at: missing ? null : '2026-04-24T13:00:00Z',
+    metadata_health: null,
+    capabilities: state === 'unavailable' ? {} : {
+      ...Object.fromEntries(Object.entries(AG_SUPPORTED).map(
+        ([name, semantics]) => [name, { status: 'supported' as const, semantics }])),
+      trend: { status: 'unavailable', semantics: 'spend-not-attributed-to-quota' },
+      conversations: { status: 'deferred', semantics: 'not-supported-yet' },
+      ...Object.fromEntries([
+        ['quota', 'quota-pools'], ['blocks', 'quota-pool-cycles'], ['forecast', 'quota-pool-windows'],
+      ].map(([name, semantics]) => [name, quotaKnown
+        ? { status: 'derived' as const, semantics }
+        : { status: 'unavailable' as const, semantics: 'integration_not_installed' }])),
+    },
+    data: state === 'unavailable' ? null : state === 'unread'
+      ? {
+        ...data, hero: null, periods: null, sessions: null, projects: null,
+        cache_report: null, coverage: null,
+      }
+      : data,
+    sync: { finished_id: 0, status: null, warnings: [] },
+    ...overrides,
+  };
+}
+
+/**
+ * The All entry once Antigravity takes part: everything is under `composed`,
+ * and the older keys hold what a tab loaded before schema 15 must show.
+ */
+export function makeParticipatingAllEntry(
+  antigravity: AntigravitySourceEntry = makeAntigravityEntry(),
+  overrides?: Partial<AllComposition>,
+): SourceEntry<AllSourceData> {
+  const base = makeAllSourceEntry();
+  const data = base.data!;
+  const { aggregates, ...rest } = data;
+  const hero = antigravity.data?.hero;
+  const exact = antigravity.availability === 'ok';
+  const pair = data.combined!;
+  const composed: AllComposition = {
+    combined: {
+      cost_usd: pair.cost_usd + (hero?.cost_usd ?? 0),
+      total_tokens: exact ? pair.total_tokens! + (hero?.total_tokens ?? 0) : null,
+      legs: {
+        ...pair.legs,
+        antigravity: hero?.cost_usd != null
+          ? {
+            state: 'current', scope: 'calendar_week', cost_usd: hero.cost_usd,
+            total_tokens: hero.total_tokens, period: hero.period,
+          }
+          : { state: 'not_read', scope: 'calendar_week', cost_usd: null, total_tokens: null },
+      },
+      qualifications: [{
+        code: 'antigravity_local_lower_bound', provider: 'antigravity',
+        message: 'Antigravity counts only local history, so its share is a lower bound.',
+      }],
+    },
+    aggregates: aggregates!,
+    alerts: { rows: [...data.alerts.rows, ...(antigravity.data?.alerts.rows ?? [])] },
+    ...overrides,
+  };
+  return {
+    ...base,
+    availability: exact ? 'ok' : 'partial',
+    warnings: antigravity.warnings,
+    data: {
+      ...rest,
+      combined: null,
+      combined_unavailable: {
+        code: 'client_reload_required', causes: [],
+        message: 'Reload this page to see the combined total with Antigravity.',
+      },
+      composed,
+    },
+  };
+}
+
+/** A whole schema 15 slice with Antigravity in the given state. */
+export function makeAntigravityEnvelope(
+  state: AntigravityFixtureState = 'participating',
+  entry?: Partial<AntigravitySourceEntry>,
+): SourceEnvelopeSlice {
+  const antigravity = makeAntigravityEntry(state, entry);
+  return makeSourceEnvelope({
+    sources: makeSourcesMap({
+      antigravity,
+      ...(state === 'participating' || state === 'partial' || state === 'unread'
+        ? { all: makeParticipatingAllEntry(antigravity) } : {}),
+    }),
+  });
+}
+
 // ---- All --------------------------------------------------------------
 
 // Compose an `all` entry from a Claude + Codex entry (mirrors the Python
@@ -1437,7 +1781,7 @@ export function makeAllSourceEntry(
   const decoratedUnavailable = decoratedClaude.unavailable ?? decoratedCodex.unavailable;
   const combined: AllCombined | null = resolvedClaudeLeg && resolvedCodexLeg
     ? {
-        cost_usd: resolvedClaudeLeg.cost_usd + resolvedCodexLeg.cost_usd,
+        cost_usd: resolvedClaudeLeg.cost_usd! + resolvedCodexLeg.cost_usd!,
         total_tokens: resolvedClaudeLeg.total_tokens != null
           && resolvedCodexLeg.total_tokens != null
           ? resolvedClaudeLeg.total_tokens + resolvedCodexLeg.total_tokens
@@ -1601,7 +1945,7 @@ export function makeAllCombined(
       : legs.claude.total_tokens + legs.codex.total_tokens
   );
   return {
-    cost_usd: legs.claude.cost_usd + legs.codex.cost_usd,
+    cost_usd: legs.claude.cost_usd! + legs.codex.cost_usd!,
     total_tokens: totalTokens,
     legs,
     ...overrides,
@@ -1639,6 +1983,7 @@ export function makeSourcesMap(overrides?: Partial<SourcesMap>): SourcesMap {
   return {
     claude,
     codex,
+    antigravity: makeAntigravityEntry('neutral'),
     all: makeAllSourceEntry(claude, codex),
     ...overrides,
   } satisfies SourcesMap;
@@ -1653,9 +1998,9 @@ export function makeSourceEnvelope(
   return {
     // #556 S2 §3.9 — tracks the server's current `SOURCE_SCHEMA_VERSION`. No
     // production client branches on it; the number is a signal, not a gate.
-    source_schema_version: 14,
+    source_schema_version: 15,
     default_source: 'claude',
-    source_order: ['claude', 'codex', 'all'],
+    source_order: ['claude', 'codex', 'antigravity', 'all'],
     sources: makeSourcesMap(),
     ...overrides,
   };

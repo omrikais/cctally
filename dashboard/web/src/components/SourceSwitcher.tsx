@@ -1,11 +1,12 @@
 import { useRef, useState, useSyncExternalStore } from 'react';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import { useSnapshot } from '../hooks/useSnapshot';
-import type { DashboardSelection } from '../types/envelope';
+import { SELECTIONS, SELECTION_LABEL, type SourceSelection } from '../lib/providers';
+import { isOrdinaryPartial } from '../lib/sourceGating';
 
-// #294 S5 — the global Claude / Codex / All source selector (§5.4).
+// #294 S5 — the global source selector (§5.4).
 //
-// A three-segment radiogroup rendered for the DASHBOARD workspace only. ARIA is
+// A radiogroup, one segment per selection, rendered for the DASHBOARD workspace only. ARIA is
 // the standard radiogroup pattern: role="radiogroup" with a visible group label;
 // each segment is role="radio" with aria-checked; ONE roving tab stop (the
 // checked segment is tabbable, the rest tabIndex=-1); Left/Right (and Up/Down)
@@ -16,11 +17,7 @@ import type { DashboardSelection } from '../types/envelope';
 // claim is made). Reuses the `.view-switcher`/`.view-seg` CSS vocabulary under
 // new class names.
 
-const SEGMENTS: ReadonlyArray<{ value: DashboardSelection; label: string }> = [
-  { value: 'claude', label: 'Claude' },
-  { value: 'codex', label: 'Codex' },
-  { value: 'all', label: 'All' },
-];
+const SEGMENTS = SELECTIONS.map((value) => ({ value, label: SELECTION_LABEL[value] }));
 
 export function SourceSwitcher() {
   const active = useSyncExternalStore(subscribeStore, () => getState().activeSource);
@@ -33,8 +30,8 @@ export function SourceSwitcher() {
   // the source selector (§5.4 / D1). All hooks run before this early return.
   if (view !== 'dashboard') return null;
 
-  const availabilityOf = (value: DashboardSelection): string | undefined =>
-    env?.sources?.[value]?.availability;
+  const availabilityOf = (value: SourceSelection): string | undefined =>
+    isOrdinaryPartial(env, value) ? undefined : env?.sources?.[value]?.availability;
 
   const select = (i: number): void => {
     const seg = SEGMENTS[i];

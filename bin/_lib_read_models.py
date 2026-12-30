@@ -619,18 +619,19 @@ def default_pricing() -> PricingKernels:
     import _lib_cache_report as crk
     import _lib_pricing as pr
 
-    def claude_cost(model, usage, mode, cost_usd):
-        return pr._calculate_entry_cost(model, usage, mode, cost_usd)
+    def claude_cost(model, usage, mode, cost_usd, *, request_at):
+        return pr._calculate_entry_cost(
+            model, usage, mode, cost_usd, request_at=request_at)
 
     def claude_is_priced(model):
         return pr._resolve_model_pricing(model, warn=False) is not None
 
     def claude_cache_dollars(model, create, read, *, input_tokens,
-                             cache_1h_tokens, speed):
+                             cache_1h_tokens, speed, request_at):
         return crk._compute_entry_cache_dollars(
             model, create, read, input_tokens=input_tokens,
             pricing=pr.CLAUDE_MODEL_PRICING, cache_1h_tokens=cache_1h_tokens,
-            speed=speed)
+            speed=speed, request_at=request_at)
 
     def codex_cost(model, input_tokens, cached, output, reasoning, speed):
         return pr._calculate_codex_entry_cost(
@@ -666,11 +667,13 @@ def claude_contrib(row: Mapping[str, Any], pricing: PricingKernels,
     ``row`` carries the §5.1 operand columns by name. Pricing follows
     ``iter_entries``: the usage dict is ``claude_usage_dict`` over the flat
     cache-creation count with the stored 1-hour split and speed, and ``auto``
-    lets a retained ``cost_usd_raw`` win.
+    lets a retained ``cost_usd_raw`` win. The row's own time reaches each
+    Claude kernel, because it can select the pricing card (#1231).
     """
     import _lib_pricing as pr
 
-    ts_us = parse_ts_us(row["timestamp_utc"])
+    request_at = row["timestamp_utc"]
+    ts_us = parse_ts_us(request_at)
     model = str(row["model"])
     speed = row["speed"]
     raw = row["cost_usd_raw"]
@@ -685,7 +688,7 @@ def claude_contrib(row: Mapping[str, Any], pricing: PricingKernels,
         cache_creation_tokens=create, cache_read_tokens=read)
     saved, wasted, net = pricing.claude_cache_dollars(
         model, create, read, input_tokens=input_tokens,
-        cache_1h_tokens=h1, speed=speed)
+        cache_1h_tokens=h1, speed=speed, request_at=request_at)
     key = ClaudeContribKey(
         provider="claude", root_key=NOT_APPLICABLE,
         path_absolute=path_absolute(row["source_path"]),
@@ -706,10 +709,14 @@ def claude_contrib(row: Mapping[str, Any], pricing: PricingKernels,
         },
         money={
             "calculate": ExactSum.of(
-                [pricing.claude_cost(model, usage, "calculate", raw)]),
-            "auto": ExactSum.of([pricing.claude_cost(model, usage, "auto", raw)]),
+                [pricing.claude_cost(model, usage, "calculate", raw,
+                                     request_at=request_at)]),
+            "auto": ExactSum.of(
+                [pricing.claude_cost(model, usage, "auto", raw,
+                                     request_at=request_at)]),
             "display": ExactSum.of(
-                [pricing.claude_cost(model, usage, "display", raw)]),
+                [pricing.claude_cost(model, usage, "display", raw,
+                                     request_at=request_at)]),
             "cache_saved": ExactSum.of([saved]),
             "cache_wasted": ExactSum.of([wasted]),
             "cache_net": ExactSum.of([net]),

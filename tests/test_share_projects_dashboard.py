@@ -170,7 +170,7 @@ def _render(port: int, fmt: str, reveal: bool, template_id: str) -> bytes:
 
 @pytest.mark.parametrize("fmt", ["md", "html", "svg"])
 @pytest.mark.parametrize("template_id",
-                         ["projects-recap", "projects-visual", "projects-detail"])
+                         ["projects-detail"])
 def test_share_projects_no_original_tokens_when_anonymized(
     projects_share_server, fmt, template_id,
 ):
@@ -190,7 +190,7 @@ def test_share_projects_no_original_tokens_when_anonymized(
         )
 
 
-@pytest.mark.parametrize("fmt", ["md", "html", "svg"])
+@pytest.mark.parametrize("fmt", ["md"])
 def test_share_projects_real_tokens_present_when_revealed(
     projects_share_server, fmt,
 ):

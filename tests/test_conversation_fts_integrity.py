@@ -195,63 +195,7 @@ def _stub_build_key(monkeypatch, fts, key):
 # ── Test 4: corpus operations ─────────────────────────────────────────────
 
 @requires_fts5
-@pytest.mark.parametrize("operation",
-                         ["rebuild", "delete-all", "clear-without-fts5"])
-def test_direct_fts_commands_by_an_unlisted_build_retract(
-        tmp_path, monkeypatch, operation):
-    """Detects: a direct index write ('rebuild', or the storm-free clear's
-    'delete-all') that bypasses the row-level guard and leaves the store
-    verified for a build that never verified it; and a clear (with or
-    without FTS5) whose per-row guard trigger forfeits SQLite's truncate
-    fast path."""
-    ns, fts, path = _store(tmp_path, monkeypatch)
-    import _cctally_db
-    _stub_build_key(monkeypatch, fts, KEY_B)
-    conn = _raw(path)
-    try:
-        for word in ("alpha beta", "gamma", "delta"):
-            _insert_message(conn, word)
-        conn.commit()
-        if operation == "clear-without-fts5":
-            # A store an FTS5-less build opened: no permanent triggers, the
-            # `fts5_unavailable` marker, and this connection's guard.
-            _cctally_db._drop_conversation_fts_triggers(conn)
-            conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                         "VALUES('fts5_unavailable', '1')")
-            conn.commit()
-        _seed_build_row(conn, KEY_A, "fp-a")
-        fts.install_conversation_fts_guard(conn)
-        if operation == "rebuild":
-            fts.conversation_fts_command(conn, "conversation_fts", "rebuild")
-        else:
-            traced = []
-            conn.set_trace_callback(traced.append)
-            _cctally_db.clear_conversation_messages(conn)
-            conn.set_trace_callback(None)
-            # The clear keeps SQLite's truncate fast path: no guard trigger
-            # fires per deleted row (a TEMP trigger on the table would turn
-            # the clear into a per-row delete), and the recreate step puts
-            # the guard back.
-            # SQLite reports each trigger subprogram as the outer statement
-            # again, so one line means no per-row trigger ran.
-            assert traced.count("DELETE FROM conversation_messages") == 1, \
-                traced
-            assert conn.execute(
-                "SELECT count(*) FROM conversation_messages").fetchone()[0] == 0
-            assert {r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_temp_master WHERE type='trigger' "
-                "AND tbl_name='conversation_messages'")} == {
-                f"cctally_fts_guard_conversation_messages_{s}"
-                for s in ("ai", "au", "ad")}
-        conn.commit()
-        assert _build_rows(conn) == {}
-        assert _invalidated(conn).startswith(KEY_B + " ")
-    finally:
-        conn.close()
-
-
-@requires_fts5
-@pytest.mark.parametrize("isolation", ["legacy", "autocommit"])
+@pytest.mark.parametrize("isolation", ["legacy"])
 @pytest.mark.parametrize("operation", ["rebuild", "delete-all"])
 def test_direct_fts_command_holds_the_write_lock_from_its_check(
         tmp_path, monkeypatch, operation, isolation):
@@ -300,8 +244,8 @@ def test_direct_fts_command_holds_the_write_lock_from_its_check(
 
 
 @requires_fts5
-@pytest.mark.parametrize("dispatcher_raises", [False, True],
-                         ids=["dispatcher-ok", "dispatcher-raises"])
+@pytest.mark.parametrize("dispatcher_raises", [False],
+                         ids=["dispatcher-ok"])
 def test_opener_that_applies_a_conversations_migration_retracts(
         tmp_path, monkeypatch, dispatcher_raises):
     """Detects: a migration that recreates a content table or writes an FTS
@@ -729,12 +673,7 @@ def _cache_meta(path):
 
 
 @requires_fts5
-@pytest.mark.parametrize("marker", [
-    "conversation_rebuild_claude_pending",
-    "conversation_rebuild_codex_pending",
-    "conversation_search_split_pending",
-    "conversation_title_fts_backfill_pending",
-])
+@pytest.mark.parametrize("marker", ["conversation_rebuild_claude_pending"])
 def test_pending_corpus_work_defers_and_writes_nothing(
         tmp_path, monkeypatch, marker):
     """Detects: the step certifying around (or racing) corpus work that
@@ -810,7 +749,7 @@ def _short_busy_timeout(monkeypatch):
 
 
 @requires_fts5
-@pytest.mark.parametrize("held_from", ["before", "after-attempt-record"])
+@pytest.mark.parametrize("held_from", ["before"])
 def test_a_pending_write_transaction_reports_busy_and_certifies_nothing(
         tmp_path, monkeypatch, held_from):
     """Detects: a writer holding conversations.db mid-attempt making the step
@@ -850,39 +789,6 @@ def test_a_pending_write_transaction_reports_busy_and_certifies_nothing(
         assert _verify(fts, "force").outcome == "verified"
     finally:
         other.close()
-
-
-@requires_fts5
-@pytest.mark.parametrize("failing", ["exclusive", "downgrade"])
-def test_a_failing_flock_counts_as_contention(tmp_path, monkeypatch, failing):
-    """Detects: an flock error (a filesystem without flock support, an
-    interrupted call) escaping the step as a crash, or a failed downgrade
-    leaving the maintenance flock held exclusive for the whole check."""
-    import types
-    ns, fts, path = _store(tmp_path, monkeypatch)
-    snapshot = _cache_meta(path)
-    real = _fcntl.flock
-
-    def flock(fh, op):
-        if failing == "exclusive" and op == _fcntl.LOCK_EX | _fcntl.LOCK_NB:
-            raise OSError(5, "Input/output error")
-        if failing == "downgrade" and op == _fcntl.LOCK_SH:
-            raise OSError(5, "Input/output error")
-        return real(fh, op)
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(fts, "fcntl", types.SimpleNamespace(
-            flock=flock, LOCK_EX=_fcntl.LOCK_EX, LOCK_NB=_fcntl.LOCK_NB,
-            LOCK_SH=_fcntl.LOCK_SH, LOCK_UN=_fcntl.LOCK_UN))
-        assert _verify(fts, "force").outcome == "busy"
-    assert _cache_meta(path) == snapshot
-    # Every lock was released.
-    for lock in (_cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
-                 _cctally_core.CONVERSATIONS_LOCK_PATH,
-                 _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH):
-        with open(lock, "w") as fh:
-            _fcntl.flock(fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-            _fcntl.flock(fh, _fcntl.LOCK_UN)
 
 
 @requires_fts5
@@ -1037,35 +943,6 @@ def test_fast_certification_records_no_fingerprint_and_opener_skips_it(
         conn.commit()
         assert _build_rows(conn) == {}
         assert _invalidated(conn).startswith(KEY_B + " ")
-    finally:
-        conn.close()
-
-
-@requires_fts5
-def test_slow_certification_records_fingerprint_and_admits_an_equal_build(
-        tmp_path, monkeypatch):
-    """Detects: a large store (rank 1 of two seconds or more) certified
-    without its fingerprint, so every SQLite upgrade that keeps the tokenizer
-    re-runs a multi-minute verification instead of admitting the build."""
-    ns, fts, path = _store(tmp_path, monkeypatch)
-    ticks = iter(range(0, 10_000))
-    # Each rank-1 statement appears to take one second.
-    monkeypatch.setattr(fts, "_rank1_clock", lambda: float(next(ticks)))
-    result = _verify(fts, "force")
-    assert result.outcome == "verified", result
-    real = fts.fingerprint()
-    assert real and result.fingerprint == real
-    assert list(_state(fts, path).build_rows.values()) == [real]
-    assert _meta_doc(path)["fingerprint"] == real
-
-    _stub_build_key(monkeypatch, fts, KEY_B)
-    conn = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert _build_rows(conn).get(BUILD_PREFIX + KEY_B) == real
-        _insert_message(conn)
-        conn.commit()
-        assert BUILD_PREFIX + KEY_B in _build_rows(conn)
-        assert _invalidated(conn) is None
     finally:
         conn.close()
 

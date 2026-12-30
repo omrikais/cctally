@@ -213,20 +213,17 @@ export async function wheelUpUntil(
   return false;
 }
 
-// Monotonic append counter so successive live turns get distinct uuids, and a
-// per-file parent chain so the appended turns thread correctly.
-let appendCounter = 0;
-const lastUuidByPath = new Map<string, string>();
-
 /**
  * Append one templated assistant turn to the live-tail fixture file the watch
- * loop tracks, returning the new turn's uuid. The parent chains off the last
- * known uuid (seeded from the manifest) so document order stays coherent.
+ * loop tracks, returning the new turn's uuid. The number and the parent come from
+ * the file, not from module state: Playwright starts a new worker after a failure
+ * and for each repeat, and a reused uuid is an update the reader never shows.
  */
 export function appendLiveTurn(manifest: Manifest): string {
   const path = manifest.live_jsonl_path;
-  const parent = lastUuidByPath.get(path) ?? manifest.live_last_uuid;
-  const n = ++appendCounter;
+  const rows = readFileSync(path, 'utf8').trimEnd().split('\n');
+  const parent = (JSON.parse(rows[rows.length - 1]) as { uuid: string }).uuid;
+  const n = rows.length;
   const uuid = `e2elive-append-0000-0000-${String(n).padStart(12, '0')}`;
   const ts = new Date(Date.UTC(2026, 5, 2, 0, 0, n)).toISOString();
   const line = manifest.live_append_template
@@ -234,7 +231,6 @@ export function appendLiveTurn(manifest: Manifest): string {
     .split('__PARENT__').join(parent)
     .split('__TS__').join(ts);
   appendFileSync(path, line + '\n');
-  lastUuidByPath.set(path, uuid);
   return uuid;
 }
 

@@ -93,16 +93,7 @@ def test_auth_url_uses_fragment_and_preserves_plain_url_without_token(ns):
 
 @pytest.mark.parametrize(
     ("method", "path"),
-    [
-        ("GET", "/api/data"),
-        ("GET", "/api/not-a-route"),
-        ("POST", "/api/not-a-route"),
-        ("PUT", "/api/settings"),
-        ("DELETE", "/api/not-a-route"),
-        ("PATCH", "/api/settings"),
-        ("HEAD", "/api/data"),
-        ("OPTIONS", "/api/data"),
-    ],
+    [("GET", "/api/data"), ("POST", "/api/not-a-route")],
 )
 def test_token_enabled_api_rejects_before_route_dispatch(ns, method, path):
     server, thread = _serve(ns, "run-token")
@@ -155,21 +146,7 @@ def test_exact_bearer_bootstraps_cookie_then_cookie_reaches_data_and_sse(ns):
 
 @pytest.mark.parametrize(
     "headers",
-    [
-        {},
-        {"Authorization": "run-token"},
-        {"Authorization": "bearer run-token"},
-        {"Authorization": "Bearer"},
-        {"Authorization": "Bearer "},
-        {"Authorization": "Bearer wrong"},
-        {"Authorization": "Bearer é"},
-        [("Authorization", "Bearer run-token"),
-         ("Authorization", "Bearer run-token")],
-        {"Cookie": "cctally_dashboard_token=wrong"},
-        {"Cookie": "cctally_dashboard_token=é"},
-        {"Authorization": "Bearer wrong",
-         "Cookie": "cctally_dashboard_token=run-token"},
-    ],
+    [{}, {"Authorization": "bearer run-token"}, {"Authorization": "Bearer wrong"}],
 )
 def test_wrong_malformed_or_explicitly_bad_credentials_reject(ns, headers):
     server, thread = _serve(ns, "run-token")

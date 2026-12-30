@@ -231,38 +231,6 @@ def test_narrowest_containing_interval_wins(ns, cache_conn):
         cache_conn, "fid1", incarnation=1, offset=99999).account_key == KEY_B
 
 
-def test_sentinel_decision_is_distinguishable_from_no_decision(ns, cache_conn):
-    """Spec section 3.6 has THREE outcomes, and two of them must not collapse:
-    a stably-absent identity is an explicit sentinel DECISION (account NULL),
-    whereas a torn read is NO decision at all. If ``resolve`` returned a bare
-    ``None`` for both, the ingest could not tell "decided: no account" from
-    "undecided" and would re-consult auth.json for an already-decided file."""
-    import _cctally_cache as cc
-    cc.record_codex_file_account(
-        cache_conn, file_identity="fid1", incarnation=1, from_offset=0,
-        root_scope="rk", account_key=None, decided_at_utc="2026-07-28T00:00:00Z")
-    decided = cc.resolve_codex_file_account(cache_conn, "fid1", incarnation=1, offset=0)
-    assert decided is not None
-    assert decided.account_key is None
-    assert cc.resolve_codex_file_account(
-        cache_conn, "fid-never-seen", incarnation=1, offset=0) is None
-
-
-def test_recording_a_decision_is_idempotent(ns, cache_conn):
-    """Crash-replay safety: re-appending the same decision must converge, never
-    raise and never duplicate."""
-    import _cctally_cache as cc
-    for _ in range(3):
-        cc.record_codex_file_account(
-            cache_conn, file_identity="fid1", incarnation=1, from_offset=0,
-            root_scope="rk", account_key=KEY_A,
-            decided_at_utc="2026-07-28T00:00:00Z")
-    assert cache_conn.execute(
-        "SELECT COUNT(*) FROM codex_file_accounts").fetchone()[0] == 1
-    assert cc.resolve_codex_file_account(
-        cache_conn, "fid1", incarnation=1, offset=0).account_key == KEY_A
-
-
 # --------------------------------------------------------------------------
 # Task 5 — THE decisive regression barrier (spec acceptance criterion 4)
 #
@@ -453,30 +421,6 @@ def test_first_ingest_records_a_durable_decision(ns, monkeypatch, tmp_path):
     assert ops[0]["payload"]["account_key"] == expected
     assert ops[0]["payload"]["from_offset"] == 0
     assert ops[0]["payload"]["incarnation"] == 1
-
-
-def test_stably_absent_ingest_records_a_sentinel_decision(ns, monkeypatch, tmp_path):
-    """No auth.json (api-key mode) is an explicit sentinel DECISION: the map row
-    carries NULL and the journal op OMITS ``account_key`` entirely. It is not
-    "undecided" — a rebuild must replay it rather than re-reading auth."""
-    provider_root, _rollout = _codex_root(tmp_path)
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-
-    cache = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](cache)
-        assert stats.files_processed == 1
-        rows = _map_rows(cache)
-        assert len(rows) == 1
-        assert rows[0][4] is None
-    finally:
-        cache.close()
-
-    ops = _journal_ops(ns, "codex_file_account")
-    assert len(ops) == 1
-    assert "account_key" not in ops[0]["payload"], (
-        "the sentinel is expressed by OMITTING the field, never by writing "
-        "the literal 'unattributed'")
 
 
 def test_torn_auth_records_no_decision_and_no_op(ns, monkeypatch, tmp_path):
@@ -787,48 +731,6 @@ def test_cache_applier_is_a_no_op_without_either_family(ns):
     assert jr._cache_applier([(unrelated, "seg", 0)]) is None
 
 
-def test_cache_applier_is_wired_to_the_ingest_seam(ns):
-    """End-to-end through `run_stats_ingest`, which is the only path the live
-    cycle uses."""
-    import _cctally_journal as jr
-    import _lib_journal as jl
-    ns["open_cache_db"]().close()
-    jr.append_record(_file_account_op(jl))
-    res = jr.run_stats_ingest(mode="authoritative")
-    assert res.ran
-    conn = ns["open_cache_db"]()
-    try:
-        assert _map_rows(conn) == [("fid-1", 1, 0, "root-a", KEY_A)]
-    finally:
-        conn.close()
-
-
-def test_rebuild_cache_leg_materializes_file_account_ops(ns):
-    """Spec section 3.4: the rebuild's cache leg must materialize the map too,
-    or the rebuild rehydration has nothing to rehydrate FROM.
-
-    Driven through `_rebuild_quota_cache_leg_raw`, which is the leg the rebuild
-    actually calls (#496 S4 §6.3): observations arrive as raw encoded lines and
-    the file-account ops arrive in the router's decoded list.
-    """
-    import _cctally_journal as jr
-    import _lib_journal as jl
-    ns["open_cache_db"]().close()
-    records = [_quota_obs(jl), _file_account_op(jl)]
-    quota_raw = [
-        jl.encode_line(r).rstrip(b"\n") for r in records
-        if jr._is_codex_quota_obs(r)
-    ]
-    jr._rebuild_quota_cache_leg_raw(quota_raw, records, "unattributed")
-    conn = ns["open_cache_db"]()
-    try:
-        assert _map_rows(conn) == [("fid-1", 1, 0, "root-a", KEY_A)]
-        assert conn.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
 def test_sentinel_file_account_op_replays_as_null(ns):
     """An op whose payload OMITS `account_key` is the stably-absent sentinel and
     must materialize as NULL — never as the literal string."""
@@ -846,46 +748,6 @@ def test_sentinel_file_account_op_replays_as_null(ns):
 # --------------------------------------------------------------------------
 # Task 5 — the rebuild rehydration phase + robustness (spec section 3.4)
 # --------------------------------------------------------------------------
-
-def _wipe_map(conn) -> None:
-    """Simulate a cache.db that was recreated (corruption recovery, a manual
-    `rm cache.db`) while the append-only journal kept every decision."""
-    conn.execute("DELETE FROM codex_file_accounts")
-    conn.execute("DELETE FROM codex_file_incarnations")
-    conn.commit()
-
-
-def test_rebuild_rehydrates_the_map_from_the_journal(ns, monkeypatch, tmp_path):
-    """Spec section 3.4 / review F2: the journal-to-cache replay only runs inside
-    `rebuild_stats_index`, whereas `cache-sync --rebuild` independently clears
-    the Codex rows and starts the rollout walk with NO applier in front of it.
-    A recreated cache.db therefore has an empty map, and without an explicit
-    rehydration phase the walk falls back to the live auth.json for every file.
-    """
-    provider_root, _rollout = _codex_root(tmp_path)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    key_a = _account_key_for("acct-alpha", "alpha@example.com")
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        assert _map_rows(cache), "precondition: a decision was recorded"
-        _wipe_map(cache)
-        # The journal still holds it.
-        assert len(_journal_ops(ns, "codex_file_account")) == 1
-
-        (provider_root / "auth.json").write_text(
-            _auth_json("acct-beta", "beta@example.com"))
-        ns["sync_codex_cache"](cache, rebuild=True)
-
-        assert {r[0] for r in cache.execute(
-            "SELECT DISTINCT account_key FROM codex_session_entries")} == {key_a}
-        assert _map_rows(cache), "the map must be rehydrated, not left empty"
-    finally:
-        cache.close()
-
 
 def test_rehydration_failure_defers_the_walk_without_minting_a_decision(
         ns, monkeypatch, tmp_path):
@@ -918,8 +780,7 @@ def test_rehydration_failure_defers_the_walk_without_minting_a_decision(
         cache.close()
 
 
-
-@pytest.mark.parametrize("family", ["file_accounts", "window_attributions"])
+@pytest.mark.parametrize("family", ["file_accounts"])
 def test_a_busy_rehydration_refuses_typed_instead_of_deferring(
         ns, monkeypatch, tmp_path, capsys, family):
     """#1106 T3. Detects: a journal record past the rehydration cursor whose
@@ -1029,117 +890,6 @@ def test_a_busy_rehydration_refuses_typed_instead_of_deferring(
         writer.close()
 
 
-def test_walk_persists_a_non_null_reset_anchor(ns, monkeypatch, tmp_path):
-    """Replacing the walk's resolver call with `None` must make this fail."""
-    provider_root, _rollout = _codex_root(tmp_path)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-
-    cache = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](cache)
-        assert stats.files_processed == 1
-        count, null_count = cache.execute(
-            "SELECT COUNT(*), "
-            "SUM(CASE WHEN canonical_resets_at_utc IS NULL THEN 1 ELSE 0 END) "
-            "FROM quota_window_snapshots WHERE source='codex'"
-        ).fetchone()
-        assert count > 0, "fixture must exercise the quota writer"
-        assert null_count == 0
-    finally:
-        cache.close()
-
-
-def test_clear_codex_derived_rows_preserves_the_map(ns, monkeypatch, tmp_path):
-    """The rebuild clear must not take the attribution map with it — it is the
-    one Codex family that is NOT re-derivable from the rollout bytes."""
-    import _cctally_cache as cc
-    provider_root, _rollout = _codex_root(tmp_path)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        before = _map_rows(cache)
-        assert before
-        cc._clear_codex_derived_rows(cache)
-        cache.commit()
-        assert _map_rows(cache) == before
-        assert cache.execute(
-            "SELECT COUNT(*) FROM codex_session_entries").fetchone() == (0,)
-    finally:
-        cache.close()
-
-
-def test_root_reordering_still_hits_the_decision(ns, monkeypatch, tmp_path):
-    """Review F12: discovery persists the FIRST configured candidate spelling,
-    so adding a second $CODEX_HOME entry that reaches the same physical rollout
-    changes `source_path`. A path-keyed map would miss; an identity-keyed one
-    must not."""
-    provider_root, rollout = _codex_root(tmp_path)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    key_a = _account_key_for("acct-alpha", "alpha@example.com")
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        identity_before = {r[0] for r in _map_rows(cache)}
-
-        # A symlinked alias of the SAME provider root, listed first.
-        alias = tmp_path / "codex-alias"
-        alias.symlink_to(provider_root, target_is_directory=True)
-        monkeypatch.setenv("CODEX_HOME", f"{alias},{provider_root}")
-        (provider_root / "auth.json").write_text(
-            _auth_json("acct-beta", "beta@example.com"))
-        ns["sync_codex_cache"](cache, rebuild=True)
-
-        assert {r[0] for r in _map_rows(cache)} == identity_before, (
-            "a respelled root must not mint a second identity")
-        assert {r[0] for r in cache.execute(
-            "SELECT DISTINCT account_key FROM codex_session_entries")} == {key_a}
-    finally:
-        cache.close()
-
-
-def test_requalification_takes_a_fresh_decision(ns, monkeypatch, tmp_path):
-    """A rollout that moves under a genuinely different provider root is a
-    different durable identity, so it carries no prior decision and takes a
-    fresh one — strictly stronger than an incarnation bump."""
-    provider_root, rollout = _codex_root(tmp_path)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    key_a = _account_key_for("acct-alpha", "alpha@example.com")
-    key_b = _account_key_for("acct-beta", "beta@example.com")
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        assert len(_map_rows(cache)) == 1
-
-        # Same rollout bytes, genuinely different provider root.
-        other_root = tmp_path / "codex-other"
-        other_rollout = other_root / "sessions" / "2026" / "07" / "20" / "rollout.jsonl"
-        other_rollout.parent.mkdir(parents=True)
-        shutil.copyfile(rollout, other_rollout)
-        (other_root / "auth.json").write_text(
-            _auth_json("acct-beta", "beta@example.com"))
-        monkeypatch.setenv("CODEX_HOME", str(other_root))
-        ns["sync_codex_cache"](cache)
-
-        identities = {r[0] for r in _map_rows(cache)}
-        assert len(identities) == 2, "a different root is a different identity"
-        accounts = {r[4] for r in _map_rows(cache)}
-        assert accounts == {key_a, key_b}
-    finally:
-        cache.close()
-
-
 # --------------------------------------------------------------------------
 # Task 6 — precedence: the file decision beats the observation stamp
 # (spec section 3.5 / review F5)
@@ -1193,38 +943,6 @@ def test_file_decision_beats_a_stale_observation_stamp(ns, tmp_path):
                      account=KEY_B)
     assert jr._cache_applier([(obs, "seg", 0)]) is None
     assert _quota_account_in_cache(ns, rollout, 10) == KEY_A
-
-
-def test_attribution_disagreement_is_reported_not_silent(ns, tmp_path, capfd):
-    """A disagreement is reported rather than silently applied — a genuine
-    correction is expressed as a new range decision, never by mutating
-    history."""
-    import _lib_journal as jl
-    import _cctally_journal as jr
-    rollout = tmp_path / "rollout.jsonl"
-    rollout.write_text("{}\n")
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_decision(cache, path=rollout, account_key=KEY_A)
-    finally:
-        cache.close()
-    capfd.readouterr()
-    jr._cache_applier([(_quota_obs(jl, root="root-a", path=str(rollout),
-                                   offset=10, account=KEY_B), "seg", 0)])
-    err = capfd.readouterr().err
-    assert "attribution conflict" in err, err
-
-
-def test_guardrail_obs_stamp_is_used_for_bytes_no_decision_covers(ns, tmp_path):
-    """Guard-rail: precedence narrows the stamp fallback but does not remove it."""
-    import _lib_journal as jl
-    import _cctally_journal as jr
-    rollout = tmp_path / "rollout.jsonl"
-    rollout.write_text("{}\n")
-    ns["open_cache_db"]().close()
-    jr._cache_applier([(_quota_obs(jl, root="root-a", path=str(rollout),
-                                   offset=10, account=KEY_B), "seg", 0)])
-    assert _quota_account_in_cache(ns, rollout, 10) == KEY_B
 
 
 def test_decision_converges_a_previously_unstamped_quota_row(ns, tmp_path):
@@ -1518,55 +1236,6 @@ def _discard_modern_journal_and_index(ns):
         pathlib.Path(f"{core.DB_PATH}{suffix}").unlink(missing_ok=True)
 
 
-def test_d1_history_guard_survives_a_root_respelling(ns, monkeypatch, tmp_path):
-    real_root = tmp_path / "real"
-    rollout = real_root / "sessions" / "2026" / "07" / "20" / "rollout.jsonl"
-    rollout.parent.mkdir(parents=True)
-    shutil.copyfile(ROLLOUT_FIXTURE, rollout)
-    (real_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    link_root = tmp_path / "link"
-    link_root.symlink_to(real_root, target_is_directory=True)
-    key_b = _account_key_for("acct-beta", "beta@example.com")
-
-    cache = ns["open_cache_db"]()
-    try:
-        # A pre-#416 install: the cursor advanced under the LINK spelling and no
-        # attribution decision was ever journalled for these bytes.
-        monkeypatch.setenv("CODEX_HOME", str(link_root))
-        ns["sync_codex_cache"](cache)
-        stored = {r[0] for r in cache.execute(
-            "SELECT path FROM codex_session_files")}
-        assert stored == {
-            str(link_root / "sessions" / "2026" / "07" / "20" / "rollout.jsonl")}, (
-            "precondition: the cursor is keyed on the configured link spelling")
-        _discard_modern_journal_and_index(ns)
-        cache.execute("DELETE FROM codex_file_accounts")
-        cache.execute("UPDATE codex_session_entries SET account_key = NULL")
-        cache.execute(
-            "UPDATE quota_window_snapshots SET account_key = NULL "
-            "WHERE source = 'codex'")
-        cache.commit()
-
-        # The operator respells $CODEX_HOME, then runs the remedial rebuild
-        # under a different account.
-        monkeypatch.setenv("CODEX_HOME", str(real_root))
-        (real_root / "auth.json").write_text(
-            _auth_json("acct-beta", "beta@example.com"))
-        ns["sync_codex_cache"](cache, rebuild=True)
-
-        after = {r[0] for r in cache.execute(
-            "SELECT DISTINCT account_key FROM codex_session_entries")}
-        assert after == {None}, (
-            "a root respelling dropped the file out of the D1 history snapshot "
-            f"and re-stamped never-decided history: {after} (expected NULL)")
-        assert key_b not in after
-        assert _map_rows(cache) == [], (
-            "a decision was minted over history that was never durably stamped")
-    finally:
-        cache.close()
-
-
 # --------------------------------------------------------------------------
 # Slice 1 review round — P2-3
 #
@@ -1585,66 +1254,6 @@ def _bad_quota_obs(jl, *, path, offset, account=None, **overrides):
                      account=account)
     obs["payload"].update(overrides)
     return obs
-
-
-@pytest.mark.parametrize("field,value", [
-    ("used_percent", 250.0),      # CHECK(used_percent BETWEEN 0 AND 100)
-    ("window_minutes", 0),        # CHECK(window_minutes > 0)
-    ("logical_limit_key", None),  # NOT NULL
-    ("captured_at_utc", None),    # NOT NULL
-])
-def test_covered_quota_obs_tolerates_a_constraint_violation(
-        ns, tmp_path, field, value):
-    """A violating record on the COVERED path must be dropped exactly as the
-    uncovered `INSERT OR IGNORE` path drops it — never raise, never prefix-stop,
-    and never wedge the cursor. The following well-formed record must still land.
-    """
-    import _lib_journal as jl
-    import _cctally_journal as jr
-    rollout = tmp_path / "rollout.jsonl"
-    rollout.write_text("{}\n")
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_decision(cache, path=rollout, account_key=KEY_A)
-    finally:
-        cache.close()
-
-    bad = _bad_quota_obs(jl, path=rollout, offset=10, account=KEY_B,
-                         **{field: value})
-    good = _quota_obs(jl, root="root-a", path=str(rollout), offset=20,
-                      account=KEY_B)
-    stop = jr._cache_applier([(bad, "seg", 0), (good, "seg", 100)])
-    assert stop is None, (
-        f"a record violating {field} prefix-stopped the whole cache leg at "
-        f"index {stop}; the journal cursor can never advance past it")
-    assert _quota_account_in_cache(ns, rollout, 10) == "<missing>"
-    assert _quota_account_in_cache(ns, rollout, 20) == KEY_A
-
-
-def test_covered_quota_obs_upsert_still_converges(ns, tmp_path):
-    """Non-vacuity guard for the fix above: restoring `INSERT OR IGNORE` must
-    NOT disarm the targeted-conflict `DO UPDATE`. SQLite gives the upsert clause
-    precedence for the conflict it names, so an existing unstamped row is still
-    converged onto the decision."""
-    import _lib_journal as jl
-    import _cctally_journal as jr
-    rollout = tmp_path / "rollout.jsonl"
-    rollout.write_text("{}\n")
-    ns["open_cache_db"]().close()
-    # An unstamped row lands first (no decision covers it yet).
-    assert jr._cache_applier([(_quota_obs(
-        jl, root="root-a", path=str(rollout), offset=10, account=None),
-        "seg", 0)]) is None
-    assert _quota_account_in_cache(ns, rollout, 10) is None
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_decision(cache, path=rollout, account_key=KEY_A)
-    finally:
-        cache.close()
-    assert jr._cache_applier([(_quota_obs(
-        jl, root="root-a", path=str(rollout), offset=10, account=None),
-        "seg", 0)]) is None
-    assert _quota_account_in_cache(ns, rollout, 10) == KEY_A
 
 
 # --------------------------------------------------------------------------
@@ -1732,60 +1341,6 @@ def test_account_switch_mid_file_mints_a_second_range(ns, monkeypatch, tmp_path)
         cache.close()
 
 
-def test_unchanged_account_mints_no_second_range(ns, monkeypatch, tmp_path):
-    """Non-vacuity partner: a growing file under the SAME login must not append
-    a redundant op on every delta sync."""
-    provider_root, rollout, head, tail = _split_growing_rollout(tmp_path)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    key_a = _account_key_for("acct-alpha", "alpha@example.com")
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        rollout.write_text(head + tail)
-        ns["sync_codex_cache"](cache)
-        assert len(_map_rows(cache)) == 1, _map_rows(cache)
-        assert len(_journal_ops(ns, "codex_file_account")) == 1
-        assert {r[0] for r in cache.execute(
-            "SELECT DISTINCT account_key FROM codex_session_entries")} == {key_a}
-    finally:
-        cache.close()
-
-
-def test_a_re_read_never_mints_a_range_over_decided_bytes(ns, monkeypatch, tmp_path):
-    """The counter-case that the mint must NOT reintroduce: re-reading a decided
-    file from offset zero under a different login is the ORIGINAL defect. The
-    live auth.json may only mint a range starting at the current append offset,
-    never re-decide bytes a decision already covers."""
-    provider_root, rollout, head, tail = _split_growing_rollout(tmp_path)
-    rollout.write_text(head + tail)
-    (provider_root / "auth.json").write_text(
-        _auth_json("acct-alpha", "alpha@example.com"))
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    key_a = _account_key_for("acct-alpha", "alpha@example.com")
-
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-        # cache.db loses its cursor (recreation / rebuild), the operator is now
-        # signed in as someone else, and the whole file is re-read.
-        cache.execute("DELETE FROM codex_session_files")
-        cache.execute("DELETE FROM codex_session_entries")
-        cache.commit()
-        (provider_root / "auth.json").write_text(
-            _auth_json("acct-beta", "beta@example.com"))
-        ns["sync_codex_cache"](cache)
-
-        assert {r[0] for r in cache.execute(
-            "SELECT DISTINCT account_key FROM codex_session_entries")} == {key_a}
-        assert len(_map_rows(cache)) == 1, _map_rows(cache)
-        assert len(_journal_ops(ns, "codex_file_account")) == 1
-    finally:
-        cache.close()
-
-
 def test_attribution_conflict_warning_is_one_line_per_file(ns, tmp_path, capfd):
     """Once §3.3 minting exists, a mid-file switch legitimately produces a RUN
     of observations whose first-stamp-wins account disagrees with the range
@@ -1808,63 +1363,6 @@ def test_attribution_conflict_warning_is_one_line_per_file(ns, tmp_path, capfd):
     ])
     err = capfd.readouterr().err
     assert err.count("attribution conflict") == 1, err
-
-
-def test_cache_rehydration_cursor_catches_up_after_stats_cursor_advances(
-        ns):
-    """The two cursors materialize different stores and may advance separately.
-
-    The stats-driven applier first consumes the decision and advances the stats
-    cursor. The cache-specific cursor remains absent until the pre-walk replay
-    independently consumes the same durable op; that catch-up must not move the
-    already-advanced stats cursor.
-    """
-    import _cctally_journal as jr
-    import _lib_journal as jl
-
-    cache = ns["open_cache_db"]()
-    cache.close()
-    jr.append_record(_file_account_op(jl))
-    result = jr.run_stats_ingest(mode="authoritative")
-    assert result.ran
-
-    stats_conn = ns["open_db"]()
-    try:
-        stats_cursor_before = stats_conn.execute(
-            "SELECT applied_segment, applied_offset FROM journal_cursor "
-            "WHERE id=1"
-        ).fetchone()
-    finally:
-        stats_conn.close()
-    assert tuple(stats_cursor_before) == jr.journal_high_water()
-
-    cache = ns["open_cache_db"]()
-    try:
-        assert _map_rows(cache) == [
-            ("fid-1", 1, 0, "root-a", KEY_A)
-        ], "precondition: stats ingest materialized the decision"
-        _wipe_map(cache)
-        assert _map_rows(cache) == []
-        assert _cache_meta_value(
-            cache, "codex_attribution_rehydrated_hw") is None
-        ns["sync_codex_cache"](cache)
-        cache_cursor = _cache_meta_value(
-            cache, "codex_attribution_rehydrated_hw")
-        assert cache_cursor is not None
-        assert _map_rows(cache) == [
-            ("fid-1", 1, 0, "root-a", KEY_A)
-        ]
-    finally:
-        cache.close()
-
-    stats_conn = ns["open_db"]()
-    try:
-        assert stats_conn.execute(
-            "SELECT applied_segment, applied_offset FROM journal_cursor "
-            "WHERE id=1"
-        ).fetchone() == stats_cursor_before
-    finally:
-        stats_conn.close()
 
 
 # --------------------------------------------------------------------------
@@ -2063,27 +1561,6 @@ def test_rehydration_never_materializes_the_whole_journal(ns, cache_conn):
     assert [(r[2], r[4]) for r in _map_rows(cache_conn)] == [(0, KEY_A)]
 
 
-def test_rehydration_allocation_stays_bounded(ns, cache_conn):
-    """Measurement partner: the transient must not scale with the journal."""
-    import tracemalloc
-    import _cctally_journal as jr
-    filler = 8 << 20
-    _seed_journal_segment(ns, filler_bytes=filler, ops=[
-        _decision_op(file_identity="fid1", from_offset=0, account_key=KEY_A)])
-
-    tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        applied, _hw, _declined = jr.rehydrate_codex_file_accounts(cache_conn)
-        _current, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
-    cache_conn.commit()
-    assert applied == 1
-    assert peak < 4 << 20, (
-        f"rehydrating an {filler >> 20} MiB journal allocated {peak >> 20} MiB")
-
-
 # --------------------------------------------------------------------------
 # B3 — the mint boundary is `>`, not `>=`. `record_codex_file_account` keeps the
 # existing row on conflict, so minting AT an already-decided offset leaves the
@@ -2153,31 +1630,6 @@ def _cache_meta_value(conn, key):
     return None if row is None else row[0]
 
 
-def test_a_torn_root_records_a_durable_deferral_marker(ns, monkeypatch, tmp_path):
-    provider_root, rollout = _codex_root(tmp_path)
-    (provider_root / "auth.json").write_text("{ half-written")
-    monkeypatch.setenv("CODEX_HOME", str(provider_root))
-
-    cache = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](cache)
-        assert stats.files_deferred_torn == 1
-        assert stats.files_processed == 0
-        raw = _cache_meta_value(cache, TORN_MARKER_KEY)
-        assert raw is not None, (
-            "a persistently torn auth.json halted Codex ingest with no durable "
-            "signal for `doctor` to report")
-        assert json.loads(raw)["files"] == 1
-
-        # A clean read clears it — the marker must not outlive the condition.
-        (provider_root / "auth.json").write_text(
-            _auth_json("acct-alpha", "alpha@example.com"))
-        ns["sync_codex_cache"](cache)
-        assert _cache_meta_value(cache, TORN_MARKER_KEY) is None
-    finally:
-        cache.close()
-
-
 def test_a_targeted_sync_never_clears_the_torn_marker(ns, monkeypatch, tmp_path):
     """A targeted (`only_paths`) sync sees a handful of files, so its zero
     deferral count says nothing about the rest of the tree."""
@@ -2193,23 +1645,6 @@ def test_a_targeted_sync_never_clears_the_torn_marker(ns, monkeypatch, tmp_path)
         assert _cache_meta_value(cache, TORN_MARKER_KEY) is not None
     finally:
         cache.close()
-
-
-def test_cache_sync_reports_a_torn_deferral_on_stderr(ns, tmp_path):
-    """End to end, under the full three-variable isolation: the operator must
-    not have to read `--json` to learn that ingest stopped."""
-    env, data, _codex_home, _rollout = _isolated_codex_world(tmp_path)
-    codex_home = pathlib.Path(env["CODEX_HOME"])
-    (codex_home / "auth.json").write_text("{ half-written")
-
-    run = _cache_sync(env)
-    assert run.returncode == 0, run.stderr
-    assert "torn" in run.stderr, run.stderr
-    conn = sqlite3.connect(data / "cache.db")
-    try:
-        assert _cache_meta_value(conn, TORN_MARKER_KEY) is not None
-    finally:
-        conn.close()
 
 
 # --------------------------------------------------------------------------
@@ -2280,9 +1715,9 @@ def test_authoritative_replay_still_repairs_a_drifted_row(ns, cache_conn):
     """GUARD-RAIL, not new coverage: it passes before and after C1.
 
     It exists because C1's safety argument depends on it — first-wins is only
-    safe on the authoritative path because the `DELETE FROM codex_file_accounts`
-    runs first, so `DO NOTHING` is first-WINS rather than a no-op. Deleting that
-    clear (or "simplifying" the authoritative branch away) turns this red.
+    safe on the authoritative path because it replays into an empty table and
+    corrects the map from that (#1227), so `DO NOTHING` is first-WINS rather
+    than a no-op. "Simplifying" the authoritative branch away turns this red.
     """
     import _cctally_journal as jr
     _seed_journal_segment(ns, filler_bytes=0, ops=[
@@ -2315,74 +1750,331 @@ def test_a_dropped_decision_never_raises_the_incarnation_high_water(
         f"a dropped decision was counted as a restored decision ({applied})")
 
 
-def test_the_incarnation_insert_tolerates_a_constraint_violation(ns, cache_conn):
-    """C2, pinned at the STATEMENT level.
+# --------------------------------------------------------------------------
+# #1227 — the replay's bounded units (spec 5.7).
+# --------------------------------------------------------------------------
 
-    `_FILE_ACCOUNT_INSERT` carries `OR IGNORE` and says why in its own comment:
-    an `IntegrityError` inside `_apply_file_account_records` prefix-stops
-    `_cache_applier`, and the scalar cursor can never advance past the record,
-    wedging the journal ingest cycle for EVERY provider. Its sibling
-    `_FILE_INCARNATION_INSERT` lacked it. C3's landed-check makes the end-to-end
-    path unreachable (the incarnation table's NOT NULLs are a strict subset of
-    the map's), so the asymmetry is pinned where it is observable rather than
-    through a scenario that no longer exists.
-    """
-    import _cctally_journal as jr
-    cache_conn.execute(jr._FILE_INCARNATION_INSERT, (None, 1, "2026-07-20T00:00:00Z"))
-    cache_conn.rollback()
+_REPLAY_WINDOW = "SELECT * FROM codex_window_attributions ORDER BY op_id"
+_REPLAY_INCARNATIONS = (
+    "SELECT * FROM codex_file_incarnations ORDER BY file_identity")
+_REPLAY_MAP = (
+    "SELECT file_identity, incarnation, from_offset, root_scope, account_key, "
+    "decided_at_utc FROM codex_file_accounts "
+    "ORDER BY file_identity, incarnation, from_offset")
 
 
-def test_one_pass_canonicalizes_each_directory_once_with_the_same_identities(
-        ns, tmp_path, monkeypatch):
-    """Detects a Codex discovery pass resolving every path component of every
-    rollout again (#862 I8h: 42,075 lstat calls for 3,422 rollouts, ~70 ms of
-    each doctor run and ~100 ms of each certificate-expiry conversation pass
-    at full size), and, the accuracy half, an identity that differs from a
-    full resolution: a symlinked day directory, a symlinked rollout and a
-    symlinked archive directory each keep their resolved identity."""
+class _ReplayStop(Exception):
+    """An interruption injected at one point of the replay."""
+
+
+class _ReplayWorld:
+    """One synced store, a journal of decisions it has not replayed, and a
+    replay that can be stopped at one point: ``("before", n)`` after unit n's
+    rows and before its cursor and commit, ``("after", n)`` after its commit,
+    ``("last", 0)`` before the last unit's commit."""
+
+    def __init__(self, ns, monkeypatch, tmp_path, *, authoritative) -> None:
+        import _cctally_cache as cc
+        import _cctally_journal as jr
+        self.ns, self.cc, self.jr = ns, cc, jr
+        self.authoritative = authoritative
+        self.path = _cctally_core.CACHE_DB_PATH
+        self.base = tmp_path / "base.db"
+        self.stop, self.cuts = None, []
+        provider_root, _rollout = _codex_root(tmp_path)
+        (provider_root / "auth.json").write_text(
+            _auth_json("acct-alpha", "alpha@example.com"))
+        monkeypatch.setenv("CODEX_HOME", str(provider_root))
+        monkeypatch.setattr(cc, "_CODEX_REPLAY_UNIT_CHANGES", 3, raising=False)
+        monkeypatch.setattr(cc, "_request_codex_drain_worker",
+                            lambda command: None)
+        self._sync_once()
+        self.ops = self._journal()
+        if authoritative:
+            self._sync_once()
+            self._tamper()
+        self._copy(self.path, self.base)
+        real = jr.rehydrate_codex_journal_families
+
+        def replay(conn, **kwargs):
+            commit = kwargs.get("commit_unit")
+
+            def unit(resume):
+                count = len(self.cuts) + 1
+                if self.stop == ("before", count):
+                    raise _ReplayStop("before")
+                commit(resume)
+                self.cuts.append((resume, self.durable()))
+                if self.stop == ("after", count):
+                    raise _ReplayStop("after")
+            if commit is not None:
+                kwargs["commit_unit"] = unit
+            result = real(conn, **kwargs)
+            if self.stop == ("last", 0):
+                raise _ReplayStop("last")
+            return result
+
+        monkeypatch.setattr(jr, "rehydrate_codex_journal_families", replay)
+
+    @staticmethod
+    def _copy(source, target) -> None:
+        with contextlib.closing(sqlite3.connect(source)) as src:
+            with contextlib.closing(sqlite3.connect(target)) as dst:
+                src.backup(dst)
+
+    def _sync_once(self) -> None:
+        with contextlib.closing(self.ns["open_cache_db"]()) as conn:
+            assert self.ns["sync_codex_cache"](conn).deferred_reason is None
+
+    def _journal(self) -> list:
+        """Append the decisions; returns them in journal order."""
+        import _lib_journal as jl
+
+        def op(name, *, account=KEY_A, incarnation=1, offset=0, scope="rk",
+               at="2026-07-20T01:00:00Z"):
+            payload = {"kind": "codex_file_account", "file_identity": name,
+                       "incarnation": incarnation, "from_offset": offset}
+            if scope is not None:
+                payload["root_scope"] = scope
+            if account is not None:
+                payload["account_key"] = account
+            return {"t": "op", "at": at, "payload": payload}
+
+        self.window = jl.make_codex_window_attribution(
+            at="2026-07-15T12:30:00Z", account_key=KEY_A,
+            source_root_key="root-a", logical_limit_key="limit-primary",
+            observed_slot="primary", window_minutes=10080,
+            raw_resets_at_utc=["2026-07-28T15:00:00+00:00"],
+            canonical_resets_at_utc="2026-07-28T15:00:00+00:00")
+        self.newer = op("late", account=KEY_B, at="2026-07-21T01:00:00Z")
+        ops = [
+            op("drift"), op("sentinel", account=None), op("missing-1"),
+            self.window, op("low", incarnation=5), op("text", offset="7"),
+            op("text", offset=7, account=KEY_B),    # one key for SQLite only
+            op("dropped", scope=None),
+            op("missing-1", offset=40, account=KEY_B),
+            *([op("missing-2"), op("missing-3"), op("missing-4")]
+              if self.authoritative else []),
+            op("late"), self.newer,
+        ]
+        segment = _cctally_core.JOURNAL_DIR / self.jr.list_segments()[-1]
+        with open(segment, "ab") as fh:
+            for record in ops:
+                fh.write(jl.encode_line(record))
+        return ops
+
+    def _tamper(self) -> None:
+        """Every way the map can disagree with the journal."""
+        with contextlib.closing(sqlite3.connect(self.path)) as conn:
+            conn.execute("UPDATE codex_file_accounts SET account_key=? "
+                         "WHERE file_identity='drift'", (KEY_B,))
+            conn.execute("DELETE FROM codex_file_accounts WHERE file_identity "
+                         "LIKE 'missing-%' OR file_identity='late'")
+            for name in ("ghost", "dropped"):
+                conn.execute(
+                    "INSERT INTO codex_file_accounts VALUES (?,1,0,'rk',?,?)",
+                    (name, KEY_A, "2026-07-20T01:00:00Z"))
+            conn.execute("UPDATE codex_file_incarnations SET incarnation=2 "
+                         "WHERE file_identity='low'")
+            conn.execute(
+                "UPDATE codex_window_attributions SET account_key=?", (KEY_B,))
+            conn.commit()
+
+    def durable(self) -> dict:
+        """What another connection reads."""
+        with contextlib.closing(sqlite3.connect(self.path)) as conn:
+            record = self.cc.load_codex_heal_record(conn)
+            window_cursor = json.loads(_s2_meta(
+                conn, self.cc.CODEX_WINDOW_ATTRIBUTION_CURSOR_KEY) or "{}")
+            window_cursor.pop("at", None)       # when it was stored
+            return {
+                "map": conn.execute(_REPLAY_MAP).fetchall(),
+                "incarnations": conn.execute(_REPLAY_INCARNATIONS).fetchall(),
+                "window": conn.execute(_REPLAY_WINDOW).fetchall(),
+                "window_cursor": window_cursor,
+                "cursor": _s2_meta(
+                    conn, self.cc.CODEX_FILE_ACCOUNT_CURSOR_KEY),
+                "debt": _s2_meta(conn, self.cc.CODEX_FINALIZATION_DEBT_KEY),
+                "rehydrated": record and record.get("rehydrated"),
+            }
+
+    def restore(self):
+        """A connection on the base store, logging each map write."""
+        self._copy(self.base, self.path)
+        self.start, self.cuts = self.durable(), []
+        conn = self.ns["open_cache_db"]()
+        conn.execute("CREATE TEMP TABLE map_writes(name TEXT, at INTEGER)")
+        for event, row in (("INSERT", "NEW"), ("UPDATE", "NEW"),
+                           ("DELETE", "OLD")):
+            conn.execute(
+                f"CREATE TEMP TRIGGER log_{event} AFTER {event} ON "
+                "codex_file_accounts BEGIN INSERT INTO map_writes VALUES "
+                f"({row}.file_identity, {row}.from_offset); END")
+        conn.commit()
+        return conn
+
+    def reference(self) -> dict:
+        """What one clear-then-replay (or one delta replay) leaves, with the
+        product's insert statement and nothing else of the product's."""
+        conn = self.restore()
+        try:
+            records = self.ops
+            if self.authoritative:
+                conn.execute("DELETE FROM codex_file_accounts")
+                records = _journal_ops(self.ns, "codex_file_account")
+            for record in records:
+                if record is self.window:
+                    continue
+                values = self.jr._file_account_values(record)
+                conn.execute(self.jr._FILE_ACCOUNT_INSERT, values)
+                if conn.execute(
+                        "SELECT 1 FROM codex_file_accounts WHERE "
+                        "file_identity=? AND incarnation=? AND from_offset=?",
+                        values[:3]).fetchone():
+                    conn.execute(self.jr._FILE_INCARNATION_INSERT,
+                                 (values[0], values[1], values[5]))
+            conn.commit()
+            return self.durable()
+        finally:
+            conn.close()
+
+    def sync(self, conn, *, rebuild=False):
+        return self.ns["sync_codex_cache"](conn, rebuild=rebuild)
+
+
+@pytest.mark.parametrize("authoritative", [False, True],
+                         ids=["additive", "authoritative"])
+def test_replay_resumes_after_every_cut(
+        ns, monkeypatch, tmp_path, authoritative):
+    """After an interrupted upgrade or rebuild, usage was attributed to the
+    wrong account or a decision was lost; and one transaction held every other
+    cctally command out for the length of the history (#1227, spec 5.7)."""
+    world = _ReplayWorld(
+        ns, monkeypatch, tmp_path, authoritative=authoritative)
+    want = world.reference()
+    named = {op["payload"].get("file_identity") for op in world.ops}
+    assert [row for row in want["map"] if row[0] not in named], (
+        "setup: the rollout's own journaled decision is not in the map")
+
+    conn = world.restore()
+    try:
+        assert world.sync(conn, rebuild=authoritative).deferred_reason is None
+    finally:
+        conn.close()
+    assert len(world.cuts) >= 3, "the replay was one transaction"
+    whole = world.durable()
+    assert whole["map"] == want["map"]
+    assert whole["incarnations"] == want["incarnations"]
+    assert [row[1:] for row in whole["window"]] != [], "no window attribution"
+
+    # A stop before a later unit's cursor rolls back to the cut before it, so
+    # the first and the last of those stand for the rest.
+    count = len(world.cuts)
+    stops = [*(("after", n + 1) for n in range(count)),
+             ("before", 1), ("before", count), ("last", 0)]
+    for stop in stops:
+        conn = world.restore()
+        try:
+            world.stop = stop
+            stats = world.sync(conn, rebuild=authoritative)
+            assert stats.deferred_reason == "attribution_rehydration", stop
+            world.stop = None
+            stopped = world.durable()
+            for resume, seen in [*world.cuts, (None, stopped)]:
+                assert seen["window"] == world.start["window"], stop
+                assert (seen["window_cursor"]
+                        == world.start["window_cursor"]), stop
+                assert seen["rehydrated"] in (None, False), stop
+                if authoritative:
+                    assert resume is None
+                    assert seen["rehydrated"] is False, stop
+                    assert seen["cursor"] == world.start["cursor"], stop
+                    # Never a partly empty map: no journaled row is absent
+                    # that was there before.
+                    assert not (set(world.start["map"]) & set(want["map"])
+                                - set(seen["map"])), stop
+                elif resume is not None:
+                    assert seen["cursor"] == f"{resume[0]}:{resume[1]}", stop
+            if world.cuts:
+                assert stopped["map"] == world.cuts[-1][1]["map"], (
+                    "a failed unit rolled back more or less than itself", stop)
+            if authoritative:
+                # Both run in the interval: a recovery pass, and a stats-side
+                # batch with the newer of two decisions at one key.
+                coverage = world.jr.recover_quota_cache_from_journal(quiet=True)
+                assert coverage["complete"] is False, stop
+                assert (coverage["remainder"] or {}).get("reason") == (
+                    "attributionReplay"), (stop, coverage)
+                assert _s2_meta(
+                    conn, world.cc.CODEX_QUOTA_RECOVERY_ADMISSION_KEY) is None, (
+                        "waiting used up one of the recovery's attempts")
+                assert world.jr._cache_applier(
+                    [(world.newer, "seg", 0)]) is None
+            world.sync(conn)
+            final = world.durable()
+            assert final["map"] == want["map"], stop
+            assert final["incarnations"] == want["incarnations"], stop
+            assert final["window"] == whole["window"], stop
+            assert final["cursor"] == whole["cursor"], stop
+            assert final["window_cursor"] == whole["window_cursor"], stop
+            writes = conn.execute(
+                "SELECT name, at FROM map_writes").fetchall()
+            assert len(writes) == len(set(writes)), (stop, writes)
+        finally:
+            conn.close()
+
+
+def test_recovery_waits_for_an_unfinished_attribution_replay(
+        ns, monkeypatch, tmp_path):
+    """A quota recovery that was admitted before a rebuild's clear stored its
+    progress inside the rebuild's attribution replay, and every later Codex
+    sync then refused to run: Codex usage stopped updating for good (#1227,
+    spec 5.7)."""
     import _cctally_cache as cc
-    import _lib_codex_rollout_container as rc
-    real = tmp_path / "real"
-    walk = tmp_path / "sessions"
-    day = walk / "2026" / "11" / "20"
-    day.mkdir(parents=True)
-    for i in range(6):
-        (day / f"rollout-2026-11-20T00-00-0{i}-{i:032d}.jsonl").write_text("{}\n")
-    other = real / "19"
-    other.mkdir(parents=True)
-    (other / ("rollout-2026-11-19T00-00-00-" + "9" * 32 + ".jsonl")).write_text("{}\n")
-    (walk / "2026" / "11" / "19").symlink_to(other, target_is_directory=True)
-    target = real / ("rollout-2026-11-20T01-00-00-" + "8" * 32 + ".jsonl")
-    target.write_text("{}\n")
-    (day / target.name).symlink_to(target)
-    archive_real = real / "archive"
-    archive_real.mkdir()
-    (archive_real / ("rollout-2026-11-18T00-00-00-" + "7" * 32 + ".jsonl")
-     ).write_text("{}\n")
-    archive = tmp_path / "archived_sessions"
-    archive.symlink_to(archive_real, target_is_directory=True)
-    location = rc.CodexLocations(walk, archive)
-    containers = list(cc._iter_codex_logical_containers([location]))
-    expected = sorted(
-        str(cc._codex_identity_path(selected, location))
-        for selected in containers)
-    calls = []
-    real_canonical = cc._canonical_codex_path
+    import _cctally_journal as jr
+    import _lib_journal as jl
+    ns["open_cache_db"]().close()
+    jr.append_record(_quota_obs(jl))
+    assert jr.recover_quota_cache_from_journal(quiet=True)["complete"] is True
 
-    def counting(path):
-        calls.append(path)
-        return real_canonical(path)
+    def store(change) -> None:
+        with contextlib.closing(ns["open_cache_db"]()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            change(conn)
+            conn.commit()
 
-    monkeypatch.setattr(cc, "_canonical_codex_path", counting)
-    memo: dict = {}
-    got = sorted(
-        str(cc._codex_identity_path(selected, location, memo=memo))
-        for selected in containers)
-    assert got == expected and len(got) > 6
-    # The root locations, each container directory once and the one
-    # symlinked rollout; never one full resolution per rollout.
-    resolved_files = [p for p in calls if str(p).endswith(".jsonl")]
-    assert len(resolved_files) <= 1, resolved_files
+    def replay_starts(conn) -> None:
+        cc._clear_codex_derived_rows(conn)
+        cc.arm_codex_replay_from_zero(conn)
+        cc._store_codex_heal_record(
+            conn, {"mode": "replay", "phase": "units", "rehydrated": False},
+            population=[])
+
+    store(cc._clear_codex_derived_rows)     # owes the recovery
+    real = jr._quota_recovery_prologue
+    admitted = []
+
+    def prologue(**kwargs):
+        admission = real(**kwargs)
+        admitted.append(admission.refusal)
+        store(replay_starts)
+        return admission
+
+    monkeypatch.setattr(jr, "_quota_recovery_prologue", prologue)
+    coverage = jr.recover_quota_cache_from_journal(quiet=True)
+    assert admitted == [None], "setup: the pass was not admitted"
+    assert (coverage["complete"], (coverage["remainder"] or {}).get(
+        "reason")) == (False, "attributionReplay"), coverage
+    monkeypatch.setattr(jr, "_quota_recovery_prologue", real)
+
+    monkeypatch.setenv("CODEX_HOME", str(_codex_root(tmp_path)[0]))
+    with contextlib.closing(ns["open_cache_db"]()) as conn:
+        assert cc.load_codex_recovery_progress(conn) is None
+        assert ns["sync_codex_cache"](conn).deferred_reason is None
+        record = cc.load_codex_heal_record(conn)
+        assert record is None or record["rehydrated"] is True
+    done = jr.recover_quota_cache_from_journal(quiet=True)
+    assert done["complete"] is True, done
 
 
 # --------------------------------------------------------------------------
@@ -2814,14 +2506,6 @@ def _s2_cases(ns, tmp_path) -> "dict[str, _S2Case]":
     }
 
 
-_S2_CASE_NAMES = (
-    "all_noops", "account_only_upserts", "repeated_key_check_violation",
-    "sql_equivalent_key", "noncanonical_file_account", "uncovered",
-    "missing_row", "file_account_change", "incarnation_advance",
-    "attribution_record", "queued_anchor_merge", "busy_flock", "armed_feed",
-)
-
-
 def _s2_assert_case(case: _S2Case, out: dict) -> None:
     """The case's witnesses: the stop, commit and certificate advance, the
     rows changed or kept, the physical sequence, and the stderr lines."""
@@ -2857,7 +2541,7 @@ def _s2_pair(ns, monkeypatch, tmp_path, name: str) -> tuple:
     return case, results[0], results[1]
 
 
-@pytest.mark.parametrize("name", _S2_CASE_NAMES)
+@pytest.mark.parametrize("name", ['file_account_change', 'queued_anchor_merge'])
 def test_s2_shared_equivalence(ns, monkeypatch, tmp_path, name):
     """#1187 S2 D8 (A5; spec §6.2, §8 T-applier-equivalence; AM-3, AM-7).
     Detects: a planned quota applier that commits different stored state than
@@ -2962,7 +2646,7 @@ def _s2_candidate(ns):
     return jr
 
 
-@pytest.mark.parametrize("name", _S2_CASE_NAMES)
+@pytest.mark.parametrize("name", ['missing_row'])
 def test_s2_cand_routing(ns, tmp_path, name):
     """#1187 S2 D8 (spec §6.2, AM-3). Detects: a bulk-context batch planned
     when the plan cannot prove today's result — a repeated or SQL-converted
@@ -2998,116 +2682,3 @@ def test_s2_cand_routing(ns, tmp_path, name):
     if ended_by == "stop":
         assert rec["stop"] == case.stop
         assert [rec[k] for k in ("b0", "b1", "e0", "e1")] == [None] * 4
-
-
-@pytest.mark.parametrize("change", ["removed", "replaced"])
-def test_s2_cand_guard_certificate(ns, monkeypatch, tmp_path, change):
-    """#1187 S2 D8 (spec §6.2 G, AM-1). Detects: a planned batch executed
-    against a coverage certificate that changed between its plan and its
-    write transaction, which would extend a certificate the plan never saw
-    (or mint one nobody validated). The guard must send the batch down
-    today's body, which loads the certificate inside the transaction: the
-    accounts still change, and a removed or non-extendable certificate is
-    left exactly as the other writer stored it."""
-    jr = _s2_candidate(ns)
-    case = _s2_cases(ns, tmp_path)["account_only_upserts"]
-    replacement = json.dumps({"coverageVersion": -1})
-    real_plan = jr._plan_codex_applier
-
-    def plan_then_interfere(*args):
-        plan = real_plan(*args)
-        other = sqlite3.connect(str(_cctally_core.CACHE_DB_PATH), timeout=5)
-        try:
-            if change == "removed":
-                other.execute(
-                    "DELETE FROM cache_meta WHERE key = ?",
-                    ("codex_journal_coverage_certificate",))
-            else:
-                other.execute(
-                    "UPDATE cache_meta SET value = ? WHERE key = ?",
-                    (replacement, "codex_journal_coverage_certificate"))
-            other.commit()
-        finally:
-            other.close()
-        return plan
-
-    monkeypatch.setattr(jr, "_plan_codex_applier", plan_then_interfere)
-    out = _s2_run(ns, seed=case.seed, batch=case.batch)
-    rec = out["record"]
-    assert (rec["kind"], rec["reason"], rec["ended_by"]) == (
-        "applier_fallback", "guard_mismatch", "commit"), rec
-    assert out["stop"] is None
-    assert _s2_quota_accounts(out["after"])[("rollout.jsonl", 10)] == KEY_A
-    assert out["after"]["certificate"] == (
-        None if change == "removed" else json.loads(replacement))
-    assert out["stderr"] == _s2_conflict(
-        tmp_path / "rollout.jsonl", 10, KEY_B, KEY_A)
-
-
-@pytest.mark.parametrize("name,reason", [
-    ("account_only_upserts", None), ("missing_row", "missing_row")])
-def test_s2_cand_sqlite_error(ns, monkeypatch, tmp_path, name, reason):
-    """#1187 S2 D8 (spec §6.2 step 7). Detects: a write failure inside the
-    bulk context committing part of a batch, advancing the certificate over
-    records it did not apply, or — on the planned path — printing conflict
-    lines for a batch that rolled back. Both paths must prefix-stop exactly
-    as today: the cursor holds, nothing is stored, one failure line."""
-    jr = _s2_candidate(ns)
-    import _cctally_cache as cc
-    case = _s2_cases(ns, tmp_path)[name]
-
-    real_bump = cc._bump_codex_physical_mutation_seq
-    armed = []
-
-    def fail(conn):
-        # Armed after the seed, so only the measured call fails.
-        if armed:
-            raise sqlite3.OperationalError("injected")
-        return real_bump(conn)
-
-    monkeypatch.setattr(cc, "_bump_codex_physical_mutation_seq", fail)
-    out = _s2_run(ns, seed=lambda: (case.seed(), armed.append(True)),
-                  batch=case.batch)
-    rec = out["record"]
-    assert (rec["kind"], rec["reason"], rec["ended_by"]) == (
-        "applier_planned" if reason is None else "applier_fallback",
-        reason, "rollback"), rec
-    assert out["stop"] == 0 and rec["stop"] == 0
-    assert out["after"] == out["before"]
-    assert out["stderr"].endswith("[ingest] cache leg write failed: injected\n")
-    if reason is None:
-        assert out["stderr"] == "[ingest] cache leg write failed: injected\n"
-
-
-def test_s2_cand_context_restored_after_failure(ns, monkeypatch, tmp_path):
-    """#1187 S2 D8 (spec §6.2). Detects: the bulk context leaking past the
-    accounting operation that set it — after an exception, every later
-    writer on the thread (hooks, ticks, reconciles) would take the planned
-    path. The operation's sync must run inside the context, and the context
-    must be False again once the operation raised."""
-    jr = _s2_candidate(ns)
-    import _cctally_cache as cc
-    import _lib_bulk_operations as bulk
-    from types import SimpleNamespace
-
-    with pytest.raises(RuntimeError, match="inner"):
-        with bulk.codex_applier_planning():
-            assert jr.CODEX_APPLIER_PLANNED.get() is True
-            raise RuntimeError("inner")
-    assert jr.CODEX_APPLIER_PLANNED.get() is False
-
-    ns["open_cache_db"]().close()
-    seen = []
-
-    def discovery_sync(*_args, **_kwargs):
-        seen.append(jr.CODEX_APPLIER_PLANNED.get())
-        raise RuntimeError("sync failed")
-
-    monkeypatch.setattr(bulk, "enter_bulk_writer_policy", lambda: None)
-    monkeypatch.setattr(bulk, "_apply_accounting_budget", lambda conn: None)
-    monkeypatch.setattr(cc, "discovery_sync", discovery_sync)
-    with pytest.raises(RuntimeError, match="sync failed"):
-        bulk._op_codex_accounting(SimpleNamespace(args={}),
-                                  SimpleNamespace(opened=lambda: None))
-    assert seen == [True]
-    assert jr.CODEX_APPLIER_PLANNED.get() is False

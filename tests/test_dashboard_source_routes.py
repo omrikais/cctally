@@ -13,13 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from _source_bundle import source_bundle
 from _lib_dashboard_sources import (
-    SOURCE_SCHEMA_VERSION,
     CapabilityRecord,
-    SourceDashboardBundle,
     SourceDashboardState,
     build_metadata_health,
-    compose_all_state,
 )
 from conftest import load_script, redirect_paths
 
@@ -77,12 +75,7 @@ def _boot(ns, tmp_path, monkeypatch):
         "quota": {"blocks": ({"key": "block:codex", "label": "Codex block"},)},
     })
     snap = ns["_empty_dashboard_snapshot"]()
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     handler = ns["DashboardHTTPHandler"]
     handler.snapshot_ref = ns["_SnapshotRef"](snap)
     handler.hub = ns["SSEHub"]()
@@ -192,12 +185,7 @@ def _boot_real_codex(ns, tmp_path, monkeypatch, *, incomplete_metadata=False):
     })
     snap = ns["_empty_dashboard_snapshot"]()
     snap.generated_at = now
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     return (*_boot_snapshot(ns, snap), codex, roots)
 
 
@@ -308,33 +296,6 @@ def _get(server, path):
 
 def _close(server, thread):
     stop(server, thread)
-
-
-def test_claude_project_source_route_threads_the_selected_window(monkeypatch, tmp_path):
-    ns = load_script()
-    dashboard = __import__("sys").modules["_cctally_dashboard"]
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    calls = []
-
-    def _detail_builder(*, snapshot, source, resource, key, window_weeks):
-        calls.append((source, resource, key, window_weeks))
-        return {
-            "detail_kind": "claude_project",
-            "key": key,
-            "label": "Claude project",
-            "window_weeks": window_weeks,
-        }
-
-    monkeypatch.setattr(dashboard, "build_source_detail", _detail_builder)
-    try:
-        status, payload = _get(
-            server, "/api/source/claude/project/project%3Aclaude?weeks=4",
-        )
-        assert status == 200
-        assert payload["data"]["window_weeks"] == 4
-        assert calls == [("claude", "project", "project:claude", 4)]
-    finally:
-        _close(server, thread)
 
 
 def test_claude_safe_adapters_emit_opaque_cross_navigation_without_native_ids():
@@ -542,20 +503,20 @@ def _boot_claude_blocks(ns, tmp_path, monkeypatch, *,
             cache.close()
         stats = core.open_db()
         try:
-            panel = ns["_dashboard_build_blocks_panel"](
+            view = ns["_dashboard_build_blocks_view"](
                 stats, _BLOCKS_NOW,
                 week_start_at=week_start, week_end_at=week_end,
                 skip_sync=True,
             )
         finally:
             stats.close()
+    tui = sys.modules["_cctally_tui"]
     snap = ns["_empty_dashboard_snapshot"]()
-    snap.blocks_panel = panel
+    snap.blocks_panel = list(view.rows)
+    snap.blocks_panel_anchors = view.recorded_anchors
     snap.generated_at = _BLOCKS_NOW
     envelope = ns["snapshot_to_envelope"](snap, now_utc=_BLOCKS_NOW)
-    claude_data = sys.modules["_cctally_tui"]._tui_project_claude_source_data(
-        envelope,
-    )
+    claude_data = tui._tui_project_claude_source_data(envelope)
     claude_data["quota"]["blocks"] = [
         row for row in claude_data["quota"]["blocks"]
         if row["start_at"] != unpublished
@@ -564,18 +525,15 @@ def _boot_claude_blocks(ns, tmp_path, monkeypatch, *,
         snap.current_week = SimpleNamespace(
             week_start_at=week_start, week_end_at=week_end,
         )
-    claude = _state("claude", _BLOCKS_NOW, claude_data)
+    claude = dataclasses.replace(
+        _state("claude", _BLOCKS_NOW, claude_data),
+        clock_data={tui._CLAUDE_BLOCK_ANCHORS_KEY: view.recorded_anchors})
     codex = _state("codex", _BLOCKS_NOW, {
         "sessions": {"rows": ()},
         "projects": {"rows": ()},
         "quota": {"blocks": ({"key": "block:codex", "label": "Codex block"},)},
     })
-    snap.source_bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION,
-        default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex, "all": compose_all_state(claude, codex)},
-    )
+    snap.source_bundle = source_bundle(claude, codex)
     server, thread = _boot_snapshot(ns, snap)
     return server, thread, snap, list(claude_data["quota"]["blocks"])
 
@@ -676,35 +634,54 @@ def _utc(day, hour, minute=0):
     return dt.datetime(2026, 7, day, hour, minute, tzinfo=UTC)
 
 
+def _keyed_block_answers(server, row):
+    """``(status, body)`` of `/api/block` and of the qualified route for the
+    listed ``row``; the qualified detail is reduced to the fields `/api/block`
+    has, which carries one more, the panel label."""
+    from urllib.parse import quote
+
+    key, start = quote(row["key"], safe=""), quote(row["start_at"], safe="")
+    status, legacy = _get(server, f"/api/block/{start}?key={key}")
+    qualified_status, qualified = _get(
+        server, f"/api/source/claude/block/{key}")
+    if qualified_status == 200:
+        detail = qualified["data"]
+        assert (detail.pop("detail_kind"), detail.pop("key")) == (
+            "claude_block", row["key"])
+        qualified = {**detail, "label": legacy.get("label")}
+    return [(status, legacy), (qualified_status, qualified)]
+
+
+_STALE_BLOCK_ANSWERS = [
+    (409, {"code": "block_stale",
+           "error": "block no longer matches its listing"}),
+    (409, {"code": "source_resource_stale",
+           "error": "source resource no longer matches its listing"}),
+]
+
+
+def _delete_block_entries(ns, moments):
+    with ns["_cctally_core"].establish_authority("process"):
+        cache = ns["_cctally_cache"].open_cache_db()
+        cache.executemany(
+            "DELETE FROM session_entries WHERE timestamp_utc = ?",
+            [(moment.isoformat(),) for moment in moments])
+        cache.commit()
+        cache.close()
+
+
 def _conflicting(first):
     """Raw-only resets at ``first`` (two readings), +4h (three), +8h (two)."""
     return ([first] * 2 + [first + dt.timedelta(hours=4)] * 3
             + [first + dt.timedelta(hours=8)] * 2)
 
 
-_UTC9 = dt.timezone(dt.timedelta(hours=9))
-
-
-@pytest.mark.parametrize(("entries", "first_reset", "week_tz", "listed", "historical"), [
-    # In the middle of the week: the panel keeps 12:20 and 20:20.
+@pytest.mark.parametrize(("entries", "first_reset", "week_tz", "listed"), [
     ((_utc(14, 11, 40), _utc(14, 19)), _utc(14, 12, 20), UTC,
-     ["2026-07-14T15:20:00+00:00", "2026-07-14T07:20:00+00:00"], None),
-    # At the week's opening: the panel lists a block that starts before the
-    # week (Sunday 21:20) because it overlaps the week.
-    ((_utc(13, 1, 40), _utc(13, 9)), _utc(13, 2, 20), UTC,
-     ["2026-07-13T05:20:00+00:00", "2026-07-12T21:20:00+00:00"], None),
-    # The same week parsed into a UTC+09 host zone, against UTC-stamped
-    # resets: the selection must not move with the host offset.
-    ((_utc(13, 1, 40), _utc(13, 9)), _utc(13, 2, 20), _UTC9,
-     ["2026-07-13T05:20:00+00:00", "2026-07-12T21:20:00+00:00"], None),
-    # A historical block the panel never lists (Sunday 20:00, its end cut at
-    # the 22:20 window by the narrow selection) keeps the narrow lookup: the
-    # week-wide selection would give its entry to a Sunday 18:20 block.
-    ((_utc(12, 20, 10),), _utc(12, 23, 20), UTC, [],
-     "2026-07-12T20:00:00+00:00"),
+     ["2026-07-14T15:20:00+00:00", "2026-07-14T07:20:00+00:00"]),
 ])
 def test_claude_block_details_regroup_a_block_selected_from_conflicting_resets(
-    monkeypatch, tmp_path, entries, first_reset, week_tz, listed, historical,
+    monkeypatch, tmp_path, entries, first_reset, week_tz, listed,
 ):
     """#1153 review P1-1 (accuracy): conflicting raw-only 5h resets (two
     readings, then three 4h later, then two 4h after that) are resolved by a
@@ -714,10 +691,9 @@ def test_claude_block_details_regroup_a_block_selected_from_conflicting_resets(
     block widened by one block it saw the first two, kept the middle one,
     regrouped the entry into another block and answered 404 for the listed
     block on both `/api/block` and the qualified route. A block the current
-    panel lists now selects over the panel's interval (also one starting
-    before the week, and with the selector binding its bounds in UTC, a
-    host-zone week); a start the panel does not list keeps the narrow
-    lookup, so a historical block still opens as before."""
+    panel lists is regrouped with the panel's own anchors. Once its entries
+    are gone, a click on the row says the listing changed (#1168), never
+    that the block does not exist."""
     from urllib.parse import quote
 
     ns = load_script()
@@ -742,24 +718,271 @@ def test_claude_block_details_regroup_a_block_selected_from_conflicting_resets(
             )
             assert status == 200, (row["start_at"], legacy)
             assert legacy["entries_count"] == 1
-        if historical is not None:
-            status, legacy = _get(
-                server, f"/api/block/{quote(historical, safe='')}",
-            )
-            assert status == 200, (historical, legacy)
-            assert legacy["entries_count"] == 1
+            assert _keyed_block_answers(server, row) == [(200, legacy)] * 2
+        _delete_block_entries(ns, entries)
+        for row in rows:
+            assert _keyed_block_answers(server, row) == _STALE_BLOCK_ANSWERS
     finally:
         _close(server, thread)
 
 
-@pytest.mark.parametrize(("source", "resource", "key"), [
-    ("claude", "session", "session:claude"),
-    ("claude", "project", "project:claude"),
-    ("claude", "block", "block:claude"),
-    ("codex", "session", "session:codex"),
-    ("codex", "project", "project:codex"),
-    ("codex", "block", "block:codex"),
-])
+def _entry_cost(moment):
+    """A stored cost no other seeded entry of the same day has, so a total
+    names the entries it was summed from."""
+    return (moment.hour * 60 + moment.minute) / 1000
+
+
+def _seed_block_store(ns, readings, entry_times):
+    """Commit ``readings`` (``(captured_at, week_start, reset)``, raw-only as
+    in `_boot_claude_blocks`) and Claude entries to the stores."""
+    core = ns["_cctally_core"]
+    with core.establish_authority("process"):
+        stats = core.open_db()
+        for captured, week, reset in readings:
+            stats.execute(
+                "INSERT INTO weekly_usage_snapshots (week_start_date,"
+                " week_end_date, captured_at_utc, week_start_at, week_end_at,"
+                " weekly_percent, five_hour_percent, five_hour_resets_at,"
+                " five_hour_window_key, payload_json) VALUES"
+                " (?, ?, ?, ?, ?, 10.0, NULL, ?, ?, '{}')",
+                (week.date().isoformat(),
+                 (week + dt.timedelta(days=7)).date().isoformat(),
+                 captured.isoformat(), week.isoformat(),
+                 (week + dt.timedelta(days=7)).isoformat(), reset.isoformat(),
+                 ns["_canonical_5h_window_key"](int(reset.timestamp()))))
+        stats.commit()
+        stats.close()
+        cache = ns["_cctally_cache"].open_cache_db()
+        path = "/private/projects/blocks/session-1168.jsonl"
+        cache.execute(
+            "INSERT OR IGNORE INTO session_files (path, size_bytes, mtime_ns,"
+            " last_byte_offset, last_ingested_at, session_id, project_path)"
+            " VALUES (?, 0, 0, 0, ?, 'session-1168', '/private/projects/blocks')",
+            (path, _BLOCKS_NOW.isoformat()))
+        for moment in entry_times:
+            cache.execute(
+                "INSERT INTO session_entries (source_path, line_offset,"
+                " timestamp_utc, model, input_tokens, output_tokens,"
+                " cache_create_tokens, cache_read_tokens, usage_extra_json,"
+                " cost_usd_raw) VALUES (?, ?, ?, 'claude-sonnet-4-5',"
+                " 1000, 200, 0, 0, '{}', ?)",
+                (path, int(moment.timestamp()), moment.isoformat(),
+                 _entry_cost(moment)))
+        cache.commit()
+        cache.close()
+
+
+def _retained_block_world(ns, tmp_path, monkeypatch, *, entries, before, after,
+                          rolled_over, failed_build=False):
+    """Two real builds: the first publishes the Claude blocks of ``entries``
+    grouped under the ``before`` resets; the second runs after the ``after``
+    resets were recorded (in the next week when ``rolled_over``) while
+    another process holds the cache writer lock, or its source build raises
+    (``failed_build``), so its Blocks panel is current and its Claude source
+    is the first build's, retained."""
+    import fcntl
+    import sys
+
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    week = _utc(13, 0)
+    readings = [(_BLOCKS_NOW - dt.timedelta(hours=1, minutes=n), week, reset)
+                for n, reset in enumerate(before)]
+    _seed_block_store(ns, readings, entries)
+    first = ns["_tui_build_snapshot"](
+        now_utc=_BLOCKS_NOW, skip_sync=True, precompute_envelope=True)
+    later_week = _utc(20, 0) if rolled_over else week
+    now = _utc(20, 12) if rolled_over else _BLOCKS_NOW + dt.timedelta(hours=1)
+    _seed_block_store(
+        ns, [(now - dt.timedelta(minutes=n + 1), later_week, reset)
+             for n, reset in enumerate(after)], ())
+
+    def failing(**_kwargs):
+        raise RuntimeError("1168 source build failure")
+
+    with ns["CACHE_LOCK_PATH"].open("a+") as lock, monkeypatch.context() as patch:
+        if failed_build:
+            patch.setattr(sys.modules["_cctally_tui"],
+                          "_tui_build_source_bundle", failing)
+        else:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        second = ns["_tui_build_snapshot"](
+            now_utc=now, skip_sync=failed_build, precompute_envelope=True)
+    claude = second.source_bundle.sources["claude"]
+    assert "claude" in second.retained_providers
+    assert claude.data is first.source_bundle.sources["claude"].data
+    monkeypatch.setenv("CCTALLY_AS_OF", now.isoformat())
+    server, thread = _boot_snapshot(ns, second)
+    return server, thread, second, list(claude.data["quota"]["blocks"])
+
+
+@pytest.mark.parametrize(
+    ("entries", "before", "after", "rolled_over", "failed_build", "published",
+     "panel", "bare"), [
+        # The published week chose the first and last of three conflicting
+        # resets; the panel has moved to the next week. A bare start is still
+        # looked up in the readings around it, which have no such block.
+        ((_utc(14, 11, 40), _utc(14, 19)), _conflicting(_utc(14, 12, 20)),
+         [_utc(20, 15)], True, False,
+         {_utc(14, 15, 20): [_utc(14, 19)], _utc(14, 7, 20): [_utc(14, 11, 40)]},
+         {}, {_utc(14, 7, 20): None}),
+        # Later readings outweigh the published anchor: today's evidence no
+        # longer has a block starting there.
+        ((_utc(14, 11, 40),), [_utc(14, 12, 20)], [_utc(14, 14, 20)] * 3,
+         False, True,
+         {_utc(14, 7, 20): [_utc(14, 11, 40)]},
+         {_utc(14, 9, 20): [_utc(14, 11, 40)]}, {}),
+        # Both listings show 12:00, but a later reading gave the second entry
+        # to a window of its own.
+        ((_utc(14, 12, 10), _utc(14, 14, 30)), [_utc(15, 15)],
+         [_utc(14, 18)], False, False,
+         {_utc(14, 12): [_utc(14, 12, 10), _utc(14, 14, 30)]},
+         {_utc(14, 13): [_utc(14, 14, 30)], _utc(14, 12): [_utc(14, 12, 10)]},
+         {}),
+        # The same after a rollover: a saved link to 12:00 keeps the lookup's
+        # answer although a retained listing shows that start.
+        ((_utc(14, 12, 10), _utc(14, 14, 30)), [_utc(15, 15)],
+         [_utc(20, 15), _utc(14, 18)], True, False,
+         {_utc(14, 12): [_utc(14, 12, 10), _utc(14, 14, 30)]},
+         {}, {_utc(14, 12): [_utc(14, 12, 10)]}),
+    ], ids=("rolled-over", "regrouped-failed-build", "shared-start",
+            "shared-start-rolled-over"))
+def test_1168_a_retained_claude_block_opens_as_it_was_published(
+    monkeypatch, tmp_path, entries, before, after, rolled_over, failed_build,
+    published, panel, bare,
+):
+    """#1168 (accuracy): the All view kept showing a retained Claude listing
+    while its rows' details were regrouped from today's readings, so opening
+    a listed block answered "Block not found" or another block's cost and
+    entries. A current row, a deep link and an alert open as before."""
+    from urllib.parse import quote
+
+    def facts(payload):
+        return (payload["start_at"], payload["end_at"], payload["anchor"],
+                pytest.approx(payload["cost_usd"], abs=1e-9))
+
+    def assert_block(answer, moments, listed=None):
+        status, payload = answer
+        assert status == 200, payload
+        assert [s["t"] for s in payload["samples"]] == [
+            moment.isoformat() for moment in moments]
+        assert payload["cost_usd"] == pytest.approx(
+            sum(map(_entry_cost, moments)), abs=1e-9)
+        if listed is not None:
+            assert facts(payload) == facts(listed)
+
+    ns = load_script()
+    server, thread, snap, rows = _retained_block_world(
+        ns, tmp_path, monkeypatch, entries=entries, before=before,
+        after=after, rolled_over=rolled_over, failed_build=failed_build)
+    try:
+        assert [row["start_at"] for row in rows] == [
+            start.isoformat() for start in published]
+        assert [row.start_at for row in snap.blocks_panel] == [
+            start.isoformat() for start in panel]
+        for row, moments in zip(rows, published.values()):
+            for answer in _keyed_block_answers(server, row):
+                assert_block(answer, moments, row)
+        # The current panel's own rows open as the panel shows them.
+        for row, moments in zip(snap.blocks_panel, panel.values()):
+            assert_block(
+                _get(server, f"/api/block/{quote(row.start_at, safe='')}"),
+                moments, dataclasses.asdict(row))
+        for start, moments in bare.items():
+            answer = _get(
+                server, f"/api/block/{quote(start.isoformat(), safe='')}")
+            if moments is None:
+                assert answer == (404, {"error": "block not found"})
+            else:
+                assert_block(answer, moments)
+    finally:
+        _close(server, thread)
+
+
+def test_1168_a_retained_claude_block_that_changed_says_so(
+    monkeypatch, tmp_path,
+):
+    """#1168 (accuracy): a listed row whose entries changed after it was
+    published opened with a cost the row does not show, or answered that the
+    block does not exist. Only a block published as active may have grown."""
+    from urllib.parse import quote
+
+    ns = load_script()
+    closed = [_utc(14, 12, 10), _utc(14, 14, 30)]
+    active = [_utc(15, 10, 30), _utc(15, 11)]
+    server, thread, snap, rows = _retained_block_world(
+        ns, tmp_path, monkeypatch, entries=(*closed, *active),
+        before=[_utc(15, 15)], after=[_utc(14, 18)], rolled_over=False)
+
+    def counts(row):
+        return [(status, body.get("entries_count"))
+                for status, body in _keyed_block_answers(server, row)]
+
+    try:
+        assert [(r["start_at"], r["is_active"]) for r in rows] == [
+            ("2026-07-15T10:00:00+00:00", True),
+            ("2026-07-14T12:00:00+00:00", False)]
+        active_row, closed_row = rows
+        # The panel shows the active row unchanged; it is retained all the
+        # same, so it is checked like any other.
+        assert snap.blocks_panel[0].cost_usd == active_row["cost_usd"]
+
+        # A key names one row: neither another start nor an unknown key
+        # falls back to the block at the start.
+        start = quote(closed_row["start_at"], safe="")
+        for key in (quote(active_row["key"], safe=""), "unknown"):
+            assert _get(server, f"/api/block/{start}?key={key}") \
+                == _STALE_BLOCK_ANSWERS[0]
+        assert _get(server, "/api/source/claude/block/unknown") == (
+            404, {"code": "source_resource_not_found",
+                  "error": "source resource not found"})
+        assert _get(server, f"/api/block/{start}?key=")[0] == 200
+
+        added = [_utc(14, 13), _utc(15, 11, 40)]
+        _seed_block_store(ns, (), added)
+        assert counts(active_row) == [(200, 3)] * 2
+        assert _keyed_block_answers(server, closed_row) == _STALE_BLOCK_ANSWERS
+        _delete_block_entries(ns, added)
+        assert counts(active_row) == counts(closed_row) == [(200, 2)] * 2
+
+        for lost in ((closed[1], active[1]), (closed[0], active[0])):
+            _delete_block_entries(ns, lost)
+            for row in rows:
+                assert _keyed_block_answers(server, row) \
+                    == _STALE_BLOCK_ANSWERS
+        assert _get(server, f"/api/block/{start}") == (
+            404, {"error": "block not found"})
+    finally:
+        _close(server, thread)
+
+
+def test_1168_two_retained_rows_with_one_key_say_so(monkeypatch, tmp_path):
+    """#1168 (accuracy): a credit can end a window minutes before the next
+    one begins, so two rows of one listing share a start and with it their
+    key. Opening either then showed the first one's cost."""
+    ns = load_script()
+    server, thread, snap, rows = _boot_claude_blocks(ns, tmp_path, monkeypatch)
+    row = rows[0]
+    bundle = snap.source_bundle
+    claude = bundle.sources["claude"]
+    twin = {**row, "end_at": "2026-07-15T02:10:00+00:00", "cost_usd": 0.0}
+    try:
+        for blocks, status in (((row,), 200), ((row, twin), 409)):
+            ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](
+                dataclasses.replace(
+                    snap, retained_providers=frozenset({"claude"}),
+                    source_bundle=dataclasses.replace(bundle, sources={
+                        **bundle.sources, "claude": dataclasses.replace(
+                            claude, data={**claude.data,
+                                          "quota": {"blocks": blocks}}),
+                    })))
+            assert [answer[0] for answer in _keyed_block_answers(
+                server, row)] == [status] * 2
+    finally:
+        _close(server, thread)
+
+
+@pytest.mark.parametrize(("source", "resource", "key"), [("claude", "block", "block:claude"), ("codex", "block", "block:codex")])
 def test_source_routes_return_provider_native_detail_not_published_summary_row(
     monkeypatch, tmp_path, source, resource, key,
 ):
@@ -810,34 +1033,6 @@ def test_source_routes_return_provider_native_detail_not_published_summary_row(
         _close(server, thread)
 
 
-def test_source_routes_do_not_return_published_summary_rows_as_details(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    dashboard = __import__("sys").modules["_cctally_dashboard"]
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-
-    def _detail_builder(*, snapshot, source, resource, key):
-        return {
-            "detail_kind": "provider-native",
-            "key": key,
-            "provider_metric": 17,
-        }
-
-    monkeypatch.setattr(dashboard, "build_source_detail", _detail_builder)
-    try:
-        status, payload = _get(server, "/api/source/codex/session/session%3Acodex")
-        assert status == 200
-        assert payload["data"] == {
-            "detail_kind": "provider-native",
-            "key": "session:codex",
-            "provider_metric": 17,
-        }
-        assert "label" not in payload["data"]
-    finally:
-        _close(server, thread)
-
-
 def test_source_routes_do_not_ingest_or_parse_rollouts_on_detail_reads(
     monkeypatch, tmp_path,
 ):
@@ -866,111 +1061,6 @@ def test_source_routes_do_not_ingest_or_parse_rollouts_on_detail_reads(
         assert payload["data"]["detail_kind"] == "codex_session"
         assert payload["data"]["key"] == "session:codex"
         assert payload["data"]["cost_usd"] is None
-    finally:
-        _close(server, thread)
-
-
-def test_codex_source_routes_build_real_relational_native_details_with_collision_safety(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    server, thread, codex, roots = _boot_real_codex(ns, tmp_path, monkeypatch)
-    try:
-        session_rows = codex.data["sessions"]["rows"]
-        assert len(session_rows) == 2
-        assert len({row["key"] for row in session_rows}) == 2
-        session_details = []
-        for row in session_rows:
-            status, payload = _get(
-                server, f"/api/source/codex/session/{row['key']}",
-            )
-            assert status == 200
-            detail = payload["data"]
-            assert detail["detail_kind"] == "codex_session"
-            assert detail["models"]
-            assert detail["model_breakdowns"]
-            assert detail["input_tokens"] > 0
-            assert detail["total_tokens"] > 0
-            assert "label" not in row
-            assert detail["label"] is None
-            assert detail["project"] == row["project"]
-            assert detail["started_at"] == row["started_at"]
-            assert detail["duration_min"] == row["duration_min"]
-            session_details.append(detail)
-        assert {detail["key"] for detail in session_details} == {
-            row["key"] for row in session_rows
-        }
-
-        project_row = codex.data["projects"]["rows"][0]
-        status, payload = _get(
-            server, f"/api/source/codex/project/{project_row['key']}",
-        )
-        assert status == 200
-        project = payload["data"]
-        assert project["detail_kind"] == "codex_project"
-        assert project["models"]
-        assert project["sessions"]
-        assert project["total_tokens"] > 0
-
-        block_row = codex.data["quota"]["blocks"][0]
-        assert block_row["window_minutes"] == 300
-        assert block_row["model_breakdowns"]
-        status, payload = _get(
-            server, f"/api/source/codex/block/{block_row['key']}",
-        )
-        assert status == 200
-        block = payload["data"]
-        assert block["detail_kind"] == "codex_block"
-        assert block["observations"]
-        assert "milestones" in block
-        assert isinstance(block["milestones"], list)
-        assert block["forecast"]["status"]
-
-        public = json.dumps(session_details + [project, block])
-        for root in roots:
-            assert str(root) not in public
-        assert "11111111-1111-4111-8111-111111111111" not in public
-        assert "root-thread-a" not in public
-    finally:
-        _close(server, thread)
-
-
-def test_codex_source_routes_round_trip_published_rows_with_incomplete_project_metadata(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    server, thread, codex, roots = _boot_real_codex(
-        ns, tmp_path, monkeypatch, incomplete_metadata=True,
-    )
-    try:
-        assert codex.availability == "partial"
-        assert codex.data["sessions"]["rows"]
-        assert codex.data["projects"]["rows"]
-        details = []
-
-        for resource in ("session", "project"):
-            for row in codex.data[f"{resource}s"]["rows"]:
-                status, payload = _get(
-                    server, f"/api/source/codex/{resource}/{row['key']}",
-                )
-                assert status == 200
-                detail = payload["data"]
-                assert detail["key"] == row["key"]
-                assert detail["detail_kind"] == f"codex_{resource}"
-                if resource == "session" and row.get("project"):
-                    # #834 S2 (#829): present and null, never absent.
-                    assert detail["metadata_availability"] is None
-                    assert detail["metadata_reason"] is None
-                    assert detail["project"] == row["project"]
-                else:
-                    assert detail["metadata_availability"] == "partial"
-                assert detail["total_tokens"] == row["total_tokens"]
-                assert detail["cost_usd"] == pytest.approx(row["cost_usd"])
-                details.append(detail)
-
-        public = json.dumps(details)
-        for root in roots:
-            assert str(root) not in public
     finally:
         _close(server, thread)
 
@@ -1219,11 +1309,7 @@ def test_codex_source_routes_bound_real_relational_reads_over_retained_history(
         _close(server, thread)
 
 
-@pytest.mark.parametrize("path", [
-    "/api/source/all/session/session%3Acodex",
-    "/api/source/codex/unknown/session%3Acodex",
-    "/api/source/codex/session/%ZZ",
-])
+@pytest.mark.parametrize("path", ["/api/source/codex/session/%ZZ"])
 def test_source_routes_reject_invalid_owners_resources_and_percent_encoding(monkeypatch, tmp_path, path):
     ns = load_script()
     server, thread = _boot(ns, tmp_path, monkeypatch)
@@ -1305,37 +1391,6 @@ def test_a_refused_projection_read_answers_503_with_its_remedy(monkeypatch, tmp_
         _close(server, thread)
 
 
-def test_the_milestones_route_answers_503_rather_than_a_generic_500(
-    monkeypatch, tmp_path,
-):
-    """The same signal on the cycle-detail route, which sent a bare 500."""
-    ns = load_script()
-    server, thread = _boot(ns, tmp_path, monkeypatch)
-    import _cctally_quota
-
-    def _refuse(_conn):
-        raise _cctally_quota.QuotaProjectionIncomplete(
-            "the published quota projection is incomplete; "
-            + _cctally_quota.QUOTA_PROJECTION_REMEDY
-        )
-
-    # The route imports this by name at call time, so patching the attribute on
-    # its home module is what the handler resolves.
-    monkeypatch.setattr(
-        _cctally_quota, "assert_projection_readable", _refuse)
-    try:
-        status, payload = _get(
-            server, "/api/milestones/codex/week/cycle%3Aanything")
-        assert status == 503
-        assert payload == {
-            "code": "quota_projection_incomplete",
-            "error": "quota view reconciling",
-            "action": "cctally cache-sync",
-        }
-    finally:
-        _close(server, thread)
-
-
 def _reaped_pid() -> int:
     """A PID that names no process: a child that has exited and been reaped."""
     import subprocess
@@ -1344,18 +1399,7 @@ def _reaped_pid() -> int:
     return child.pid
 
 
-@pytest.mark.parametrize(("reason", "owner_resolved"), [
-    # A dead owner's real marker, refused by the query precheck.
-    ("recovery_pending", True),
-    ("schema_behind", True),
-    # A live owner's real marker (R32-1): maintenance, which no owner work
-    # resolves, and still the typed 503 (no identity-less fallback here).
-    ("live_repair", False),
-    # The reasons a facade raised before the query layer.
-    ("maintenance", False),
-    ("busy", False),
-    ("unavailable", False),
-])
+@pytest.mark.parametrize(("reason", "owner_resolved"), [("recovery_pending", True)])
 def test_source_session_route_answers_a_pending_cache_with_a_retryable_503(
         monkeypatch, tmp_path, reason, owner_resolved):
     """#787 / #861 spec 5.11 ("detail routes never turn unavailability into

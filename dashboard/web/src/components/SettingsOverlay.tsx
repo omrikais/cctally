@@ -97,6 +97,7 @@ const EXTRA_ROW_HELP: Record<string, string> = {
   'budget.project_alerts_enabled': 'per-project git root',
   'budget.codex.alerts_enabled': 'openai codex spend',
   'budget.codex.projected_enabled': 'openai codex pace projection',
+  'budget.antigravity.alerts_enabled': 'google gemini antigravity spend',
   'dashboard.cache_failure_markers': 'conversation viewer cache rebuild marker',
   'dashboard.live_tail': 'conversation viewer follow new turns',
   'dashboard.lan_auth': 'token network security bind',
@@ -784,6 +785,7 @@ export function SettingsOverlay() {
     'budget.codex.alerts_enabled',
     'budget.codex.projected_enabled',
   );
+  const antigravityChanged = form.isDirty('budget.antigravity.alerts_enabled');
   const viewerChanged = anyDirty(
     'dashboard.cache_failure_markers',
     'dashboard.live_tail',
@@ -1425,6 +1427,42 @@ export function SettingsOverlay() {
                     <p className="settings-hint">
                       Codex quota-threshold alert rules are not configurable here — manage
                       them via the CLI (<code>cctally codex quota …</code>).
+                    </p>
+                  </fieldset>
+                )}
+                {show('budget.antigravity.alerts_enabled') && (
+                  <fieldset className={`settings-fs${antigravityChanged ? ' is-changed' : ''}`}>
+                    <legend>
+                      Antigravity alerts{scopeNote('machine')}
+                      {changedMark(antigravityChanged)}
+                    </legend>
+                    <label>
+                      <input
+                        type="checkbox"
+                        name="antigravity-budget-alerts-enabled"
+                        data-settings-field="budget.antigravity.alerts_enabled"
+                        checked={form.draftOf<boolean>('budget.antigravity.alerts_enabled')}
+                        disabled={!alertsConfig.antigravity_budget_configured}
+                        onChange={(e) =>
+                          editField('budget.antigravity.alerts_enabled', e.target.checked)
+                        }
+                      />{' '}
+                      Antigravity budget alerts {keyTag('budget.antigravity.alerts_enabled')}
+                      {scopeNote('machine')}
+                    </label>
+                    {alertsConfig.antigravity_budget_configured ? (
+                      <p className="settings-hint">
+                        Turning this on doesn&apos;t alert you about thresholds this period already
+                        crossed. Alerts fire while the Antigravity status line is installed.
+                      </p>
+                    ) : (
+                      <p className="settings-hint">
+                        Set an Antigravity budget via the CLI first:{' '}
+                        <code>cctally budget set 50 --vendor antigravity</code>
+                      </p>
+                    )}
+                    <p className="settings-hint">
+                      Antigravity quota alerts go to notifications and the CLI, not to this dashboard.
                     </p>
                   </fieldset>
                 )}

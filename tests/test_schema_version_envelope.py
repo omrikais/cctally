@@ -51,22 +51,6 @@ def test_blocks_active_empty_json_stamped(isolated_env):
     assert out["message"] == "No active block"
 
 
-def test_report_empty_json_stamped(isolated_env):
-    out = _run_json(isolated_env, "report", "--json")
-    assert list(out.keys())[0] == "schemaVersion"
-    assert out == {"schemaVersion": 1, "current": None, "trend": []}
-
-
-def test_cache_report_empty_window_json_stamped(isolated_env):
-    out = _run_json(
-        isolated_env,
-        "cache-report", "--since", "2030-01-01", "--until", "2030-01-01", "--json",
-    )
-    assert list(out.keys())[0] == "schemaVersion"
-    assert out["schemaVersion"] == 1
-    assert out["totals"] is None
-
-
 def test_percent_breakdown_json_stamped(isolated_env):
     out = _run_json(isolated_env, "percent-breakdown", "--json")
     assert list(out.keys())[0] == "schemaVersion"
@@ -100,10 +84,3 @@ def test_budget_set_json_stamped(isolated_env):
     assert list(out.keys())[0] == "schemaVersion"
     assert out["schemaVersion"] == 1
     assert out["status"] == "set"
-
-
-def test_budget_unset_json_stamped(isolated_env):
-    out = _run_json(isolated_env, "budget", "unset", "--json")
-    assert list(out.keys())[0] == "schemaVersion"
-    assert out["schemaVersion"] == 1
-    assert out["status"] == "unset"

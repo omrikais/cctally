@@ -33,6 +33,7 @@ import math
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -44,7 +45,8 @@ import _lib_changelog
 import _lib_journal_router
 import _lib_cpu_pacer
 import _lib_perf
-from _cctally_core import _now_utc, eprint, now_utc_iso, parse_iso_datetime
+from _cctally_core import (
+    _now_utc, eprint, now_utc_iso, parse_iso_datetime, without_tracebacks)
 from _lib_dashboard_json import encode_dashboard_json
 
 
@@ -3000,7 +3002,77 @@ _QUOTA_NOT_ASSESSED: dict = {
 }
 
 
-def _gather_quota_rate_change(c, rejection=None) -> "dict | None":
+def _quota_accounts(c, conn, stored) -> "list[tuple[str, str]] | None":
+    """The `(account_key, label)` of each real Claude account `doctor`
+    assesses separately (#1038): empty with at most one, where the merged
+    bucket is that account's calibration.
+
+    None when ``conn`` is None (the stats index cannot be read now) and
+    ``stored``, the calibration file's buckets, names an account: the merged
+    bucket may then be a leftover, so no result is reported from it."""
+    import _lib_accounts
+    accounts = c._load_sibling("_cctally_account")
+    if conn is not None:
+        if not accounts.provider_is_decorated(conn, "claude"):
+            return []
+        labels = accounts.display_label_map(conn, "claude")
+        return [(row["account_key"], labels[row["account_key"]])
+                for row in accounts.load_accounts(conn, "claude")
+                if row["account_key"] in labels]
+    model = c._load_sibling("_cctally_quota_model")
+    named = set(stored) - {model.MERGED_STATE_KEY, _lib_accounts.UNATTRIBUTED}
+    return None if named else []
+
+
+def _gather_quota_state(c) -> "tuple[dict | None, dict | None]":
+    """The `quota` category's two inputs, `(calibration, rate change)`: one
+    result each with at most one real account, else `{"accounts": [...]}` with
+    one result per account.
+
+    A file that is absent, unreadable or empty says the same about every
+    account, so it is reported once, and the stats index is not opened to
+    find out how many there are."""
+    qcg = c._load_sibling("_cctally_quota_calibration")
+    stored = (c._load_sibling("_cctally_quota_model")
+              .read_stored_state_readonly() or {}).get("accounts")
+
+    def one(account_key, conn):
+        read = qcg.read_calibration_file(
+            account_key=account_key, stats_conn=conn)
+        calibration = {
+            "rejection": (None if read.rejection is None
+                          else str(read.rejection.value)),
+            "status": read.regime_status,
+            "present": read.regime is not None,
+        }
+        return calibration, _gather_quota_rate_change(
+            c, calibration["rejection"], account_key=account_key,
+            stats_conn=conn)
+
+    if not stored:
+        return one(None, None)
+    # The marker's own opener: it never waits, recovers or writes.
+    conn = c._load_sibling("_cctally_store").stats_open_readonly_failfast()
+    try:
+        accounts = _quota_accounts(c, conn, stored)
+        if accounts is None:
+            return None, None
+        if not accounts:
+            return one(None, conn)
+        calibrations, changes = [], []
+        for account_key, label in accounts:
+            named = {"account_key": account_key, "account_label": label}
+            calibration, change = one(account_key, conn)
+            calibrations.append({**named, **calibration})
+            changes.append({**named, **(change or {})})
+        return {"accounts": calibrations}, {"accounts": changes}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _gather_quota_rate_change(c, rejection=None, *, account_key=None,
+                              stats_conn=None) -> "dict | None":
     """§6.6's derived marker state, read WITHOUT the prediction gate.
 
     The rate-change surfaces read the regime pair deliberately: S1 marks a
@@ -3026,13 +3098,13 @@ def _gather_quota_rate_change(c, rejection=None) -> "dict | None":
     loaded = glue.read_stored_state_readonly()
     if loaded is None:
         return None
-    regimes = glue.stored_regimes(loaded, None)
+    regimes = glue.stored_regimes(loaded, account_key)
     # #1015 spec 5.6: over the CLEAN regimes, with a superseded transition
     # suppressed. Correction facts that cannot be read (the fail-fast reader
     # never recovers or waits) leave the change unverified: not assessed,
     # never asserted.
     state, active = calibration.assess_active_rate_change(
-        None, regimes=regimes)
+        account_key, regimes=regimes, stats_conn=stats_conn)
     if state == calibration.MARKER_UNAVAILABLE:
         return dict(_QUOTA_NOT_ASSESSED)
     if active is None:
@@ -3548,7 +3620,7 @@ def _claude_executable_probe(path: str) -> "bool | OSError":
     except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError as exc:
-        return exc
+        return without_tracebacks(exc)
     import stat as _stat
     return _stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
 
@@ -3573,11 +3645,11 @@ def _claude_activity_scan(root, cutoff: float) -> dict:
                         dirs.append((entry.stat(follow_symlinks=False).st_mtime,
                                      entry.path))
                 except OSError as exc:
-                    out["error"] = (entry.path, exc)
+                    out["error"] = (entry.path, without_tracebacks(exc))
     except (FileNotFoundError, NotADirectoryError):
         return out
     except OSError as exc:
-        out["error"] = (str(projects), exc)
+        out["error"] = (str(projects), without_tracebacks(exc))
         return out
     for _mtime, directory in sorted(dirs, reverse=True):
         if out["capped"]:
@@ -3594,7 +3666,7 @@ def _claude_activity_scan(root, cutoff: float) -> dict:
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError as exc:
-                        out["error"] = (entry.path, exc)
+                        out["error"] = (entry.path, without_tracebacks(exc))
                         continue
                     import stat as _stat
                     if not _stat.S_ISREG(st.st_mode):
@@ -3606,7 +3678,7 @@ def _claude_activity_scan(root, cutoff: float) -> dict:
         except (FileNotFoundError, NotADirectoryError):
             continue
         except OSError as exc:
-            out["error"] = (directory, exc)
+            out["error"] = (directory, without_tracebacks(exc))
     return out
 
 
@@ -3898,6 +3970,7 @@ def doctor_gather_state(
     now_utc: "dt.datetime | None" = None,
     runtime_bind: "str | None" = None,
     deep: bool = False,
+    scan_conversations: bool = False,
     force_cold_inputs: bool = False,
     discover_dashboards: bool = False,
 ):
@@ -3914,6 +3987,11 @@ def doctor_gather_state(
     caller can obtain a genuinely fresh gather at a chosen instant. It exists
     for the equality gate that compares a reusing gather against a fresh one at
     an identical ``now_utc``; production callers leave it false.
+
+    ``scan_conversations`` (#1063) adds the full scan of ``conversations.db``
+    to a ``deep`` gather; without ``deep`` it does nothing. Only `cctally
+    doctor --deep` passes it, because the scan reads the whole transcript
+    store, which can take minutes.
 
     ``discover_dashboards`` (PR-11) lets the gather probe other running
     dashboards for their disk writes. Only the `cctally doctor` CLI passes it:
@@ -3933,13 +4011,15 @@ def doctor_gather_state(
             now_utc=now_utc,
             runtime_bind=runtime_bind,
             deep=deep,
+            scan_conversations=scan_conversations,
             force_cold_inputs=force_cold_inputs,
             discover_dashboards=discover_dashboards,
         )
 
 
 def _doctor_gather_state_admitted(
-    *, now_utc, runtime_bind, deep, force_cold_inputs, discover_dashboards,
+    *, now_utc, runtime_bind, deep, scan_conversations, force_cold_inputs,
+    discover_dashboards,
 ):
     """The cache-maintenance admission and the gather, inside the scope."""
     import _cctally_store
@@ -4040,6 +4120,7 @@ def _doctor_gather_state_admitted(
                     now_utc=now_utc,
                     runtime_bind=runtime_bind,
                     deep=deep,
+                    scan_conversations=scan_conversations,
                     _cache_probe_allowed=cache_probe_allowed,
                     _cache_repair_marker=cache_repair_marker,
                     _cache_maintenance_kind=cache_maintenance_kind,
@@ -4262,6 +4343,7 @@ def _doctor_gather_state_body(
     now_utc: "dt.datetime | None" = None,
     runtime_bind: "str | None" = None,
     deep: bool = False,
+    scan_conversations: bool = False,
     _cache_probe_allowed: bool,
     _cache_repair_marker: dict,
     _cache_maintenance_kind: "str | None" = None,
@@ -4275,7 +4357,9 @@ def _doctor_gather_state_body(
     diagnostic command must never mutate user state.
 
     `deep=True` (CLI cmd_doctor only) additionally runs `PRAGMA
-    quick_check(1)` on each DB (#279 S2 F5b, #415); the dashboard/TUI callers
+    quick_check(1)` on stats.db and cache.db (#279 S2 F5b), and on
+    conversations.db only with `scan_conversations=True` (#1063; without it
+    that store is opened and its schema read); the dashboard/TUI callers
     stay `deep=False` — the rebuild loop calls the gather every rebuild
     and quick_check on a large cache.db costs seconds.
     """
@@ -5111,6 +5195,7 @@ def _doctor_gather_state_body(
         # ── Integrity (deep only — #279 S2 F5b) ──────────────────────────
         stats_db_quick_check = cache_db_quick_check = None
         conversations_db_quick_check = None
+        conversations_db_scan_skipped = False
         db_quick_check_unavailable: "list[str]" = []
         if deep:
             for _label, _path in (("stats", _cctally_core.DB_PATH),
@@ -5161,20 +5246,33 @@ def _doctor_gather_state_body(
                         else:
                             _conn_ctx = _conversation_ro_guarded(timeout=2.0)
                         with _conn_ctx as _conn:
-                            if _conn is not None:
+                            if (_conn is not None
+                                    and _label == "conversations"
+                                    and not scan_conversations):
+                                # #1063: the scan reads the whole transcript
+                                # store, so it is opt-in. The schema read
+                                # still finds a store that does not open.
+                                _conn.execute("SELECT 1 FROM sqlite_master "
+                                              "LIMIT 1").fetchone()
+                                conversations_db_scan_skipped = True
+                            elif _conn is not None:
                                 _row = _conn.execute(
                                     "PRAGMA quick_check(1)").fetchone()
                                 _result = (
                                     str(_row[0])
                                     if _row and _row[0] is not None else None
                                 )
-                            elif (
-                                _label == "conversations"
-                                and _path.with_name(
+                            elif _label == "conversations":
+                                if _path.with_name(
                                     f"{_path.name}.recovery.json"
-                                ).exists()
-                            ):
-                                _result = "recovery in progress"
+                                ).exists():
+                                    _result = "recovery in progress"
+                                elif _path.exists():
+                                    # #1063: maintenance or a leftover marker
+                                    # keeps readers out, so the store was
+                                    # neither scanned nor opened.
+                                    db_quick_check_unavailable.append(
+                                        "conversations.db")
                     if _label == "stats" and _stats_opened:
                         _record_stats_read("integrity", "ok")
                     elif _label == "stats":
@@ -5185,6 +5283,8 @@ def _doctor_gather_state_body(
                         if _is_stats_maintenance(_stats_outcome):
                             db_quick_check_unavailable.append("stats.db")
                 except Exception as exc:  # noqa: BLE001 — classified below
+                    if _label == "conversations":
+                        conversations_db_scan_skipped = False
                     _stats_outcome = None
                     if _label == "stats":
                         _stats_outcome = _stats_read_outcome(exc)
@@ -5213,7 +5313,9 @@ def _doctor_gather_state_body(
                     elif isinstance(exc, sqlite3.DatabaseError):
                         _result = f"open failed: {exc}"
                     else:
+                        # #1063: an unread store is never "ok".
                         _result = None
+                        db_quick_check_unavailable.append(f"{_label}.db")
                 if _label == "stats":
                     stats_db_quick_check = _result
                 elif _label == "cache":
@@ -5335,6 +5437,12 @@ def _doctor_gather_state_body(
             # default (the check renders OK regardless — it never FAILs/WARNs).
             telemetry_enabled, telemetry_reason = (True, "enabled")
 
+        # #1185: the prices in use; None while price updates are off.
+        try:
+            pricing_facts = c._cctally_pricing_pack.facts()
+        except Exception:
+            pricing_facts = None
+
         # config.json — RAW READ, never load_config(). load_config()
         # auto-creates on first run AND silently falls back to defaults
         # on corruption — both behaviors would hide diagnostic state
@@ -5414,16 +5522,7 @@ def _doctor_gather_state_body(
         quota_calibration = None
         quota_rate_change = None
         try:
-            qcg = c._load_sibling("_cctally_quota_calibration")
-            read = qcg.read_calibration_file(account_key=None)
-            quota_calibration = {
-                "rejection": (None if read.rejection is None
-                              else str(read.rejection.value)),
-                "status": read.regime_status,
-                "present": read.regime is not None,
-            }
-            quota_rate_change = _gather_quota_rate_change(
-                c, quota_calibration["rejection"])
+            quota_calibration, quota_rate_change = _gather_quota_state(c)
         except Exception:
             quota_calibration = None
             quota_rate_change = None
@@ -5968,6 +6067,7 @@ def _doctor_gather_state_body(
         telemetry_reason=telemetry_reason,
         # Pricing-freshness check (spec §5.1): trailing-30d coverage gaps.
         pricing_coverage=pricing_coverage,
+        pricing_facts=pricing_facts,
         # #661 S2 §7: the `quota` category's two inputs.
         quota_calibration=quota_calibration,
         quota_rate_change=quota_rate_change,
@@ -6000,6 +6100,7 @@ def _doctor_gather_state_body(
         stats_db_quick_check=stats_db_quick_check,
         cache_db_quick_check=cache_db_quick_check,
         conversations_db_quick_check=conversations_db_quick_check,
+        conversations_db_scan_skipped=conversations_db_scan_skipped,
         db_quick_check_unavailable=tuple(db_quick_check_unavailable),
         conversations_db_refused=conversations_db_refused,
         locks_held=locks_held,
@@ -6063,7 +6164,84 @@ def _doctor_gather_state_body(
         accounts_state=accounts_state,
         cache_repair_marker=cache_repair_marker,
         backup_sync_state=backup_sync_state,
+        data_dir=_gather_data_dir(deep=deep),
     )
+
+
+#: Any of these makes a folder one that cctally has kept data in.
+_DATA_MEMBERS = ("journal", "stats.db", "cache.db")
+
+
+def _folder_bytes(path) -> "int | None":
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            total += sum(os.lstat(os.path.join(root, name)).st_size for name in files)
+    except OSError:
+        return None
+    return total
+
+
+def _gather_data_dir(*, deep: bool) -> dict:
+    """The data folder's location for `install.data_dir` (#1001 §4.10), from the
+    one classifier. Reads only. A leftover copy is measured only for the
+    `doctor` command, because that walks the copy."""
+    import _lib_data_dir
+
+    location = _cctally_core.data_dir_location()
+    home = pathlib.Path.home()
+    move = location.move
+    finish = None
+    if move:
+        finish = _lib_data_dir.finish_command(move, location.default_path)
+    elif any(not entry["sealed"] for entry in location.inactive):
+        # Any move to the folder in use first finishes what the last one left.
+        usual = _lib_data_dir.classify(home, scan=False)
+        target = "--default" if usual.source == "default" else shlex.quote(
+            usual.folder or usual.default_path)
+        finish = f"cctally data-dir move {target} --yes"
+    beside = None
+    if location.source == "environment" and os.environ.get("CCTALLY_DATA_DIR"):
+        usual = _lib_data_dir.classify(home, scan=False)
+        if usual.folder and any(os.path.exists(os.path.join(usual.folder, name))
+                                for name in _DATA_MEMBERS):
+            beside = usual.folder
+    return {
+        "folder": None if location.problem else _cctally_core.data_dir_shown(location),
+        "defaultPath": location.default_path,
+        "source": location.source,
+        "state": location.state,
+        "problem": location.problem,
+        "nextStep": location.next_step,
+        "retainedCopies": [{"path": entry["path"], "sealed": entry["sealed"]}
+                           for entry in location.inactive],
+        "leftovers": [{"path": path, "bytes": _folder_bytes(path) if deep else None}
+                      for path in location.leftovers],
+        "unfinishedMove": move and {
+            "kind": move["kind"], "from": move["from"]["path"],
+            "to": move["to"]["path"], "phase": location.phase},
+        "finishCommand": finish,
+        "besideData": beside,
+    }
+
+
+def _unusable_folder_report():
+    """The report while the data folder may not be used (#1001 §4.4). The other
+    checks read that folder, and opening a database there can write to it."""
+    import types
+    import _lib_doctor
+
+    released = _lib_changelog._read_latest_changelog_version()
+    return _lib_doctor.run_checks(types.SimpleNamespace(
+        now_utc=_now_utc(),
+        cctally_version=released[0] if released else "unknown",
+        dev_mode=_cctally_core.DEV_MODE,
+        is_dev_checkout=_cctally_core._is_dev_checkout(),
+        app_dir=str(_cctally_core.APP_DIR),
+        channel="preview" if _cctally_core.is_preview_channel() else "prod",
+        claude_presence="present",
+        data_dir=_gather_data_dir(deep=False),
+    ), only=("install.mode", "install.data_dir"))
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -6089,9 +6267,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return 2
     # #279 S2 F5b: deep=True runs PRAGMA quick_check(1) — CLI-only (the
     # dashboard/TUI gather callers stay deep=False so their per-rebuild
-    # gather never pays the multi-second cost on a large cache.db).
-    state = c.doctor_gather_state(deep=True, discover_dashboards=True)
-    report = _lib_doctor.run_checks(state)
+    # gather never pays the multi-second cost on a large cache.db). #1063:
+    # conversations.db is scanned only for `--deep`.
+    import _lib_data_dir
+    if _lib_data_dir.still_admitted():
+        state = c.doctor_gather_state(
+            deep=True, scan_conversations=bool(getattr(args, "deep", False)),
+            discover_dashboards=True)
+        report = _lib_doctor.run_checks(state)
+    else:
+        report = _unusable_folder_report()
     if getattr(args, "json", False):
         print(encode_dashboard_json(
             _lib_doctor.serialize_json(report), indent=2, sort_keys=True,

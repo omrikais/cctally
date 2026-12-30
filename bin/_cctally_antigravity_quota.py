@@ -1619,6 +1619,8 @@ _TOLERANCE_MS = ANTIGRAVITY_RESET_ANCHOR_TOLERANCE_SECONDS * 1000
 #: The typed cycle and selector reasons (§6.7).
 RESET_AMBIGUOUS = "reset_ambiguous"
 RESET_NOT_FOUND = "reset_not_found"
+#: Why a credited window has no forecast after its latest reading's reset.
+CYCLE_ENDED = "cycle_ended"
 #: The kernel adapter's pseudo source path prefix (§6.7); never rendered.
 RECEIPT_SOURCE_PREFIX = "/antigravity-receipt/"
 #: The adapter's identity source and slot (in memory only).
@@ -2003,18 +2005,143 @@ def _observations(identity, end: dt.datetime, readings):
         for r in readings]
 
 
-def breakdown_milestones(cycle: AntigravityCycle,
-                         ) -> "list[tuple[int, AntigravityReading]]":
-    """The first reading at or above each integer percent (§6.7)."""
+#: What makes a run of low readings a credit rather than a lagging view of
+#: the meter (#1253). The 5-hour meter often starts at 1.0003% while the other
+#: view is still near 0%, so a fall of one point is not enough.
+CREDIT_MIN_DROP_POINTS = 1.05
+#: Successive calls alternate between views, so one or two low readings
+#: prove nothing.
+CREDIT_MIN_CAPTURES = 3
+#: Several calls can be answered by one lagging view within a few minutes.
+CREDIT_MIN_SPAN = dt.timedelta(minutes=15)
+
+
+@dataclasses.dataclass(frozen=True)
+class CycleCrossing:
+    """The first reading at or above ``percent`` in one segment."""
+
+    percent: int
+    reading: AntigravityReading
+    segment: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CycleCredit:
+    """A fall to below 1% inside one unchanged window. ``before`` is the last
+    corroborated reading before it and ``first`` the first lower one; when
+    the credit was given is not known."""
+
+    segment: int  # the segment this credit opens, from 1
+    before: AntigravityReading
+    first: AntigravityReading
+
+
+@dataclasses.dataclass(frozen=True)
+class CycleProgress:
+    crossings: "tuple[CycleCrossing, ...]"
+    credits: "tuple[CycleCredit, ...]"
+
+    def credit_position(self, credit: CycleCredit) -> int:
+        """The index of the crossing the credit precedes, or the number of
+        crossings when none follows it."""
+        return sum(1 for c in self.crossings if c.segment < credit.segment)
+
+
+@dataclasses.dataclass
+class _PendingPercent:
+    """A percent seen after a credit that nothing has corroborated yet."""
+
+    opening: AntigravityReading
+    captures: "list[dt.datetime]"  # at or above the percent, opening included
+
+
+def _eligible(reading: AntigravityReading) -> bool:
+    """Whether a reading may count as credit evidence. Its own reset decides,
+    never the cycle's end, which a later receipt can move."""
+    return reading.captured_at < reading.raw_reset
+
+
+def _sustained(captures: "list[dt.datetime]") -> bool:
+    return (len(set(captures)) >= CREDIT_MIN_CAPTURES
+            and captures[-1] - captures[0] >= CREDIT_MIN_SPAN)
+
+
+def cycle_progress(cycle: AntigravityCycle) -> CycleProgress:
+    """The percent crossings and credits of one cycle (#1253 §2): one pass
+    over its readings in stored order, so a later reading never changes an
+    earlier result. Without a credit it is the first reading at or above
+    each integer percent (§6.7). ``docs/antigravity-gotchas.md`` has the
+    evidence behind each step."""
     import math
-    out: "list[tuple[int, AntigravityReading]]" = []
-    reached = 0
+    crossings: "list[CycleCrossing]" = []
+    credits: "list[CycleCredit]" = []
+    segment = 0
+    reached = 0  # the highest percent accepted in this segment
+    level: "AntigravityReading | None" = None  # what a later drop starts from
+    high = 0.0  # the highest ``level`` of this segment
+    ceiling = 0.0  # the largest ``high`` of all earlier segments
+    pending: "dict[int, _PendingPercent]" = {}
+    before: "AntigravityReading | None" = None  # set while a candidate is open
+    lows: "list[AntigravityReading]" = []
     for reading in cycle.readings:
-        current = math.floor(reading.used_percent + 1e-9)
-        for percent in range(reached + 1, current + 1):
-            out.append((percent, reading))
-        reached = max(reached, current)
-    return out
+        used = reading.used_percent
+        whole = math.floor(used + 1e-9)
+        eligible = _eligible(reading)
+
+        # 1. An open candidate is cancelled, extended or confirmed.
+        if before is not None:
+            if whole < 1 and used < before.used_percent:
+                if eligible:
+                    lows.append(reading)
+                    if _sustained([low.captured_at for low in lows]):
+                        segment += 1
+                        credits.append(CycleCredit(segment, before, lows[0]))
+                        ceiling = max(ceiling, high)
+                        reached = 0
+                        high = max(low.used_percent for low in lows)
+                        level = reading
+                        before = None
+                continue
+            before = None
+
+        # 2. A fall to below 1%, far enough under the high, opens one.
+        if (eligible and level is not None and whole == 0
+                and used < level.used_percent
+                and high - used >= CREDIT_MIN_DROP_POINTS):
+            before, lows = level, [reading]
+            pending.clear()
+            continue
+
+        # 3. An ordinary reading. After a credit a value at or under the old
+        # high may be a stale replay, so its percents wait for support.
+        for percent in [p for p in pending if p > whole]:
+            del pending[percent]
+        trusted = segment == 0 or used > ceiling
+        for waiting in pending.values():
+            waiting.captures.append(reading.captured_at)
+        for percent in sorted(pending):
+            opening = pending[percent].opening
+            repeated = (reading.captured_at > opening.captured_at
+                        and used != opening.used_percent)
+            if not (trusted or repeated or _sustained(pending[percent].captures)):
+                break  # every higher percent waits with it
+            del pending[percent]
+            crossings.append(CycleCrossing(percent, opening, segment))
+            reached = percent
+            if eligible and _eligible(opening):
+                # Both readings support at least the lower of the two.
+                level = opening if opening.used_percent < used else reading
+                high = max(high, level.used_percent)
+        for percent in range(max([reached, *pending]) + 1, whole + 1):
+            if trusted:
+                crossings.append(CycleCrossing(percent, reading, segment))
+                reached = percent
+            else:
+                pending[percent] = _PendingPercent(reading, [reading.captured_at])
+        if eligible and whole <= reached:
+            level = reading
+            high = max(high, used)
+    return CycleProgress(tuple(crossings), tuple(credits))
 
 
 # ── per-consumer projections (amendment A1) ───────────────────────────────
@@ -2299,9 +2426,10 @@ def identity_blocks(conn, identity, as_of: dt.datetime,
 
 def identity_forecast(conn, status: IdentityStatus, as_of: dt.datetime,
                       ) -> "tuple[object, str | None]":
-    """``(forecast, withheld reason)`` (§6.9 ``forecast``): the unchanged
-    ``forecast_quota`` over the latest component's physical suffix after
-    its last gap longer than the freshness bound."""
+    """``(forecast, withheld reason)`` (§6.9 ``forecast``): ``forecast_quota``
+    over the latest component's physical suffix after its last gap longer
+    than the freshness bound. After a credit the pace starts at its first
+    lower reading, and only valid readings from there on count (#1256)."""
     import _lib_quota
     if status.state != Q.STATE_USABLE:
         return None, status.state
@@ -2315,26 +2443,26 @@ def identity_forecast(conn, status: IdentityStatus, as_of: dt.datetime,
         if c.lo_ms <= reset_ms <= c.hi_ms]
     if not current.credible:
         return None, RESET_AMBIGUOUS
-    bound = Q.stale_after_seconds(Q.BUCKETS[identity[2]][1])
-    profile_key, account_key, bucket_id = identity
-    suffix = []
-    later = None
-    for rid, captured, used, reset in conn.execute(
-            "SELECT receipt_id, captured_at_utc, used_percent, resets_at_utc "
-            "FROM antigravity_quota_readings WHERE profile_key = ? "
-            "AND account_key = ? AND bucket_id = ? AND state = 'usable' "
-            "AND reset_ms BETWEEN ? AND ? AND captured_at_utc <= ? "
-            "ORDER BY captured_at_utc DESC, receipt_id DESC",
-            (profile_key, account_key, bucket_id, current.lo_ms, current.hi_ms,
-             _ms(as_of))):
-        at = _parse_stored(captured)
-        if later is not None and (later - at).total_seconds() > bound:
+    cycle = as_cycle(conn, current, as_of)
+    readings, pace_start = cycle.readings, None
+    credits = cycle_progress(cycle).credits
+    if credits:
+        # The cycle's end can be later than one reading's own reset.
+        if as_of >= latest.raw_reset:
+            return None, CYCLE_ENDED
+        first = credits[-1].first
+        pace_start = first.captured_at
+        readings = [r for r in readings if _eligible(r)]
+        readings = readings[readings.index(first):]
+    bound = Q.stale_after_seconds(cycle.window_minutes)
+    for i in range(len(readings) - 1, 0, -1):
+        gap = readings[i].captured_at - readings[i - 1].captured_at
+        if gap.total_seconds() > bound:
+            readings = readings[i:]
             break
-        suffix.append(AntigravityReading(rid, at, float(used), _parse_stored(reset)))
-        later = at
-    suffix.reverse()
     return (_lib_quota.forecast_quota(
-        _observations(identity, current.end, suffix), as_of), None)
+        _observations(identity, cycle.end, readings), as_of,
+        pace_start=pace_start), None)
 
 
 def has_cycles(conn, identity, as_of: dt.datetime) -> bool:
@@ -2809,7 +2937,8 @@ def _leaf_statusline(args, read: _Read) -> int:
     return _emit(args, payload, rows)
 
 
-_WITHHELD_TEXT = {RESET_AMBIGUOUS: AMBIGUOUS_LINE, Q.NOT_APPLICABLE: NOT_APPLICABLE_LINE}
+_WITHHELD_TEXT = {RESET_AMBIGUOUS: AMBIGUOUS_LINE, Q.NOT_APPLICABLE: NOT_APPLICABLE_LINE,
+                  CYCLE_ENDED: "No reading for this cycle yet."}
 
 
 def _leaf_forecast(args, read: _Read) -> int:
@@ -2910,6 +3039,22 @@ _SELECTOR_TEXT = {
 }
 
 
+def _credits_wire(progress: CycleProgress, digits: "int | None" = None) -> "list[dict]":
+    """The ``credits`` list of both breakdowns, its percents rounded as the
+    surface rounds ``usedPercent``."""
+    def percent(value: float) -> float:
+        return value if digits is None else round(value, digits)
+
+    out = []
+    for credit in progress.credits:
+        prior = percent(credit.before.used_percent)
+        post = percent(credit.first.used_percent)
+        out.append({"creditedAt": _iso(credit.first.captured_at),
+                    "priorPercent": prior, "postPercent": post,
+                    "deltaPp": percent(post - prior)})
+    return out
+
+
 def _leaf_breakdown(args, read: _Read, reset_at) -> int:
     render = read.render
     candidates = [i for i in read.identities
@@ -2923,20 +3068,29 @@ def _leaf_breakdown(args, read: _Read, reset_at) -> int:
     selected = select_reset_cycle(read.conn, view.identity, read.as_of, reset_at)
     if isinstance(selected, SelectorError):
         raise _LeafError(f"{selected.code}: {_SELECTOR_TEXT[selected.code]}")
-    milestones = [{"percent": percent, "capturedAt": _iso(r.captured_at),
-                   "usedPercent": r.used_percent}
-                  for percent, r in breakdown_milestones(selected)]
+    progress = cycle_progress(selected)
+    milestones = [{"percent": c.percent, "capturedAt": _iso(c.reading.captured_at),
+                   "usedPercent": c.reading.used_percent,
+                   **({"segment": c.segment} if progress.credits else {})}
+                  for c in progress.crossings]
+    credits = _credits_wire(progress)
     payload = _payload(read.as_of, render.registry, render.account_key, read.state,
                        identity=render.identity_wire(view),
                        cycle={"resetAt": _iso(selected.anchor),
                               "nominalStartAt": _iso(selected.start),
                               "endsAt": _iso(selected.end),
                               "members": [_iso(m) for m in selected.members]},
-                       milestones=milestones)
+                       milestones=milestones,
+                       **({"credits": credits} if credits else {}))
     rows = [f"Antigravity quota breakdown · {render.label(view)}",
             f"reset {_iso(selected.anchor)}"]
-    rows.extend(f"{m['percent']:>3}%  {m['capturedAt']}  {m['usedPercent']:.1f}%"
-                for m in milestones)
+    lines = [f"{m['percent']:>3}%  {m['capturedAt']}  {m['usedPercent']:.1f}%"
+             for m in milestones]
+    for credit, wire in reversed(list(zip(progress.credits, credits))):
+        lines.insert(progress.credit_position(credit),
+                     f"⚡ CREDIT  {wire['priorPercent']:.1f}% → "
+                     f"{wire['postPercent']:.1f}%  {wire['creditedAt']}")
+    rows.extend(lines)
     if not milestones:
         rows.append("No percent milestones.")
     return _emit(args, payload, rows)
@@ -2970,3 +3124,514 @@ def cmd_antigravity_quota(args) -> int:
         return 2
     eprint("cctally antigravity quota: unknown leaf")
     return 2
+
+
+# ── `agy usage --json` capture (App/IDE hooks + `--sync`) ─────────────────
+
+#: Test-patchable command runner for `agy --log-file /dev/null <args>`.
+def _run_agy_command(args: "list[str]", *, timeout_s: float) -> "tuple[int, bytes, bytes]":
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["agy", "--log-file", "/dev/null", *args],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_s)
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return -1, b"", b"agy not found"
+    except subprocess.TimeoutExpired:
+        return -2, b"", b"agy timed out"
+    except OSError as exc:
+        return -3, b"", str(exc).encode("utf-8", errors="replace")
+
+
+@dataclasses.dataclass
+class CliUsageCaptureResult:
+    status: str  # captured | unchanged | throttled | busy | refused | agy_missing | agy_failed | malformed | error
+    receipt_id: "str | None" = None
+    reason: "str | None" = None
+
+
+def capture_antigravity_cli_usage(
+    data_dir, *, home=None, skip_unchanged: bool = True, settle: bool = True,
+    registration_id: str = "cli-usage", wait_lock_s: float = 0.0,
+) -> CliUsageCaptureResult:
+    """Capture current Antigravity quota via ``agy usage --json`` (+ ``agy
+    login --status`` for account identity) and fold a standard v1 receipt into
+    the journal and ``stats.db``.
+
+    Used both by the detached App/IDE hook worker (``skip_unchanged=True``,
+    ``wait_lock_s=0.0``) and on-demand ``--sync`` (``skip_unchanged=False``,
+    ``settle=False``, ``wait_lock_s=5.0``).
+    """
+    data_dir = pathlib.Path(os.fspath(data_dir))
+    home_path = pathlib.Path(os.fspath(home)) if home is not None else pathlib.Path.home()
+    if P.writer_refused(data_dir, os.environ, home_path):
+        return CliUsageCaptureResult("refused", reason="protected_root")
+    if not data_dir.is_dir():
+        data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    base = P.ensure_state_dir(data_dir)
+    lock_fd = P.open_lock(base / P.HOOK_USAGE_LOCK)
+    try:
+        if wait_lock_s > 0:
+            if not P.flock_wait(lock_fd, exclusive=True, timeout_s=wait_lock_s):
+                return CliUsageCaptureResult("busy", reason="capture_lock_busy")
+        else:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, InterruptedError):
+                return CliUsageCaptureResult("busy", reason="capture_lock_busy")
+        if skip_unchanged:
+            if not P.hook_throttle_due(data_dir):
+                return CliUsageCaptureResult("throttled")
+            P.touch_hook_throttle(data_dir)
+
+        rc_login, login_out, _ = _run_agy_command(["login", "--status"], timeout_s=5.0)
+        email = Q.parse_login_status_email(login_out) if rc_login == 0 else None
+        rc_usage, usage_out, usage_err = _run_agy_command(["usage", "--json"], timeout_s=12.0)
+        if rc_usage == -1:
+            return CliUsageCaptureResult("agy_missing", reason="agy executable not found")
+        if rc_usage != 0:
+            detail = usage_err.decode("utf-8", errors="replace").strip() or f"exit {rc_usage}"
+            return CliUsageCaptureResult("agy_failed", reason=detail)
+
+        now = time.time()
+        captured = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        captured = captured.replace(microsecond=captured.microsecond // 1000 * 1000)
+        frame = Q.normalize_usage_json(usage_out, captured, email=email)
+        if frame.frame_state != "ok":
+            return CliUsageCaptureResult("malformed", reason=frame.frame_state)
+
+        from _lib_accounts import account_key as _account_key
+        acct_key = _account_key("antigravity", frame.email) if frame.email else Q.UNATTRIBUTED
+        cli_root = P.cli_root(home_path)
+        pkey = Q.profile_key(cli_root)
+        config = P.read_json_file(data_dir / P.CONFIG)
+        gates = Q.alert_gates(config)
+        rules = Q.extract_alert_rules(config)
+        reg = registration_id if Q.REGISTRATION_RE.fullmatch(registration_id) else "cli-usage"
+        receipt = Q.build_receipt(
+            frame, registration_id=reg, profile_key=pkey,
+            account_key=acct_key, alert_gates=gates, alert_rules=rules,
+            captured_at=captured, nonce=os.urandom(16).hex())
+        if not Q.validate_receipt(receipt):
+            return CliUsageCaptureResult("malformed", reason="invalid_receipt")
+
+        digest = Q.frame_digest(receipt)
+        slot = Q.slot_of(captured.timestamp())
+        last_path = base / P.LAST / (pkey + ".json")
+        last_lock = P.open_lock(base / P.LAST / (pkey + ".lock"))
+        try:
+            got_last = P.flock_wait(last_lock, exclusive=True, timeout_s=0.5)
+            if skip_unchanged and got_last:
+                last = P.read_json_file(last_path)
+                if isinstance(last, dict) and last.get("digest") == digest:
+                    return CliUsageCaptureResult("unchanged")
+        finally:
+            os.close(last_lock)
+
+        lease = P.open_lock(base / P.QUOTA_LEASE)
+        try:
+            if not P.flock_wait(lease, exclusive=True, timeout_s=5.0):
+                return CliUsageCaptureResult("busy", reason="quota_lease_busy")
+            import _cctally_journal as jr
+            import _lib_journal as jl
+            end = _coord(jr.append_records([jl.make_antigravity_receipt_obs(receipt)]))
+            budget = _budget_configured(data_dir)
+
+            def advance(state):
+                current = _coord(state.get("appended_through"))
+                if end is not None and (current is None or end > current):
+                    state["appended_through"] = list(end)
+                if budget:
+                    state["budget_request"] = int(state.get("budget_request") or 0) + 1
+                return state
+
+            _update_state(data_dir, advance)
+            deadline_mono = time.monotonic() + 10.0
+            applied, _fold_block = _fold(deadline_mono)
+            last_lock2 = P.open_lock(base / P.LAST / (pkey + ".lock"))
+            try:
+                if P.flock_wait(last_lock2, exclusive=True, timeout_s=0.5):
+                    P.atomic_write_json(last_path, {"digest": digest, "slot": slot})
+            finally:
+                os.close(last_lock2)
+            if settle and applied is not None:
+                import _cctally_core as core
+                state = P.read_state(data_dir)
+                appended_through = _coord(state.get("appended_through"))
+                settled = _coord(state.get("settled_through"))
+                covered = appended_through is None or applied >= appended_through
+                if covered and (settled is None or applied > settled):
+                    conn = core.open_db()
+                    try:
+                        candidates = _settle_candidates(conn, settled, applied)
+                        settle_quota(conn, data_dir, candidates,
+                                     now=dt.datetime.now(dt.timezone.utc))
+                    finally:
+                        conn.close()
+        finally:
+            os.close(lease)
+        return CliUsageCaptureResult("captured", receipt_id=receipt["receipt_id"])
+    except Exception as exc:  # noqa: BLE001
+        return CliUsageCaptureResult("error", reason=f"{type(exc).__name__}: {exc}")
+    finally:
+        os.close(lock_fd)
+
+
+def usage_capture_main(argv: "list[str]") -> int:
+    """Entry point for the detached ``_antigravity-usage-capture`` worker."""
+    import _cctally_core as core
+    registration = "cli-usage"
+    idx = 0
+    while idx < len(argv):
+        if argv[idx] == "--registration" and idx + 1 < len(argv):
+            registration = argv[idx + 1]
+            idx += 2
+        elif argv[idx].startswith("--registration="):
+            registration = argv[idx].split("=", 1)[1]
+            idx += 1
+        else:
+            idx += 1
+    capture_antigravity_cli_usage(
+        core.APP_DIR, skip_unchanged=True, settle=True,
+        registration_id=registration, wait_lock_s=0.0)
+    return 0
+
+
+# ── `cctally antigravity percent-breakdown` ───────────────────────────────
+
+_COST_WITHHELD_MESSAGES = {
+    "third_party_pricing_unverified": (
+        "Cost is withheld for third-party buckets (third-party token relations "
+        "are not yet verified)."
+    ),
+    "multiple_accounts_spend_unattributed": (
+        "Cost is withheld because more than one Antigravity account is recorded "
+        "and local Antigravity spend is not attributed to an account."
+    ),
+    "accounting_unavailable": (
+        "Cost is withheld because Antigravity accounting is unavailable "
+        "(migration 059_antigravity_accounting not applied)."
+    ),
+}
+
+
+def _classify_antigravity_observation_gaps(
+    crossings: "tuple[CycleCrossing, ...]", *, cost_available: bool,
+):
+    """Build an ``ObservationGapDisclosure`` for Antigravity milestones.
+
+    Consecutive integer percents recorded from the same ``receipt_id`` came
+    from one observation, so thresholds after the first in that run have no
+    separable marginal cost (``observation_gap``). A run stays inside one
+    segment, and one that opens a segment has no previous crossing to measure
+    from.
+    """
+    import _cctally_percent_breakdown as pb
+    runs = []
+    withheld = set()
+    start = 0
+    n = len(crossings)
+    for pos in range(1, n + 1):
+        continues = (
+            pos < n
+            and crossings[pos].segment == crossings[pos - 1].segment
+            and crossings[pos].reading.receipt_id == crossings[pos - 1].reading.receipt_id
+            and crossings[pos].percent == crossings[pos - 1].percent + 1
+        )
+        if continues:
+            continue
+        if pos - start >= 2:
+            first = crossings[start]
+            prev_iso = (_iso(crossings[start - 1].reading.captured_at)
+                        if start > 0 and crossings[start - 1].segment == first.segment
+                        else None)
+            indexes = tuple(range(start, pos))
+            runs.append(pb.ObservationGapRun(
+                first_threshold=first.percent,
+                last_threshold=crossings[pos - 1].percent,
+                captured_at_utc=_iso(first.reading.captured_at),
+                previous_captured_at_utc=prev_iso,
+                indexes=indexes,
+            ))
+            if cost_available:
+                withheld.update(range(start + 1, pos))
+        start = pos
+    return pb.ObservationGapDisclosure(runs=tuple(runs), withheld_indexes=frozenset(withheld))
+
+
+def _sibling_5h_map(conn, identity: "tuple[str, str, str]",
+                    receipt_ids: "list[str]") -> "dict[str, float]":
+    """Map ``receipt_id -> 5h used_percent`` for the sibling 5h bucket in the
+    same captured frame, or empty dict for non-weekly buckets."""
+    profile_key, account_key, bucket_id = identity
+    sibling = Q.SIBLING_5H_BUCKET.get(bucket_id)
+    if sibling is None or not receipt_ids:
+        return {}
+    unique = sorted(set(receipt_ids))
+    out: "dict[str, float]" = {}
+    for start in range(0, len(unique), 400):
+        chunk = unique[start:start + 400]
+        marks = ",".join("?" * len(chunk))
+        for rid, used in conn.execute(
+                "SELECT receipt_id, used_percent FROM antigravity_quota_readings "
+                "WHERE profile_key = ? AND account_key = ? AND bucket_id = ? "
+                f"AND state = 'usable' AND receipt_id IN ({marks})",
+                (profile_key, account_key, sibling, *chunk)):
+            out[str(rid)] = float(used)
+    return out
+
+
+def _antigravity_cycle_priced_attempts(
+    range_start: dt.datetime, range_end: dt.datetime, *, do_sync: bool,
+):
+    """Return ``(sorted_priced_events, coverage, totals, withheld_reason)``
+    where ``sorted_priced_events`` is ``[(timestamp_utc, nano_usd), ...]``."""
+    import _cctally_antigravity_ingest as ingest
+    import _lib_antigravity_report as ag_report
+    try:
+        read = ingest.get_antigravity_entries(
+            range_start, range_end, skip_sync=not do_sync)
+    except ingest.AntigravityUnavailable:
+        return [], None, None, "accounting_unavailable"
+    try:
+        coverage = ag_report.antigravity_coverage(
+            read.conn_snapshot, read.selection, (range_start, range_end),
+            sync=read.sync, offline=not do_sync, attempts=read.attempts,
+            discovery=read.discovery)
+        measured = ag_report.measure_attempts(read.attempts)
+    finally:
+        read.close()
+    totals = ag_report.Aggregate(key="cycle")
+    events: "list[tuple[dt.datetime, int]]" = []
+    for row, measures, price in measured:
+        totals.add(row, measures, price)
+        if price.nano_usd is not None and row.timestamp_utc:
+            events.append((ag_report._instant(row.timestamp_utc), int(price.nano_usd)))
+    events.sort(key=lambda pair: pair[0])
+    return events, coverage, totals, None
+
+
+def cmd_antigravity_percent_breakdown(args) -> int:
+    """Render one Antigravity quota cycle in the canonical percent-breakdown
+    table design (matching `cctally percent-breakdown` and `cctally codex
+    percent-breakdown`)."""
+    import _cctally_core as core
+    import _cctally_percent_breakdown as pb
+    import _cctally_quota as CQ
+    import _cctally_store_access as store_access
+    import _lib_antigravity_report as ag_report
+    from _lib_json_envelope import stamp_schema_version
+
+    c = _cctally()
+    bucket_id = getattr(args, "bucket", None) or "gemini-weekly"
+    reset_value = getattr(args, "reset_at", None)
+    do_sync = bool(getattr(args, "sync", False))
+    try:
+        reset_at = CQ._parse_reset_at(reset_value) if reset_value is not None else None
+    except CQ.QuotaCLIError as exc:
+        core.eprint(f"cctally antigravity percent-breakdown: {exc}")
+        return 2
+
+    data_dir = core.APP_DIR
+    if do_sync:
+        cap = capture_antigravity_cli_usage(
+            data_dir, skip_unchanged=False, settle=False, wait_lock_s=5.0)
+        if cap.status not in ("captured", "unchanged"):
+            core.eprint(
+                f"cctally antigravity percent-breakdown: --sync could not capture "
+                f"live quota via `agy usage --json` ({cap.status}"
+                + (f": {cap.reason}" if cap.reason else "") + ")."
+            )
+            return 3
+    cli_drain(data_dir, wait_s=2.0)
+
+    account_key, acct_exit = c.resolve_account_filter(args, "antigravity")
+    if acct_exit is not None:
+        return acct_exit
+    as_of = core._command_as_of()
+
+    with store_access.command_session("stats") as session:
+        conn = session.conn
+        population = quota_population(conn, as_of)
+        registry = _load_registry(conn)
+        render = _Render(population, registry, account_key)
+        identities = quota_identities(
+            population, profile=getattr(args, "profile", None),
+            bucket=bucket_id, account=account_key)
+
+        matched: "list[tuple[QuotaIdentity, AntigravityCycle]]" = []
+        retained_candidates: "list[str]" = []
+        if reset_at is not None:
+            for ident in identities:
+                if not has_cycles(conn, ident.identity, as_of):
+                    continue
+                sel = select_reset_cycle(conn, ident.identity, as_of, reset_at)
+                if isinstance(sel, AntigravityCycle):
+                    matched.append((ident, sel))
+                else:
+                    for comp in antigravity_components(conn, ident.identity, as_of, newest=3):
+                        if comp.credible:
+                            retained_candidates.append(
+                                f"  {render.label(ident)}  reset {_iso(comp.anchor)}  "
+                                f"profile {ident.profile_key[:8]}  "
+                                f"account {registry.selector(ident.account_key)}"
+                            )
+        else:
+            for ident in identities:
+                comps = antigravity_components(conn, ident.identity, as_of)
+                live = [comp for comp in comps if comp.credible and comp.end > as_of]
+                if live:
+                    matched.append((ident, as_cycle(conn, live[-1], as_of)))
+                else:
+                    for comp in comps[-2:]:
+                        if comp.credible:
+                            retained_candidates.append(
+                                f"  {render.label(ident)}  reset {_iso(comp.anchor)}  "
+                                f"profile {ident.profile_key[:8]}  "
+                                f"account {registry.selector(ident.account_key)}"
+                            )
+
+        if len(matched) != 1:
+            if not matched:
+                if retained_candidates:
+                    msg = (
+                        f"no active {bucket_id} quota cycle matches; pass --reset-at "
+                        "for retained history or --sync to capture current quota:\n"
+                        + "\n".join(retained_candidates)
+                    )
+                else:
+                    msg = (
+                        f"no {bucket_id} quota cycle recorded yet; run "
+                        "`cctally antigravity percent-breakdown --sync` or install "
+                        "`cctally setup --antigravity` / `cctally setup --antigravity-hooks`."
+                    )
+            else:
+                cand = "\n".join(
+                    f"  {render.label(i)}  reset {_iso(cy.anchor)}  "
+                    f"profile {i.profile_key[:8]}  account {registry.selector(i.account_key)}"
+                    for i, cy in matched
+                )
+                msg = (
+                    f"percent-breakdown matches multiple {bucket_id} cycles; "
+                    f"narrow with --profile or --account:\n{cand}"
+                )
+            core.eprint(f"cctally antigravity percent-breakdown: {msg}")
+            return 2
+
+        selected_ident, selected_cycle = matched[0]
+        progress = cycle_progress(selected_cycle)
+        sibling_5h = _sibling_5h_map(
+            conn, selected_ident.identity,
+            [crossing.reading.receipt_id for crossing in progress.crossings])
+        real_accounts = [a for a in population.accounts if a != Q.UNATTRIBUTED]
+
+    # Cost correlation (outside stats session).
+    pool_id = selected_ident.pool_id
+    cost_withheld_reason: "str | None" = None
+    priced_events: "list[tuple[dt.datetime, int]]" = []
+    coverage = None
+    totals = None
+    cycle_start = selected_cycle.start.astimezone(dt.timezone.utc)
+    cycle_end = selected_cycle.anchor.astimezone(dt.timezone.utc)
+    range_end = min(as_of, selected_cycle.end).astimezone(dt.timezone.utc)
+    if pool_id == "third-party":
+        cost_withheld_reason = "third_party_pricing_unverified"
+    elif len(real_accounts) > 1:
+        cost_withheld_reason = "multiple_accounts_spend_unattributed"
+    else:
+        priced_events, coverage, totals, cost_withheld_reason = (
+            _antigravity_cycle_priced_attempts(cycle_start, range_end, do_sync=do_sync)
+        )
+
+    cost_available = cost_withheld_reason is None
+    gap_disclosure = _classify_antigravity_observation_gaps(
+        progress.crossings, cost_available=cost_available)
+
+    milestone_list: "list[dict[str, object]]" = []
+    ev_idx = 0
+    running_nano = 0
+    prev_cum_usd: "float | None" = None
+    prev_segment: "int | None" = None
+    for idx, crossing in enumerate(progress.crossings):
+        reading = crossing.reading
+        if crossing.segment != prev_segment:
+            # Neither edge of a credit gives a true interval, so the first
+            # crossing after one has no marginal cost.
+            prev_cum_usd, prev_segment = None, crossing.segment
+        while ev_idx < len(priced_events) and priced_events[ev_idx][0] <= reading.captured_at:
+            running_nano += priced_events[ev_idx][1]
+            ev_idx += 1
+        cum_usd: "float | None" = None
+        marg_usd: "float | None" = None
+        if cost_available:
+            cum_usd = round(running_nano / 1_000_000_000, 9)
+            if idx not in gap_disclosure.withheld_indexes and prev_cum_usd is not None:
+                marg_usd = round(cum_usd - prev_cum_usd, 9)
+            prev_cum_usd = cum_usd
+        five_h = sibling_5h.get(reading.receipt_id)
+        entry: "dict[str, object]" = {
+            "percentThreshold": crossing.percent,
+            "cumulativeCostUSD": cum_usd,
+            "marginalCostUSD": marg_usd,
+            "capturedAt": _iso(reading.captured_at),
+            "usedPercent": round(float(reading.used_percent), 4),
+            "fiveHourPercentAtCrossing": round(five_h, 1) if five_h is not None else None,
+        }
+        if idx in gap_disclosure.withheld_indexes:
+            entry["marginalCostWithheldCause"] = pb.OBSERVATION_GAP_CAUSE
+        if progress.credits:
+            entry["segment"] = crossing.segment
+        milestone_list.append(entry)
+    credits = _credits_wire(progress, digits=4)
+
+    week_start_date = cycle_start.date().isoformat()
+    week_end_date = (cycle_end - dt.timedelta(microseconds=1)).date().isoformat()
+    output: "dict[str, object]" = {
+        "source": "antigravity",
+        "identity": render.identity_wire(selected_ident),
+        "weekStartDate": week_start_date,
+        "weekEndDate": week_end_date,
+        "weekStartAt": _iso(cycle_start),
+        "weekEndAt": _iso(cycle_end),
+        "costBasis": ag_report.PRICE_BASIS if cost_available else None,
+        "costWithheldReason": cost_withheld_reason,
+        "milestones": milestone_list,
+        **({"credits": credits} if credits else {}),
+        "generatedAt": _iso(as_of),
+    }
+    if account_key is not None:
+        output["accountKey"] = account_key
+        output["accountLabel"] = registry.label(account_key)
+
+    if getattr(args, "json", False):
+        print(json.dumps(stamp_schema_version(output), indent=2))
+        return 0
+
+    config = c._load_claude_config_for_args(args)
+    tz = c.resolve_display_tz(args, config)
+    print(f"Antigravity · {render.label(selected_ident)}")
+    print(c._render_percent_breakdown_terminal(
+        week_start_date=week_start_date,
+        week_end_date=week_end_date,
+        display_start_iso=output["weekStartAt"],
+        display_end_iso=output["weekEndAt"],
+        milestone_list=milestone_list,
+        tz=tz,
+        empty_message="No percent milestones recorded for this cycle.",
+        gap_disclosure=gap_disclosure,
+        credits=[pb.CreditRow(progress.credit_position(credit), wire["deltaPp"],
+                              wire["creditedAt"])
+                 for credit, wire in zip(progress.credits, credits)],
+    ))
+    print()
+    if cost_withheld_reason is not None:
+        print(_COST_WITHHELD_MESSAGES.get(cost_withheld_reason, cost_withheld_reason))
+    else:
+        print(ag_report.PRICE_BASIS_LINE)
+        print(ag_report.LOWER_BOUND_LINE + " Credit overages are not visible locally.")
+        if coverage is not None and totals is not None:
+            for line in ag_report.footer_lines(coverage, totals, tz=tz):
+                if line != ag_report.LOWER_BOUND_LINE:
+                    print(line)
+    return 0

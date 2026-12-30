@@ -33,6 +33,7 @@
   --accent-indigo: #818cf8;
   --accent-teal: #2dd4bf;          /* spec 2026-05-21 §1 — 11th panel */
   --accent-codex: #10a37f;   /* Codex (OpenAI) brand — dedicated card accent */
+  --accent-antigravity: #22d3ee;   /* Antigravity's identity colour (#1146) */
   --chip-sonnet: #1f6d3a;
   --chip-opus:   #6d28d9;
   --chip-haiku:  #1d4ed8;
@@ -184,13 +185,13 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   border: 1px solid var(--accent-blue);
   border-radius: var(--radius-sm);
   background: var(--panel-bg);
-  padding: 12px 18px;
+  padding: 12px var(--space-4);
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  /* Keep enough desktop slack for live status copy (for example 59s -> 1m)
-     to change without moving the action cluster onto a second row. */
-  gap: 12px;
+  /* Between rows, then between parts. The parts share a tight width budget
+     (#1259, at .source-seg). */
+  gap: 12px var(--space-2);
   margin-bottom: 16px;
 }
 .topbar .stat { display: flex; align-items: center; gap: 8px; font-size: var(--fs-body); color: var(--text-dim); white-space: nowrap; }
@@ -218,11 +219,10 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   margin-left: auto;
   display: flex;
   align-items: center;
-  /* 10px gives the .doctor-chip / .basket-chip pills breathing room
-     against the .topbar-sync icon cluster (4px crowded the rounded
-     pill border into the refresh arrow). Also brings the mobile
-     thumb-tap buttons closer to the 8pt HIG minimum. */
-  gap: 10px;
+  /* Breathing room between the .doctor-chip / .basket-chip pills and the
+     .topbar-sync icon cluster: 4px crowded the rounded pill border into the
+     refresh arrow. Phones set their own gap. */
+  gap: var(--space-2);
 }
 /* S7 HDR-1: desktop Settings/Help discovery — a compact, borderless icon
    button matching the adjacent .topbar-sync affordance. Scoped to the
@@ -629,6 +629,37 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   font-weight: 700;
 }
 
+/* #1146 — Antigravity's hero. Two peer pools per account identity, each with
+   its own week, 5-hour line and reset. */
+.hu-set {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-3);
+  align-items: start;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.hu-set-name {
+  grid-column: 1 / -1;
+  font-size: var(--fs-meta);
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+/* A reason where a support figure would be: it wraps, and reads as absent. */
+.hero-support .sup-v.hu-absent { color: var(--text-dim); font-size: var(--fs-meta); font-weight: 600; white-space: normal; text-align: right; }
+.hu-five-hour span { white-space: nowrap; }
+.hs-qualifier { font-size: var(--fs-meta); color: var(--text-dim); }
+.hs-note { line-height: 1.4; }
+/* Its place in the All hero: below the two full-size providers, and smaller. */
+.hu-block--antigravity { flex: 1 1 100%; gap: var(--space-1); }
+.hu-pools { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); }
+.hu-pools-name { flex-basis: 100%; font-size: var(--fs-meta); color: var(--text-dim); }
+.hu-pool { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); min-width: 0; }
+.hu-pool-name { font-size: var(--fs-meta); color: var(--text-dim); }
+.hu-pool-num { font-size: var(--fs-kpi); font-weight: 700; line-height: 1; color: var(--text); }
+.hu-pool-num.is-blank { color: var(--text-dim); }
+.hero-usage .hu-pool > .hu-reset { flex-basis: auto; margin-top: 0; }
+
 /* support zone — Forecast @ reset · $/1% vs last week · Snapshot age. */
 .hero-support {
   display: flex;
@@ -996,7 +1027,8 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   padding: 8px 14px;
   border-top: 1px solid var(--border-soft);
 }
-.doctor-modal__check p { margin: 0 0 4px; }
+/* A summary can name a folder: a long path has no place to break. */
+.doctor-modal__check p { margin: 0 0 4px; overflow-wrap: anywhere; }
 .doctor-modal__check--ok   .doctor-modal__glyph { color: var(--accent-green); }
 .doctor-modal__check--warn .doctor-modal__glyph { color: var(--accent-amber); }
 .doctor-modal__check--fail .doctor-modal__glyph { color: var(--accent-red); }
@@ -2221,6 +2253,11 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
   gap: var(--space-4);
   align-items: start;
 }
+/* #1146 — Antigravity's name is the widest in All's provider column; without
+   this the last column of the Weekly table is cut. */
+@media (min-width: 1025px) {
+  .period-two-pane:has(.history-table--sourced .source-chip--antigravity) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+}
 /* Table pane is a scroll container so Weekly's ≤6 columns scroll within the
    pane instead of blowing out the modal (Codex finding 2). */
 .period-table-pane { min-width: 0; overflow-x: auto; }
@@ -2402,6 +2439,10 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
 .m-pill.accent-purple  { background: color-mix(in srgb, var(--accent-purple) 18%, transparent); color: var(--accent-purple);  border-color: color-mix(in srgb, var(--accent-purple) 35%, transparent); }
 .m-pill.accent-blue    { background: color-mix(in srgb, var(--accent-blue) 14%, transparent);  color: var(--accent-blue);    border-color: color-mix(in srgb, var(--accent-blue) 30%, transparent); }
 .m-pill.accent-red     { background: color-mix(in srgb, var(--accent-red) 14%, transparent);   color: var(--accent-red);     border-color: color-mix(in srgb, var(--accent-red) 30%, transparent); }
+/* #1252 — buttons only: the Codex cycle section's labels wear this class too and
+   stay neutral on purpose (#498). Without a rule, a button falls back to the
+   browser's own white or grey. */
+button.m-pill.accent-orange { background: color-mix(in srgb, var(--accent-orange) 14%, transparent); color: var(--accent-orange); border-color: color-mix(in srgb, var(--accent-orange) 30%, transparent); }
 
 /* Chipstrip — horizontal flex row of pills / chips. */
 .m-chipstrip {
@@ -2546,6 +2587,10 @@ button.mcw-weeknav-btn:disabled, button.mcw-blocknav-btn:disabled {
 }
 .mcw-table .m-marginal { color: var(--accent-amber); font-family: var(--font-mono); }
 .mcw-table .m-fh       { color: var(--accent-blue);  font-size: var(--fs-eyebrow); font-family: var(--font-mono); }
+/* #961 — the qualifier of a 5h percentage whose reading a later credit
+   retired. */
+.mcw-table .m-fh-retired { color: var(--text-dim); font-size: var(--fs-eyebrow); font-family: var(--font-mono); }
+.mcw-table .m-fh-retired.effective { display: block; }
 .mcw-table td.d        { color: var(--text-dim); font-family: var(--font-mono); font-size: var(--fs-eyebrow); }
 
 /* =========================================================================
@@ -3029,6 +3074,13 @@ button.mcw-weeknav-btn:disabled, button.mcw-blocknav-btn:disabled {
   font-size: var(--fs-meta);
   line-height: 1.45;
 }
+/* #1168 — the shown block no longer matches the listing it was opened from. */
+.mblock-stale-note {
+  margin: 0 2px 12px;
+  color: var(--accent-amber);
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+}
 /* #769 S2: names which body of evidence the block modal is showing when the
    headline comes from retained facts and the chart from the current cache. */
 .mblock-timeline-note {
@@ -3297,6 +3349,23 @@ mark.current {
   .topbar-sync .sync-chip {
     min-width: calc(14ch + 12px);
   }
+}
+/* #1146 — what a check of the Antigravity store came to, for a few seconds. It
+   lies below the button and over the page: in the row it would wrap the header
+   and move everything under it. */
+.topbar-sync { position: relative; }
+.topbar-sync .sync-chip.sync-chip--note {
+  position: absolute;
+  z-index: 60;
+  top: calc(100% + 8px);
+  right: 0;
+  width: max-content;
+  max-width: min(420px, calc(100vw - 48px));
+  padding: 6px 10px;
+  text-align: left;
+  background: var(--panel-bg-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
 }
 @keyframes sync-pulse { 0%, 100% { opacity: 0.6 } 50% { opacity: 1 } }
 
@@ -4493,8 +4562,10 @@ mark.current {
    brighten it when the host is hovered so it advertises drag-reorder. */
 .panel-host:hover .panel-grip { color: var(--text); }
 
-/* Onboarding toast */
-.onboarding-toast {
+/* Onboarding toast, and the notice about new model prices (#1185), which has
+   its place and style and never shows beside it. */
+.onboarding-toast,
+.pricing-notice {
   position: fixed;
   bottom: 16px;
   right: 16px;
@@ -4520,9 +4591,12 @@ mark.current {
 }
 /* #855 — author display rules outrank the user-agent [hidden] rule. Keep the
    mounted node/timer contract from #207 D8 while removing its physical box. */
-.onboarding-toast[hidden] { display: none; }
-.onboarding-toast-msg { flex: 1; line-height: 1.35; }
-.onboarding-toast-dismiss {
+.onboarding-toast[hidden],
+.pricing-notice[hidden] { display: none; }
+.onboarding-toast-msg,
+.pricing-notice-msg { flex: 1; line-height: 1.35; }
+.onboarding-toast-dismiss,
+.pricing-notice-dismiss {
   background: transparent;
   border: 0;
   color: var(--text-dim);
@@ -4531,7 +4605,22 @@ mark.current {
   line-height: 1;
   padding: 0 4px;
 }
-.onboarding-toast-dismiss:hover { color: var(--text); }
+.onboarding-toast-dismiss:hover,
+.pricing-notice-dismiss:hover { color: var(--text); }
+.pricing-notice-dismiss:focus-visible {
+  outline: 2px solid var(--accent-indigo);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+@media (pointer: coarse), (max-width: 640px) {
+  /* The notice stays until it is dismissed, so its button gets a full touch
+     target; the margins take the padding back. */
+  .pricing-notice-dismiss {
+    min-width: 44px;
+    min-height: 44px;
+    margin: -8px -10px -8px -4px;
+  }
+}
 
 /* Reduced motion: skip the box-shadow transition; FLIP and drop-settle
    animations are gated JS-side. */
@@ -5580,6 +5669,11 @@ mark.current {
     align-items: end;
   }
   .hero-usage .hu-reset { grid-column: 1 / -1; }
+  /* #1146 — Antigravity's two pools are peers, so they stack like All's. */
+  .hero-usage .hu-set { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
+  .hu-block--antigravity { grid-column: 1 / -1; }
+  .hu-pools { flex-direction: column; }
+  .hero-support .sup-v.hu-absent { font-size: var(--fs-eyebrow); text-align: left; }
   /* #556 S1 QA P0 — the template above describes ONE primary block beside one
      small secondary metric: `fit-content(110px)` pins the first column at the
      width a 34px one-decimal percentage needs, and the 5-hour metric that
@@ -5698,12 +5792,20 @@ mark.current {
     height: 274px;
     max-height: 274px;
   }
+  /* #1146 — a note about a window without a row, one per pool and account,
+     takes its own lines: the card grows by them and the rows keep the height
+     of the Antigravity card. */
+  .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed:has(> .ag-note):has(> .panel-body) {
+    height: auto;
+    max-height: none;
+  }
   .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed .panel-body {
     max-height: none;
     min-height: 0;
     overflow-y: auto;
     scrollbar-gutter: stable;
   }
+  .dash-grid[data-board-mode="stack"] #panel-blocks.blocks-collapsed:has(> .ag-note) .panel-body { max-height: 85px; }
   /* A retained cue adds one more badge to the phone-width row. Give the
      timestamp its own line and keep the cost in a separate grid column, so
      neither the active badge nor the amount can overlap when space is tight. */
@@ -5898,6 +6000,16 @@ mark.current {
   }
   .topbar .topbar-condensed .topbar-condensed-pct { color: var(--text); font-weight: 700; }
   .topbar .topbar-condensed .topbar-condensed-sep { color: var(--text-faint); }
+  /* #1146 — two pools beside three buttons: one above the other, or the second
+     is cut on a small phone. */
+  .topbar .topbar-condensed[data-source='antigravity'] {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    line-height: 1.35;
+    font-size: clamp(11px, 3.3vw, 12px);
+  }
+  .topbar .topbar-condensed[data-source='antigravity'] .topbar-condensed-sep { display: none; }
 
   /* Icon buttons revealed on phones. Wrapper-level layout (flex,
      margin-left: auto, etc.) is set unconditionally at desktop scope. */
@@ -5950,7 +6062,7 @@ mark.current {
      tree so aria-live announcements ("✓ updated", "⚠ sync failed")
      reach screen readers. Sighted mobile users see the icon-only
      feedback (spin / color flash). Standard sr-only pattern. */
-  .topbar-sync .sync-chip:not(.sync-upgrade),
+  .topbar-sync .sync-chip:not(.sync-upgrade):not(.sync-chip--note),
   .topbar.is-scrolled .sync-upgrade-label {
     position: absolute;
     width: 1px; height: 1px;
@@ -5966,7 +6078,6 @@ mark.current {
      (mirrors the .topbar-sync:has(...) icon-state pattern). Fresh shows no
      dot (calm); aging→amber, stale→red. Decorative (::after → aria-hidden);
      the sr-only chip text still carries the accessible name via aria-live. */
-  .topbar-sync { position: relative; }
   .topbar-sync:has(.sync-chip--aging)::after,
   .topbar-sync:has(.sync-chip--stale)::after {
     content: '';
@@ -5979,6 +6090,11 @@ mark.current {
   }
   .topbar-sync:has(.sync-chip--aging)::after { background: var(--accent-amber); }
   .topbar-sync:has(.sync-chip--stale)::after { background: var(--accent-red); }
+  /* #1146 — the row wraps, so the button can stand anywhere in it: the note
+     spans the header instead. The age dot steps aside while it shows. */
+  .topbar-sync:has(.sync-chip--note) { position: static; }
+  .topbar-sync:has(.sync-chip--note)::after { display: none; }
+  .topbar-sync .sync-chip.sync-chip--note { top: calc(100% + 4px); right: 8px; }
 
   /* Modal → full-screen bottom sheet. Slides up; uses 100dvh so iOS
      Safari's collapsing URL bar doesn't clip the bottom on first
@@ -6051,7 +6167,7 @@ mark.current {
      Current Usage; hiding it here predates #933 and is kept with its e2e. On
      wider viewports the toast is still displayed, now beneath the dialog's
      backdrop, by #933's general rule (see .onboarding-toast). */
-  body:has(.current-usage-modal) .onboarding-toast { display: none; }
+  body:has(.current-usage-modal) :is(.onboarding-toast, .pricing-notice) { display: none; }
   .modal-header .share-icon,
   .modal-header .provider-section-status,
   .modal-header .modal-close { flex-shrink: 0; }
@@ -6130,6 +6246,9 @@ mark.current {
   .history-table--weekly td.num:nth-child(5) {
     display: none;
   }
+  /* The provider column of All moves each of those one place along. */
+  .history-table--weekly.history-table--sourced td.num:nth-child(4) { display: block; font-weight: 700; }
+  .history-table--weekly.history-table--sourced td.num:nth-child(6) { display: none; }
   /* Δ — last column. Render under the cost on the right. */
   .history-table td.num:last-child {
     flex: 0 0 auto;
@@ -7108,7 +7227,8 @@ mark.current {
 
 .projects-row {
   display: grid;
-  grid-template-columns: 128px 1fr 56px 44px;
+  /* The name gives way first: at 1280 the card is 10px short of 128px. */
+  grid-template-columns: minmax(0, 128px) 1fr 56px 44px;
   gap: 8px;
   align-items: center;
   font-size: 12.5px;
@@ -7323,6 +7443,9 @@ mark.current {
   white-space: normal;
   overflow-wrap: anywhere;
 }
+/* The negative margin tucks the first note under the header, not the second
+   one under the first. */
+.panel-range-note + .panel-range-note { margin-top: 0; }
 
 /* #556 S2 QA P3 — the visible, announced reason a ranked row offers no drill.
  * Spans the whole row grid, so it lands on its own line under the row's four
@@ -7371,6 +7494,7 @@ mark.current {
   font-size: 12px;
   flex-wrap: wrap;
 }
+.daily-provider-leg .models-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .daily-provider-leg .cost { color: var(--accent-green); }
 .daily-provider-leg .muted { color: var(--text-dim); }
 
@@ -8628,9 +8752,9 @@ mark.current {
   background: transparent;
   color: var(--text-dim);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--fs-meta);
   font-weight: 600;
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-2);
   border-radius: 4px;
   cursor: pointer;
   white-space: nowrap;
@@ -8646,7 +8770,7 @@ mark.current {
   box-shadow: var(--focus-ring);
 }
 
-/* ---- #294 S5: global source selector (Claude / Codex / All) --------- */
+/* ---- #294 S5: global source selector -------------------------------- */
 /* Reuses the .view-switcher/.view-seg vocabulary under its own class names so
    the segmented control reads as a sibling of the workspace switcher. */
 .source-switcher {
@@ -8664,12 +8788,22 @@ mark.current {
   background: transparent;
   color: var(--text-dim);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--fs-meta);
   font-weight: 600;
-  padding: var(--space-1) var(--space-3);
+  padding: var(--space-1) var(--space-2);
   border-radius: 4px;
   cursor: pointer;
   white-space: nowrap;
+}
+/* #1259 — the desktop header is one row only while its parts fit. With five
+   account chips at 1794px the "Antigravity" tab pushed the action buttons onto
+   a second row, so the switchers, Explain, the account chips and the gaps are
+   set tighter. This does not ask whether the account chips show: they come and
+   go with the selected provider, and the selector would then move under the
+   pointer. */
+@media (min-width: 641px) {
+  .topbar .topbar-explain { padding-inline: var(--space-2); }
+  .view-seg, .source-seg { letter-spacing: -0.04em; }
 }
 .source-seg:hover { color: var(--text); }
 .source-seg.is-active {
@@ -8680,6 +8814,24 @@ mark.current {
 .source-seg:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
+}
+/* #1146 — on a phone the four names take one full row of equal segments. The
+   longest name decides the type size: at 320px a quarter of the row is 69px,
+   which holds "Antigravity" at 10.5px. Explain moves up beside the workspace
+   switcher, so the wider selector does not cost it a row of its own. Kept after
+   the base rules, which it overrides at the same specificity. */
+@media (max-width: 640px) {
+  .source-switcher { display: flex; flex: 1 1 100%; gap: 0; }
+  .topbar:not(.is-scrolled) :is(.source-switcher, .account-chip-row) { order: 1; }
+  .topbar:not(.is-scrolled) .topbar-actions { order: 2; }
+  .source-seg {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: var(--tap-target);
+    padding: 0;
+    font-size: clamp(10.5px, 3.3vw, 12.5px);
+    letter-spacing: -0.04em;
+  }
 }
 
 /* #341 Task 4 — the per-account chip row (Q6 Option A). Reuses the source-seg
@@ -8702,6 +8854,7 @@ mark.current {
 @media (min-width: 641px) {
   .topbar > .account-chip-row .account-chip {
     font-size: 11px;
+    letter-spacing: -0.04em;
     padding-inline: var(--space-1);
   }
 }
@@ -8915,6 +9068,13 @@ mark.current {
    content box at 320px: the 110px primary track left 4px for the 5h metric and
    the grid itself overflowed by 15px. Stack only on the narrowest phones; the
    established side-by-side treatment remains intact from 361px upward. */
+/* #1146 — four source names need the selector's own row; Explain keeps its
+   place beside the workspace switcher by giving up a little padding. */
+@media (max-width: 345px) {
+  #root .topbar[data-view="dashboard"] .view-seg { padding-inline: 7px; }
+  .topbar[data-view="dashboard"] .topbar-explain { padding-inline: 8px; }
+}
+
 @media (max-width: 360px) {
   .hero-strip:not([data-source="all"]) .hero-usage {
     grid-template-columns: minmax(0, 1fr);
@@ -9031,10 +9191,53 @@ mark.current {
    ever drift away from the token it shadowed. */
 .source-chip--claude { color: var(--accent-purple); border-color: currentColor; background: rgba(224, 207, 255, 0.10); }
 .source-chip--codex { color: var(--accent-codex); border-color: currentColor; background: rgba(148, 163, 184, 0.14); }
+.source-chip--antigravity { color: var(--accent-antigravity); border-color: currentColor; background: rgba(34, 211, 238, 0.10); }
 .source-session-row .source-chip { margin-right: var(--space-1); }
+td.project .source-chip--antigravity { margin-left: var(--space-1); }
+@media (min-width: 641px) { .sess-calls { display: none; } }
+/* #1146 — what Antigravity's own surfaces share: a sentence that says what a
+   figure covers, and a compact table that scrolls inside its card. */
+.ag-note,
+.ag-notes { margin: 0; color: var(--text-dim); font-size: var(--fs-meta); line-height: 1.45; }
+.ag-notes { padding-left: 1.2em; }
+.ag-notes li + li { margin-top: 2px; }
+.ag-panel-body { display: flex; flex-direction: column; gap: var(--space-2); }
+.ag-problem { font-family: inherit; font-weight: 600; font-size: var(--fs-meta); color: var(--text-dim); }
+.ag-modal { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.ag-modal .m-sec { margin-bottom: 0; }
+.ag-spend { color: var(--text-dim); font-size: var(--fs-meta); }
+.ag-spend strong { color: var(--text); font-size: var(--fs-kpi); font-variant-numeric: tabular-nums; }
+.ag-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: var(--space-4); }
+.ag-table-wrap { overflow-x: auto; min-width: 0; }
+.ag-table { width: 100%; border-collapse: collapse; font-size: var(--fs-meta); }
+.ag-table th,
+.ag-table td { padding: 5px 8px; border-bottom: 1px solid var(--border-soft); text-align: left; vertical-align: baseline; }
+.ag-table th { color: var(--text-dim); font-size: var(--fs-eyebrow); font-weight: 600; }
+.ag-table td { color: var(--text); font-variant-numeric: tabular-nums; }
+.ag-table .num { text-align: right; white-space: nowrap; }
+.ag-table .is-good { color: var(--accent-green); }
+.ag-table .is-warn { color: var(--accent-amber); }
+.ag-table .is-over { color: var(--accent-red); }
+/* Five columns don't fit a phone: each row becomes a labelled pair of lines. */
+@media (max-width: 640px) {
+  .ag-table--stack thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .ag-table--stack tr { display: flex; flex-wrap: wrap; gap: 2px var(--space-4); padding: var(--space-2) 0; border-bottom: 1px solid var(--border-soft); }
+  .ag-table--stack td { padding: 0; border: 0; text-align: left; white-space: normal; }
+  .ag-table--stack td:first-child { flex: 1 0 100%; font-weight: 600; }
+  .ag-table--stack td[data-label]::before { content: attr(data-label) " "; color: var(--text-dim); font-size: var(--fs-eyebrow); font-weight: 400; }
+}
+.detail-card .ag-notes,
+.detail-card .ag-note,
+.modal-content .ag-table-wrap + .ag-notes { margin-top: var(--space-2); }
+.ag-tiles { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
+.ag-tiles .t { display: flex; flex-direction: column; gap: 2px; }
+.ag-tiles .k { color: var(--text-dim); font-size: var(--fs-eyebrow); }
+.ag-tiles .v { color: var(--text); font-size: var(--fs-data); font-variant-numeric: tabular-nums; }
+.ag-links { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); }
+.ag-row-link { appearance: none; border: 0; padding: 0; background: none; font: inherit; color: var(--accent-cyan); text-align: left; cursor: pointer; }
 /* #294 S5 §7 — the `all` selection chip in share chrome (ShareModal /
-   PreviewPane). "All" is both providers, so it takes a neutral accent rather
-   than a third loud color — dim text with a matching border, mirroring the
+   PreviewPane). "All" is every provider, so it takes a neutral accent rather
+   than another loud color — dim text with a matching border, mirroring the
    claude/codex `border-color: currentColor` treatment without inventing a new
    primitive. Keeps the chip accented (not the bare unaccented base). */
 .source-chip--all { color: var(--text-dim); border-color: currentColor; }
@@ -9108,6 +9311,12 @@ mark.current {
      also repairs the same latent clip on the Weekly All panel, whose section
      needed 270px in a 224px box before this line. */
   grid-auto-rows: minmax(min-content, 1fr);
+}
+/* #1146 — a third provider takes a row of its own, under the two peers. On a
+   phone every card is a row, so none is stretched to the tallest. */
+.provider-composition > [data-provider-section="antigravity"]:last-child { grid-column: 1 / -1; }
+@media (max-width: 640px) {
+  .provider-composition--panel:has(> [data-provider-section="antigravity"]) { grid-auto-rows: auto; }
 }
 .provider-summary-card,
 .provider-composition-section {
@@ -10555,6 +10764,7 @@ mark.current {
    name a state rather than a provider and are deliberately outside this axis. */
 .accent-provider-codex { color: var(--accent-codex); }
 .accent-provider-claude { color: var(--accent-purple); }
+.accent-provider-antigravity { color: var(--accent-antigravity); }
 .conv-rail-row > .conv-source-badge {
   position: absolute;
   top: 7px;
@@ -15265,6 +15475,7 @@ mark.current {
   background: color-mix(in srgb, var(--text-dim) 12%, transparent);
   border-radius: var(--radius-xs);
   padding: 1px 5px;
+  overflow-wrap: anywhere;
 }
 .settings-scope { color: var(--text-dim); font-size: var(--fs-meta); }
 .settings-scope-note {

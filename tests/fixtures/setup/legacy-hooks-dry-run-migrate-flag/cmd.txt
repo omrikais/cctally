@@ -1,1 +1,0 @@
-setup --dry-run --migrate-legacy-hooks

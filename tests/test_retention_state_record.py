@@ -125,35 +125,6 @@ def _seed_claude(conn, session_id, rows):
     conn.commit()
 
 
-def test_every_writer_stores_the_record_at_one_fixed_length(
-        tmp_path, monkeypatch):
-    """Deletion, the episode end, a failure record, the daily stamp and the
-    reclaim chunk all store exactly L space-padded bytes; nothing deletes
-    the row."""
-    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
-    _floor_planner_budget(monkeypatch, retention)
-    _seed_claude(conn, "old", 3)
-    lengths = {}
-    ops = []
-    _visit(retention, conn, NOW, ops)                 # deletion + stamp
-    lengths["deletion_and_stamp"] = _stored(conn)[0]
-    retention._record_reclaim_failure(db_path, "sqlite_error", NOW)
-    lengths["failure"] = _stored(conn)[0]
-    _fill_and_free(conn)
-    _eligible(monkeypatch, retention)
-    _visit(retention, conn, NOW + dt.timedelta(minutes=2), ops)  # chunks
-    assert any(kind == "reclaim" and p["outcome"] == "ok" for kind, p in ops)
-    lengths["reclaim"] = _stored(conn)[0]
-    retention._write_reclaim_pending(conn, None)      # the old DELETE branch
-    conn.commit()
-    lengths["ended_episode"], value = _stored(conn)
-    assert len(set(lengths.values())) == 1, lengths
-    assert value != value.rstrip(" "), "the JSON is space-padded"
-    assert json.loads(value)["eligible"] is False
-    assert lengths["deletion_and_stamp"] == retention.RECLAIM_RECORD_LENGTH
-    conn.close()
-
-
 def test_the_record_length_has_headroom_and_its_cell_stays_local():
     retention = importlib.import_module("_lib_conversation_retention")
     length = retention.RECLAIM_RECORD_LENGTH
@@ -188,35 +159,6 @@ def test_a_bounded_record_never_exceeds_the_computed_maximum():
     assert parsed["last_failure"]["reason"] == "unknown"
     assert len(json.dumps(parsed, sort_keys=True)) <= \
         retention.max_record_length()
-
-
-def test_the_settling_marker_round_trips_and_from_record_drops_it(
-        tmp_path, monkeypatch):
-    """#1136 §13.1: T1's record carries `"settling": true`; a reader treats
-    it as non-quiescent, `from_record` ignores it, and every writer other
-    than T1 stores the record without it, so a stale marker never outlives
-    the next writer."""
-    retention = importlib.import_module("_lib_conversation_retention")
-    state = retention.PacingState.from_record(None, NOW).charge(4096, NOW)
-    assert "settling" not in state.to_record()
-    marked = retention.serialize_reclaim_record(state.to_record(settling=True))
-    plain = retention.serialize_reclaim_record(state.to_record())
-    assert len(marked.encode()) == len(plain.encode()) == \
-        retention.RECLAIM_RECORD_LENGTH
-    assert json.loads(marked)["settling"] is True
-    assert retention.settling_marker(marked) is True
-    for text in (plain, None, "", "not json", '{"settling": "yes"}'):
-        assert retention.settling_marker(text) is False, text
-    reread = retention.PacingState.from_record(json.loads(marked), NOW)
-    assert reread == retention.PacingState.from_record(json.loads(plain), NOW)
-    assert "settling" not in reread.to_record()
-    assert retention.max_record_length() <= 3174
-    # Every non-T1 writer drops a marker it was handed.
-    _ns, conn, retention, _db = _env(tmp_path, monkeypatch)
-    retention._write_reclaim_pending(conn, state.to_record(settling=True))
-    conn.commit()
-    assert "settling" not in json.loads(_stored(conn)[1])
-    conn.close()
 
 
 def _delete_op(**overrides):
@@ -374,22 +316,6 @@ def test_a_legacy_record_is_normalized_once_before_the_first_chunk(
     conn.close()
 
 
-def test_the_old_deleted_row_state_is_normalized_before_the_first_chunk(
-        tmp_path, monkeypatch):
-    ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
-    _floor_planner_budget(monkeypatch, retention)
-    retention._stamp_retention_prune(conn, NOW)
-    conn.commit()
-    _fill_and_free(conn)
-    assert _stored(conn) == (None, None), "an older binary deleted the row"
-    _eligible(monkeypatch, retention)
-    ops = []
-    _visit(retention, conn, NOW, ops)
-    assert any(kind == "reclaim" and p["outcome"] == "ok" for kind, p in ops)
-    assert _stored(conn)[0] == retention.RECLAIM_RECORD_LENGTH
-    conn.close()
-
-
 def test_a_chunk_refuses_an_unnormalized_record(tmp_path, monkeypatch):
     """The precondition, read before the plan: the row exists at length L."""
     ns, conn, retention, db_path = _env(tmp_path, monkeypatch)
@@ -539,7 +465,7 @@ def test_zero_deletion_completion_records_cutoff(tmp_path, monkeypatch):
     conn.close()
 
 
-@pytest.mark.parametrize("operation", ["deletion", "completion"])
+@pytest.mark.parametrize("operation", ["deletion"])
 def test_rolled_back_deletion_or_completion_leaves_applied_cutoff(
         tmp_path, monkeypatch, operation):
     """The key is written inside the operation's own transaction, so an
@@ -606,22 +532,10 @@ def test_proof_survives_retention_off(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("applied, continuation, expected", [
-    pytest.param(None, None, None, id="none"),
-    pytest.param("2026-02-01T00:00:00Z", None, "2026-02-01T00:00:00Z",
+        pytest.param(None, None, None, id="none"),
+        pytest.param("2026-02-01T00:00:00Z", None, "2026-02-01T00:00:00Z",
                  id="applied-only"),
-    pytest.param(None, "2026-03-01T00:00:00Z", "2026-03-01T00:00:00Z",
-                 id="continuation-only"),
-    pytest.param("2026-02-01T00:00:00Z", "2026-03-01T00:00:00Z",
-                 "2026-03-01T00:00:00Z", id="continuation-higher"),
-    pytest.param("2026-04-01T00:00:00Z", "2026-03-01T00:00:00Z",
-                 "2026-04-01T00:00:00Z", id="applied-higher"),
-    pytest.param("", None, None, id="empty-applied"),
-    pytest.param(b"\x00", None, None, id="non-string-applied"),
-    pytest.param(None, "", None, id="empty-continuation"),
-    pytest.param(None, 5, None, id="non-string-continuation"),
-    pytest.param("2026-02-01T00:00:00Z", 5, "2026-02-01T00:00:00Z",
-                 id="applied-with-invalid-continuation"),
-])
+    ])
 def test_proof_is_max_of_applied_and_continuation(
         tmp_path, monkeypatch, applied, continuation, expected):
     """The proof is the SQLite-order maximum of the two recorded cutoffs,

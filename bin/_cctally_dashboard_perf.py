@@ -335,6 +335,21 @@ def _render_conversation_sync(tick: dict) -> list:
     return lines
 
 
+def _antigravity_ingest_line(ingest) -> "str | None":
+    """What the Antigravity reader did and cost (#1146 §6.10): one line, and
+    none for a server that has no such reader."""
+    if not isinstance(ingest, dict):
+        return None
+    cpu = (float(ingest.get("sweepCpuSeconds") or 0)
+           + float(ingest.get("childCpuSeconds") or 0))
+    return (f"Antigravity    sweeps {ingest.get('sweeps', 0)} · "
+            f"probes {ingest.get('probeStarts', 0)} · "
+            f"syncs {ingest.get('syncStarts', 0)} · "
+            f"writes {ingest.get('writeTransactions', 0)} · "
+            f"cpu {cpu:.1f} s · last {ingest.get('lastOutcome') or 'none'}"
+            f"{' · pending' if ingest.get('pending') else ''}")
+
+
 def render_dashboard_perf(payload: dict, *, display_tz=None) -> str:
     """The human report. Pure — takes the decoded diagnostic, returns text."""
     tick = payload.get("tick") or {}
@@ -437,6 +452,9 @@ def render_dashboard_perf(payload: dict, *, display_tz=None) -> str:
             f"  duty           {combined['combined'] * 100:.1f}% of one core · "
             f"ceiling {combined['ceiling'] * 100:.1f}% · {verdict}")
     lines.append("")
+    antigravity = _antigravity_ingest_line(payload.get("antigravity_ingest"))
+    if antigravity is not None:
+        lines.extend([antigravity, ""])
     write_rows = render_write_io_rows(
         payload.get("writeIo"), records[-1] if records else None,
         display_tz=display_tz)
@@ -536,7 +554,11 @@ def render_write_io_rows(write_io, newest_tick=None, *,
             f"/min over {wb.format_window_ms(write_io.get('windowSeconds') or 0)}")
     mean = write_io.get("meanBytesPerTick")
     publications = write_io.get("tickCount") or 0
-    if mean is None or publications < wb.MIN_PUBLICATIONS:
+    if wb.SYNC_DISABLED in (budget.get("reasons") or ()):
+        # #938: ten publications would not produce a mean in this mode.
+        lines.append("Per publication  "
+                     f"{wb.statistic_reason_phrase(wb.SYNC_DISABLED)}")
+    elif mean is None or publications < wb.MIN_PUBLICATIONS:
         lines.append(
             f"Per publication  no samples yet (needs {wb.MIN_PUBLICATIONS} "
             "publications)")

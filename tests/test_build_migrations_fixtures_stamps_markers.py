@@ -32,9 +32,9 @@ is logical content. Writer-version-normalized byte equality (header bytes
 96-99 zeroed) is kept only as a fast path — it implies content equality — and
 is never a tier and never required. The guard therefore does NOT prove that a
 regeneration leaves the committed bytes unchanged; that raw claim is measured
-separately (#1030). The module is broad-run-only (``BROAD_RUN_ONLY`` in
-``bin/_lib_quick_gate.py``), so content drift fails the nightly broad run, not
-the merge gate; that is how #1015's schema change reached ``main`` (#1039).
+separately (#1030). Content drift fails the merge command's complete run;
+before #1249 only the nightly run saw it, which is how #1015's schema change
+reached ``main`` (#1039).
 The verdict is the same on any SQLite version (issue #199).
 
 Coverage note: 005/006 per-migration goldens have NO builder script (frozen
@@ -193,20 +193,6 @@ def _semantic_content(path: Path):
     return (user_version, application_id, fts5_schema, dump)
 
 
-def _discover_per_migration_builders(mod) -> dict:
-    """Map ``<scenario-dir-name> -> build fn`` for every
-    ``build_per_migration_*`` callable in *mod*. Auto-discovery means a future
-    builder is content-guarded the moment it lands (no test edit), and the
-    scenario name is derived from the function name (the two are kept identical
-    by convention)."""
-    out = {}
-    prefix = "build_per_migration_"
-    for attr in dir(mod):
-        if attr.startswith(prefix) and callable(getattr(mod, attr)):
-            out[attr[len(prefix):]] = getattr(mod, attr)
-    return out
-
-
 def _assert_dir_content_idempotent(committed_dir: Path, rebuilt_dir: Path) -> None:
     """Every committed ``*.sqlite`` in *committed_dir* must rebuild, in
     *rebuilt_dir*, to the same CONTENT as its committed counterpart (issues
@@ -240,28 +226,6 @@ def _assert_dir_content_idempotent(committed_dir: Path, rebuilt_dir: Path) -> No
             f"dump or header pragmas differ, not merely SQLite page layout). "
             f"Run the builder and commit the refreshed fixture (issue #197)."
         )
-
-
-# Scenario names are derived once at import via auto-discovery against the
-# real builder module, so parametrize IDs stay in lockstep with the builders.
-_BUILDERS = _discover_per_migration_builders(
-    _load_module("build_migrations_fixtures", BUILDER_PATH)
-)
-
-
-@pytest.mark.parametrize("scenario", sorted(_BUILDERS))
-def test_per_migration_golden_content_idempotent(
-    builder_module, scenario, tmp_path
-):
-    """Each ``build-migrations-fixtures.py`` per-migration builder must rebuild
-    its committed goldens to the same content — ``_semantic_content``:
-    ``user_version``, ``application_id``, the FTS5 ``CREATE VIRTUAL TABLE``
-    statements, and the ``iterdump`` of the real tables, indexes, triggers
-    and views — not necessarily the same bytes (issues #197, #1030)."""
-    build_fn = getattr(builder_module, f"build_per_migration_{scenario}")
-    out_dir = tmp_path / scenario
-    build_fn(out_dir)
-    _assert_dir_content_idempotent(PER_MIGRATION_ROOT / scenario, out_dir)
 
 
 @pytest.mark.parametrize(

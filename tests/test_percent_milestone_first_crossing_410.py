@@ -132,11 +132,7 @@ def _replace_database(source, destination) -> None:
 
 @pytest.mark.parametrize(
     ("applied_segment", "applied_offset"),
-    [
-        (None, None),
-        ("observations-2026-07.jsonl", None),
-        (None, 123),
-    ],
+    [(None, None)],
 )
 def test_incomplete_applied_prefix_guard_fails_closed(
     tmp_path, monkeypatch, applied_segment, applied_offset

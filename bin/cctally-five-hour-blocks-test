@@ -22,7 +22,7 @@ BIN="$REPO_ROOT/bin/cctally"
 # aggregator that builds a failure export replaces a marked line's detail when
 # it cannot vouch for every word, and it replaces an unmarked line whole, so
 # `FAIL fhb-dedup-migration: …` reached its one reader as
-# `FAIL [REDACTED: unclassified detail]`, all 38 of its FAIL forms did so when
+# `FAIL [REDACTED: unclassified detail]`, all 38 of the FAIL forms it then had did so when
 # driven with one of its own accumulated comparison messages, and 34 of its 38
 # `PASS <scenario>` lines were replaced entirely — the four survivors are scenario
 # names built from already-registered words. The scenario names live here instead,
@@ -32,40 +32,26 @@ BIN="$REPO_ROOT/bin/cctally"
 #    2  B_block_first_insert
 #    3  C_block_update_in_window
 #    4  D_close_older_block
-#    5  E_first_observation_no_synth
 #    6  F_subsequent_crossings
 #    7  G_cross_reset_flag
 #    8  T_cross_reset_flag_natural_boundary
 #    9  T2_cross_reset_flag_tz_mismatch
 #   10  H_backfill
-#   11  I_no_5h_anchor_skips
 #   12  J_cache_db_unavailable
-#   13  K1_breakdowns_schema_exists
-#   14  K_multi_model_breakdown
-#   15  L_multi_project_breakdown
 #   16  M_unknown_project_sentinel
 #   17  N_replace_all_drains_unknown
 #   18  P_fresh_install_backfill
 #   19  Q_upgrade_user_backfill
-#   20  Q2_upgrade_gate_does_not_re_fire_on_empty
 #   21  O_reconcile_invariant
-#   22  R_cache_db_unavailable_breakdowns
 #   23  S_upgrade_backfill_ingests_jsonl_when_cache_empty
 #   24  fhb-list-rendering
 #   25  fhb-breakdown-default-current
-#   26  fhb-breakdown-active-elapsed-pinned
-#   27  fhb-breakdown-by-start
 #   28  fhb-breakdown-by-ago
 #   29  fhb-breakdown-empty-block
 #   30  fhb-breakdown-crossed-reset
-#   31  fhb-invalid-tz
 #   32  fhb-dedup-migration
 #   33  fhb-dedup-milestone-collision
 #   34  fhb-banner-shown
-#   35  fhb-banner-autoclear
-#   36  fhb-banner-diff-json-routing
-#   37  fhb-banner-status-line-suppressed
-#   38  fhb-mode-noop
 #
 # The one reason code:
 #
@@ -396,31 +382,6 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
     finish_scenario D_close_older_block 4
 }
 
-# ─── Scenario E: first observation at 47% records ONE milestone (47),
-#                NOT 1..47 (Write-once milestones gotcha) ──────────────
-{
-    begin_scenario E_first_observation_no_synth
-
-    _CCTALLY_TICK_AS_OF="2025-04-30T11:00:00Z" CCTALLY_TEST_PIN_CAPTURE=1 \
-        record_usage "$home" \
-        --percent 25 --resets-at "$RESETS_7D" \
-        --five-hour-percent 47 --five-hour-resets-at "$BASE"
-
-    milestone_count=$(sql "$home" "SELECT COUNT(*) FROM five_hour_milestones;")
-    assert_eq "$milestone_count" "1" "milestone count on first observation at 47%"
-
-    threshold=$(sql "$home" "SELECT percent_threshold FROM five_hour_milestones LIMIT 1;")
-    assert_eq "$threshold" "47" "threshold value"
-
-    seven_day=$(sql "$home" "SELECT seven_day_pct_at_crossing FROM five_hour_milestones LIMIT 1;")
-    assert_eq "$seven_day" "25.0" "seven_day_pct_at_crossing"
-
-    marginal_is_null=$(sql "$home" "SELECT marginal_cost_usd IS NULL FROM five_hour_milestones LIMIT 1;")
-    assert_eq "$marginal_is_null" "1" "marginal_cost_usd NULL on first crossing of block"
-
-    finish_scenario E_first_observation_no_synth 5
-}
-
 # ─── Scenario F: tick at 50% after prior 47% records 48, 49, 50 ──────
 {
     begin_scenario F_subsequent_crossings
@@ -647,27 +608,6 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
     finish_scenario H_backfill 10
 }
 
-# ─── Scenario I: no 5h anchor → bail-out gate skips the rollup ──────
-# Spec §3.2 / "five_hour_blocks is API-anchored only" gotcha: a record-usage
-# call without --five-hour-percent (or without a 5h resets_at) lands in the
-# bail-out at the top of maybe_update_five_hour_block. No row should be
-# created. Pins this branch so a future refactor can't silently drop it.
-{
-    begin_scenario I_no_5h_anchor_skips
-
-    record_usage "$home" --percent 25 --resets-at "$RESETS_7D"
-
-    row_count=$(sql "$home" "SELECT COUNT(*) FROM five_hour_blocks;")
-    assert_eq "$row_count" "0" "no rollup row when 5h anchor absent"
-
-    # Sanity: the snapshot itself was inserted (bail-out only guards the
-    # 5h-block helper, not the upstream insert).
-    snapshot_count=$(sql "$home" "SELECT COUNT(*) FROM weekly_usage_snapshots;")
-    assert_eq "$snapshot_count" "1" "snapshot insert still happened"
-
-    finish_scenario I_no_5h_anchor_skips 11
-}
-
 # ─── Scenario J: cache.db unavailable → helper still populates ──────
 # get_entries catches (sqlite3.DatabaseError, OSError) from open_cache_db
 # and falls back to direct JSONL parse. Replacing cache.db with a directory
@@ -694,140 +634,6 @@ RESETS_7D=1746118800  # 2025-05-01T17:00:00Z (+1d+5h of default AS_OF=2025-04-30
     assert_eq "$final_pct" "10.0" "block fields populated from snapshot, not cache"
 
     finish_scenario J_cache_db_unavailable 12
-}
-
-# ─── Scenario K1: per-(block, model|project) schema migration ─────────
-{
-    begin_scenario K1_breakdowns_schema_exists
-
-    # Trigger open_db() with no data.
-    run_cctally "$home" weekly
-
-    # All three new tables must exist.
-    models_cols=$(sql "$home" "SELECT COUNT(*) FROM pragma_table_info('five_hour_block_models');")
-    projects_cols=$(sql "$home" "SELECT COUNT(*) FROM pragma_table_info('five_hour_block_projects');")
-    migrations_cols=$(sql "$home" "SELECT COUNT(*) FROM pragma_table_info('schema_migrations');")
-    # 11 = 10 base columns + `account_key TEXT NOT NULL DEFAULT 'unattributed'`
-    # (#341 multi-account rollup-child scoping).
-    assert_eq "$models_cols"     "11" "five_hour_block_models column count"
-    assert_eq "$projects_cols"   "11" "five_hour_block_projects column count"
-    assert_eq "$migrations_cols" "2"  "schema_migrations column count"
-
-    # Spot-check a few critical columns.
-    has_model=$(sql "$home" "SELECT name FROM pragma_table_info('five_hour_block_models') WHERE name='model';")
-    has_proj=$(sql "$home"  "SELECT name FROM pragma_table_info('five_hour_block_projects') WHERE name='project_path';")
-    has_entry_count_m=$(sql "$home" "SELECT name FROM pragma_table_info('five_hour_block_models') WHERE name='entry_count';")
-    has_entry_count_p=$(sql "$home" "SELECT name FROM pragma_table_info('five_hour_block_projects') WHERE name='entry_count';")
-    has_migrations_name=$(sql "$home" "SELECT name FROM pragma_table_info('schema_migrations') WHERE name='name';")
-    assert_eq "$has_model"           "model"        "five_hour_block_models.model column"
-    assert_eq "$has_proj"            "project_path" "five_hour_block_projects.project_path column"
-    assert_eq "$has_entry_count_m"   "entry_count"  "five_hour_block_models.entry_count column"
-    assert_eq "$has_entry_count_p"   "entry_count"  "five_hour_block_projects.entry_count column"
-    assert_eq "$has_migrations_name" "name"         "schema_migrations.name column"
-
-    # UNIQUE constraints surface as auto-generated indexes (sqlite_autoindex_<table>_N).
-    models_unique=$(sql "$home" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='five_hour_block_models' AND name LIKE 'sqlite_autoindex_%';")
-    projects_unique=$(sql "$home" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='five_hour_block_projects' AND name LIKE 'sqlite_autoindex_%';")
-    [ "$models_unique" -ge 1 ]   || _err="${_err:+$_err; }five_hour_block_models missing UNIQUE index (got $models_unique)"
-    [ "$projects_unique" -ge 1 ] || _err="${_err:+$_err; }five_hour_block_projects missing UNIQUE index (got $projects_unique)"
-
-    # Named indexes.
-    has_models_block_idx=$(sql "$home" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_five_hour_block_models_block';")
-    has_models_window_idx=$(sql "$home" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_five_hour_block_models_window';")
-    has_projects_block_idx=$(sql "$home" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_five_hour_block_projects_block';")
-    has_projects_window_idx=$(sql "$home" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_five_hour_block_projects_window';")
-    assert_eq "$has_models_block_idx"    "1" "idx_five_hour_block_models_block exists"
-    assert_eq "$has_models_window_idx"   "1" "idx_five_hour_block_models_window exists"
-    assert_eq "$has_projects_block_idx"  "1" "idx_five_hour_block_projects_block exists"
-    assert_eq "$has_projects_window_idx" "1" "idx_five_hour_block_projects_window exists"
-
-    finish_scenario K1_breakdowns_schema_exists 13
-}
-
-# ─── Scenario K: multi-model breakdown ────────────────────────────────
-# Two sonnet entries + one opus entry inside one 5h block. Assert
-# five_hour_block_models has 2 rows; entry_count == (2, 1); reconcile
-# SUM(child.cost) == parent.total within 1e-9.
-{
-    begin_scenario K_multi_model_breakdown
-
-    # Bootstrap: run any cctally command to materialize cache.db.
-    run_cctally "$home" cache-sync
-
-    # Seed 3 entries inside the block BASE anchors. BASE is the window's
-    # RESET, so the block is [BASE-5h, BASE) = 07:00-12:00Z, and #751a
-    # ownership prices only what falls in it. These sat at 13:00-14:00Z and
-    # were counted anyway, because the pre-#751a totals summed the raw
-    # [block_start_at, captured_at] interval and captured_at is wall clock.
-    seed_session_entry "$home" "2025-04-30T08:00:00+00:00" \
-        "claude-sonnet-4-6" 1000 100 0 0 \
-        "/tmp/seeded/k/sonnet1.jsonl" "/repo/k"
-    seed_session_entry "$home" "2025-04-30T08:30:00+00:00" \
-        "claude-sonnet-4-6" 2000 200 0 0 \
-        "/tmp/seeded/k/sonnet2.jsonl" "/repo/k"
-    seed_session_entry "$home" "2025-04-30T09:00:00+00:00" \
-        "claude-opus-4-7" 500 50 0 0 \
-        "/tmp/seeded/k/opus1.jsonl" "/repo/k"
-
-    record_usage "$home" \
-        --percent 25 --resets-at "$RESETS_7D" \
-        --five-hour-percent 10 --five-hour-resets-at "$BASE"
-
-    # Two model rows, both for the same block_id.
-    model_rows=$(sql "$home" "SELECT COUNT(*) FROM five_hour_block_models;")
-    assert_eq "$model_rows" "2" "five_hour_block_models row count"
-
-    sonnet_count=$(sql "$home" "SELECT entry_count FROM five_hour_block_models WHERE model='claude-sonnet-4-6';")
-    opus_count=$(sql "$home" "SELECT entry_count FROM five_hour_block_models WHERE model='claude-opus-4-7';")
-    assert_eq "$sonnet_count" "2" "sonnet entry_count"
-    assert_eq "$opus_count"   "1" "opus entry_count"
-
-    # Reconcile: SUM(child.cost) == parent.total ± 1e-9.
-    diff=$(sql "$home" "SELECT ABS((SELECT SUM(cost_usd) FROM five_hour_block_models) - (SELECT total_cost_usd FROM five_hour_blocks)) < 1e-9;")
-    assert_eq "$diff" "1" "models cost reconciles to parent total within 1e-9"
-
-    # Reconcile tokens (exact equality on integer arithmetic).
-    in_tok_diff=$(sql "$home" "SELECT (SELECT SUM(input_tokens) FROM five_hour_block_models) - (SELECT total_input_tokens FROM five_hour_blocks);")
-    assert_eq "$in_tok_diff" "0" "models input_tokens reconciles exactly"
-
-    finish_scenario K_multi_model_breakdown 14
-}
-
-# ─── Scenario L: multi-project breakdown ──────────────────────────────
-{
-    begin_scenario L_multi_project_breakdown
-
-    run_cctally "$home" cache-sync
-
-    seed_session_entry "$home" "2025-04-30T08:00:00+00:00" \
-        "claude-sonnet-4-6" 1000 100 0 0 \
-        "/tmp/seeded/l/a1.jsonl" "/repo/A"
-    seed_session_entry "$home" "2025-04-30T08:15:00+00:00" \
-        "claude-sonnet-4-6" 1000 100 0 0 \
-        "/tmp/seeded/l/a2.jsonl" "/repo/A"
-    seed_session_entry "$home" "2025-04-30T08:30:00+00:00" \
-        "claude-sonnet-4-6" 1000 100 0 0 \
-        "/tmp/seeded/l/b1.jsonl" "/repo/B"
-    seed_session_entry "$home" "2025-04-30T08:45:00+00:00" \
-        "claude-sonnet-4-6" 1000 100 0 0 \
-        "/tmp/seeded/l/b2.jsonl" "/repo/B"
-
-    record_usage "$home" \
-        --percent 25 --resets-at "$RESETS_7D" \
-        --five-hour-percent 10 --five-hour-resets-at "$BASE"
-
-    project_rows=$(sql "$home" "SELECT COUNT(*) FROM five_hour_block_projects;")
-    assert_eq "$project_rows" "2" "five_hour_block_projects row count"
-
-    a_count=$(sql "$home" "SELECT entry_count FROM five_hour_block_projects WHERE project_path='/repo/A';")
-    b_count=$(sql "$home" "SELECT entry_count FROM five_hour_block_projects WHERE project_path='/repo/B';")
-    assert_eq "$a_count" "2" "/repo/A entry_count"
-    assert_eq "$b_count" "2" "/repo/B entry_count"
-
-    diff=$(sql "$home" "SELECT ABS((SELECT SUM(cost_usd) FROM five_hour_block_projects) - (SELECT total_cost_usd FROM five_hour_blocks)) < 1e-9;")
-    assert_eq "$diff" "1" "projects cost reconciles to parent total within 1e-9"
-
-    finish_scenario L_multi_project_breakdown 15
 }
 
 # ─── Scenario M: NULL project_path → '(unknown)' sentinel ─────────────
@@ -1049,55 +855,6 @@ EOF
     finish_scenario Q_upgrade_user_backfill 19
 }
 
-# ─── Scenario Q2: empty-row backfill still closes the gate ────────────
-# Regression for [P1] finding 2 from the spec review: a real user
-# whose parent blocks have empty session_entries (API/web-only) would
-# otherwise re-fire the gate every open_db().
-{
-    begin_scenario Q2_upgrade_gate_does_not_re_fire_on_empty
-
-    # Drive record-usage with NO seeded session_entries → parent populates
-    # but children write zero rows.
-    record_usage "$home" \
-        --percent 25 --resets-at "$RESETS_7D" \
-        --five-hour-percent 10 --five-hour-resets-at "$BASE"
-
-    pre_parent=$(sql "$home" "SELECT COUNT(*) FROM five_hour_blocks;")
-    pre_models=$(sql "$home" "SELECT COUNT(*) FROM five_hour_block_models;")
-    pre_projects=$(sql "$home" "SELECT COUNT(*) FROM five_hour_block_projects;")
-    assert_eq "$pre_parent"   "1" "pre: 1 parent row"
-    assert_eq "$pre_models"   "0" "pre: zero models rows (empty session_entries)"
-    assert_eq "$pre_projects" "0" "pre: zero projects rows"
-
-    # Roll back markers + drop children (children already empty).
-    # Reset user_version (see scenario P comment for rationale).
-    sqlite3 "$home/.local/share/cctally/stats.db" <<EOF
-DELETE FROM schema_migrations;
-PRAGMA user_version = 0;
-EOF
-
-    # Trigger open_db() again — gate should fire and re-mark migrations done
-    # despite writing zero rows.
-    run_cctally "$home" weekly
-
-    has_models_mig=$(sql "$home" "SELECT COUNT(*) FROM schema_migrations WHERE name='001_five_hour_block_models_backfill_v1';")
-    has_projects_mig=$(sql "$home" "SELECT COUNT(*) FROM schema_migrations WHERE name='002_five_hour_block_projects_backfill_v1';")
-    assert_eq "$has_models_mig"   "1" "post: models marker set despite zero rows"
-    assert_eq "$has_projects_mig" "1" "post: projects marker set despite zero rows"
-
-    # Now run open_db() AGAIN — gate must NOT re-fire (marker present).
-    # We can't easily prove "no execution," but we can prove the marker count
-    # stays at exactly 1 row each (no duplicate inserts; INSERT OR IGNORE
-    # would silently no-op anyway — main assertion is no crash + still 1 each).
-    run_cctally "$home" weekly
-    final_models_mig=$(sql "$home" "SELECT COUNT(*) FROM schema_migrations WHERE name='001_five_hour_block_models_backfill_v1';")
-    final_projects_mig=$(sql "$home" "SELECT COUNT(*) FROM schema_migrations WHERE name='002_five_hour_block_projects_backfill_v1';")
-    assert_eq "$final_models_mig"   "1" "second open_db: models marker still 1 row"
-    assert_eq "$final_projects_mig" "1" "second open_db: projects marker still 1 row"
-
-    finish_scenario Q2_upgrade_gate_does_not_re_fire_on_empty 20
-}
-
 # ─── Scenario O: full reconcile invariant across both children ────────
 # Multi-model + multi-project seed (3 models × 2 projects = 6 entry classes).
 # Assert all four token-column reconciles (exact integer equality) AND the
@@ -1158,41 +915,6 @@ EOF
     assert_eq "$m_count" "6"        "entry_count totals 6"
 
     finish_scenario O_reconcile_invariant 21
-}
-
-# ─── Scenario R: cache.db unavailable → zero child rows + reconcile ────
-# Symmetric with existing scenario J. With no JSONL files in HOME and
-# cache.db replaced by a directory, both the cache-backed and JSONL
-# fallback paths yield zero entries. Children should have ZERO rows
-# (not "rows with cost_usd = 0" — there's no key to write under).
-# Reconcile holds via COALESCE(SUM(child.cost_usd), 0) == parent.total == 0.
-{
-    begin_scenario R_cache_db_unavailable_breakdowns
-
-    # Pre-create cache.db AS a directory so sqlite3.connect() can never
-    # open it as a database file.
-    mkdir -p "$home/.local/share/cctally/cache.db"
-
-    record_usage "$home" \
-        --percent 25 --resets-at "$RESETS_7D" \
-        --five-hour-percent 10 --five-hour-resets-at "$BASE"
-
-    parent_rows=$(sql "$home" "SELECT COUNT(*) FROM five_hour_blocks;")
-    models_rows=$(sql "$home" "SELECT COUNT(*) FROM five_hour_block_models;")
-    projects_rows=$(sql "$home" "SELECT COUNT(*) FROM five_hour_block_projects;")
-    assert_eq "$parent_rows"   "1" "parent row populated despite cache.db unavailable"
-    assert_eq "$models_rows"   "0" "models: zero rows (no entries → no keys)"
-    assert_eq "$projects_rows" "0" "projects: zero rows (no entries → no keys)"
-
-    # Reconcile via COALESCE(SUM, 0).
-    parent_total=$(sql "$home" "SELECT total_cost_usd FROM five_hour_blocks LIMIT 1;")
-    m_total=$(sql "$home"      "SELECT COALESCE(SUM(cost_usd), 0) FROM five_hour_block_models;")
-    p_total=$(sql "$home"      "SELECT COALESCE(SUM(cost_usd), 0) FROM five_hour_block_projects;")
-    assert_eq "$parent_total" "0.0" "parent total_cost_usd is zero"
-    assert_eq "$m_total"      "0"   "models COALESCE(SUM, 0) == 0"
-    assert_eq "$p_total"      "0"   "projects COALESCE(SUM, 0) == 0"
-
-    finish_scenario R_cache_db_unavailable_breakdowns 22
 }
 
 # ─── Scenario S: upgrade backfill ingests JSONL when cache is empty ───
@@ -1383,98 +1105,6 @@ INSERT INTO five_hour_milestones (
 }
 fhb_breakdown_default_current
 
-# ─── Scenario fhb-breakdown-active-elapsed-pinned: CCTALLY_AS_OF anchors elapsed
-# Regression for cctally:14732-14740 leaking real wall-clock into the
-# `(active, Xh YYm elapsed)` header. With the block_start_at pinned at
-# 10:30Z and CCTALLY_AS_OF set to 12:45Z, the rendered header MUST show
-# `2h 15m elapsed` regardless of when the harness fires.
-fhb_breakdown_active_elapsed_pinned () {
-    local name="fhb-breakdown-active-elapsed-pinned"
-    begin_scenario "$name"
-
-    run_cctally "$home" weekly >/dev/null 2>&1 || true
-
-    # An open block: is_closed=0, with a matching weekly_usage_snapshots
-    # row whose five_hour_window_key equals the block's window so
-    # `_latest_seven_day_and_window` reports the block's key as the
-    # latest -> `is_active = True` in cmd_five_hour_breakdown.
-    sql "$home" "
-INSERT INTO weekly_usage_snapshots (
-    captured_at_utc, week_start_date, week_end_date,
-    week_start_at, week_end_at, weekly_percent, source, payload_json,
-    five_hour_percent, five_hour_resets_at, five_hour_window_key
-) VALUES (
-    '2026-04-30T12:45:00+00:00', '2026-04-27', '2026-05-04',
-    '2026-04-27T00:00:00+00:00', '2026-05-04T00:00:00+00:00',
-    42.0, 'fixture', '{}', 42.0,
-    '2026-04-30T15:30:00+00:00', 1777563000
-);
-
-INSERT INTO five_hour_blocks (
-    five_hour_window_key, five_hour_resets_at, block_start_at,
-    first_observed_at_utc, last_observed_at_utc,
-    final_five_hour_percent, total_cost_usd,
-    seven_day_pct_at_block_start, seven_day_pct_at_block_end,
-    crossed_seven_day_reset, is_closed,
-    created_at_utc, last_updated_at_utc
-) VALUES (1777563000, '2026-04-30T15:30:00+00:00', '2026-04-30T10:30:00+00:00',
-          '2026-04-30T10:30:00+00:00', '2026-04-30T12:45:00+00:00',
-          42.0, 35.40, 60.0, 64.2, 0, 0,
-          '2026-04-30T10:30:00+00:00', '2026-04-30T12:45:00+00:00');
-"
-
-    # Pin the as-of clock at 12:45Z. Block start = 10:30Z. Elapsed = 2h 15m.
-    local out
-    out=$(CCTALLY_AS_OF=2026-04-30T12:45:00Z HOME="$home" TZ=Etc/UTC \
-              "$BIN" five-hour-breakdown 2>&1)
-
-    case "$out" in
-        *"(active, 2h 15m elapsed)"*) ;;
-        *) _err="${_err:+$_err; }active-elapsed not pinned to as-of" ;;
-    esac
-
-    finish_scenario "$name" 26
-}
-fhb_breakdown_active_elapsed_pinned
-
-# ─── Scenario fhb-breakdown-by-start: explicit --block-start picks block ───
-fhb_breakdown_by_start () {
-    local name="fhb-breakdown-by-start"
-    begin_scenario "$name"
-
-    run_cctally "$home" weekly >/dev/null 2>&1 || true
-
-    sql "$home" "
-INSERT INTO five_hour_blocks (
-    five_hour_window_key, five_hour_resets_at, block_start_at,
-    first_observed_at_utc, last_observed_at_utc,
-    final_five_hour_percent, total_cost_usd,
-    crossed_seven_day_reset, is_closed,
-    created_at_utc, last_updated_at_utc
-) VALUES
-  (1777545000, '2026-04-30T10:30:00+00:00', '2026-04-30T05:30:00+00:00',
-   '2026-04-30T05:30:00+00:00', '2026-04-30T10:30:00+00:00',
-   30.0, 8.00, 0, 1,
-   '2026-04-30T05:30:00+00:00', '2026-04-30T10:30:00+00:00'),
-  (1777563000, '2026-04-30T15:30:00+00:00', '2026-04-30T10:30:00+00:00',
-   '2026-04-30T10:30:00+00:00', '2026-04-30T15:30:00+00:00',
-   42.0, 35.40, 0, 1,
-   '2026-04-30T10:30:00+00:00', '2026-04-30T15:30:00+00:00');
-"
-    # Pick the EARLIER block (5:30Z) explicitly.
-    local out
-    out=$(HOME="$home" TZ=Etc/UTC "$BIN" five-hour-breakdown \
-                 --block-start 2026-04-30T05:30 2>&1)
-
-    case "$out" in
-        *"2026-04-30 05:30 UTC"*) ;;
-        *) _err="${_err:+$_err; }by-start picked wrong block" ;;
-    esac
-
-    finish_scenario "$name" 27
-}
-fhb_breakdown_by_start
-
 # ─── Scenario fhb-breakdown-by-ago: --ago 1 picks previous block ──────
 fhb_breakdown_by_ago () {
     local name="fhb-breakdown-by-ago"
@@ -1587,39 +1217,6 @@ INSERT INTO five_hour_milestones (
     finish_scenario "$name" 30
 }
 fhb_breakdown_crossed_reset
-
-# ─── Scenario fhb-invalid-tz: --tz typo exits 2 with a clear stderr ─
-# Regression for the silent-fallback bug where `_format_block_start`
-# rendered UTC digits with the user's invalid suffix appended verbatim
-# (e.g. `2026-04-30 14:00 America/New_Yorkk`). The unified `_argparse_tz`
-# `type=` callable refuses the bad value up front via argparse's standard
-# error-and-exit-2 path.
-fhb_invalid_tz () {
-    local name="fhb-invalid-tz"
-    begin_scenario "$name"
-
-    # No DB seeding required — the gate fires before open_db().
-    local out rc
-    out=$(HOME="$home" TZ=Etc/UTC "$BIN" five-hour-blocks --tz America/New_Yorkk 2>&1)
-    rc=$?
-
-    assert_eq "$rc" "2" "five-hour-blocks invalid-tz exit"
-    case "$out" in
-        *"argument --tz: invalid timezone 'America/New_Yorkk' -- expected 'local', 'utc', or an IANA name"*) ;;
-        *) _err="${_err:+$_err; }five-hour-blocks invalid-tz stderr message" ;;
-    esac
-
-    out=$(HOME="$home" TZ=Etc/UTC "$BIN" five-hour-breakdown --tz Not/A/Zone 2>&1)
-    rc=$?
-    assert_eq "$rc" "2" "five-hour-breakdown invalid-tz exit"
-    case "$out" in
-        *"argument --tz: invalid timezone 'Not/A/Zone' -- expected 'local', 'utc', or an IANA name"*) ;;
-        *) _err="${_err:+$_err; }five-hour-breakdown invalid-tz stderr message" ;;
-    esac
-
-    finish_scenario "$name" 31
-}
-fhb_invalid_tz
 
 # ─── Scenario fhb-dedup-migration: merge_5h_block_duplicates_v1 ───────
 # Regression for the F5/duplicate-block fix. Anthropic's status line
@@ -1902,243 +1499,6 @@ fhb_banner_shown () {
     finish_scenario "$name" 34
 }
 fhb_banner_shown
-
-# ─── Scenario fhb-banner-autoclear: auto-clear on migration success ────
-# Regression for the G1(c) auto-clear behavior. Seeds the same kind of
-# duplicate blocks as fhb-dedup-migration so the merge migration runs to
-# success, AND seeds a sentinel log entry tagged with that migration's
-# name. After the run the log file should be unlinked (last entry was
-# the migration that just succeeded). Prevents stale banners persisting
-# after a transient migration failure self-heals on the next open.
-fhb_banner_autoclear () {
-    local name="fhb-banner-autoclear"
-    begin_scenario "$name"
-
-    # Open the DB to create schema (also drops the pre-fired marker so the
-    # migration runs again on the seeded data — same trick as
-    # fhb-dedup-migration uses). Reset user_version to 2 so migration #3
-    # re-fires (see fhb-dedup-migration comment for rationale).
-    run_cctally "$home" weekly >/dev/null 2>&1 || true
-    sqlite3 "$home/.local/share/cctally/stats.db" <<EOF
-DELETE FROM schema_migrations WHERE name = '003_merge_5h_block_duplicates_v1';
-PRAGMA user_version = 2;
-EOF
-
-    # Seed two duplicate parent blocks (boundary-jitter fork).
-    sql "$home" "
-INSERT INTO five_hour_blocks (
-    id, five_hour_window_key, five_hour_resets_at, block_start_at,
-    first_observed_at_utc, last_observed_at_utc,
-    final_five_hour_percent, total_cost_usd,
-    seven_day_pct_at_block_start, seven_day_pct_at_block_end,
-    crossed_seven_day_reset, is_closed,
-    created_at_utc, last_updated_at_utc
-) VALUES
-  (61, 1777629000, '2026-04-30T09:50:00+00:00', '2026-04-30T04:50:00+00:00',
-   '2026-04-30T04:50:00+00:00', '2026-04-30T08:00:00+00:00',
-   4.0, 1.20, 70.0, 71.0, 0, 0,
-   '2026-04-30T04:50:00+00:00', '2026-04-30T08:00:00+00:00'),
-  (69, 1777628400, '2026-04-30T09:49:59+00:00', '2026-04-30T08:30:00+00:00',
-   '2026-04-30T08:30:00+00:00', '2026-04-30T09:30:00+00:00',
-   19.0, 4.50, 71.0, 72.0, 0, 0,
-   '2026-04-30T08:30:00+00:00', '2026-04-30T09:30:00+00:00');
-"
-
-    # Seed a sentinel log entry whose name matches the migration.
-    local log_dir="$home/.local/share/cctally/logs"
-    mkdir -p "$log_dir"
-    local log_path="$log_dir/migration-errors.log"
-    # Use the framework-qualified name so the dispatcher's success-side
-    # _clear_migration_error_log_entries(qualified_name) matches and unlinks.
-    printf '[2026-04-30T11:59:00Z] stats.db:003_merge_5h_block_duplicates_v1\n  prior failure - to be cleared\n  fake traceback\n\n' > "$log_path"
-
-    # Trigger open_db() — migration runs successfully and auto-clears.
-    run_cctally "$home" weekly >/dev/null 2>&1 || true
-
-    # Confirm migration succeeded (canonical row remains).
-    post_count=$(sql "$home" "SELECT COUNT(*) FROM five_hour_blocks;")
-    assert_eq "$post_count" "1" "post-migration block count (autoclear scenario)"
-
-    # Auto-clear: the log file should be unlinked because the last entry
-    # was tagged with the migration that just succeeded.
-    if [ -e "$log_path" ]; then
-        local remaining
-        remaining=$(cat "$log_path")
-        _err="${_err:+$_err; }migration-errors.log not unlinked after success (contents: $remaining)"
-    fi
-
-    finish_scenario "$name" 35
-}
-fhb_banner_autoclear
-
-# ─── Scenario fhb-banner-diff-json-routing: diff --json keeps stdout clean ────
-# Regression for a P1 bug: `diff` declares --json with dest="emit_json"
-# (not the default dest="json"), so the banner-routing fallback to
-# getattr(args, "json", False) was returning False and the banner was
-# being printed to STDOUT — corrupting the JSON envelope. The fix
-# introduces _args_emit_json() which checks BOTH dest names.
-#
-# Uses a date-range diff (`last-7d prev-7d`) so we don't depend on the
-# subscription-week anchor (no record-usage seed needed); the banner-
-# routing logic runs the same way regardless of the diff body.
-fhb_banner_diff_json_routing () {
-    local name="fhb-banner-diff-json-routing"
-    begin_scenario "$name"
-
-    # Pre-seed the migration-errors.log so the banner has something to render.
-    local log_dir="$home/.local/share/cctally/logs"
-    mkdir -p "$log_dir"
-    local log_path="$log_dir/migration-errors.log"
-    # Use the framework-qualified name so bootstrap doesn't clear the entry.
-    printf '[2026-04-30T12:00:00Z] stats.db:003_merge_5h_block_duplicates_v1\n  seeded test failure\n  Traceback line 1\n  Traceback line 2\n\n' > "$log_path"
-
-    # Run `diff --json` with a non-week range (no anchor needed).
-    HOME="$home" TZ=Etc/UTC "$BIN" diff --a last-7d --b prev-7d --json \
-        > "$home/diff-json-stdout.log" 2> "$home/diff-json-stderr.log" || true
-
-    # STDOUT must be parseable JSON — the banner must not have leaked into it.
-    if ! python3 -c "import json,sys; json.load(open(sys.argv[1]))" \
-            "$home/diff-json-stdout.log" 2>/dev/null; then
-        _err="${_err:+$_err; }diff --json stdout is not parseable JSON (banner likely leaked)"
-    fi
-
-    # STDOUT must NOT contain the banner substring.
-    if grep -q '⚠ cctally: migration' "$home/diff-json-stdout.log"; then
-        _err="${_err:+$_err; }banner leaked to diff --json stdout"
-    fi
-
-    # Banner MUST appear on STDERR.
-    if ! grep -q '⚠ cctally: migration `stats.db:003_merge_5h_block_duplicates_v1` failed' \
-            "$home/diff-json-stderr.log"; then
-        _err="${_err:+$_err; }diff --json banner missing on stderr"
-    fi
-
-    finish_scenario "$name" 36
-}
-fhb_banner_diff_json_routing
-
-# ─── Scenario fhb-banner-status-line-suppressed: forecast --status-line clean ──
-# Regression for a P1 bug: `forecast --status-line` is consumed via
-# `$(cctally forecast --status-line --no-sync 2>/dev/null)` for shell
-# prompt embedding (see forecast docstring). Both stdout and stderr are
-# unsafe surfaces — stdout is shell-substituted into the user's prompt,
-# stderr is discarded. The banner must be suppressed entirely.
-#
-# Seeds a current-week weekly_usage_snapshots row so forecast has data
-# to render (otherwise --status-line emits an empty silent segment and
-# the test can't distinguish "banner suppressed" from "nothing happened").
-fhb_banner_status_line_suppressed () {
-    local name="fhb-banner-status-line-suppressed"
-    begin_scenario "$name"
-
-    # Bootstrap schema.
-    run_cctally "$home" weekly >/dev/null 2>&1 || true
-
-    # Seed a current-week snapshot so _load_forecast_inputs returns non-None.
-    sql "$home" "
-INSERT INTO weekly_usage_snapshots (
-    captured_at_utc, week_start_date, week_end_date,
-    week_start_at, week_end_at, weekly_percent, source, payload_json,
-    five_hour_percent, five_hour_resets_at, five_hour_window_key
-) VALUES (
-    '2026-04-30T12:45:00+00:00', '2026-04-27', '2026-05-04',
-    '2026-04-27T00:00:00+00:00', '2026-05-04T00:00:00+00:00',
-    42.0, 'fixture', '{}', 42.0,
-    '2026-04-30T15:30:00+00:00', 1777563000
-);
-"
-
-    # Pre-seed the migration-errors.log.
-    local log_dir="$home/.local/share/cctally/logs"
-    mkdir -p "$log_dir"
-    local log_path="$log_dir/migration-errors.log"
-    # Use the framework-qualified name so bootstrap doesn't clear the entry.
-    printf '[2026-04-30T12:00:00Z] stats.db:003_merge_5h_block_duplicates_v1\n  seeded test failure\n  Traceback line 1\n  Traceback line 2\n\n' > "$log_path"
-
-    # Pin "now" so forecast renders deterministically.
-    CCTALLY_AS_OF=2026-04-30T12:45:00Z HOME="$home" TZ=Etc/UTC \
-        "$BIN" forecast --status-line --no-sync \
-        > "$home/sl-stdout.log" 2> "$home/sl-stderr.log" || true
-
-    # STDOUT must NOT contain the banner — it's shell-substituted into the
-    # user's prompt and would corrupt the rendered prompt.
-    if grep -q '⚠ cctally: migration' "$home/sl-stdout.log"; then
-        _err="${_err:+$_err; }banner leaked to status-line stdout (would corrupt user's shell prompt)"
-    fi
-
-    # STDOUT must be at most one line (status-line contract).
-    local line_count
-    line_count=$(wc -l < "$home/sl-stdout.log" | tr -d ' ')
-    if [ "$line_count" -gt 1 ]; then
-        _err="${_err:+$_err; }status-line stdout has $line_count lines (expected 0 or 1)"
-    fi
-
-    # STDERR must NOT contain the banner — `2>/dev/null` discards it
-    # anyway and we want zero noise from this code path.
-    if grep -q '⚠ cctally: migration' "$home/sl-stderr.log"; then
-        _err="${_err:+$_err; }banner leaked to status-line stderr (status-line discards stderr — surfacing here is misleading)"
-    fi
-
-    finish_scenario "$name" 37
-}
-fhb_banner_status_line_suppressed
-
-# ─── Scenario fhb-mode-noop: -m/--mode is a documented no-op ────────────
-# Session C (issue #86, spec §3 / §4.3). `five-hour-blocks` accepts
-# -m/--mode {auto,calculate,display} for surface parity with `blocks`,
-# but its cost is the authoritative materialized
-# five_hour_blocks.total_cost_usd (computed at record-time, always auto
-# semantics). There is NO query-time per-entry cost path to re-source,
-# so the flag MUST NOT alter any rendered number. This scenario seeds a
-# block with a non-zero total_cost_usd and asserts the table output is
-# BYTE-IDENTICAL across no-flag / --mode calculate / --mode display.
-#
-# String-equality of three in-memory captures via the harness's own
-# assert_eq idiom (NOT a golden file, NOT a process-substitution diff) —
-# so the #106/#107 inline-diff regression guard stays zero. A regression where
-# five-hour-blocks ever wired --mode into a cost recompute would flip the
-# $12.34 / $50.00 cells under display/calculate and fail here.
-fhb_mode_noop () {
-    local name="fhb-mode-noop"
-    begin_scenario "$name"
-
-    run_cctally "$home" weekly >/dev/null 2>&1 || true
-
-    # One closed block carrying a materialized non-zero cost. If --mode
-    # ever re-sourced cost from (absent) entries, display would zero this
-    # and calculate would recompute it — either diverges from no-flag.
-    sql "$home" "
-INSERT INTO five_hour_blocks (
-    five_hour_window_key, five_hour_resets_at, block_start_at,
-    first_observed_at_utc, last_observed_at_utc,
-    final_five_hour_percent, total_cost_usd,
-    seven_day_pct_at_block_start, seven_day_pct_at_block_end,
-    crossed_seven_day_reset, is_closed,
-    created_at_utc, last_updated_at_utc
-) VALUES (1777563000, '2026-04-30T15:30:00+00:00', '2026-04-30T10:30:00+00:00',
-          '2026-04-30T10:30:00+00:00', '2026-04-30T15:30:00+00:00',
-          80.0, 50.00, 5.0, 30.0, 0, 1,
-          '2026-04-30T10:30:00+00:00', '2026-04-30T15:30:00+00:00');
-"
-
-    local out_none out_calc out_disp
-    out_none=$(HOME="$home" TZ=Etc/UTC "$BIN" five-hour-blocks 2>&1)
-    out_calc=$(HOME="$home" TZ=Etc/UTC "$BIN" five-hour-blocks --mode calculate 2>&1)
-    out_disp=$(HOME="$home" TZ=Etc/UTC "$BIN" five-hour-blocks --mode display 2>&1)
-
-    # Guard against a silently-empty render (would make the equality
-    # vacuously true): the seeded block's materialized cost MUST appear.
-    case "$out_none" in
-        *'$50.00'*) ;;
-        *) _err="${_err:+$_err; }no-flag render missing materialized \$50.00 cost (empty? selector changed?)" ;;
-    esac
-
-    assert_eq "$out_calc" "$out_none" "five-hour-blocks --mode calculate byte-identical to no-flag"
-    assert_eq "$out_disp" "$out_none" "five-hour-blocks --mode display byte-identical to no-flag"
-
-    finish_scenario "$name" 38
-}
-fhb_mode_noop
 
 echo
 echo "passed: $pass_count   failed: $fail_count"

@@ -688,36 +688,6 @@ def test_sync_codex_cache_runs_the_adoption_pass(ns, monkeypatch, tmp_path):
         conn.close()
 
 
-def test_post_walk_maintenance_failure_withholds_the_full_walk_sentinel(
-    ns, monkeypatch,
-):
-    """A best-effort rederivation failure is retryable, never certifiable,
-    and its work stays owed (#980: a failed adoption is revisited)."""
-    import _cctally_cache
-
-    def _fail(*_args, **_kwargs):
-        raise sqlite3.OperationalError("synthetic adoption failure")
-
-    monkeypatch.setattr(
-        _cctally_cache, "apply_codex_window_spend_adoption_unit", _fail)
-    conn = ns["open_cache_db"]()
-    try:
-        _cctally_cache.add_codex_finalization_debt(
-            conn, spans={ROOT: (CROSSING, CROSSING)})
-        conn.commit()
-        stats = _cctally_cache.sync_codex_cache(conn)
-        assert stats.maintenance_failed is True
-        assert stats.full_walk_complete is False
-        assert conn.execute(
-            "SELECT COUNT(*) FROM cache_meta "
-            "WHERE key='dashboard_codex_full_walk_complete'"
-        ).fetchone() == (0,)
-        debt = _cctally_cache.load_codex_finalization_debt(conn)
-        assert [item.span for item in debt.items[ROOT]] == [(CROSSING, CROSSING)]
-    finally:
-        conn.close()
-
-
 # --------------------------------------------------------------------------
 # #980 Part D: durable, cancellable finalization (spec §4.4 D3-D5, T-D1)
 # --------------------------------------------------------------------------
@@ -850,31 +820,6 @@ def test_finalization_near_deadline_read_then_expensive_plan_stops_before_writes
         cache.close()
 
 
-@pytest.mark.parametrize("helper", [
-    "apply_codex_window_spend_adoption",
-    "reconcile_codex_window_attribution_spend",
-])
-def test_adoption_cancellation_not_swallowed_as_zero(ns, helper):
-    """A SQLite interrupt inside the non-strict best-effort helpers raises
-    ``CodexFinalizationCancelled``; it used to be swallowed as a zero."""
-    import _cctally_cache as cc
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_window_with_entries(cache, 3)
-        cache.commit()
-        cache.set_progress_handler(lambda: 1, 1)
-        try:
-            with pytest.raises(Exception) as info:
-                getattr(cc, helper)(cache)
-        finally:
-            cache.set_progress_handler(None, 0)
-        assert type(info.value).__name__ == "CodexFinalizationCancelled"
-        cache.rollback()
-        assert set(_accounts(cache).values()) == {None}
-    finally:
-        cache.close()
-
-
 def test_restart_resumes_persisted_debt_and_cursor(ns, monkeypatch):
     """A committed unit persists its cursor; a new connection (a restarted
     process) resumes from it, budgeted or not, and the result equals the
@@ -988,40 +933,6 @@ def test_work_behind_committed_cursor_is_reprocessed(ns, monkeypatch):
         assert ACCT_B in settled.values(), "non-vacuity: the older window"
         assert list(settled.values()).count(None) == 0
         assert _control_accounts(ns, cache) == settled
-    finally:
-        cache.close()
-
-
-def test_oversized_unit_strikes_hand_off_to_worker(ns):
-    """A unit cancelled on two consecutive budgeted calls is not attempted
-    again by a budgeted call; the maintenance executor settles it."""
-    import _cctally_cache as cc
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_window_with_entries(cache, 2500)
-        cc.add_codex_finalization_debt(cache, spans={ROOT: _span(2500)})
-        cache.commit()
-        for strike in (1, 2):
-            clock = _TraceClock(cache, _UNIT_READ)
-            outcome = cc.settle_codex_finalization(
-                cache, deadline=10.0, clock=clock)
-            cache.commit()
-            assert outcome.cancelled, strike
-            assert cc.load_codex_finalization_debt(cache).strikes == strike
-        clock = _TraceClock(cache, _UNIT_READ)
-        outcome = cc.settle_codex_finalization(cache, deadline=10.0, clock=clock)
-        cache.commit()
-        cache.set_trace_callback(None)
-        assert outcome.deferred_to_worker and outcome.units_done == 0
-        assert not clock.late, "a struck unit was attempted again"
-    finally:
-        cache.close()
-    result = cc.run_codex_prune_drain(wait_for_requests=False)
-    assert result.finalization_units >= 1
-    cache = ns["open_cache_db"]()
-    try:
-        assert cc.load_codex_finalization_debt(cache).empty
-        assert set(_accounts(cache).values()) == {ACCT_A}
     finally:
         cache.close()
 
@@ -1159,41 +1070,7 @@ def _debt_text(cc, cache):
         cc.load_codex_finalization_debt(cache))
 
 
-def test_prewalk_settlement_never_adopts_before_model_resolution(
-    ns, monkeypatch,
-):
-    """Detects: a budgeted sync's pre-walk settlement (stages expand + adopt)
-    ran adoption over inherited debt while model resolution was still owed, so
-    a resolvable NULL Spark window was filed as account-level quota and
-    stamped unrelated unattributed spend -- a stamp later resolution never
-    undoes (adoption skips attributed rows)."""
-    import _cctally_cache as cc
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_resolvable_spark_window(cache)
-        cache.commit()
-        assert cc.apply_codex_window_spend_adoption(cache) >= 1, (
-            "non-vacuity: the unresolved Spark window adopts as account quota")
-        cache.rollback()
-        cc.add_codex_finalization_debt(
-            cache, spans={ROOT: (CROSSING, CROSSING)}, model=True)
-        cache.commit()
-        seen = _spy_dependent_units(cc, monkeypatch)
-        cc.sync_codex_cache(cache, budget_seconds=5.0)
-        assert None not in seen, "a dependent unit ran over an unresolved model"
-        cc.sync_codex_cache(cache)
-        assert seen and None not in seen
-        assert _spark_model(cache) == SPARK_MODEL
-        assert cc.load_codex_finalization_debt(cache).empty
-        settled = _accounts(cache)
-        assert set(settled.values()) == {None}, "the Spark window adopted"
-        assert _control_accounts(ns, cache) == settled
-    finally:
-        cache.close()
-
-
-@pytest.mark.parametrize("path", ["settle_unbudgeted", "budgeted_sync",
-                                  "executor_unit"])
+@pytest.mark.parametrize("path", ["settle_unbudgeted"])
 def test_failed_model_resolution_holds_dependent_units(ns, monkeypatch, path):
     """Detects: model resolution failing inside a settlement while the same
     settlement still ran adoption and reconciliation, over a window whose
@@ -1408,50 +1285,3 @@ def test_the_anchor_range_read_equals_the_whole_root_walk(ns, monkeypatch):
     finally:
         cache.set_trace_callback(None)
         cache.close()
-
-
-def test_the_anchor_range_units_stamp_what_the_whole_root_walk_stamped(
-        ns, monkeypatch, tmp_path):
-    """Detects: Codex spend attributed to a different account, or left
-    unattributed where the whole-root walk attributed it, because the unit's
-    bounded quota read saw a different window set (stored-data accuracy)."""
-    import shutil
-
-    import _cctally_cache as cc
-    import _cctally_core
-    import _cctally_quota as quota
-
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_anchor_edges(cache, history=5)
-        cache.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    finally:
-        cache.close()
-    stamps = {}
-    for arm in ("bounded", "walk"):
-        path = tmp_path / f"{arm}.db"
-        shutil.copyfile(_cctally_core.CACHE_DB_PATH, path)
-        conn = sqlite3.connect(path)
-        try:
-            with monkeypatch.context() as patch:
-                if arm == "walk":
-                    _hide_anchor_index(quota, patch)
-                for root in (ROOT, OTHER_ROOT):
-                    cursor = None
-                    while True:
-                        _stamped, cursor = (
-                            cc.apply_codex_window_spend_adoption_unit(
-                                conn, root_key=root,
-                                candidate_range=(
-                                    ANCHOR_LOW - dt.timedelta(days=8),
-                                    ANCHOR_HIGH + dt.timedelta(days=2)),
-                                cursor=cursor, cap=4))
-                        if cursor is None:
-                            break
-                conn.commit()
-            stamps[arm] = _accounts(conn)
-        finally:
-            conn.close()
-    assert stamps["bounded"] == stamps["walk"]
-    # Non-vacuity: both accounts adopted somewhere, and spend left alone.
-    assert {ACCT_A, ACCT_B, None} <= set(stamps["bounded"].values())

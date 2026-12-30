@@ -6,6 +6,7 @@
 
 import type {
   AllSourceData,
+  AntigravitySessionRow,
   CodexHero,
   CodexQuotaActiveRow,
   CodexQuotaDomain,
@@ -14,6 +15,8 @@ import type {
   ClaudeSessionSourceRow,
   SourceName,
 } from '../types/envelope';
+import { allProviders } from './allComposition';
+import { cacheReadPercent } from './antigravity';
 import type { SourceView } from '../store/sourceView';
 
 // §6.1 quota label join. Hero `quota.active` rows carry the opaque key,
@@ -86,6 +89,12 @@ export interface CodexTokenCells {
   total: number;
 }
 
+export interface AntigravityTokenCells {
+  kind: 'antigravity';
+  // The verified calls' total; null when no call has one.
+  total: number | null;
+}
+
 export interface ClaudeTokenCells {
   kind: 'claude';
   // Claude source rows keep their legacy columns via `legacy`; there is no
@@ -103,7 +112,9 @@ export interface SessionDisplayRow {
   project: string;
   projectKey: string | null;
   cacheHitPct: number | null;
-  tokens: CodexTokenCells | ClaudeTokenCells;
+  tokens: CodexTokenCells | AntigravityTokenCells | ClaudeTokenCells;
+  // The wire row behind an Antigravity session.
+  antigravity?: AntigravitySessionRow;
   // Claude rows keep their legacy fields for the existing columns.
   legacy?: ClaudeSessionSourceRow;
 }
@@ -148,8 +159,26 @@ export function adaptCodexSessionRows(rows: CodexSessionRow[]): SessionDisplayRo
   }));
 }
 
-// Collect the Sessions display rows for the active source view (§6.3). Claude
-// and Codex adapt their native rows; All concatenates both provider children
+export function adaptAntigravitySessionRows(rows: AntigravitySessionRow[]): SessionDisplayRow[] {
+  return rows.map((row) => ({
+    source: 'antigravity',
+    key: row.key,
+    // The wire carries no conversation title, so the row says how big it is.
+    title: `${row.calls} ${row.calls === 1 ? 'call' : 'calls'}`,
+    recencyUtc: row.last_activity,
+    models: row.models.map((model) => model.model),
+    costUsd: row.cost_usd,
+    durationMin: row.duration_min,
+    project: row.project ?? 'No project',
+    projectKey: row.project_key,
+    cacheHitPct: cacheReadPercent(row),
+    tokens: { kind: 'antigravity', total: row.total_tokens },
+    antigravity: row,
+  }));
+}
+
+// Collect the Sessions display rows for the active source view (§6.3). Each
+// provider adapts its native rows; All concatenates every provider child
 // (the caller sorts by the shared recency comparator to interleave — no merging
 // of labels or native keys, each row keeps its own `source`).
 export function collectSourceSessionRows(view: SourceView): SessionDisplayRow[] {
@@ -171,6 +200,8 @@ export function collectSourceSessionRows(view: SourceView): SessionDisplayRow[] 
     const data = view.entry?.data as CodexSourceData | null | undefined;
     return adaptCodexSessionRows(data?.sessions?.rows ?? []);
   }
+  const antigravity = view.env?.sources?.antigravity?.data?.sessions?.rows ?? [];
+  if (view.selection === 'antigravity') return adaptAntigravitySessionRows(antigravity);
   if (view.selection === 'all') {
     const providers = (view.entry?.data as AllSourceData | null | undefined)?.providers;
     // The production All envelope may intentionally omit nested provider
@@ -185,7 +216,9 @@ export function collectSourceSessionRows(view: SourceView): SessionDisplayRow[] 
     const codexRows = codex
       ? adaptCodexSessionRows(codex.sessions?.rows ?? [])
       : [];
-    return [...claudeRows, ...codexRows];
+    const antigravityRows = allProviders(view.env).includes('antigravity')
+      ? adaptAntigravitySessionRows(antigravity) : [];
+    return [...claudeRows, ...codexRows, ...antigravityRows];
   }
   return [];
 }

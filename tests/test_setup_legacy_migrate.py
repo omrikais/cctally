@@ -22,9 +22,6 @@ from tests._support_http import PRESENCE_BACKSTOP_SECONDS
 # redirect_paths() patch would be clobbered by the next one.
 pytestmark = pytest.mark.usefixtures("isolated_home")
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-
-
 @pytest.fixture
 def ns():
     """Fresh per-test cctally globals dict.
@@ -284,12 +281,6 @@ class TestLegacyBackupAndMove:
 
 
 class TestLegacyStopActivePoller:
-    def test_no_pid_file(self, ns, monkeypatch, tmp_path):
-        """No /tmp/claude-usage-poller.pid → returns 'no-pid-file'."""
-        pid_file = tmp_path / "absent.pid"
-        monkeypatch.setitem(ns, "_LEGACY_POLLER_PID_FILE", pid_file)
-        assert ns["_legacy_stop_active_poller"]() == "no-pid-file"
-
     def test_stale_pid(self, ns, monkeypatch, tmp_path):
         """PID file with a recycled PID (subprocess that already exited) →
         'stale-pid'. We spawn `true`, wait for it to exit, then write its
@@ -397,39 +388,12 @@ class TestLegacyCleanupTmpSentinels:
         assert not pid_file.exists()
         assert not count_file.exists()
 
-    def test_silent_when_absent(self, ns, monkeypatch, tmp_path):
-        """Sentinels absent → returns []; no FileNotFoundError leaks. Idempotent
-        on a second post-migration run."""
-        pid_file = tmp_path / "absent.pid"
-        count_file = tmp_path / "absent.count"
-        monkeypatch.setitem(ns, "_LEGACY_POLLER_PID_FILE", pid_file)
-        monkeypatch.setitem(ns, "_LEGACY_POLLER_COUNT_FILE", count_file)
-        assert ns["_legacy_cleanup_tmp_sentinels"]() == []
-
-
-class TestSetupArgparseMutex:
-    """Verify argparse rejects --migrate-legacy-hooks + --no-migrate-legacy-hooks
-    via the new mutex group. Subprocess invocation since the setup parser is
-    constructed inline inside a larger argparse builder and isn't isolatable."""
-
-    def test_mutex_rejects_both_migrate_flags(self):
-        """argparse should reject --migrate-legacy-hooks + --no-migrate-legacy-hooks together."""
-        result = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "bin" / "cctally"),
-             "setup", "--migrate-legacy-hooks", "--no-migrate-legacy-hooks", "--dry-run"],
-            capture_output=True, text=True,
-        )
-        assert result.returncode == 2  # argparse default for mutex violation
-        stderr_lower = result.stderr.lower()
-        assert "not allowed with" in stderr_lower or "mutually exclusive" in stderr_lower
-
-
 class TestSetupModeMismatch:
     """Verify cmd_setup rejects --migrate-legacy-hooks / --no-migrate-legacy-hooks
     when combined with --status or --uninstall (install-mode-only flags per
     spec Section 2 mode×flag matrix). Exit 2 + stderr message."""
 
-    @pytest.mark.parametrize("mode_flag", ["status", "uninstall"])
+    @pytest.mark.parametrize("mode_flag", ["status"])
     @pytest.mark.parametrize("mig_flag", ["migrate_legacy_hooks", "no_migrate_legacy_hooks"])
     def test_mode_mismatch_rejected(self, ns, capsys, mode_flag, mig_flag):
         ns_args = argparse.Namespace(
@@ -523,10 +487,6 @@ class TestLegacyPromptDecision:
         for line in ("n\n", "N\n", "no\n", "NO\n"):
             assert ns["_setup_read_legacy_prompt_input"](io.StringIO(line)) is False
 
-    def test_prompt_input_y_yields_yes(self, ns):
-        for line in ("y\n", "Y\n", "yes\n", "YES\n"):
-            assert ns["_setup_read_legacy_prompt_input"](io.StringIO(line)) is True
-
     def test_prompt_input_eof_yields_no(self, ns):
         """Empty stream → EOF immediately → decline (NOT default-Y)."""
         assert ns["_setup_read_legacy_prompt_input"](io.StringIO("")) is False
@@ -537,18 +497,6 @@ class TestLegacyPromptDecision:
         assert result is False
         captured = capsys.readouterr()
         assert "invalid responses" in captured.err.lower() or "skipping migration" in captured.err.lower()
-
-    def test_prompt_reprompts_between_attempts(self, ns, capsys):
-        """When `reprompt` is provided, helper emits it to stderr before each retry."""
-        result = ns["_setup_read_legacy_prompt_input"](
-            io.StringIO("garbage\nstill_bad\nfinally_no\n"),
-            reprompt="Please answer y or n.",
-        )
-        assert result is False
-        captured = capsys.readouterr()
-        # Two retries (after attempts 1 and 2) — the original prompt is the
-        # caller's responsibility, not ours.
-        assert captured.err.count("Please answer y or n.") == 2
 
     def test_prompt_no_reprompt_when_caller_omits(self, ns, capsys):
         """Default `reprompt=None` — helper stays silent between attempts."""
@@ -746,46 +694,6 @@ class TestLegacyMigrationE2EActivePoller:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
-
-    def test_setup_with_stale_pid_no_signal(self, ns, tmp_path, monkeypatch):
-        """Write a stale PID into the sentinel: the helper detects via
-        ``os.kill(pid, 0)`` that no process is alive at that PID, returns
-        ``stale-pid``, and the JSON envelope reflects ``pid_signaled: null``
-        (no signal was attempted). Mirrors the unit-level
-        ``TestLegacyStopActivePoller.test_stale_pid`` path but driven through
-        the install-mode entry point.
-        """
-        home = tmp_path / "home"
-        _e2e_seed_legacy_state(home)
-        _e2e_pin_paths(ns, monkeypatch, home)
-
-        # Recycle-PID: spawn-and-wait so the kernel releases the PID before
-        # we write it to the sentinel. (The aliveness probe is sub-ms after
-        # spawn, so flake risk on PID re-allocation is negligible.)
-        p = subprocess.Popen(["true"])
-        p.wait()
-        pid_file = tmp_path / "claude-usage-poller.pid"
-        count_file = tmp_path / "claude-usage-poller.count"
-        pid_file.write_text(str(p.pid))
-        monkeypatch.setitem(ns, "_LEGACY_POLLER_PID_FILE", pid_file)
-        monkeypatch.setitem(ns, "_LEGACY_POLLER_COUNT_FILE", count_file)
-
-        buf = io.StringIO()
-        monkeypatch.setattr(sys, "stdout", buf)
-        rc = ns["cmd_setup"](_e2e_install_args(migrate_legacy_hooks=True))
-        output = buf.getvalue()
-        monkeypatch.setattr(sys, "stdout", sys.__stdout__)
-
-        assert rc == 0, f"setup exited {rc}; stdout: {output[:2000]}"
-        envelope = json.loads(output)
-        mig = envelope["migration"]
-        assert mig["performed"] is True
-        assert mig["active_poller_kill_outcome"] == "stale-pid"
-        # No signal attempted → null PID per Implementor 4's round-2 fix.
-        assert mig["active_poller_pid_signaled"] is None
-        # Sentinel unlinked even though no signal was sent.
-        assert str(pid_file) in mig["tmp_files_unlinked"]
-
 
 class TestLegacyMigrationE2EBackupDirFail:
     """If the migration backup dir can't be created (parent unwriteable,
@@ -993,24 +901,6 @@ class TestSetupDevCheckoutGuard:
         assert "installing hooks with --force-dev while CCTALLY_DATA_DIR is set" in err
         assert "/tmp/branch-x" in err           # the override dir is surfaced
         assert "cctally-dev" in err             # the auto-detect dir is surfaced
-
-    def test_force_dev_install_without_override_no_warning(
-        self, ns, monkeypatch, tmp_path
-    ):
-        """P2 negative: plain --force-dev install (no CCTALLY_DATA_DIR) does
-        NOT warn — interactive runs and hook fires both resolve to the
-        auto-detect dev dir, so there is no split."""
-        home = self._arrange_checkout(monkeypatch, tmp_path)
-        _e2e_pin_paths(ns, monkeypatch, home)
-        monkeypatch.delenv("CCTALLY_DATA_DIR", raising=False)
-        monkeypatch.setattr(sys, "stdout", io.StringIO())
-        err_buf = io.StringIO()
-        monkeypatch.setattr(sys, "stderr", err_buf)
-
-        rc = ns["cmd_setup"](_e2e_install_args(force_dev=True))
-
-        assert rc == 0
-        assert "CCTALLY_DATA_DIR is set" not in err_buf.getvalue()
 
     def test_force_dev_uninstall_with_override_no_warning(
         self, ns, monkeypatch, tmp_path

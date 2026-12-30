@@ -10,13 +10,13 @@ import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal, Mapping
 
 
-PhysicalSource = Literal["claude", "codex"]
-DashboardSelection = Literal["claude", "codex", "all"]
+PhysicalSource = Literal["claude", "codex", "antigravity"]
+DashboardSelection = Literal["claude", "codex", "antigravity", "all"]
 Availability = Literal["ok", "empty", "partial", "unavailable"]
 Freshness = Literal["fresh", "stale"]
 
@@ -147,13 +147,17 @@ CapabilityStatus = Literal[
 # value. One row now speaks for each window, and the optional `model_scoped`,
 # `model_pool` and `model_pools` name the model limits involved; those alone
 # would not have moved the number. No client branches on it.
-SOURCE_SCHEMA_VERSION = 14
+# 14 -> 15 (#1146): a fourth source, `antigravity`, and `default_source` may be
+# any physical provider. While Antigravity takes part in All,
+# `sources.all.data.composed` holds the three-provider outcome and the older
+# keys tell a client that cannot read it to reload.
+SOURCE_SCHEMA_VERSION = 15
 DEFAULT_SOURCE = "claude"
-SOURCE_ORDER = ("claude", "codex", "all")
+SOURCE_ORDER = ("claude", "codex", "antigravity", "all")
 SOURCE_FRESHNESS_DOMAINS = ("hero", "quota", "sessions")
 
-_PHYSICAL_SOURCES = frozenset(("claude", "codex"))
-_SELECTIONS = frozenset(SOURCE_ORDER)
+_PHYSICAL_SOURCES = frozenset(("claude", "codex", "antigravity"))
+_SELECTIONS = _PHYSICAL_SOURCES | {"all"}
 _AVAILABILITY = frozenset(("ok", "empty", "partial", "unavailable"))
 _FRESHNESS = frozenset(("fresh", "stale"))
 _CAPABILITY_STATUSES = frozenset((
@@ -240,14 +244,16 @@ def _nonempty_string(value: object, name: str) -> str:
 def validate_physical_source(source: object) -> PhysicalSource:
     """Validate one storage provider; ``all`` never reaches physical layers."""
     if source not in _PHYSICAL_SOURCES:
-        raise ValueError("source must be one of ['claude', 'codex']")
+        raise ValueError(
+            "source must be one of ['antigravity', 'claude', 'codex']")
     return source  # type: ignore[return-value]
 
 
 def validate_dashboard_selection(source: object) -> DashboardSelection:
     """Validate a dashboard presentation selection, including ``all``."""
     if source not in _SELECTIONS:
-        raise ValueError("source must be one of ['all', 'claude', 'codex']")
+        raise ValueError(
+            "source must be one of ['all', 'antigravity', 'claude', 'codex']")
     return source  # type: ignore[return-value]
 
 
@@ -412,9 +418,19 @@ class SourceDashboardState:
     # constructor that republishes prior ``data`` must copy it. Published
     # through the envelope's ``panel_read_failures``, never inside ``data``.
     panel_read_failures: tuple = ((), ())
+    # #1146: how the Antigravity source takes part in All (``neutral``,
+    # ``unread`` or ``participating``). Server-only, and ``None`` on every
+    # other source.
+    participation: str | None = None
+    # #1146: the result of the newest manual Antigravity check this state's
+    # own read confirms, ``{"finished_id", "status", "warnings"}``. Published
+    # beside ``data``, because it is true of a state that has none.
+    sync: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
         validate_dashboard_selection(self.source)
+        if self.participation not in (None, "neutral", "unread", "participating"):
+            raise ValueError("unsupported participation")
         if self.availability not in _AVAILABILITY:
             raise ValueError("unsupported availability")
         if self.freshness not in _FRESHNESS:
@@ -455,6 +471,8 @@ class SourceDashboardState:
             object.__setattr__(self, "data", _freeze(self.data))
         if self.clock_data is not None:
             object.__setattr__(self, "clock_data", _freeze(self.clock_data))
+        if self.sync is not None:
+            object.__setattr__(self, "sync", _freeze(self.sync))
         if self.account_scope is not None:
             object.__setattr__(self, "account_scope", _freeze(self.account_scope))
         if self.combined_accounting is not None:
@@ -516,17 +534,20 @@ class SourceDashboardBundle:
     #: was built at (server-private, never serialized). The next build reuses
     #: or retains a provider's prior state only at an equal count.
     retractions: tuple[int, int] = (0, 0)
+    #: #1146: ``default_source`` is not decided yet (`default_source`).
+    default_source_pending: bool = False
 
     def __post_init__(self) -> None:
         if self.source_schema_version != SOURCE_SCHEMA_VERSION:
             raise ValueError("unsupported source schema version")
-        if self.default_source != DEFAULT_SOURCE:
-            raise ValueError("default source must be claude")
+        if self.default_source not in _PHYSICAL_SOURCES:
+            raise ValueError("default source must be a physical provider")
         if tuple(self.source_order) != SOURCE_ORDER:
-            raise ValueError("source order must be ('claude', 'codex', 'all')")
+            raise ValueError(f"source order must be {SOURCE_ORDER!r}")
         sources = dict(self.sources)
         if set(sources) != set(SOURCE_ORDER):
-            raise ValueError("sources must contain exactly claude, codex, and all")
+            raise ValueError(
+                "sources must contain exactly " + ", ".join(SOURCE_ORDER))
         for source, state in sources.items():
             validate_dashboard_selection(source)
             if not isinstance(state, SourceDashboardState) or state.source != source:
@@ -831,7 +852,7 @@ def settled_codex_cycle_unavailable(state: object) -> bool:
 # leg therefore names the cycle it covers.
 
 _PROVIDER_LABELS: Mapping[str, str] = MappingProxyType(
-    {"claude": "Claude", "codex": "Codex"},
+    {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"},
 )
 _LEG_PERIOD_KINDS: Mapping[str, tuple[str, str, str, str]] = MappingProxyType({
     # provider -> (kind, label, hero container key, (start key, end key))
@@ -839,6 +860,8 @@ _LEG_PERIOD_KINDS: Mapping[str, tuple[str, str, str, str]] = MappingProxyType({
                "current_week", "week_start_at|reset_at_utc"),
     "codex": ("native_7_day_cycle", "Codex native 7-day cycle",
               "cycle", "start_at|resets_at"),
+    "antigravity": ("calendar_week", "Antigravity calendar week",
+                    "period", "start_at|end_at"),
 })
 
 
@@ -856,6 +879,8 @@ def _cause_message(cause: _CombinedCause) -> str:
     """Public-safe prose for one cause. Never echoes a rejected value."""
     provider = _PROVIDER_LABELS.get(cause.provider, cause.provider)
     detail = cause.detail or {}
+    if cause.code in _ANTIGRAVITY_QUALIFICATIONS:
+        return _ANTIGRAVITY_QUALIFICATIONS[cause.code]
     if cause.code == "provider_incoherent":
         return (
             f"{provider} data is not current, so a combined total is withheld."
@@ -1387,16 +1412,130 @@ def _combined_qualifications(
     return tuple(qualifications)
 
 
+# === #1146 — Antigravity in All (spec §6.7, §6.9) ===========================
+
+#: What qualifies a published All figure or aggregate for Antigravity, and
+#: (the two ``_unavailable`` codes) what withholds one.
+_ANTIGRAVITY_QUALIFICATIONS: Mapping[str, str] = MappingProxyType({
+    "antigravity_local_lower_bound": (
+        "Antigravity counts only local history, so its share is a lower bound."),
+    "antigravity_priced_subset": (
+        "Some Antigravity calls have no price and are not in the total."),
+    "antigravity_cost_unavailable": (
+        "No Antigravity call in this period could be priced, so a combined "
+        "total is withheld."),
+    "antigravity_verified_subset": (
+        "Antigravity's own token count covers only its verified calls."),
+    "antigravity_tokens_unavailable": (
+        "Some Antigravity calls have unverified token counts, so a combined "
+        "token total is withheld."),
+    "antigravity_coverage_incomplete": (
+        "Some local Antigravity data could not be counted."),
+    "antigravity_not_read": (
+        "Antigravity data has not been read yet and is not in the total."),
+})
+
+
+def _antigravity_note(code: str) -> dict[str, object]:
+    return {"code": code, "message": _ANTIGRAVITY_QUALIFICATIONS[code],
+            "provider": "antigravity"}
+
+
+def _antigravity_accounting(state: SourceDashboardState) -> str:
+    """Where the state's accounting came from (`current`, `held`, `pending`
+    or `not_read`), as its builder decided it."""
+    carrier = state.combined_accounting
+    return str(carrier.get("accounting")) if isinstance(carrier, Mapping) else "pending"
+
+
+def _antigravity_counted(state: SourceDashboardState) -> bool:
+    """Whether All waits for this source's accounting. A store that was never
+    read qualifies All instead of withholding it."""
+    return _antigravity_accounting(state) != "not_read"
+
+
+def _antigravity_window_codes(
+    figures: Mapping[str, object], coverage: Mapping[str, object],
+) -> tuple[str, ...]:
+    """The §6.7 rows one window's figures meet."""
+    if not figures.get("calls"):
+        return () if coverage.get("complete") else (
+            "antigravity_coverage_incomplete",)
+    codes = ["antigravity_local_lower_bound"]
+    if not figures.get("priced_calls"):
+        codes.append("antigravity_cost_unavailable")
+    elif figures.get("unpriced_calls"):
+        codes.append("antigravity_priced_subset")
+    if figures.get("unverified_calls"):
+        codes.append("antigravity_tokens_unavailable")
+        if figures.get("total_tokens") is not None:
+            codes.append("antigravity_verified_subset")
+    if not coverage.get("complete"):
+        codes.append("antigravity_coverage_incomplete")
+    return tuple(codes)
+
+
+def _antigravity_leg(
+    state: SourceDashboardState,
+) -> tuple[Mapping[str, object] | None, tuple[_CombinedCause, ...],
+           tuple[str, ...]]:
+    """``(leg, causes, qualification codes)`` for a coherent or unread state.
+
+    Only a ``current`` leg contributes. ``empty`` (no activity), ``not_counted``
+    (unknown activity) and ``not_read`` say so without a figure, because an
+    amount nobody could count is not zero."""
+    leg: dict[str, object] = {
+        "state": "not_read", "scope": "calendar_week",
+        "cost_usd": None, "total_tokens": None,
+    }
+    if not _antigravity_counted(state):
+        return leg, (), ("antigravity_not_read",)
+    hero = _combined_hero(state)
+    coverage = hero.get("coverage") if hero is not None else None
+    period = _leg_period("antigravity", hero)
+    if not isinstance(coverage, Mapping) or period is None:
+        return None, (_CombinedCause(1, "antigravity", "provider_incoherent"),), ()
+    codes = _antigravity_window_codes(hero, coverage)
+    leg["period"] = period
+    if not hero.get("calls"):
+        leg["state"] = "not_counted" if codes else "empty"
+        return leg, (), codes
+    if "antigravity_cost_unavailable" in codes:
+        return None, tuple(
+            _CombinedCause(6, "antigravity", code) for code in codes
+            if code in ("antigravity_cost_unavailable",
+                        "antigravity_tokens_unavailable")), ()
+    leg.update(state="current", cost_usd=hero.get("cost_usd"),
+               total_tokens=hero.get("total_tokens"))
+    causes = tuple(
+        _CombinedCause(7, "antigravity", "invalid_counter",
+                       {"field": field, "reason": reason})
+        for field, reason in (
+            ("cost_usd", _counter_reason(leg["cost_usd"], integral=False)),
+            ("total_tokens", None if leg["total_tokens"] is None
+             else _counter_reason(leg["total_tokens"], integral=True)))
+        if reason is not None)
+    return (None if causes else leg), causes, () if causes else codes
+
+
+_PROVIDER_RANK: Mapping[str, int] = MappingProxyType(
+    {"claude": 0, "codex": 1, "antigravity": 2})
+
+
 def _combined_outcome(
     claude: SourceDashboardState,
     codex: SourceDashboardState,
+    antigravity: SourceDashboardState | None = None,
 ) -> tuple[Mapping[str, object] | None, Mapping[str, object] | None]:
     """Return ``(combined, combined_unavailable)`` — exactly one is not None.
 
-    Cause precedence (§6.5), first match wins, Claude before Codex at equal
-    precedence: provider incoherence, unresolved account scope, unresolved
-    account spend, unresolved account periods, reconciliation, provider-cycle
-    capability, then invalid counters.
+    Cause precedence (§6.5), first match wins, Claude before Codex before
+    Antigravity at equal precedence: provider incoherence, unresolved account
+    scope, unresolved account spend, unresolved account periods,
+    reconciliation, provider-cycle capability, then invalid counters.
+
+    ``antigravity`` (#1146) is a participating Antigravity state, or ``None``
+    for the two-provider outcome.
     """
     pairs: tuple[tuple[PhysicalSource, SourceDashboardState], ...] = (
         ("claude", claude), ("codex", codex),
@@ -1425,11 +1564,26 @@ def _combined_outcome(
         causes.extend(leg_causes)
         if leg is not None:
             legs[provider] = leg
+    antigravity_codes: tuple[str, ...] = ()
+    if antigravity is not None:
+        if _antigravity_counted(antigravity) and not _coherent_provider(antigravity):
+            causes.append(
+                _CombinedCause(1, "antigravity", "provider_incoherent"))
+        else:
+            leg, leg_causes, antigravity_codes = _antigravity_leg(antigravity)
+            causes.extend(leg_causes)
+            if leg is not None:
+                legs["antigravity"] = leg
+    if not causes and antigravity_codes and not any(
+            leg.get("state") == "current" for leg in legs.values()):
+        # Nothing known was spent, and something could not be counted: a
+        # combined $0 would claim there was nothing.
+        causes.append(_CombinedCause(6, "antigravity", antigravity_codes[0]))
     if causes:
         ordered = sorted(
             causes,
             key=lambda cause: (
-                cause.precedence, 0 if cause.provider == "claude" else 1,
+                cause.precedence, _PROVIDER_RANK[cause.provider],
             ),
         )
         return None, {
@@ -1444,11 +1598,18 @@ def _combined_outcome(
                 for cause in ordered
             ),
         }
-    qualifications = _combined_qualifications(legs, claude, codex)
-    token_values = tuple(legs[provider]["total_tokens"] for provider in ("claude", "codex"))
+    qualifications = _combined_qualifications(legs, claude, codex) + tuple(
+        _antigravity_note(code) for code in antigravity_codes)
+    counted = ("claude", "codex") + (
+        ("antigravity",)
+        if legs.get("antigravity", {}).get("state") == "current" else ())
+    token_values = tuple(
+        None if provider == "antigravity"
+        and "antigravity_tokens_unavailable" in antigravity_codes
+        else legs[provider]["total_tokens"] for provider in counted)
     return {
         "cost_usd": math.fsum(
-            float(legs[provider]["cost_usd"]) for provider in ("claude", "codex")
+            float(legs[provider]["cost_usd"]) for provider in counted
         ),
         "total_tokens": (
             None if any(value is None for value in token_values)
@@ -1649,8 +1810,23 @@ def _aggregate_qualifications(
     return qualifications
 
 
+def _antigravity_range_notes(state: SourceDashboardState) -> list[dict]:
+    """What qualifies the shared-range aggregates for Antigravity. A call
+    without a price leaves its row's cost unknown there; it withholds
+    nothing."""
+    if not _antigravity_counted(state):
+        return [{"code": "antigravity_not_read", "provider": "antigravity"}]
+    data = state.data if isinstance(state.data, Mapping) else {}
+    sessions, coverage = data.get("sessions"), data.get("coverage")
+    if not isinstance(sessions, Mapping) or not isinstance(coverage, Mapping):
+        return []
+    return [{"code": code, "provider": "antigravity"}
+            for code in _antigravity_window_codes(sessions["totals"], coverage)]
+
+
 def compose_all_aggregates(
     claude: SourceDashboardState, codex: SourceDashboardState,
+    antigravity: SourceDashboardState | None = None,
 ) -> dict:
     """The single public ``sources.all.data.aggregates`` object (§3.5.1).
 
@@ -1659,11 +1835,16 @@ def compose_all_aggregates(
     copy of the range and one public copy of the rows.
 
     Every cause is evaluated per aggregate, so a Projects fold failure cannot
-    withhold Daily.
+    withhold Daily. ``antigravity`` as in `_combined_outcome`.
     """
     pairs: tuple[tuple[PhysicalSource, SourceDashboardState], ...] = (
         ("claude", claude), ("codex", codex),
     )
+    notes: list[dict] = []
+    if antigravity is not None:
+        notes = _antigravity_range_notes(antigravity)
+        if _antigravity_counted(antigravity):
+            pairs += (("antigravity", antigravity),)
     coherent = [
         (provider, state) for provider, state in pairs
         if _coherent_provider(state)
@@ -1721,7 +1902,7 @@ def compose_all_aggregates(
                 **({"provider": provider} if provider is not None else {}),
             }
             continue
-        qualifications = _aggregate_qualifications(claude, codex, name)
+        qualifications = [*_aggregate_qualifications(claude, codex, name), *notes]
         aggregates[name] = {
             "state": "available",
             **({"qualifications": qualifications} if qualifications else {}),
@@ -1730,12 +1911,12 @@ def compose_all_aggregates(
 
 
 def _combined_alert_rows(
-    claude: SourceDashboardState,
-    codex: SourceDashboardState,
+    *states: SourceDashboardState,
 ) -> tuple[Mapping[str, object], ...]:
     """Merge only provider-owned public alert rows with stable tie breaking."""
     ordered: list[Mapping[str, object]] = []
-    for source, state in (("claude", claude), ("codex", codex)):
+    for state in states:
+        source = state.source
         if not isinstance(state.data, Mapping):
             continue
         alerts = state.data.get("alerts")
@@ -1892,6 +2073,146 @@ def compose_all_state(
             for domain in SOURCE_FRESHNESS_DOMAINS
         },
     )
+
+
+#: What a tab loaded before schema 15 shows in place of a total it would
+#: otherwise present without Antigravity.
+_CLIENT_RELOAD_REQUIRED: Mapping[str, object] = MappingProxyType({
+    "code": "client_reload_required",
+    "message": "Reload this page to include Antigravity.",
+    "causes": (),
+})
+
+
+def _qualified_unread(base: SourceDashboardState) -> SourceDashboardState:
+    """The two-provider All with one addition: what it shows leaves out an
+    Antigravity store nobody has read yet."""
+    data = dict(base.data)
+    combined, aggregates = data["combined"], dict(data["aggregates"])
+    changed = False
+    if combined is not None:
+        note = _antigravity_note("antigravity_not_read")
+        if any(leg.get("state") == "current" for leg in combined["legs"].values()):
+            data["combined"] = {**combined, "qualifications": (
+                *combined.get("qualifications", ()), note)}
+        else:
+            data["combined"] = None
+            data["combined_unavailable"] = {
+                "code": note["code"], "message": note["message"],
+                "causes": ({"provider": "antigravity", "code": note["code"]},)}
+        changed = True
+    for name in AGGREGATE_NAMES:
+        entry = aggregates[name]
+        if entry.get("state") == "available":
+            aggregates[name] = {**entry, "qualifications": (
+                *entry.get("qualifications", ()),
+                {"code": "antigravity_not_read", "provider": "antigravity"})}
+            changed = True
+    if not changed:
+        return base
+    data["aggregates"] = aggregates
+    return replace(
+        base, data=data,
+        availability="partial" if data["combined"] is None else base.availability,
+        data_version="all:" + hashlib.sha256(
+            f"{base.data_version}|antigravity_not_read".encode()).hexdigest()[:24])
+
+
+def compose_all_sources(
+    claude: SourceDashboardState,
+    codex: SourceDashboardState,
+    antigravity: SourceDashboardState,
+) -> SourceDashboardState:
+    """Compose All from every provider (#1146 §6.9): the one composer the
+    dashboard calls.
+
+    A neutral Antigravity leaves `compose_all_state`'s own result, and an
+    unread one adds its qualification to it. A participating one is composed
+    under ``data.composed``; the older keys then stop a tab that cannot read
+    it from presenting a total without Antigravity.
+    """
+    if antigravity.source != "antigravity":
+        raise ValueError("all composition requires an Antigravity provider state")
+    base = compose_all_state(claude, codex)
+    if antigravity.participation == "neutral":
+        return base
+    if antigravity.participation == "unread":
+        return _qualified_unread(base)
+    combined, combined_unavailable = _combined_outcome(claude, codex, antigravity)
+    alerts = _combined_alert_rows(claude, codex, antigravity)
+    composed = {
+        "combined": combined,
+        **({"combined_unavailable": combined_unavailable}
+           if combined is None else {}),
+        "aggregates": compose_all_aggregates(claude, codex, antigravity),
+        "alerts": {"rows": alerts},
+    }
+    counted = _antigravity_counted(antigravity)
+    # A source that is not counted is named by its qualification; its missing
+    # accounting makes nothing else stale.
+    waited = (claude, codex, antigravity) if counted else (claude, codex)
+    availabilities = {state.availability for state in (claude, codex, antigravity)}
+    coherent = all(_coherent_provider(state) for state in waited)
+    successes = [state.last_success_at for state in waited]
+
+    def domain_fresh(state: SourceDashboardState, domain: str) -> bool:
+        return (source_domain_freshness(state, domain) == "fresh"
+                or (state is antigravity and not counted and domain != "quota"))
+
+    material = json.dumps(
+        [base.data_version, antigravity.data_version, antigravity.availability,
+         antigravity.freshness, _thaw(composed)],
+        separators=(",", ":"), sort_keys=True).encode("utf-8")
+    data = dict(base.data)
+    data.pop("aggregates")
+    return replace(
+        base,
+        availability=(
+            "partial" if not coherent or combined is None
+            or "partial" in availabilities
+            else "empty" if availabilities == {"empty"} else "ok"),
+        freshness="fresh" if coherent else "stale",
+        # That nothing is installed is information for its own tab only.
+        warnings=(*base.warnings, *(
+            warning for warning in antigravity.warnings
+            if warning.code != "antigravity_store_absent")),
+        data_version="all:" + hashlib.sha256(material).hexdigest()[:24],
+        last_success_at=None if None in successes else min(successes),
+        data={**data, "combined": None,
+              "combined_unavailable": _CLIENT_RELOAD_REQUIRED,
+              "composed": composed},
+        domain_freshness={
+            domain: "fresh" if all(domain_fresh(state, domain) for state in (
+                claude, codex, antigravity)) else "stale"
+            for domain in SOURCE_FRESHNESS_DOMAINS},
+    )
+
+
+def _thaw(value: object) -> object:
+    """A frozen tree as plain JSON values."""
+    if isinstance(value, Mapping):
+        return {str(key): _thaw(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def default_source(
+    *, claude: bool | None, codex: bool | None, antigravity: bool | None,
+) -> tuple[PhysicalSource, bool]:
+    """``(source, pending)``: the tab a first visit opens on (#1146 §6.9).
+
+    Each argument says whether that provider has retained data, ``None``
+    while that is not known. The first provider with data decides, and one
+    still unknown before it leaves the answer pending; with no data at all
+    it is Claude."""
+    for source, has_data in (("claude", claude), ("codex", codex),
+                             ("antigravity", antigravity)):
+        if has_data is None:
+            return DEFAULT_SOURCE, True
+        if has_data:
+            return source, False
+    return DEFAULT_SOURCE, False
 
 
 @dataclass(frozen=True)
@@ -2675,6 +2996,50 @@ def codex_stats_digest(stats_conn: sqlite3.Connection) -> str:
         stats_conn,
         _CODEX_STATS_DIGEST_RELATIONS,
         memo_namespace="codex",
+    )
+
+
+# #1146 §6.4: what the Antigravity source reads from stats.db. Frames and
+# readings are only ever inserted, so the newest rowid of each stands for the
+# whole history; the pairs, the budget rows and the account labels are few.
+_ANTIGRAVITY_STATS_DIGEST_RELATIONS: tuple[tuple, ...] = (
+    (
+        "antigravity_quota_pairs",
+        "SELECT profile_key, account_key, first_captured_at_utc, "
+        "last_captured_at_utc FROM antigravity_quota_pairs "
+        "ORDER BY profile_key, account_key",
+    ),
+    (
+        "antigravity_quota_frames",
+        "SELECT MAX(rowid) FROM antigravity_quota_frames",
+    ),
+    (
+        "antigravity_quota_readings",
+        "SELECT MAX(rowid) FROM antigravity_quota_readings",
+    ),
+    (
+        "budget_milestones",
+        "SELECT period_start_at, period, threshold, budget_usd, spent_usd, "
+        "consumption_pct, crossed_at_utc, alerted_at FROM budget_milestones "
+        "WHERE vendor='antigravity'",
+        _sqlite_order_row_key,
+    ),
+    (
+        "accounts",
+        "SELECT first_seen_utc, account_key, email, label, label_source, "
+        "plan_type FROM accounts WHERE provider='antigravity'",
+        _sqlite_order_row_key,
+    ),
+)
+
+
+def antigravity_stats_digest(stats_conn: sqlite3.Connection) -> str:
+    """Hash the stats relations the Antigravity source is built from, with
+    the posture of ``codex_stats_digest``."""
+    return _stats_relations_digest(
+        stats_conn,
+        _ANTIGRAVITY_STATS_DIGEST_RELATIONS,
+        memo_namespace="antigravity",
     )
 
 

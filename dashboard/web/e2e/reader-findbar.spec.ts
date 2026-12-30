@@ -159,7 +159,7 @@ test.describe('compact occurrence find', () => {
   // #1123: the conversation's live-tail stream sends `ready`, which triggers a
   // catch-up tail poll. When that poll finds nothing new it must not move the
   // reader's corpus revision; if it does, the find bar aborts its in-flight
-  // /find and sends it again, which broad run 44505873415 recorded as an
+  // /find and sends it again, which nightly run 44505873415 recorded as an
   // ERR_ABORTED failed request. This forces the order: the stream is held
   // until the first /find starts, and that /find is held until the catch-up
   // poll has answered and the find bar's 200 ms revision debounce has passed.

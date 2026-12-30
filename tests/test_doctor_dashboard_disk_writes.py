@@ -123,6 +123,9 @@ def test_a_warming_dashboard_is_ok_with_an_insufficient_detail():
     ("insufficient", "excluded_time_over_limit",
      "Disk writes: transcript maintenance filled over 20% of the last "
      "5 minutes."),
+    # #938: a `--no-sync` dashboard never gets the promised samples.
+    ("insufficient", "sync_disabled",
+     "Disk writes: not measured in --no-sync mode."),
 ])
 def test_a_statistic_without_a_verdict_names_its_reason(
         verdict, reason, summary):
@@ -134,6 +137,29 @@ def test_a_statistic_without_a_verdict_names_its_reason(
         verdict, reasons=[reason], rate=None, mean=None))])
     assert (result.severity, result.summary) == ("ok", summary)
     assert result.details["instances"][0]["reason"] == reason
+
+
+@pytest.mark.parametrize("other, reason, summary", [
+    (dict(write_io=_write_io("insufficient", reasons=["warming_up"],
+                             rate=None, mean=None)),
+     "warming_up", "Disk writes: no samples yet (needs 5 minutes)."),
+    (dict(probe="failed", reason="authentication_required"),
+     "authentication_required",
+     "Disk writes: the dashboard on port 8790 needs its access token, so it "
+     "is not measured from here."),
+])
+def test_a_frozen_dashboard_does_not_hide_another_ones_reason(
+        other, reason, summary):
+    """#938. With a `--no-sync` dashboard running too, the row, which names no
+    port, said "not measured in --no-sync mode" of a dashboard that syncs."""
+    result = _check([
+        _instance(_write_io("insufficient", reasons=["sync_disabled"],
+                            rate=None, mean=None), port=8789),
+        _instance(port=8790, instance="fedcba9876543210", **other),
+    ])
+    assert (result.severity, result.summary) == ("ok", summary)
+    assert [row["reason"] for row in result.details["instances"]] == [
+        "sync_disabled", reason]
 
 
 @pytest.mark.parametrize("reason, summary", [

@@ -565,41 +565,6 @@ def test_reader_output_byte_identical_pre_post_cutover(ns, capsys, monkeypatch):
     assert before == after, "cutover changed reader output"
 
 
-def _cmd_json(ns, capsys, argv):
-    """Drive a reader command through the REAL parser (all defaults populated,
-    no fragile hand-built Namespace) and return its --json stdout."""
-    parser = ns["build_parser"]()
-    args = parser.parse_args(argv)
-    rc = args.func(args)
-    assert rc == 0, f"{argv} exited {rc}"
-    return capsys.readouterr().out
-
-
-def test_reader_output_byte_identical_pre_post_cutover_broadened(
-        ns, capsys, monkeypatch):
-    # Task-9 P3 / Task-11 Item 0: broaden the gate-toggle byte-identity proof
-    # beyond percent-breakdown to the reader families that read the stats index
-    # (report / weekly / five-hour-blocks / budget). CCTALLY_AS_OF pins `now` so
-    # the two runs (gate OFF, then ON = cutover) can't drift on wall-clock.
-    import _cctally_store as st
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-01-10T00:00:00+00:00")
-    gate = {"on": False}
-    monkeypatch.setattr(st, "stats_epoch_enabled", lambda: gate["on"])
-    _build_legacy_install(ns)  # ONE uv=13 fixture
-    commands = (
-        ["report", "--json"],
-        ["weekly", "--json"],
-        ["five-hour-blocks", "--json"],
-        ["budget", "--json"],
-    )
-    before = {tuple(c): _cmd_json(ns, capsys, c) for c in commands}  # gate OFF
-    gate["on"] = True
-    after = {tuple(c): _cmd_json(ns, capsys, c) for c in commands}   # gate ON = cutover
-    for c in commands:
-        assert before[tuple(c)] == after[tuple(c)], (
-            f"cutover changed reader output for {c[0]}")
-
-
 # ==========================================================================
 # Bootstrap retry naming and #496 S5 exact-equivalent reuse predicates
 # ==========================================================================

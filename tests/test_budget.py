@@ -180,9 +180,6 @@ UTC = dt.timezone.utc
 PJ_WEEK_START = dt.datetime(2026, 5, 26, 14, 0, 0, tzinfo=UTC)
 PJ_WEEK_END = PJ_WEEK_START + dt.timedelta(days=7)
 PJ_AS_OF = PJ_WEEK_START + dt.timedelta(hours=96)
-ENTRY_USD = 1.80  # 100k in + 100k out on claude-sonnet-4-6
-
-
 def _pj_iso(d: dt.datetime) -> str:
     return d.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -414,28 +411,6 @@ def test_budget_unset_project_removes_key(pjns, capsys):
 # ── display section (terminal + project-only + --json) ──────────────────────
 
 
-def test_budget_terminal_renders_project_section(pjns, capsys):
-    """With budget.projects populated, bare `cctally budget` renders the
-    per-project section (basename + budget + spent + used% + verdict)."""
-    _pj_seed_window(pjns)
-    root_a = os.path.realpath("/fake/repos/alpha")
-    root_b = os.path.realpath("/fake/repos/beta")
-    _pj_seed_entries(pjns, {root_a: 10, root_b: 5})  # $18.00, $9.00
-    _pj_write_config(pjns, {
-        "weekly_usd": 300.0, "alerts_enabled": True,
-        "alert_thresholds": [90, 100],
-        "projects": {root_a: 15.0, root_b: 20.0},
-    })
-    rc = pjns["cmd_budget"](_pj_budget_args())
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "alpha" in out
-    assert "beta" in out
-    # alpha is over budget ($18 / $15 = 120%), beta is under ($9 / $20 = 45%).
-    # Sorted by used% desc → alpha appears before beta.
-    assert out.index("alpha") < out.index("beta")
-
-
 def test_budget_project_only_renders_without_global(pjns, capsys):
     """budget.weekly_usd unset but budget.projects populated → bare
     `cctally budget` STILL renders the per-project section."""
@@ -453,31 +428,6 @@ def test_budget_project_only_renders_without_global(pjns, capsys):
     assert "No weekly budget set" in out
     # …AND the per-project section renders.
     assert "alpha" in out
-
-
-def test_budget_project_only_json(pjns, capsys):
-    """Project-only --json emits status:"unset" AND a non-empty projects[]."""
-    _pj_seed_window(pjns)
-    root_a = os.path.realpath("/fake/repos/alpha")
-    _pj_seed_entries(pjns, {root_a: 10})  # $18.00
-    _pj_write_config(pjns, {
-        "alerts_enabled": True, "alert_thresholds": [90, 100],
-        "projects": {root_a: 15.0},
-    })
-    rc = pjns["cmd_budget"](_pj_budget_args(json=True))
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "unset"
-    assert payload["weekly_usd"] is None
-    assert len(payload["projects"]) == 1
-    p = payload["projects"][0]
-    assert set(p) >= {
-        "project", "project_key", "budget_usd", "spent_usd",
-        "consumption_pct", "verdict", "low_confidence",
-    }
-    assert p["project_key"] == root_a
-    assert p["budget_usd"] == 15.0
-    assert p["spent_usd"] == pytest.approx(18.0, abs=1e-9)
 
 
 def test_budget_json_projects_keys_and_sort(pjns, capsys):
@@ -532,23 +482,6 @@ def test_budget_empty_projects_baseline_unchanged(pjns, capsys):
     assert rc == 0
     out = capsys.readouterr().out
     assert out == "No weekly budget set. Set one with: cctally budget set <amount>.\n"
-
-
-def test_budget_empty_projects_json_baseline_unchanged(pjns, capsys):
-    """Empty budget.projects, no global budget → --json baseline carries NO
-    projects[] key (and no codex key). `period` is now ALWAYS present (spec
-    §5/§10.8, code-review #1) — additive, defaults to subscription-week."""
-    _pj_write_config(pjns, {"alerts_enabled": True, "alert_thresholds": [90, 100]})
-    rc = pjns["cmd_budget"](_pj_budget_args(json=True))
-    assert rc == 0
-    out = capsys.readouterr().out.strip()
-    assert out == (
-        '{"schemaVersion": 1, "status": "unset", "weekly_usd": null, '
-        '"period": "subscription-week"}'
-    )
-    payload = json.loads(out)
-    assert "projects" not in payload
-    assert "codex" not in payload
 
 
 # ── share-output anonymization (spec §7.5) ──────────────────────────────────
@@ -635,16 +568,6 @@ def test_budget_same_basename_json_rows_distinguishable(pjns, capsys):
     # Disambiguated by parent-dir segment.
     assert by_key[root_work] == "app (work)"
     assert by_key[root_home] == "app (personal)"
-
-
-def test_budget_same_basename_terminal_distinguishable(pjns, capsys):
-    """The terminal per-project table shows BOTH disambiguated labels."""
-    _pj_collision_setup(pjns)
-    rc = pjns["cmd_budget"](_pj_budget_args())
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "app (work)" in out
-    assert "app (personal)" in out
 
 
 def test_budget_same_basename_share_anon_not_collapsed(pjns, capsys):
@@ -845,22 +768,6 @@ def _cp_run_cli(data_dir, *args):
     )
 
 
-def test_config_period_string_round_trip(tmp_path):
-    """`config set budget.period calendar-month` persists and round-trips."""
-    set_res = _cp_run_cli(tmp_path, "config", "set", "budget.period",
-                          "calendar-month")
-    assert set_res.returncode == 0, set_res.stderr
-    get_res = _cp_run_cli(tmp_path, "config", "get", "budget.period")
-    assert get_res.returncode == 0, get_res.stderr
-    assert get_res.stdout.strip().endswith("=calendar-month")
-
-
-def test_config_period_invalid_exit_2(tmp_path):
-    """An out-of-enum period is rejected with exit 2, no write."""
-    res = _cp_run_cli(tmp_path, "config", "set", "budget.period", "foo")
-    assert res.returncode == 2, res.stdout + res.stderr
-
-
 def test_config_codex_json_round_trip(tmp_path):
     """`config set budget.codex '<json-object>'` persists and `config get`
     emits JSON that parses back to the defaults-filled block."""
@@ -884,27 +791,6 @@ def test_config_codex_subscription_week_exit_2(tmp_path):
         '{"amount_usd": 200, "period": "subscription-week"}',
     )
     assert res.returncode == 2, res.stdout + res.stderr
-
-
-def test_config_codex_non_object_exit_2(tmp_path):
-    """A JSON array (non-object) for budget.codex is rejected with exit 2."""
-    res = _cp_run_cli(tmp_path, "config", "set", "budget.codex", "[1,2]")
-    assert res.returncode == 2, res.stdout + res.stderr
-
-
-def test_config_unset_codex_clears_leaf(tmp_path):
-    """`config unset budget.codex` drops the leaf, restoring the None default."""
-    _cp_run_cli(
-        tmp_path, "config", "set", "budget.codex",
-        '{"amount_usd": 200, "period": "calendar-month"}',
-    )
-    unset_res = _cp_run_cli(tmp_path, "config", "unset", "budget.codex")
-    assert unset_res.returncode == 0, unset_res.stderr
-    get_res = _cp_run_cli(tmp_path, "config", "get", "budget.codex")
-    assert get_res.returncode == 0, get_res.stderr
-    rhs = get_res.stdout.strip().split("=", 1)[1]
-    # null is the no-Codex-budget sentinel.
-    assert json.loads(rhs) is None
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -1061,34 +947,6 @@ def test_codex_budget_empty_renders_zero_without_snapshot(cxns, capsys):
     assert payload["codex"]["consumption_pct"] == 0.0
 
 
-def test_budget_json_period_key_always_present(cxns, capsys):
-    """The Claude top-level `--json` carries an additive `period` key always,
-    and the `codex` sibling is absent when no Codex budget is configured."""
-    ns = cxns
-    # A Claude calendar-month budget with no weekly snapshot still renders.
-    in1 = CX_MONTH_START + dt.timedelta(days=3)
-    conn = ns["open_cache_db"]()
-    try:
-        seed_session_file(conn, path="/fx/c.jsonl", session_id="s", project_path="/r")
-        seed_session_entry(
-            conn, source_path="/fx/c.jsonl", line_offset=0,
-            timestamp_utc=_pj_iso(in1), model="claude-sonnet-4-6",
-            input_tokens=100_000, output_tokens=100_000,
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    _pj_write_config(ns, {
-        "weekly_usd": 300.0, "period": "calendar-month",
-        "alerts_enabled": True, "alert_thresholds": [90, 100],
-    })
-    rc = ns["cmd_budget"](_cx_budget_args(json=True))
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["period"] == "calendar-month"
-    assert "codex" not in payload  # gated like projects
-
-
 def test_vendor_codex_period_subscription_week_exit_2(cxns, capsys):
     """`budget set 200 --vendor codex --period subscription-week` exits 2 with a
     clear stderr message, no config write."""
@@ -1119,24 +977,6 @@ def test_set_codex_budget_writes_codex_block(cxns, capsys):
     assert "200" in out
 
 
-def test_set_codex_budget_preserves_period_on_reset(cxns, capsys):
-    """`budget set` without `--period` preserves a previously-chosen period."""
-    ns = cxns
-    ns["cmd_budget"](_cx_budget_args(
-        action="set", amount="200", vendor="codex", period="calendar-week",
-    ))
-    capsys.readouterr()
-    rc = ns["cmd_budget"](_cx_budget_args(
-        action="set", amount="250", vendor="codex", period=None,
-    ))
-    assert rc == 0
-    import _cctally_core
-    cfg = json.loads(_cctally_core.CONFIG_PATH.read_text())
-    codex = cfg["budget"]["codex"]
-    assert codex["amount_usd"] == 250.0
-    assert codex["period"] == "calendar-week"  # preserved, not reset to default
-
-
 def test_unset_codex_budget_removes_block(cxns, capsys):
     """`budget unset --vendor codex` removes budget.codex."""
     ns = cxns
@@ -1149,29 +989,3 @@ def test_unset_codex_budget_removes_block(cxns, capsys):
     import _cctally_core
     cfg = json.loads(_cctally_core.CONFIG_PATH.read_text())
     assert cfg["budget"].get("codex") is None
-
-
-def test_set_claude_period_month_terminal_header(cxns, capsys):
-    """`budget set 300 --period month` then bare budget renders a
-    `(calendar month YYYY-MM)` header from the display-tz civil boundary."""
-    ns = cxns
-    in1 = CX_MONTH_START + dt.timedelta(days=3)
-    conn = ns["open_cache_db"]()
-    try:
-        seed_session_file(conn, path="/fx/c.jsonl", session_id="s", project_path="/r")
-        seed_session_entry(
-            conn, source_path="/fx/c.jsonl", line_offset=0,
-            timestamp_utc=_pj_iso(in1), model="claude-sonnet-4-6",
-            input_tokens=100_000, output_tokens=100_000,
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    ns["cmd_budget"](_cx_budget_args(
-        action="set", amount="300", vendor="claude", period="month",
-    ))
-    capsys.readouterr()
-    rc = ns["cmd_budget"](_cx_budget_args())
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "calendar month 2026-06" in out

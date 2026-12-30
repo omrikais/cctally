@@ -11,7 +11,6 @@ node a later run can schedule by.
 """
 from __future__ import annotations
 
-import gzip
 import json
 import os
 import subprocess
@@ -78,10 +77,10 @@ def _run_grouped(tmp_path):
     child = tmp_path / "child"
     child.mkdir()
     (child / "test_grouped.py").write_text(GROUPED)
-    durations = tmp_path / "durations.jsonl.gz"
+    durations = tmp_path / "durations.json"
     env = {"HOME": str(tmp_path / "home"), "TZ": "Etc/UTC", "PATH": "/usr/bin:/bin",
            "PYTHONPATH": str(REPO),
-           "CCTALLY_DURATIONS_PATH": str(durations), "CCTALLY_DURATIONS_LEG": "pytest"}
+           "CCTALLY_DURATIONS_PATH": str(durations)}
     proc = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "2",
          "--dist", "loadgroup", "-p", "tests._pytest_durations_plugin", "--rootdir", str(child),
@@ -94,10 +93,9 @@ def test_grouped_nodes_are_recorded_by_their_plain_ids(tmp_path):
     """Under `--dist loadgroup` the durations records carry the plain node ids."""
     proc, durations = _run_grouped(tmp_path)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    with gzip.open(durations, "rt", encoding="utf-8") as handle:
-        rows = [json.loads(line) for line in handle if line.strip()]
-    ids = sorted({row["nodeId"] for row in rows if not row.get("footer")})
-    assert ids == PLAIN_IDS, ids
+    report = json.loads(durations.read_text(encoding="utf-8"))
+    assert sorted(report["tests"]) == PLAIN_IDS, report
+    assert report["collected"] == len(PLAIN_IDS) and not report["unfinished"], report
 
 
 def test_the_conftest_marks_a_declaring_module_before_xdist_suffixes_it(tmp_path):
@@ -162,33 +160,8 @@ def test_the_pytest_phase_runs_under_loadgroup():
     reset, Task 3.4), which the aggregator calls."""
     import _lib_test_selection as selection
 
-    bulk, _serial = selection.pytest_legs(REPO, (), jobs=4)
+    bulk, _serial = selection.pytest_legs(REPO, jobs=4)
     assert bulk[bulk.index("-n"):bulk.index("-n") + 4] == ["-n", "4", "--dist", "loadgroup"]
-    text = (REPO / "bin" / "cctally-test-all").read_text(encoding="utf-8")
-    assert "_lib_test_selection.py" in text and "legs_args=(legs " in text
-
-
-def test_the_failed_node_parser_strips_a_group_suffix(tmp_path):
-    """The failing node ids bin/cctally-test-all prints are ids a reader can
-    pass back to pytest."""
-    script = (REPO / "bin" / "cctally-test-all").read_text(encoding="utf-8")
-    start = script.index("_parse_pytest_failed_nodes() {")
-    body = script[start:script.index("\n}\n", start) + 3]
-    log = tmp_path / "pytest.log"
-    log.write_text(
-        "FAILED tests/test_a.py::test_x[p]@f17-2 - AssertionError: boom\n"
-        "ERROR tests/test_a.py::test_y@f17-0\n"
-        "FAILED tests/test_a.py::test_z[a@b] - x\n"
-        "FAILED tests/test_a.py::test_w\n")
-    proc = subprocess.run(["/bin/bash", "-c", body + '\n_parse_pytest_failed_nodes "$1"', "bash",
-                           str(log)], capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.splitlines() == [
-        "FAILED tests/test_a.py::test_x[p] - AssertionError: boom",
-        "ERROR tests/test_a.py::test_y",
-        "FAILED tests/test_a.py::test_z[a@b] - x",
-        "FAILED tests/test_a.py::test_w",
-    ], proc.stdout
 
 
 def test_a_run_without_xdist_knows_the_group_marker(tmp_path):

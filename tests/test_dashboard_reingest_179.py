@@ -1,4 +1,5 @@
 """#179 — resumable conversation-enrichment reingest + non-blocking dashboard sync."""
+import gc
 import json
 import sys
 import types
@@ -391,6 +392,13 @@ def test_real_cmd_dashboard_binds_before_background_sync_completes(tmp_path, mon
     _iso_threading.Thread = _thread_factory
     monkeypatch.setattr(dash, "threading", _iso_threading)
 
+    # #1104: the collector hook that keeps a full collection from walking the
+    # whole heap is installed by the time the page can be asked for anything.
+    def heap_policies():
+        return [hook for hook in gc.callbacks
+                if isinstance(getattr(hook, "__self__", None),
+                              dash._StartupHeapFreeze)]
+
     # Record the REAL bind, then stop cmd_dashboard before serve_forever.
     bound: dict = {}
     _RealServer = dash._QuietThreadingHTTPServer
@@ -399,6 +407,7 @@ def test_real_cmd_dashboard_binds_before_background_sync_completes(tmp_path, mon
         def __init__(self, addr, handler):
             super().__init__(addr, handler)         # the REAL bind happens here
             bound["port"] = self.server_address[1]
+            bound["heap_policy"] = heap_policies()
             self.server_close()                     # release the listening socket
             raise _BindReached
     monkeypatch.setattr(dash, "_QuietThreadingHTTPServer", _RecordingServer)
@@ -431,6 +440,8 @@ def test_real_cmd_dashboard_binds_before_background_sync_completes(tmp_path, mon
     # complete (park_forever is never set) — bind is not gated on sync (#179).
     assert rc.get("bind_reached") is True, rc
     assert bound.get("port", 0) > 0, rc
+    assert len(bound["heap_policy"]) == 1, "no collector policy while serving"
+    assert heap_policies() == [], "the collector hook outlived the command"
     # #787 / #861: a cmd_dashboard that stops before serving unregisters its
     # owner-attention callback and restores the reader wake hook. A leaked
     # callback outlives the run (the kernel is never reloaded), and a later

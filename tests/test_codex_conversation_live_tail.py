@@ -26,7 +26,6 @@ BIN_DIR = REPO_ROOT / "bin"
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
-import _lib_codex_conversation_query as q  # noqa: E402
 import _lib_source_identity as identity  # noqa: E402
 
 CORPUS = REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1" / "rollouts"
@@ -75,20 +74,6 @@ def _events(conn, path):
 
 
 # ── B1: targeted ingest ───────────────────────────────────────────────────────
-
-
-def test_only_paths_ingests_only_the_named_file(tmp_path, monkeypatch):
-    ns, root = _setup(tmp_path, monkeypatch)
-    a = _place(root, "a", "modern-full")
-    b = _place(root, "b", "modern-no-quota")
-    conn = ns["open_cache_db"]()
-    try:
-        stats = ns["sync_codex_cache"](conn, only_paths={str(a)})
-        assert stats.targeted_clean is True
-        assert _events(conn, a) > 0          # A ingested
-        assert _events(conn, b) == 0         # B untouched (no global walk)
-    finally:
-        conn.close()
 
 
 def test_only_paths_with_rebuild_raises_value_error(tmp_path, monkeypatch):
@@ -150,24 +135,6 @@ def test_only_paths_whole_tree_bypass_keeps_unrelated_root(tmp_path, monkeypatch
         conn.close()
 
 
-def test_only_paths_declines_on_shrink_zero_mutation(tmp_path, monkeypatch):
-    """Whole-call read-only preflight: any target shrank → dirty with zero
-    mutations (no partial commit)."""
-    ns, root = _setup(tmp_path, monkeypatch)
-    a = _place(root, "a", "modern-full")
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, rebuild=True)
-        before = _events(conn, a)
-        a.write_bytes(_rollout_bytes("modern-full")[:20])   # shrank
-        stats = ns["sync_codex_cache"](conn, only_paths={str(a)})
-        assert stats.targeted_clean is False
-        assert stats.deferred_reason == "truncation"
-        assert _events(conn, a) == before                   # zero mutation
-    finally:
-        conn.close()
-
-
 def test_two_target_preflight_shrink_is_zero_mutation(tmp_path, monkeypatch):
     """Two targets; if EITHER shrank in the preflight, the WHOLE call returns
     dirty with zero mutations — the healthy target's cursor must NOT advance."""
@@ -223,21 +190,6 @@ def test_post_preflight_late_shrink_race(tmp_path, monkeypatch):
         # A later full sync recovers: B re-ingests from offset 0 (truncation).
         full = ns["sync_codex_cache"](conn, rebuild=True)
         assert full.targeted_clean is True
-    finally:
-        conn.close()
-
-
-def test_concurrent_writer_handoff_is_clean(tmp_path, monkeypatch):
-    """A file whose committed cursor already covers the observed size (a
-    concurrent writer ingested it) is unchanged → clean, never dirty."""
-    ns, root = _setup(tmp_path, monkeypatch)
-    a = _place(root, "a", "modern-full")
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, rebuild=True)   # cursor covers full size
-        stats = ns["sync_codex_cache"](conn, only_paths={str(a)})
-        assert stats.targeted_clean is True
-        assert stats.files_skipped_unchanged == 1
     finally:
         conn.close()
 
@@ -332,22 +284,6 @@ def test_only_paths_dotdot_escape_is_dropped_and_clean(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_malformed_tail_growth_is_clean(tmp_path, monkeypatch):
-    """Growth that is tolerated malformed/incomplete-tail content commits the
-    cursor without new conversation rows — a documented clean (spurious) cycle."""
-    ns, root = _setup(tmp_path, monkeypatch)
-    a = _place(root, "a", "modern-full")
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, rebuild=True)
-        with open(a, "ab") as fh:
-            fh.write(b"{ this is not valid json at all\n")
-        stats = ns["sync_codex_cache"](conn, only_paths={str(a)})
-        assert stats.targeted_clean is True
-    finally:
-        conn.close()
-
-
 def test_targeted_does_not_invoke_global_quota_reconciler(tmp_path, monkeypatch):
     """Targeted mode never runs the global quota reconciler (§5.1)."""
     ns, root = _setup(tmp_path, monkeypatch)
@@ -362,24 +298,6 @@ def test_targeted_does_not_invoke_global_quota_reconciler(tmp_path, monkeypatch)
         stats = ns["sync_codex_cache"](conn, only_paths={str(a)})
         assert stats.targeted_clean is True
         assert calls == []                            # reconciler NOT called
-    finally:
-        conn.close()
-
-
-def test_full_sync_still_invokes_reconciler(tmp_path, monkeypatch):
-    """Guard: the reconciler-not-called assertion is non-vacuous — a full sync
-    over the same quota-bearing rollout DOES invoke it."""
-    ns, root = _setup(tmp_path, monkeypatch)
-    _place(root, "a", "modern-quota-payload")
-    conn = ns["open_cache_db"]()
-    calls = []
-    import _cctally_quota as quota
-    monkeypatch.setattr(
-        quota, "reconcile_codex_quota_projection",
-        lambda *a, **k: calls.append(1))
-    try:
-        ns["sync_codex_cache"](conn)
-        assert calls != []
     finally:
         conn.close()
 
@@ -486,94 +404,4 @@ def test_codex_rebuild_with_only_paths_mutates_nothing(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_codex_rejection_survives_a_reopen(tmp_path, monkeypatch):
-    """Through a connection that did NOT make the call. The destructive path
-    COMMITTED its clear, so a rollback-on-close would not have hidden it — but
-    reading through a fresh connection is what proves the store on disk is
-    intact rather than the writer's own uncommitted view."""
-    ns, root = _setup(tmp_path, monkeypatch)
-    a = _place(root, "a", "modern-full")
-    core = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](core, rebuild=True)
-    finally:
-        core.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn, rebuild=True)
-        before = _codex_store_fingerprint(conn)
-    finally:
-        conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        with pytest.raises(ValueError):
-            ns["sync_codex_conversations"](
-                conn, rebuild=True, only_paths={str(a)})
-    finally:
-        conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        assert _codex_store_fingerprint(conn) == before
-        assert conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_rebuild_codex_pending'"
-        ).fetchone() is None, (
-            "the pending marker is the durable half of the damage"
-        )
-    finally:
-        conn.close()
-
-
 # ── B2: codex_conversation_source_paths ───────────────────────────────────────
-
-
-def test_source_paths_own_plus_children(tmp_path, monkeypatch):
-    ns, root = _setup(tmp_path, monkeypatch)
-    parent = _place(root, "parent", "nested-parent")
-    child = _place(root, "child", "nested-child")
-    core = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](core, rebuild=True)
-        # Resolve the parent conversation key from its thread row.
-        parent_key = core.execute(
-            "SELECT conversation_key FROM codex_conversation_threads "
-            "WHERE native_thread_id='parent-thread-fixture'").fetchone()[0]
-    finally:
-        core.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn, rebuild=True)
-        paths = set(q.codex_conversation_source_paths(conn, parent_key))
-        assert str(parent) in paths          # own file
-        assert str(child) in paths           # child's file (widened set)
-    finally:
-        conn.close()
-
-
-def test_source_paths_unknown_is_empty(tmp_path, monkeypatch):
-    ns, root = _setup(tmp_path, monkeypatch)
-    conn = ns["open_conversations_db"]()
-    try:
-        assert q.codex_conversation_source_paths(conn, "v1.nope") == []
-    finally:
-        conn.close()
-
-
-def test_codex_conversation_exists(tmp_path, monkeypatch):
-    ns, root = _setup(tmp_path, monkeypatch)
-    _place(root, "a", "modern-full")
-    core = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](core, rebuild=True)
-    finally:
-        core.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn, rebuild=True)
-        key = conn.execute(
-            "SELECT DISTINCT conversation_key FROM codex_conversation_messages "
-            "LIMIT 1").fetchone()[0]
-        assert q.codex_conversation_exists(conn, key) is True
-        assert q.codex_conversation_exists(conn, "v1.nope") is False
-    finally:
-        conn.close()

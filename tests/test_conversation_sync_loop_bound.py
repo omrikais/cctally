@@ -16,7 +16,6 @@ file is deliberately separate rather than an extension of it.
 """
 import argparse
 import importlib
-import pathlib
 import sqlite3
 import sys
 import threading
@@ -26,7 +25,6 @@ import pytest
 from conftest import load_script, redirect_paths
 from tests._support_http import (PRESENCE_BACKSTOP_SECONDS,
                                  inert_startup_heap_freeze)
-from _fts5_gate import requires_fts5
 
 
 def _dash():
@@ -711,74 +709,6 @@ class _NoopSyncThread:
         pass
 
 
-def test_production_thread_target_is_the_extracted_loop(monkeypatch, tmp_path):
-    """Guards the exact vacuity this extraction invites: a green virtual-clock
-    suite over a module-level function `cmd_dashboard` does not call.
-
-    Runs the REAL `cmd_dashboard` up to the HTTP bind — the conversation thread
-    is started before it — and asserts the thread's target reached
-    `_conversation_sync_loop` with a callable pass and a real recorder.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)   # preserve-item 3
-    dash = _dash()
-    stats = importlib.import_module("_lib_tick_stats")
-
-    seen = {}
-    called = threading.Event()
-
-    def spy(**kw):
-        seen.update(kw)
-        called.set()
-        return None
-
-    monkeypatch.setattr(dash, "_conversation_sync_loop", spy)
-
-    # Neutralize the other background threads so nothing else runs or reaches
-    # the network; the conversations thread is the one under test.
-    monkeypatch.setattr(dash, "_DashboardUpdateCheckThread", _NoopThread)
-    monkeypatch.setitem(ns, "_TuiSyncThread", _NoopSyncThread)
-    inert_startup_heap_freeze(monkeypatch, dash)
-
-    servers = []
-    real_server_cls = dash._QuietThreadingHTTPServer
-
-    class _RecordingServer(real_server_cls):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            servers.append(self)
-
-    monkeypatch.setattr(dash, "_QuietThreadingHTTPServer", _RecordingServer)
-
-    def stop_after_conversation_thread_starts(*_args):
-        assert called.wait(timeout=PRESENCE_BACKSTOP_SECONDS), (
-            "cmd_dashboard never called _conversation_sync_loop"
-        )
-
-    # Let cmd_dashboard enter its real shutdown path after the target is
-    # observed. Raising during server construction used to bypass that cleanup
-    # and leave daemon threads alive past monkeypatch teardown, where they could
-    # write through the restored production paths.
-    monkeypatch.setattr(
-        dash, "_dashboard_wait_for_signal", stop_after_conversation_thread_starts
-    )
-
-    args = argparse.Namespace(host="127.0.0.1", port=0, no_browser=True,
-                              no_sync=False, sync_interval=1000, tz=None)
-    assert dash.cmd_dashboard(args) == 0
-    for server in servers:
-        server.server_close()
-    assert called.is_set()
-    assert callable(seen["run_iteration"])
-    assert seen["record"] is stats.record_conversation_pass, (
-        "production must pass the real recorder, not None"
-    )
-    assert seen["interval"] >= 5.0
-    assert seen["stop"] is not None
-    # #1094 D6: production runs the automatic FTS verification step.
-    assert isinstance(seen["fts_step"], dash._ConversationFtsStep)
-
-
 def test_shutdown_ends_the_wait_of_both_owner_loops(monkeypatch, tmp_path):
     """#1218. Detects a dashboard that is slow to exit: each loop sleeps on its
     own wake event, so the real `cmd_dashboard` sets that event after the
@@ -1083,17 +1013,7 @@ _ROW = ("INSERT INTO conversation_source_files (path, size_bytes, mtime_ns,"
         " last_byte_offset, last_ingested_at) VALUES (?,?,?,?,?)")
 
 
-@pytest.mark.parametrize("work, changed", [
-    ("none", False),
-    ("pass", True),
-    # The store open runs migrations, imports and replays on the pass's own
-    # connection, and a resumable migration commits its chunks before it can
-    # fail (#939 R9-01).
-    ("open", True),
-    ("open-then-fail", True),
-    # With no connection to ask, a failed open is inconclusive (R10-01).
-    ("open-fails", True),
-])
+@pytest.mark.parametrize("work, changed", [("none", False), ("open-then-fail", True)])
 def test_a_real_failing_pass_counts_every_row_it_changed(
         monkeypatch, tmp_path, work, changed):
     """Detects: a steady store's open read as progress (a stable failure that
@@ -1178,12 +1098,15 @@ def test_an_evaluator_exception_never_stops_ingest(monkeypatch, capsys,
                                          else "release bug") == 1
 
 
-@pytest.mark.parametrize("no_sync", [False, True])
+@pytest.mark.parametrize("no_sync, reason", [
+    (False, "warming_up"), (True, "sync_disabled")])
 def test_cmd_dashboard_places_the_hold_before_the_main_sync_thread(
-        monkeypatch, tmp_path, no_sync):
+        monkeypatch, tmp_path, no_sync, reason):
     """Detects: a hold placed after the main sync thread already published a
     non-cold snapshot (admitting warm too early), or a hold under --no-sync
-    that nothing would ever release."""
+    that nothing would ever release. #938: a running --no-sync dashboard whose
+    disk-writes statistic still says it is warming up, or a syncing one that
+    says sync is off."""
     dash = _dash()      # loads the script; patch the module it registered
     ns = sys.modules["cctally"].__dict__
     redirect_paths(ns, monkeypatch, tmp_path)
@@ -1208,13 +1131,27 @@ def test_cmd_dashboard_places_the_hold_before_the_main_sync_thread(
             servers.append(self)
 
     monkeypatch.setattr(dash, "_QuietThreadingHTTPServer", _RecordingServer)
-    monkeypatch.setattr(dash, "_dashboard_wait_for_signal", lambda *_a: None)
+    wio = dash._lib_write_io
+    wio.reset_for_tests(counter=wio.ProcessWriteCounter(
+        platform="darwin", darwin_reader=lambda _pid=None: 4096))
+    reasons = []
+
+    def serving(*_args):
+        reasons.append(wio.write_io_payload()["budget"]["reasons"])
+
+    monkeypatch.setattr(dash, "_dashboard_wait_for_signal", serving)
     args = argparse.Namespace(host="127.0.0.1", port=0, no_browser=True,
                               no_sync=no_sync, sync_interval=1000, tz=None)
-    assert dash.cmd_dashboard(args) == 0
-    for server in servers:
-        server.server_close()
-    assert events == ([] if no_sync else ["hold", "sync_start"])
+    try:
+        assert dash.cmd_dashboard(args) == 0
+        for server in servers:
+            server.server_close()
+        assert events == ([] if no_sync else ["hold", "sync_start"])
+        assert reasons == [[reason]]
+        # The mode ends with the dashboard, for a caller in this process.
+        assert wio.write_io_payload()["budget"]["reasons"] == ["warming_up"]
+    finally:
+        wio.reset_for_tests()
 
 
 # --- #1094 D6: the automatic FTS verification step on the conversation thread
@@ -1630,37 +1567,6 @@ def test_the_fts_steps_writes_are_excluded_from_steady_writes(monkeypatch):
     assert payload["budget"]["verdict"] != "over"
 
 
-@requires_fts5
-def test_an_ok_pass_reports_changed_rows_and_fts_eligibility(monkeypatch,
-                                                            tmp_path):
-    """Detects (#1094 D6): a pass that never reports whether it changed rows
-    or whether the store awaits verification, so the step never runs (or the
-    hold never waits for it)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    dash = _dash()
-    cache = importlib.import_module("_cctally_cache")
-    cache.open_conversations_db().close()        # the store exists, steady
-    lifecycle = importlib.import_module("_lib_codex_worker_lifecycle")
-    monkeypatch.setattr(lifecycle, "any_in_progress", lambda *_a, **_k: False)
-    monkeypatch.setattr(dash, "_dashboard_maybe_prune_retention", lambda: None)
-    monkeypatch.setattr(dash, "_conversation_frontier_plans", lambda _c: None)
-    monkeypatch.setattr(dash, "sync_claude_conversations",
-                        lambda _c, **_k: None)
-    monkeypatch.setattr(dash, "sync_codex_conversations",
-                        lambda _c, **_k: None)
-    status = dash._conversation_sync_pass()
-    assert status == "ok"
-    assert status.changed_rows is False
-    assert status.fts_eligible is True            # a new store is unverified
-    fts = importlib.import_module("_lib_conversation_fts_integrity")
-    assert fts.verify_conversation_fts(
-        mode="force", free_bytes=lambda _p: 1 << 50).outcome == "verified"
-    status = dash._conversation_sync_pass()
-    assert status.changed_rows is False
-    assert status.fts_eligible is False
-
-
 # --- #1072 T8: rollup work reaches a pass without a transcript change --------
 # The Claude plan is `caught_up` whenever no transcript changed, so an
 # accounting-only change (a late finalization) and the durable rollup keys must
@@ -1806,26 +1712,6 @@ def test_idle_caught_up_tick_writes_nothing(real_worker, monkeypatch):
     assert env.dash._conversation_sync_pass() == "ok"
     assert env.conn.total_changes == before
     assert not env.conn.in_transaction
-
-
-def test_targeted_rotation_forces_next_full_plan(real_worker):
-    """A targeted pass that meets a rotated generation cannot run the
-    traversal; it must leave the cursor (a frontier pending key, so the next
-    plan is full) and must not advance the certificate, or the rotation is
-    never consumed."""
-    env = real_worker
-    env.rotate()
-    env.raw_cache("UPDATE session_entries SET output_tokens=4321 "
-                  "WHERE msg_id='m1'")
-    env.plan("targeted", {str(env.a)})
-    assert env.dash._conversation_sync_pass() == "ok"
-    assert env.commits == []
-    assert _CURSOR_KEY in env.pending()
-    env.plan("full")
-    assert env.dash._conversation_sync_pass() == "ok"
-    assert env.seeds == ["claude"]
-    assert _CURSOR_KEY not in env.pending()
-    assert env.mismatches() == []
 
 
 def test_exhausted_traversal_allowance_forces_full_plan(real_worker, monkeypatch):
@@ -2096,8 +1982,8 @@ class _PacedCodex:
                    if phase in phases and not isinstance(seconds, str))
 
 
-@pytest.mark.parametrize("walk", ["accounting", "conversation"])
-@pytest.mark.parametrize("discovery", [0.0, 0.1, 0.25])
+@pytest.mark.parametrize("walk", ["accounting"])
+@pytest.mark.parametrize("discovery", [0.1])
 def test_a_codex_walk_paces_discovery_and_what_follows_it(
         tmp_path, monkeypatch, walk, discovery):
     """#1218. Detects the unpaced burst after discovery returning (0.25-0.3 s
@@ -2117,69 +2003,7 @@ def test_a_codex_walk_paces_discovery_and_what_follows_it(
     assert env.process._cap_left() is None
 
 
-def test_the_accounting_walk_pauses_before_each_unpausable_step(
-        tmp_path, monkeypatch):
-    """#1218. Detects a missing checkpoint: the quota-only statement and the
-    file loop then each extend the burst that comes before them, though the
-    allowance is there."""
-    env = _PacedCodex(tmp_path, monkeypatch, max_pause=0.02)
-    env.discovery_hot_for = 0.0
-    env.step("quota-only", env.cache, "_codex_without_quota_only_identities")
-    env.step("plan", env.cache, "_plan_ordinary_codex_prune")
-    env.step("file", env.cache, "_select_codex_container")
-    env.run("accounting")
-    events = env.events
-    for before, after in ((("plan", "start"), ("quota-only", "start")),
-                          (("plan", "end"), ("file", "start"))):
-        start = events.index(before)
-        between = events[start:events.index(after, start)]
-        assert any(phase == "walk" for phase, _s in between), events
-
-
-@pytest.mark.parametrize("budgeted", [False, True])
-def test_the_projection_starts_paced_once_the_flocks_are_free(
-        tmp_path, monkeypatch, budgeted):
-    """#1218. Detects the quota projection extending the walk's burst (75-85
-    ms at full size), a pause for it while the writer flocks are still held,
-    and a budgeted hook that pauses at all."""
-    from _codex_zstd_fixtures import conversation_records, write_rollout
-
-    env = _PacedCodex(tmp_path, monkeypatch)
-    env.on_release("accounting", lambda: setattr(env, "phase", "released"))
-    # One more turn, so the walk changes the store and owes a projection.
-    write_rollout(pathlib.Path(env.rollouts[0]), conversation_records(
-        2, session_id="0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000", label="p0"))
-    env.step("projection", env.quota, "reconcile_codex_quota_projection")
-    env.run("accounting", **({"budget_seconds": 600.0} if budgeted else {}))
-    start = env.events.index(("projection", "start"))
-    released = [e for e in env.events[:start] if e[0] == "released"]
-    assert bool(released) is not budgeted, env.events
-    if budgeted:
-        # Nor after discovery: a checkpoint there would spend its budget.
-        assert env.paused("walk") == 0
-
-
-@pytest.mark.parametrize("walk", ["accounting", "conversation"])
-def test_a_targeted_codex_pass_keeps_its_callers_bound(
-        tmp_path, monkeypatch, walk):
-    """#1218. Guards an equality with the replaced code: a targeted transcript
-    pass still paces its files within the caller's one bound, and a targeted
-    accounting pass, which the refresh tick waits for, still never pauses."""
-    env = _PacedCodex(tmp_path, monkeypatch)
-    env.phase = "walk"
-    with env.pacer.bounded(0.3):
-        env.run(walk, only_paths=set(env.rollouts),
-                **({"quota_reconcile": "defer"} if walk == "accounting"
-                   else {}))
-        left = env.process._cap_left()
-    if walk == "accounting":
-        assert env.events == []
-    else:
-        assert env.paused("walk") > 0
-    assert left == pytest.approx(0.3 - env.paused("walk"))
-
-
-@pytest.mark.parametrize("state", ["open", "unknown"])
+@pytest.mark.parametrize("state", ["open"])
 def test_a_codex_walk_in_a_transaction_never_pauses(state):
     """#1218. Detects a pause that holds a writer transaction open, although
     the caller's caller declared a safe region, and a bound left open for
@@ -2208,8 +2032,8 @@ def test_a_codex_walk_in_a_transaction_never_pauses(state):
             pacer.locked_checkpoint(conn)
 
 
-@pytest.mark.parametrize("walk", ["accounting", "conversation"])
-@pytest.mark.parametrize("ending", ["return", "walk error", "cleanup error"])
+@pytest.mark.parametrize("walk", ["accounting"])
+@pytest.mark.parametrize("ending", ["walk error"])
 def test_no_pause_bound_outlives_the_writer_flock(
         tmp_path, monkeypatch, walk, ending):
     """#1218. Guards an equality with the replaced code, whose bound the

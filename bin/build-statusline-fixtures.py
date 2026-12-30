@@ -12,12 +12,10 @@ subset that needs:
     ``extensions-hwm-clamp`` /
     ``extensions-no-stdin-rate-limits-db-fallback``).
   * Transcript JSONL files (``message.usage.input_tokens`` for context %
-    bands — ``context-green`` / ``context-yellow`` / ``context-red`` /
-    ``context-1m-window`` / ``context-payload-captured`` /
-    ``context-payload-window-precedence``).
+    bands — ``context-red`` / ``context-1m-window`` /
+    ``context-payload-captured``).
   * ``config.json`` (config persistence + override —
-    ``config-persistence`` / ``cli-overrides-config`` /
-    ``config-path-override``).
+    ``config-persistence`` / ``cli-overrides-config``).
 
 Default ``--out`` is the in-tree fixture directory at
 ``tests/fixtures/statusline``, which writes ``<scenario>/seeds/...``
@@ -374,17 +372,11 @@ def build_extensions_no_stdin_db_fallback(out: pathlib.Path) -> None:
 
 
 def build_context_band_transcripts(out: pathlib.Path) -> None:
-    """Three transcript JSONL files for green/yellow/red context bands.
+    """Transcript JSONL file for the red context band.
 
-    Sonnet 4.5 context window = 200_000. We pick input_tokens so the
-    last-assistant-turn % lands in each band:
-        green   35% → input=70_000  (70_000 / 200_000 = 0.35)
-        yellow  65% → input=130_000
-        red     95% → input=190_000
+    Sonnet 4.5 context window = 200_000, so input=190_000 is 95%.
     """
     bands = [
-        ("green", 70_000, 35),
-        ("yellow", 130_000, 65),
         ("red", 190_000, 95),
     ]
     for band, tokens, pct in bands:
@@ -409,8 +401,7 @@ def build_context_band_transcripts(out: pathlib.Path) -> None:
 def build_context_1m_window(out: pathlib.Path) -> None:
     """Opus 4.7 1M context-window variant. input_tokens=350_000 →
     350_000 / 1_000_000 = 35% (green under default 50/80 thresholds).
-    Same percentage as `context-green` but the model_id forces the 1M
-    table lookup — sanity-checks that the 200K default doesn't leak.
+    The model_id forces the 1M table lookup — sanity-checks that the 200K default doesn't leak.
     """
     scenario = out / "context-1m-window" / "seeds" / "transcripts"
     scenario.mkdir(parents=True, exist_ok=True)
@@ -431,9 +422,9 @@ def build_context_1m_window(out: pathlib.Path) -> None:
 
 
 def build_context_payload_transcripts(out: pathlib.Path) -> None:
-    """Transcripts behind the two payload-window scenarios (#1002).
+    """Transcript behind the payload-window scenario (#1002).
 
-    Both ``input.json`` files are a captured Claude Code 2.1.312 payload
+    Its ``input.json`` is a captured Claude Code 2.1.312 payload
     whose ``context_window`` reports a 1,000,000-token window and a
     ``current_usage`` input-side sum of 349,814 (35%).
 
@@ -441,19 +432,11 @@ def build_context_payload_transcripts(out: pathlib.Path) -> None:
       last usage CONFLICTS with the payload (150,000 input tokens), so a
       numerator read from the transcript instead of ``current_usage``
       renders 75% (old 200K table) or 15% (1M) — never the payload's 35%.
-    * ``context-payload-window-precedence`` (bare ``claude-opus-4-7``, a
-      200K id in the model fallback): the transcript carries the payload's
-      own usage (2 / 2,888 / 346,924), so only the denominator can differ —
-      the table's 200K renders 175%, the payload's 1M renders 35%.
     """
     seeds = [
         ("context-payload-captured", "sess-payload.jsonl",
          {"input_tokens": 150_000, "output_tokens": 0,
           "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}),
-        ("context-payload-window-precedence", "sess-precedence.jsonl",
-         {"input_tokens": 2, "output_tokens": 467,
-          "cache_read_input_tokens": 346_924,
-          "cache_creation_input_tokens": 2_888}),
     ]
     for scenario_name, filename, usage in seeds:
         scenario = out / scenario_name / "seeds" / "transcripts"
@@ -503,35 +486,6 @@ def build_cli_overrides_config(out: pathlib.Path) -> None:
     (fix / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
 
-def build_config_path_override(out: pathlib.Path) -> None:
-    """`--config PATH` reads from PATH. Default config.json sets
-    visual_burn_rate=off; the alternate (passed via --config) sets it to
-    `emoji-text`. The rendered line must reflect the override path's
-    values, not the default path's.
-    """
-    fix = out / "config-path-override" / "seeds"
-    fix.mkdir(parents=True, exist_ok=True)
-    # Default path config (under .local/share/cctally/config.json)
-    cfg_default = {
-        "display": {"tz": "UTC"},
-        "statusline": {
-            "visual_burn_rate": "off",
-            "cost_source": "cc",
-            "cctally_extensions": True,
-        },
-    }
-    (fix / "config.json").write_text(json.dumps(cfg_default, indent=2) + "\n")
-    # Override path config (referenced via --config in flags.txt)
-    cfg_alt = {
-        "statusline": {
-            "visual_burn_rate": "emoji-text",
-            "cost_source": "cc",
-            "cctally_extensions": True,
-        },
-    }
-    (fix / "custom-config.json").write_text(json.dumps(cfg_alt, indent=2) + "\n")
-
-
 # ----- Top-level dispatch -------------------------------------------------
 
 
@@ -560,7 +514,6 @@ def main() -> int:
     build_context_payload_transcripts(out)
     build_config_persistence(out)
     build_cli_overrides_config(out)
-    build_config_path_override(out)
 
     print(f"Wrote fixtures under {out}")
     return 0

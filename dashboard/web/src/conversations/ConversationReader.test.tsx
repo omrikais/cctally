@@ -55,7 +55,9 @@ const virtuosoTestHandle: {
   endReached: (() => void) | null;
   atBottomStateChange: ((atBottom: boolean) => void) | null;
   itemsRendered: ((items: unknown[]) => void) | null;
-  followOutput: ((atBottom: boolean) => unknown) | null;
+  followOutput: ((atBottom: boolean) => unknown) | false | null;
+  /** #1194 — every followOutput prop the reader passed, one per render. */
+  followOutputLog: unknown[];
   renderWindow: { start: number; size: number } | null;
   forceRerender: (() => void) | null;
 } = {
@@ -66,6 +68,7 @@ const virtuosoTestHandle: {
   atBottomStateChange: null,
   itemsRendered: null,
   followOutput: null,
+  followOutputLog: [],
   renderWindow: null,
   forceRerender: null,
 };
@@ -97,7 +100,8 @@ vi.mock('react-virtuoso', async () => {
     virtuosoTestHandle.endReached = (props.endReached as (() => void)) ?? null;
     virtuosoTestHandle.atBottomStateChange = (props.atBottomStateChange as ((b: boolean) => void)) ?? null;
     virtuosoTestHandle.itemsRendered = (props.itemsRendered as ((items: unknown[]) => void)) ?? null;
-    virtuosoTestHandle.followOutput = (props.followOutput as ((b: boolean) => unknown)) ?? null;
+    virtuosoTestHandle.followOutput = (props.followOutput as ((b: boolean) => unknown) | false) ?? null;
+    virtuosoTestHandle.followOutputLog.push(props.followOutput);
     React.useEffect(() => {
       scrollerRef?.(scroller.current);
       // Emit an itemsRendered range covering the whole (rendered) list so the
@@ -1185,12 +1189,15 @@ describe('ConversationReader live-tail scroll (#175 F4)', () => {
     // #232 — the at-bottom signal is Virtuoso's atBottomStateChange (not the old
     // manual scrollTop math), and the stick is `followOutput`. Drive at-bottom.
     act(() => { virtuosoTestHandle.atBottomStateChange?.(true); });
+    // #1194 — a single-page open holds follow until its layout is quiet.
+    await waitFor(() => expect(typeof virtuosoTestHandle.followOutput).toBe('function'));
 
     await appendLiveItem('live1');
     // followOutput requests a stick (a truthy behavior) while at bottom...
-    expect(virtuosoTestHandle.followOutput?.(true)).toBeTruthy();
+    const follow = virtuosoTestHandle.followOutput as (atBottom: boolean) => unknown;
+    expect(follow(true)).toBeTruthy();
     // ...and returns false when scrolled up (no auto-stick).
-    expect(virtuosoTestHandle.followOutput?.(false)).toBe(false);
+    expect(follow(false)).toBe(false);
     // No pill while stuck to the bottom (the count path is gated on !atBottom).
     expect(screen.queryByRole('button', { name: /new/i })).toBeNull();
   });
@@ -3306,6 +3313,140 @@ describe('ConversationReader open precedence + reverse pager (#217 S3 E2/E1/E8)'
     clearReadingPositions();
   });
 
+  // #1194 — a short live conversation was pulled to its end while it opened.
+  it('#1194: a single-page open never arms follow while it is still loading', async () => {
+    clearReadingPositions();
+    mockFetchOnce(edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })], { prev_before: null, has_prev: false }));
+    dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
+    virtuosoTestHandle.followOutputLog.length = 0;
+    const { container } = render(<ConversationReader sessionId="s" />);
+    await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+    // The FIRST commit already passes the literal `false`: react-virtuoso arms its
+    // size watcher from any truthy prop, and an effect-driven hold is one commit late.
+    expect(virtuosoTestHandle.followOutputLog.every((v) => v === false)).toBe(true);
+    // The list already starts at its first row, and a scroll command would make
+    // react-virtuoso report "at bottom" for an append that lands during it.
+    expect(virtuosoTestHandle.scrollToIndex).not.toHaveBeenCalled();
+    // The library's first at-bottom report is a 50 ms debounce of its initial
+    // state, not a settled layout: it must not end the hold.
+    act(() => { virtuosoTestHandle.atBottomStateChange?.(false); });
+    expect(virtuosoTestHandle.followOutput).toBe(false);
+    // Tail following is available again once the opening is quiet.
+    await waitFor(() => expect(typeof virtuosoTestHandle.followOutput).toBe('function'));
+  });
+
+  it('#1194: a turn that arrives during the open hold is counted, not dropped', async () => {
+    clearReadingPositions();
+    const page = { prev_before: null, has_prev: false };
+    mockFetchOnce(edged([makeItem({ uuid: 't1' })], page));
+    dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
+    const { container } = render(<ConversationReader sessionId="s" />);
+    await waitFor(() => expect(container.querySelector('[data-uuid="t1"]')).not.toBeNull());
+    // A conversation that fits the screen is at its bottom while the hold still
+    // refuses to follow, so the reader neither saw the new turn nor heard of it.
+    act(() => { virtuosoTestHandle.atBottomStateChange?.(true); });
+    expect(virtuosoTestHandle.followOutput).toBe(false);
+    mockFetchOnce(edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })], page));
+    await act(async () => { bumpSnapshot('t2'); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull();
+    act(() => { virtuosoTestHandle.atBottomStateChange?.(false); });   // the turn overflowed the screen
+    expect(await screen.findByRole('button', { name: /1 new/ })).toBeInTheDocument();
+  });
+
+  it('#1194: a store update in the landing commit does not arm follow', async () => {
+    // Closing a comparison hands focus back in the same effect pass as the
+    // landing, and a store dispatch renders before the landing's own state update.
+    clearReadingPositions();
+    mockFetchOnce(edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })], { prev_before: null, has_prev: false }));
+    dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
+    dispatch({ type: 'CLOSE_COMPARE' });
+    virtuosoTestHandle.followOutputLog.length = 0;
+    const { container } = render(<ConversationReader sessionId="s" />);
+    await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+    expect(getState().compareCloseFocusPending).toBe(false);
+    expect(virtuosoTestHandle.followOutputLog.every((v) => v === false)).toBe(true);
+  });
+
+  it('#1194: a list that returns after a degraded notice lands again', async () => {
+    const page = { prev_before: null, has_prev: false };
+    const items = [makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })];
+    // The store drops a snapshot older than the one it holds, so stamps must rise.
+    for (const [pass, recovery] of (['retry', 'poll'] as const).entries()) {
+      clearReadingPositions();
+      virtuosoTestHandle.followOutput = null;   // the previous pass left its own behind
+      mockFetchOnce(edged(items, page));
+      dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
+      const { container, unmount } = render(<ConversationReader sessionId="s" />);
+      await waitFor(() => expect(typeof virtuosoTestHandle.followOutput).toBe('function'));
+      mockFetchOnce({ status: 'degraded', degraded_reason: 'maintenance', items: [] });
+      await act(async () => { bumpSnapshot(`${pass}-1-down`); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+      await waitFor(() => expect(container.querySelector('[data-testid="conv-reader-degraded"]')).not.toBeNull());
+      virtuosoTestHandle.followOutputLog.length = 0;
+      mockFetchOnce(edged(items, page));
+      await act(async () => {
+        if (recovery === 'retry') fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+        else bumpSnapshot(`${pass}-2-up`);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      });
+      await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+      expect(virtuosoTestHandle.followOutputLog.length).toBeGreaterThan(0);
+      expect(virtuosoTestHandle.followOutputLog.every((v) => v === false)).toBe(true);
+      unmount();
+    }
+  });
+
+  it('#1194: Retry after a degraded notice lands the page that comes back, not the one it replaced', async () => {
+    // A restored conversation read back to its first turn has no earlier page, but
+    // Retry reloads only the newest one: it must land at the bottom of that.
+    vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+    clearReadingPositions();
+    recordReadingPos('s', 't1', 1000);
+    const items = [makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })];
+    mockFetchOnce(edged(items, { prev_before: null, has_prev: false }));
+    dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
+    const { container } = render(<ConversationReader sessionId="s" />);
+    await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+    await waitFor(() => expect(getState().conversationJump).toBeNull());
+    mockFetchOnce({ status: 'degraded', degraded_reason: 'maintenance', items: [] });
+    await act(async () => { bumpSnapshot('1-down'); for (let i = 0; i < 6; i++) await Promise.resolve(); });
+    await waitFor(() => expect(container.querySelector('[data-testid="conv-reader-degraded"]')).not.toBeNull());
+    let answer: (response: Response) => void = () => {};
+    (globalThis.fetch as ReturnType<typeof vi.fn>).mockReturnValueOnce(new Promise<Response>((r) => { answer = r; }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /retry/i })); });
+    virtuosoTestHandle.scrollToIndex.mockClear();
+    await act(async () => {
+      answer({ ok: true, status: 200, json: async () => edged(items, { prev_before: 5, has_prev: true }) } as Response);
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    });
+    await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+    expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledWith({ index: 1, align: 'end' });
+  });
+
+  it('#1194: a missing saved turn opens where a plain open does, without a linked-message notice', async () => {
+    const outline = outlineFor([oTurn({ uuid: 't1', kind: 'human' }), oTurn({ uuid: 't2', kind: 'human' })]);
+    for (const multiPage of [false, true]) {
+      clearReadingPositions();
+      recordReadingPos('s', 'gone-turn', 1000);
+      virtuosoTestHandle.scrollToIndex.mockClear();
+      mockFetchOnce(edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })],
+        multiPage ? { prev_before: 3, has_prev: true } : { prev_before: null, has_prev: false }));
+      dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
+      const { container, unmount } = render(<ConversationReader sessionId="s" outline={outline} />);
+      await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+      await waitFor(() => expect(getState().conversationJump).toBeNull());
+      if (multiPage) {
+        await waitFor(() => expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledWith({ index: 1, align: 'end' }));
+      } else {
+        await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+        expect(virtuosoTestHandle.scrollToIndex).not.toHaveBeenCalled();
+        expect(virtuosoTestHandle.followOutput).toBe(false);
+      }
+      expect(screen.queryByTestId('conv-jump-unresolved')).toBeNull();
+      unmount();
+    }
+    clearReadingPositions();
+  });
+
   it('#463 S2 §4.1: a position saved inside a FOLLOWER segment restores to that segment', async () => {
     // Verification, not construction. The scroll observer reads each rendered
     // item's uuid, and since #463 S1 made the segment the item, that uuid is the
@@ -3637,21 +3778,19 @@ describe('ConversationReader open precedence + reverse pager (#217 S3 E2/E1/E8)'
     }
 
     it('(1) initial open lands the open-scroll intent EXACTLY ONCE under StrictMode', async () => {
-      // A single-page open resolves openScrollIntent 'top' → the one-shot lander
-      // issues scrollToIndex({index:0, align:'start'}) once. Under StrictMode the
+      // A multi-page tail open resolves openScrollIntent 'bottom' → the one-shot
+      // lander scrolls to the last node once. Under StrictMode the
       // firstWindowReady latch (keyed on the open generation) must fire once — a
       // non-idempotent latch would land twice (or the generation would double-bump).
       routeFetch([{ match: (u) => u.includes('/conversation/s') && u.includes('tail=1'),
-        body: edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })], { prev_before: null, has_prev: false }) }]);
+        body: edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })], { prev_before: 3, has_prev: true }) }]);
       dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
       const { container } = render(<StrictMode><ConversationReader sessionId="s" /></StrictMode>);
       await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
       // Let every passive effect (incl. the StrictMode replay) flush.
       await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
-      // The single-page open lands at the TOP exactly once (the only scrollToIndex
-      // for an open with no jump / no walk).
       expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledTimes(1);
-      expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledWith({ index: 0, align: 'start' });
+      expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledWith({ index: 1, align: 'end' });
     });
 
     it('(2) A→B→A restore re-arms under StrictMode (restore fires again on return to A)', async () => {
@@ -4146,7 +4285,8 @@ describe('#463 S2 reasoning heading navigation (§2.7)', () => {
     });
     await press('h');
     await waitFor(() => expect(currentKey(container)).toBe('seg1#0'));
-    expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledTimes(2);
+    // The heading request alone: a single-page open issues no scroll command (#1194).
+    expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledTimes(1);
     expect(pixelHops).toBe(2);
   });
 

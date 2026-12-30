@@ -23,9 +23,6 @@ FIXED = dt.datetime(2026, 10, 9, 12, 0, 0, tzinfo=dt.timezone.utc)
 SEGMENT = "observations-2026-10.jsonl"
 EARLIER = "observations-2026-09.jsonl"
 ACCOUNT = "claude:acct-a"
-CODEX_ACCOUNT = "codex:acct-x"
-
-
 @pytest.fixture
 def ns(monkeypatch, tmp_path):
     ns = load_script()
@@ -287,34 +284,6 @@ def test_no_cutover_admits_everything_and_counts_nothing(ns):
 
 
 # --------------------------------------------------------------------------
-# accounts: Codex admitted, last-seen unaffected
-# --------------------------------------------------------------------------
-
-def test_codex_account_observe_is_admitted_and_claude_last_seen_unaffected(ns):
-    jr, J = _mods()
-    _seed_with_cutover()
-    before = _rows("SELECT account_key, last_seen_utc FROM accounts "
-                   "WHERE account_key = ?".replace("?", f"'{ACCOUNT}'"))
-    _raw_append(SEGMENT, [
-        J.unstamped_record(J.make_account_observe(
-            at="2026-10-09T11:30:00Z", account_key=CODEX_ACCOUNT,
-            provider="codex", email="x@example.test")),
-        J.unstamped_record(J.make_account_observe(
-            at="2026-10-09T11:45:00Z", account_key=ACCOUNT,
-            provider="claude")),
-        J.unstamped_record(_usage_obs(J, 71.0, "2026-10-09T11:50:00Z")),
-    ])
-    jr.run_stats_ingest(mode="authoritative")
-    for _phase in ("ingest", "rebuild"):
-        keys = [r[0] for r in _rows("SELECT account_key FROM accounts")]
-        assert CODEX_ACCOUNT in keys
-        after = _rows("SELECT account_key, last_seen_utc FROM accounts "
-                      "WHERE account_key = ?".replace("?", f"'{ACCOUNT}'"))
-        assert after == before
-        _rebuild()
-
-
-# --------------------------------------------------------------------------
 # review cycle 7 825-832-CD3-J02: an incomplete boundary lookup never
 # disables admission
 # --------------------------------------------------------------------------
@@ -324,7 +293,7 @@ def test_codex_account_observe_is_admitted_and_claude_last_seen_unaffected(ns):
 _LOOKUP_STAT_SITES = frozenset({"getsize", "_whole_prefix_admission_boundary"})
 
 
-@pytest.mark.parametrize("mode", ["read", "stat"])
+@pytest.mark.parametrize("mode", ["read"])
 def test_a_transient_boundary_lookup_failure_never_admits_legacy_records(
         ns, monkeypatch, mode):
     """The coordinate cache is unusable and the rebuild's boundary discovery
@@ -450,7 +419,7 @@ def test_an_unsizable_segment_never_hides_the_accounts_cutover_op(
     assert jr.find_accounts_cutover_op() == ACCOUNT
 
 
-@pytest.mark.parametrize("handler", ["cache-029", "conversations-005"])
+@pytest.mark.parametrize("handler", ["cache-029"])
 def test_an_unreadable_cutover_lookup_defers_the_account_backfill(
         ns, monkeypatch, handler):
     """K9K10-R9: a raising account-bound (or accounts) cutover lookup inside

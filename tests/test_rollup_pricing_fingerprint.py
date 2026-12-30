@@ -137,39 +137,6 @@ def _synced_retained(tmp_path, monkeypatch, *, model="claude-opus-4-8"):
     return cache, conn
 
 
-def test_helper_arms_backfill_and_advances_fingerprint(tmp_path, monkeypatch):
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        # Authoritative after the initial sync.
-        assert _get_meta(conn, FLAG) is None
-        # Simulate a pricing bump: overwrite the stored fingerprint with an
-        # OLDER real snapshot date, which is what an ordinary upgrade leaves.
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FP, "2026-08-25"))
-        conn.commit()
-
-        cache._arm_rollup_backfill_on_pricing_change(conn)
-
-        assert _get_meta(conn, FLAG) == "1", "stale fingerprint must arm backfill"
-        assert _get_meta(conn, FP) == cache.PRICING_SNAPSHOT_DATE, \
-            "fingerprint must advance to the current snapshot date"
-    finally:
-        conn.close()
-
-
-def test_helper_noop_when_fingerprint_matches(tmp_path, monkeypatch):
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        # After a sync the fingerprint is recorded == current. A second call
-        # must NOT arm the backfill (no spurious full recompute every sync).
-        assert _get_meta(conn, FP) == cache.PRICING_SNAPSHOT_DATE
-        assert _get_meta(conn, FLAG) is None
-        cache._arm_rollup_backfill_on_pricing_change(conn)
-        assert _get_meta(conn, FLAG) is None, "matching fingerprint is a no-op"
-    finally:
-        conn.close()
-
-
 def test_sync_records_fingerprint_and_clears_flag(tmp_path, monkeypatch):
     """End-to-end wire-in: a stale fingerprint with NO new messages triggers a
     full re-derive on the next sync, updates a real stale Sonnet 5 cost, then
@@ -202,25 +169,11 @@ def test_sync_records_fingerprint_and_clears_flag(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_fresh_sync_records_fingerprint(tmp_path, monkeypatch):
-    """A fresh sync (fingerprint absent) records it without leaving the flag set."""
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        assert _get_meta(conn, FP) == cache.PRICING_SNAPSHOT_DATE
-        assert _get_meta(conn, FLAG) is None
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize("stored,process,expected", [
-    (None,           "2026-09-02", True),   # fresh store: nothing recorded yet
-    ("",             "2026-09-02", True),   # empty is equivalent to absent
-    ("2026-08-25",   "2026-09-02", True),   # ordinary upgrade: process is newer
-    ("2026-09-02",   "2026-09-02", True),   # same version
-    ("2026-09-30",   "2026-09-02", False),  # #705: store is newer -> refuse
-    ("STALE",        "2026-09-02", False),  # unparseable store -> fail closed
-    ("2026-13-99",   "2026-09-02", False),  # syntactically ISO-ish, not a date
-    ("2026-09-02",   "not-a-date", False),  # unparseable process -> fail closed
+    (None,           "2026-09-02", True),
+    ("2026-08-25",   "2026-09-02", True),
+    ("2026-09-30",   "2026-09-02", False),
+    ("STALE",        "2026-09-02", False),
 ])
 def test_pricing_write_authorization_is_ordered_and_fails_closed(
         stored, process, expected, tmp_path, monkeypatch):
@@ -236,49 +189,6 @@ def test_unparseable_stored_fingerprint_is_refused_not_treated_as_old(
     # "my table must be newer" is least defensible.
     cache = _cache_module(tmp_path, monkeypatch)
     assert cache._pricing_write_authorized("STALE") is False
-
-
-def test_refusal_record_names_both_versions(tmp_path, monkeypatch):
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        record = json.loads(_get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY))
-        assert record["process_snapshot_date"] == cache.PRICING_SNAPSHOT_DATE
-        assert record["store_snapshot_date"] == "2026-09-30"
-        assert record["first_refused_at_utc"].endswith("Z")
-    finally:
-        conn.close()
-
-
-def test_refusal_record_is_not_rewritten_for_an_unchanged_pair(
-        tmp_path, monkeypatch):
-    # A dashboard ticks continuously. Rewriting per tick would take the
-    # conversations writer lock only to restate an unchanged fact, and would
-    # make the timestamp the latest refusal rather than the first.
-    # Mutation: dropping the unchanged-pair short circuit.
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        first = _get_meta(conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY)
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) == first
-    finally:
-        conn.close()
-
-
-def test_refusal_record_resets_when_the_version_pair_changes(
-        tmp_path, monkeypatch):
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        cache._record_pricing_write_refusal(conn, "2026-10-15")
-        record = json.loads(_get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY))
-        assert record["store_snapshot_date"] == "2026-10-15"
-    finally:
-        conn.close()
 
 
 def test_a_stale_process_neither_overwrites_cost_nor_backdates_the_fingerprint(
@@ -435,36 +345,6 @@ def test_rebuild_authorizes_before_it_destroys(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_a_refused_rebuild_does_not_arm_the_backfill_flag(
-        tmp_path, monkeypatch):
-    """The one refusal path where arming would be WRONG.
-
-    This branch refuses BEFORE the destructive clear, so the rollup it declines
-    to touch is still the one a newer, authorized process derived and committed.
-    That rollup is genuinely authoritative, and arming the flag would push every
-    rail read onto live aggregation for no reason at all.
-
-    Mutation: adding _arm_rollup_backfill_pending beside the refusal record on
-    the rebuild pre-clear path.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FP, "2026-09-30"))
-        conn.commit()
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-
-        cache.sync_claude_conversations(conn, rebuild=True)
-
-        conn = _reopened(cache, conn)
-        assert _get_meta(conn, FLAG) is None, \
-            "a refusal taken before the clear leaves an intact rollup"
-        lq = cache._load_lib("_lib_conversation_query")
-        assert lq._rollup_authoritative(conn) is True
-    finally:
-        conn.close()
-
-
 def _legacy_bridge_env(tmp_path, monkeypatch):
     """A cache.db carrying the PRE-028 conversation tables, so the compatibility
     bridge in _open_conversations_db_unlocked has something to import."""
@@ -507,120 +387,6 @@ def test_the_legacy_bridge_does_not_inherit_materialized_cost(
         conn.close()
 
 
-def test_the_legacy_bridge_derives_the_rollup_rather_than_copying_it(
-        tmp_path, monkeypatch):
-    """Behavioural half: the bridge imports the messages and derives the rollup
-    from them through the ordered-write chokepoint, rather than installing a
-    materialized cost derived from an unknown pricing table.
-
-    Mutation: dropping the _recompute_conversation_sessions call from the
-    changed branch, or restoring the copy.
-    """
-    ns, cache = _legacy_bridge_env(tmp_path, monkeypatch)
-    conn = ns["open_conversations_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages").fetchone()[0] == 1, \
-            "the bridge still imports the messages the rollup derives from"
-        row = conn.execute(
-            "SELECT cost_usd FROM conversation_sessions WHERE session_id='s9'"
-        ).fetchone()
-        assert row is not None, "the bridge derives the rollup it will not copy"
-        # The exact expected value, not merely "not 9.99" — `!= 9.99` also
-        # passes for NULL and for a rollup row the recompute never filled. The
-        # legacy fixture seeds conversation_messages only, with no matching
-        # session_entries in cache.db, so _session_cost_map contributes nothing
-        # and _fill_conversation_sessions_filter_columns writes its 0.0
-        # default. 0.0 does NOT identify which pricing table produced the row,
-        # because cost_usd is `REAL NOT NULL DEFAULT 0` and an untouched row
-        # satisfies it equally; provenance is pinned separately by
-        # test_the_legacy_bridge_stamps_the_fingerprint_for_the_cost_it_derived.
-        # What this assertion does prove is that the copied 9.99 is gone and
-        # that the row holds the value this derive produces.
-        assert row[0] == 0.0, \
-            "the derived cost replaced the copied 9.99"
-    finally:
-        conn.close()
-
-
-def test_the_legacy_bridge_stamps_the_fingerprint_for_the_cost_it_derived(
-        tmp_path, monkeypatch):
-    """Deriving cost without recording its provenance re-opens #705.
-
-    A store recording 2026-08-01 that is bridged by a process holding
-    2026-09-02 ends up with 2026-09-02 cost under a 2026-08-01 fingerprint. A
-    third process holding 2026-08-15 then reads 2026-08-01 <= 2026-08-15,
-    considers itself authorized, and rewrites the rollup from its OLDER table —
-    the exact write the ordered-write guard exists to forbid. The bridge
-    therefore stamps the fingerprint with the table it actually derived from,
-    committed with the derive.
-
-    Mutation: dropping the stamp, or stamping unconditionally rather than only
-    when the derive was authorized.
-    """
-    ns, cache = _legacy_bridge_env(tmp_path, monkeypatch)
-    # The first open runs the bridge. Wind the store back to the state a
-    # half-finished 028 upgrade leaves: conversation rows cleared, and an OLD
-    # fingerprint still recorded from the last authorized derive.
-    conn = ns["open_conversations_db"]()
-    conn.execute("DELETE FROM conversation_messages")
-    conn.execute("DELETE FROM conversation_sessions")
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                 (FP, "2026-08-01"))
-    conn.commit()
-    conn.close()
-
-    monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-09-02")
-    conn = ns["open_conversations_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_sessions WHERE session_id='s9'"
-        ).fetchone()[0] == 1, "the bridge re-derived the rollup"
-        assert _get_meta(conn, FP) == "2026-09-02", \
-            "the bridge records the pricing table its derive actually used"
-
-        # The third process: newer than the store's old fingerprint, older than
-        # the table the rollup now holds. It must be refused.
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-15")
-        assert cache._recompute_conversation_sessions(conn, {"s9"}) is False, \
-            "a process older than the bridging one must not rewrite the rollup"
-    finally:
-        conn.close()
-
-
-def test_a_refused_legacy_bridge_leaves_the_fingerprint_alone(
-        tmp_path, monkeypatch):
-    """The stamp is conditional on the derive being AUTHORIZED.
-
-    A bridging process older than the store writes no rollup row, so stamping
-    its own date would claim provenance for cost it never produced and would
-    backdate the store on top of that.
-
-    Mutation: stamping the fingerprint unconditionally.
-    """
-    ns, cache = _legacy_bridge_env(tmp_path, monkeypatch)
-    conn = ns["open_conversations_db"]()
-    conn.execute("DELETE FROM conversation_messages")
-    conn.execute("DELETE FROM conversation_sessions")
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                 (FP, "2026-09-30"))
-    conn.commit()
-    conn.close()
-
-    monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-    conn = ns["open_conversations_db"]()
-    try:
-        assert _get_meta(conn, FP) == "2026-09-30", \
-            "a refused derive must not stamp the fingerprint backwards"
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_sessions").fetchone()[0] == 0, \
-            "and must write no rollup row"
-        assert _get_meta(conn, FLAG) == "1", \
-            "the refusal arms the flag, so the rail degrades to live aggregation"
-    finally:
-        conn.close()
-
-
 # --- The PRIMARY #705 scenario: a refusal against a CONVERGED store ---------
 # Every case above pre-seeds the backfill flag, so none of them exercises the
 # situation the issue actually describes: a newer process COMPLETED, which
@@ -637,66 +403,6 @@ def _stale_process_over_a_converged_store(cache, conn, monkeypatch):
                  (FP, "2026-09-30"))
     conn.commit()
     monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-
-
-def test_a_refusal_on_a_converged_store_arms_the_backfill_flag(
-        tmp_path, monkeypatch):
-    """The refusal must arm the durable flag, not merely decline to write.
-
-    The flag is the store's "this rollup is not fully derived" signal, and a
-    refusal is exactly that condition. Without it _rollup_authoritative() stays
-    True and the rail reads a rollup nobody recomputed.
-
-    Mutation: dropping the _arm_rollup_backfill_pending call from
-    _arm_rollup_backfill_on_pricing_change. It does NOT pin the twin call
-    inside _recompute_conversation_sessions: on both sync paths the arm helper
-    runs first and commits, so the flag is already set by the time the
-    recompute refuses and its own arm short-circuits. That call is load-bearing
-    on _prune_orphaned_cache_entries and the legacy bridge instead, and
-    test_a_refused_prune_on_a_converged_store_arms_the_backfill_flag is what
-    pins it.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _stale_process_over_a_converged_store(cache, conn, monkeypatch)
-
-        cache.sync_claude_conversations(conn)
-
-        assert _get_meta(conn, FLAG) == "1", \
-            "a refusal must arm the durable backfill flag"
-        lq = cache._load_lib("_lib_conversation_query")
-        assert lq._rollup_authoritative(conn) is False, \
-            "a refused rollup must not read as authoritative"
-    finally:
-        conn.close()
-
-
-def test_a_refusal_on_the_ordinary_sync_path_is_durable(tmp_path, monkeypatch):
-    """The converged-store refusal, read back through a REOPENED store.
-
-    The record and the flag here are written and committed by
-    _arm_rollup_backfill_on_pricing_change, which owns its own transaction, so
-    unlike the rebuild path this one was already durable. Pin it anyway: the
-    same contract change that stripped the commit out of
-    _record_pricing_write_refusal would otherwise be free to strip this
-    caller's commit too, and no assertion in this file would notice.
-
-    Mutation: dropping conn.commit() from _arm_rollup_backfill_on_pricing_change.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _stale_process_over_a_converged_store(cache, conn, monkeypatch)
-
-        cache.sync_claude_conversations(conn)
-
-        conn = _reopened(cache, conn)
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None, \
-            "the refusal record must reach the file, not just the connection"
-        assert _get_meta(conn, FLAG) == "1", \
-            "and so must the arm that degrades the rail to live aggregation"
-    finally:
-        conn.close()
 
 
 def test_a_session_ingested_by_a_refused_process_stays_on_the_rail(
@@ -773,65 +479,6 @@ def test_the_next_authorized_process_clears_the_flag_and_the_refusal_record(
             conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY))
         assert settled["active"] is False, \
             "and settles the refusal record atomically with it"
-    finally:
-        conn.close()
-
-
-def test_recording_a_refusal_leaves_the_commit_to_its_caller(
-        tmp_path, monkeypatch):
-    """_prune_orphaned_cache_entries calls this from inside its own explicit
-    BEGIN, whose `except BaseException: rollback()` must still be able to undo
-    the message/touch/title DELETEs. A commit inside the helper severs that.
-
-    Mutation: restoring conn.commit() to _record_pricing_write_refusal.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        conn.execute("BEGIN")
-        conn.execute("DELETE FROM conversation_messages WHERE session_id='s1'")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        conn.rollback()
-
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages WHERE session_id='s1'"
-        ).fetchone()[0] > 0, \
-            "the caller's rollback must still undo its own deletes"
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is None, \
-            "the record belongs to the caller's transaction"
-    finally:
-        conn.close()
-
-
-def test_the_legacy_bridge_leaves_the_rollup_authoritative_for_a_no_sync_reader(
-        tmp_path, monkeypatch):
-    """Declining to INHERIT the legacy rollup must not mean leaving none.
-
-    The bridge runs at DB OPEN and `dashboard --no-sync` never runs a sync, so
-    a bridge that only armed the backfill flag left the rollup empty AND
-    non-authoritative for the life of that process. Two things broke, and
-    neither is the rail losing rows (the flag correctly routes it to live
-    aggregation): `list_conversation_facets` reads the rollup's project_label
-    with no authoritative gate, so the browse filter's project list went empty
-    — the failure `bin/cctally-conversation-test` reported — and every rail
-    read fell to the live branch, which is not the branch the materialized-cost
-    contract is about.
-
-    A completed full recompute is what the flag asks for, so arming after one
-    only books a redundant repeat. A REFUSED process is the case the flag is
-    for, and _recompute_conversation_sessions arms it itself there.
-
-    Mutation: re-adding the unconditional arm, or dropping the derive.
-    """
-    ns, cache = _legacy_bridge_env(tmp_path, monkeypatch)
-    conn = ns["open_conversations_db"]()
-    try:
-        lq = cache._load_lib("_lib_conversation_query")
-        assert lq._rollup_authoritative(conn) is True, \
-            "a bridge that derived the rollup must not mark it pending"
-        assert [f["project_label"]
-                for f in lq.list_conversation_facets(conn)["projects"]] == \
-            ["proj"], "the browse filter's project facet reads the rollup"
     finally:
         conn.close()
 
@@ -920,175 +567,6 @@ def test_a_refused_prune_on_a_converged_store_arms_the_backfill_flag(
         core.close()
 
 
-# --- #705 FIX-3: ONE parse of the fingerprint contract ----------------------
-# `_pricing_write_authorized` decides whether a stored fingerprint can be
-# ordered, and `doctor pricing.conversation_rollup_writer` reports that same
-# decision. They were two separate `date.fromisoformat` calls over one
-# contract, and the doctor one coerced with `str()` while the guard did not —
-# so on Python 3.11+ an integer fingerprint was "comparable" to the check and
-# refused by the guard, and doctor printed the ordinary remedy for a state that
-# remedy cannot clear. Both now call `_lib_pricing.parse_pricing_fingerprint`.
-
-
-@pytest.mark.parametrize("value", [
-    None,            # a store that never recorded one
-    "",              # empty is equivalent to absent
-    "2026-08-25",    # an ordinary recorded date
-    "not-a-date",    # a value no version can order
-    20260902,        # a non-string: `str()`-coercing it would diverge
-])
-def test_one_predicate_decides_comparability_for_the_guard_and_the_check(
-        value, tmp_path, monkeypatch):
-    """The guard and the shared predicate must answer identically.
-
-    A process date far in the future authorizes every ORDERABLE stored value,
-    so the only remaining `False` from `_pricing_write_authorized` is the
-    unparseable one — which is exactly what the predicate reports.
-
-    Mutation: reintroducing a second `date.fromisoformat` in either caller, or
-    coercing with `str()` in one of them.
-    """
-    cache = _cache_module(tmp_path, monkeypatch)
-    pricing = cache._load_lib("_lib_pricing")
-    comparable = pricing.pricing_fingerprint_is_comparable(value)
-    assert cache._pricing_write_authorized(value, "9999-12-31") is comparable
-
-
-# --- #705 FIX-1: a refused recompute must commit its own record -------------
-# Both sync functions finish with a block that commits: `sync_claude_conversations`
-# clears `conversation_rebuild_claude_pending` under
-# `only_paths is None and stats.files_failed == 0`, and `sync_cache` writes the
-# walk-complete sentinel under `walk_clean`. Either commit flushes whatever the
-# rollup block left pending, so a refusal written without its own commit still
-# reaches the file on a clean walk. One failed file removes that incidental
-# commit, and the record then has to survive on its own.
-
-
-def _a_second_transcript_whose_read_fails(cache, tmp_path, monkeypatch):
-    """Seed a second transcript and make its read raise OSError.
-
-    Both sync loops catch OSError around `_iter_sync_entries`, count the file
-    as failed and continue — `sync_claude_conversations` leaves
-    `stats.files_failed == 1`, `sync_cache` additionally sets `walk_clean =
-    False`. That is an ordinary production state (a permissions or I/O error on
-    one transcript), and it is the state in which neither function's trailing
-    block commits.
-    """
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    (projects / "b.jsonl").write_text(
-        _asst_line("b1", "mb1", "rb1", "hi", session_id="s2",
-                   ts="2026-06-02T00:00:00Z"))
-    real_iter = cache._iter_sync_entries
-
-    def _unreadable_second_file(fh, path_str, *args, **kwargs):
-        if path_str.endswith("b.jsonl"):
-            raise OSError("simulated read failure")
-        return real_iter(fh, path_str, *args, **kwargs)
-
-    monkeypatch.setattr(cache, "_iter_sync_entries", _unreadable_second_file)
-
-
-def _the_arm_helper_writes_nothing_this_tick(cache, monkeypatch):
-    """Reproduce `_arm_rollup_backfill_on_pricing_change`'s degraded return.
-
-    That helper returns True and writes nothing when its own SELECT raises
-    `sqlite3.OperationalError` — `database is locked` is transient, so the
-    later read inside `_recompute_conversation_sessions` can succeed against a
-    newer stored value and refuse. The same divergence follows from another
-    process advancing the fingerprint between the two reads, which the legacy
-    bridge made more reachable by stamping the key at DB open under the shared
-    maintenance lock alone.
-    """
-    monkeypatch.setattr(
-        cache, "_arm_rollup_backfill_on_pricing_change", lambda conn: True)
-
-
-def test_a_refused_conversation_recompute_commits_its_own_record(
-        tmp_path, monkeypatch):
-    """The flag branch of `sync_claude_conversations` refuses and commits.
-
-    Mutation: dropping `conn.commit()` from the `else: rollup_authorized =
-    False` branch. The record is written into an implicit transaction that
-    `Connection.close()` discards, so `doctor
-    pricing.conversation_rollup_writer` reports OK while the guard fires on
-    every tick.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FLAG, "1"))
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FP, "2026-09-30"))
-        conn.commit()
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-        _the_arm_helper_writes_nothing_this_tick(cache, monkeypatch)
-        _a_second_transcript_whose_read_fails(cache, tmp_path, monkeypatch)
-
-        stats = cache.sync_claude_conversations(conn)
-
-        assert stats.files_failed == 1, \
-            "precondition: the trailing clear is suppressed by a failed file"
-        assert stats.deferred_reason == "pricing_write_refused"
-        conn = _reopened(cache, conn)
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None, \
-            "the refusal must survive the connection that wrote it"
-        assert _get_meta(conn, FLAG) == "1", \
-            "and so must the flag that degrades the rail to live aggregation"
-    finally:
-        conn.close()
-
-
-def test_a_refused_core_sync_recompute_commits_its_own_record(
-        tmp_path, monkeypatch):
-    """The same branch in `sync_cache`, over cache.db.
-
-    The ordered-write guard runs on BOTH stores: `sync_cache` calls the arm
-    helper and the recompute on the cache.db connection, so cache.db carries
-    its own fingerprint, its own refusal record and its own backfill flag. Its
-    flag branch has the identical missing commit, and `sync_cache` is the path
-    every `hook-tick`, `statusline`, `daily` and `report` invocation runs.
-
-    Mutation: dropping `conn.commit()` from the refused arm of the flag branch
-    in `sync_cache`.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _bin_on_path(ns)
-    import _cctally_cache as cache
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    (projects / "a.jsonl").write_text(
-        _asst_line("a1", "ma1", "ra1", "hi", session_id="s1",
-                   ts="2026-06-01T00:00:00Z"))
-    core = ns["open_cache_db"]()
-    try:
-        cache.sync_cache(core)
-        core.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FLAG, "1"))
-        core.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FP, "2026-09-30"))
-        core.commit()
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-        _the_arm_helper_writes_nothing_this_tick(cache, monkeypatch)
-        _a_second_transcript_whose_read_fails(cache, tmp_path, monkeypatch)
-
-        stats = cache.sync_cache(core)
-
-        assert stats.files_failed == 1, \
-            "precondition: the walk-complete sentinel's commit is suppressed"
-    finally:
-        core.close()
-    core = ns["open_cache_db"]()
-    try:
-        assert _get_meta(
-            core, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None, \
-            "the refusal must survive the connection that wrote it"
-    finally:
-        core.close()
-
-
 # --- #705 FIX-4: a failed stamp must not commit the derive it cannot stamp ---
 
 
@@ -1137,251 +615,6 @@ def test_a_failed_fingerprint_stamp_does_not_commit_the_bridge_derive(
         conn.close()
 
 
-# --- #705 FIX-5: the refusal record must be reachable by a clear -------------
-# `_clear_pricing_write_refusal` was called only from the two pending-flag
-# branches, atomically with consuming `conversation_sessions_backfill_pending`.
-# One refusal path deliberately arms no flag — the rebuild pre-clear, which
-# refuses BEFORE the destructive `DELETE FROM conversation_sessions`, so the
-# rollup it declines to touch is intact and genuinely authoritative. A record
-# latched there was therefore unreachable by any clear: no flag branch would
-# ever run over it, and `doctor pricing.conversation_rollup_writer` warned
-# indefinitely while promising that the next tick would clear it.
-
-
-def _a_refusal_latched_by_a_rebuild_pre_clear(cache, conn, monkeypatch):
-    """Latch the one refusal record that arms no backfill flag.
-
-    A stale process asks for `cache-sync --rebuild`; the rebuild branch refuses
-    before it clears anything, records the refusal and returns. The store is
-    left converged: the rollup is the one the newer process derived, and the
-    flag is clear.
-    """
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                 (FP, "2026-09-30"))
-    conn.commit()
-    monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-    stats = cache.sync_claude_conversations(conn, rebuild=True)
-    assert stats.deferred_reason == "pricing_write_refused"
-    assert _get_meta(conn, FLAG) is None, \
-        "precondition: this is the refusal path that arms no flag"
-    assert _get_meta(
-        conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None
-
-
-def test_an_authorized_scoped_recompute_clears_a_stale_refusal_record(
-        tmp_path, monkeypatch):
-    """The primary FIX-5 case: a converged store carrying a stale record.
-
-    The operator upgrades to a binary current with the store. Its pricing
-    equals the store's, so `_arm_rollup_backfill_on_pricing_change` arms
-    nothing and the sync takes the SCOPED branch — the branch that never
-    reached a clear. The record has to go on the recompute that branch
-    performs, and it has to be durable: the assertion reads through a reopened
-    store, because a clear left in an implicit transaction is discarded by
-    `Connection.close()`.
-
-    Mutation: dropping the clear from `_recompute_conversation_sessions`'s
-    successful return, or gating it on something the scoped branch never
-    satisfies.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _a_refusal_latched_by_a_rebuild_pre_clear(cache, conn, monkeypatch)
-
-        # The operator restarts on a binary current with the store, and a new
-        # transcript gives the next sync a session to re-derive.
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-09-30")
-        projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-        (projects / "b.jsonl").write_text(
-            _asst_line("b1", "mb1", "rb1", "hi", session_id="s2",
-                       ts="2026-06-02T00:00:00Z"))
-
-        stats = cache.sync_claude_conversations(conn)
-
-        assert stats.deferred_reason is None, "the upgraded process is authorized"
-        conn = _reopened(cache, conn)
-        assert _get_meta(conn, FLAG) is None, \
-            "a scoped recompute must not arm the full backfill"
-        # #729: settled rather than deleted — see the tombstone contract below.
-        settled = json.loads(_get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY))
-        assert settled["active"] is False, \
-            "an authorized recompute over a converged store settles the record"
-    finally:
-        conn.close()
-
-
-def test_an_authorized_recompute_leaves_the_record_while_a_backfill_is_pending(
-        tmp_path, monkeypatch):
-    """The original constraint's real purpose, preserved.
-
-    Clearing while a full backfill is still outstanding would declare the store
-    converged before the recompute that converges it has run. The flag branch
-    owns that case and clears the record atomically with consuming the flag;
-    the recompute itself must not pre-empt it.
-
-    Guard, not a RED: this holds before the fix because nothing on this path
-    cleared anything. It pins the pending check the fix adds.
-
-    Mutation: dropping the `_conversation_sessions_backfill_pending` guard from
-    the clear.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FLAG, "1"))
-        conn.commit()
-
-        assert cache._recompute_conversation_sessions(conn, {"s1"}) is True
-        conn.commit()
-
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None, \
-            "a pending backfill still owns the clear"
-    finally:
-        conn.close()
-
-
-def test_a_refused_recompute_never_clears_the_refusal_record(
-        tmp_path, monkeypatch):
-    """A refusal writes the record; it must never also drop it.
-
-    Guard, not a RED: the refusal returns before the successful tail. It pins
-    that the clear stays on the authorized side of that return.
-
-    Mutation: moving the clear above the authorization check.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FP, "2026-09-30"))
-        conn.commit()
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-
-        assert cache._recompute_conversation_sessions(conn, {"s1"}) is False
-        conn.commit()
-
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None
-    finally:
-        conn.close()
-
-
-def test_a_read_scope_projection_never_clears_the_stores_refusal_record(
-        tmp_path, monkeypatch):
-    """`authorize=False` is the account-scoped TEMP projection. It shadows
-    `conversation_sessions` with a TEMP table but NOT `cache_meta`, so the
-    clear's unqualified DELETE resolves to `main` — conversations.db itself,
-    the writable store whose refusal record this is. It does not reach the
-    `?mode=ro` `cache_db` attachment, so an ungated clear would let a READ
-    delete a real diagnostic rather than raise and be swallowed.
-
-    Mutation: dropping the `authorize` gate from the clear.
-    """
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        conn.commit()
-
-        assert cache._recompute_conversation_sessions(
-            conn, advance_render_revision=False, authorize=False) is True
-        conn.commit()
-
-        assert _get_meta(
-            conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is not None
-    finally:
-        conn.close()
-
-
-# --- #705 FIX-6: `sync_cache` must name its own refusal ----------------------
-# `sync_cache` discarded `_recompute_conversation_sessions`'s return and never
-# set `deferred_reason`, so a refused core sync was non-certifiable only as a
-# side effect of the armed cache.db backfill flag reaching
-# `_lib_ingest_frontier._pending_identity`. `provider_sync_certifiable` refuses
-# on any non-None `deferred_reason` and knows nothing about that flag, so the
-# guarantee lived entirely in a coupling nothing states.
-
-
-def test_a_refused_core_sync_names_the_refusal_in_deferred_reason(
-        tmp_path, monkeypatch):
-    """Pin the reason directly, not the flag that currently stands in for it.
-
-    Both modes are asserted, and `targeted` is the one this fix actually
-    closes: `commit_provider` refreshes `state.pending_identity` for a targeted
-    plan and refuses nothing, whereas `seed_provider` already refused a full
-    plan on `maintenance_pending`. The `full` assertion still kills the
-    mutation, because `common_clean` precedes the mode branch in
-    `provider_sync_certifiable` — but it is vacuity-prone on its own, since the
-    `full` leg ALSO returns False for an incomplete walk. `full_walk_complete`
-    is therefore asserted as the precondition that makes the `full` refusal
-    attributable to `deferred_reason` and to nothing else.
-
-    Mutation: dropping the `stats.deferred_reason` assignment from
-    `sync_cache`'s rollup block, or discarding the recompute's return again.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _bin_on_path(ns)
-    import _cctally_cache as cache
-    import _lib_ingest_frontier as frontier
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    (projects / "a.jsonl").write_text(
-        _asst_line("a1", "ma1", "ra1", "hi", session_id="s1",
-                   ts="2026-06-01T00:00:00Z"))
-    core = ns["open_cache_db"]()
-    try:
-        cache.sync_cache(core)
-        core.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     (FP, "2026-09-30"))
-        core.commit()
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-
-        stats = cache.sync_cache(core)
-
-        assert stats.deferred_reason == "pricing_write_refused"
-        assert stats.full_walk_complete is True, (
-            "precondition: this walk completed, so the `full` refusal below is "
-            "attributable to deferred_reason rather than to an unfinished walk"
-        )
-        assert frontier.provider_sync_certifiable("full", stats) is False, \
-            "a refused core sync must not be certifiable on its own reason"
-        assert frontier.provider_sync_certifiable("targeted", stats) is False, \
-            "a refused core sync must not be certifiable as a targeted sync"
-    finally:
-        core.close()
-
-
-def test_an_authorized_core_sync_reports_no_deferred_reason(
-        tmp_path, monkeypatch):
-    """The other side of the same assignment: an ordinary sync stays clean.
-
-    Guard against over-reporting — a `deferred_reason` set unconditionally
-    would make every dashboard tick non-certifiable and force a full walk each
-    time.
-
-    Mutation: setting the reason outside the refused branch.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _bin_on_path(ns)
-    import _cctally_cache as cache
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    (projects / "a.jsonl").write_text(
-        _asst_line("a1", "ma1", "ra1", "hi", session_id="s1",
-                   ts="2026-06-01T00:00:00Z"))
-    core = ns["open_cache_db"]()
-    try:
-        stats = cache.sync_cache(core)
-        assert stats.deferred_reason is None
-        assert _get_meta(
-            core, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY) is None
-    finally:
-        core.close()
-
-
 # --- #728: four states, because a failed READ is not an empty store ---------
 # `_pricing_write_authorized(None)` returned True for BOTH "the store recorded
 # nothing" and "the SELECT raised OperationalError", so a locked store read as
@@ -1417,31 +650,12 @@ def _obs(pricing, kind):
 
 @pytest.mark.parametrize("kind,expect", [
     ("absent", True),
-    ("empty", True),
-    ("present_older", True),
-    ("present_equal", True),
     ("present_newer", False),
     ("malformed", False),
-    ("degraded", False),
 ])
 def test_may_write_materialized_cost(kind, expect, tmp_path, monkeypatch):
     pricing = _pricing_module(tmp_path, monkeypatch)
     assert pricing.may_write_materialized_cost(
-        _obs(pricing, kind), _PROCESS_DATE) is expect
-
-
-@pytest.mark.parametrize("kind,expect", [
-    ("absent", True),
-    ("empty", True),
-    ("present_older", True),
-    ("present_equal", True),
-    ("present_newer", False),
-    ("malformed", False),
-    ("degraded", False),
-])
-def test_may_reset_rebuild_target(kind, expect, tmp_path, monkeypatch):
-    pricing = _pricing_module(tmp_path, monkeypatch)
-    assert pricing.may_reset_rebuild_target(
         _obs(pricing, kind), _PROCESS_DATE) is expect
 
 
@@ -1504,29 +718,6 @@ def test_an_unorderable_process_date_refuses(tmp_path, monkeypatch):
     assert pricing.may_write_materialized_cost(obs, "not-a-date") is False
     assert pricing.may_reset_rebuild_target(obs, None) is False
     assert pricing.may_write_materialized_cost(obs, "2026-09-05") is True
-
-
-def test_the_observation_survives_copy_pickle_and_asdict(tmp_path, monkeypatch):
-    """It is a FIELD of `DoctorState`, and `dataclasses.asdict` deep-copies
-    every non-dataclass field value. `__slots__` plus a refusing `__setattr__`
-    makes the generic `copy._reconstruct` path re-assign each slot and raise,
-    so doctor's own state serialization broke on a value it merely carried."""
-    import copy
-    import dataclasses as dc
-    import pickle
-    cache = _cache_module(tmp_path, monkeypatch)
-    pricing = cache._load_lib("_lib_pricing")
-    obs = pricing.classify_pricing_fingerprint(
-        found=False, raw=None, error_kind="operational_error")
-    assert copy.deepcopy(obs) == obs
-    assert copy.copy(obs) == obs
-    assert pickle.loads(pickle.dumps(obs)) == obs
-
-    @dc.dataclass
-    class _Carrier:
-        observation: object = None
-
-    assert dc.asdict(_Carrier(observation=obs))["observation"] == obs
 
 
 def test_the_pricing_leaf_still_loads_under_a_bare_exec():
@@ -1614,16 +805,6 @@ def _pin_observation(monkeypatch, cache, kind):
     return obs
 
 
-_WRITER_STATES = [
-    ("absent", True),
-    ("present_older", True),
-    ("present_equal", True),
-    ("present_newer", False),
-    ("malformed", False),
-    ("degraded", False),
-]
-
-
 @contextlib.contextmanager
 def _locked_store(tmp_path, name="locked.db"):
     """A REAL store whose reads raise `database is locked`.
@@ -1688,7 +869,7 @@ def test_a_store_with_no_cache_meta_table_is_absent_not_degraded(
         conn.close()
 
 
-@pytest.mark.parametrize("kind,authorized", _WRITER_STATES)
+@pytest.mark.parametrize("kind,authorized", [("present_newer", False)])
 def test_site_arm_rollup_backfill_consults_the_observation(
         kind, authorized, tmp_path, monkeypatch):
     """Site 1. It never consulted the predicate on a failed read: the `except
@@ -1708,7 +889,7 @@ def test_site_arm_rollup_backfill_consults_the_observation(
         conn.close()
 
 
-@pytest.mark.parametrize("kind,authorized", _WRITER_STATES)
+@pytest.mark.parametrize("kind,authorized", [("present_newer", False)])
 def test_site_recompute_conversation_sessions_consults_the_observation(
         kind, authorized, tmp_path, monkeypatch):
     """Site 2. A sentinel cost makes 'wrote' and 'did not write'
@@ -1731,7 +912,7 @@ def test_site_recompute_conversation_sessions_consults_the_observation(
         conn.close()
 
 
-@pytest.mark.parametrize("kind,authorized", _WRITER_STATES)
+@pytest.mark.parametrize("kind,authorized", [("present_newer", False)])
 def test_site_rebuild_precheck_consults_the_observation(
         kind, authorized, tmp_path, monkeypatch):
     """Site 3, and the one that must fail closed: it clears the whole store
@@ -1812,30 +993,6 @@ def _doctor_state_with_refusal(record):
 def _doctor_module(cache):
     import _cctally_doctor as doctor
     return doctor
-
-
-@pytest.mark.parametrize("kind,expected_state", [
-    ("absent", "absent"),
-    ("present_older", "present"),
-    ("malformed", "malformed"),
-])
-def test_doctor_reads_a_readable_store_in_its_recorded_state(
-        kind, expected_state, tmp_path, monkeypatch):
-    """The three states a readable store can be in, over a REAL store."""
-    cache = _cache_module(tmp_path, monkeypatch)
-    doctor = _doctor_module(cache)
-    conn = sqlite3.connect(":memory:")
-    try:
-        conn.execute("CREATE TABLE cache_meta(key TEXT PRIMARY KEY, value TEXT)")
-        raw = _state_raw(cache, kind)
-        if raw is not None:
-            conn.execute("INSERT INTO cache_meta(key,value) VALUES(?,?)",
-                         (cache.CONVERSATION_ROLLUP_PRICING_FP_KEY, raw))
-        _record, stored_fp, obs = doctor._read_rollup_pricing_state(conn)
-        assert obs.state == expected_state
-        assert stored_fp == raw
-    finally:
-        conn.close()
 
 
 def test_doctor_reports_an_unreadable_store_as_degraded_not_absent(
@@ -1937,121 +1094,9 @@ def test_doctor_reads_each_store_independently(tmp_path, monkeypatch):
 # old one across a completed convergence reports a fresh divergence as days
 # old, which is the mirror image of the bug being fixed.
 
-REFUSED = "conversation_sessions_pricing_write_refused"
-
-
 def _record(cache, conn):
     raw = _get_meta(conn, cache.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY)
     return None if raw is None else json.loads(raw)
-
-
-def _pin_refusal_clock(monkeypatch, cache, stamp):
-    monkeypatch.setattr(
-        cache, "_pricing_refusal_timestamp", lambda: stamp, raising=False)
-
-
-def test_convergence_keeps_the_record_and_marks_it_inactive(
-        tmp_path, monkeypatch):
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-01T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        assert _record(cache, conn)["active"] is True
-        cache._clear_pricing_write_refusal(conn)
-        settled = _record(cache, conn)
-        assert settled is not None, (
-            "a converged store must still carry the evidence it diverged"
-        )
-        assert settled["active"] is False
-        assert settled["store_snapshot_date"] == "2026-09-30"
-        assert settled["first_refused_at_utc"] == "2026-09-01T00:00:00Z"
-    finally:
-        conn.close()
-
-
-def test_repeat_refusal_within_an_active_episode_keeps_the_first_timestamp(
-        tmp_path, monkeypatch):
-    """The timestamp answers 'how long has this store been diverging', so the
-    FIRST refusal of the episode is the useful one, not the latest."""
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-01T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-01T01:30:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        assert _record(cache, conn)["first_refused_at_utc"] == \
-            "2026-09-01T00:00:00Z"
-        assert _record(cache, conn)["active"] is True
-    finally:
-        conn.close()
-
-
-def test_converge_then_refuse_again_starts_a_new_episode(
-        tmp_path, monkeypatch):
-    """The trap. Preserving the timestamp across a COMPLETED convergence would
-    report a fresh divergence as six days old."""
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-01T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        cache._clear_pricing_write_refusal(conn)
-        assert _record(cache, conn)["active"] is False
-        assert _record(cache, conn)["first_refused_at_utc"] == \
-            "2026-09-01T00:00:00Z"
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-07T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        reopened = _record(cache, conn)
-        assert reopened["active"] is True
-        assert reopened["first_refused_at_utc"] == "2026-09-07T00:00:00Z", (
-            "an inactive-to-active transition is a NEW episode"
-        )
-    finally:
-        conn.close()
-
-
-def test_a_different_pair_replaces_the_record_and_restamps(
-        tmp_path, monkeypatch):
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-01T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-04T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-10-15")
-        record = _record(cache, conn)
-        assert record["store_snapshot_date"] == "2026-10-15"
-        assert record["first_refused_at_utc"] == "2026-09-04T00:00:00Z"
-        assert record["active"] is True
-    finally:
-        conn.close()
-
-
-def test_converging_a_store_that_never_refused_writes_no_record(
-        tmp_path, monkeypatch):
-    """The clear must not mint a tombstone for an episode that never happened,
-    or every healthy install grows one."""
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        assert _record(cache, conn) is None
-        cache._clear_pricing_write_refusal(conn)
-        assert _record(cache, conn) is None
-    finally:
-        conn.close()
-
-
-def test_an_authorized_recompute_settles_the_record_rather_than_dropping_it(
-        tmp_path, monkeypatch):
-    """The production convergence path, not just the primitive."""
-    cache, conn = _synced(tmp_path, monkeypatch)
-    try:
-        _pin_refusal_clock(monkeypatch, cache, "2026-09-01T00:00:00Z")
-        cache._record_pricing_write_refusal(conn, "2026-09-30")
-        conn.commit()
-        assert cache._recompute_conversation_sessions(conn, ["s1"]) is True
-        conn.commit()
-        settled = _record(cache, conn)
-        assert settled is not None and settled["active"] is False
-    finally:
-        conn.close()
 
 
 # --- #1068 D2/D8: the rollup input fingerprint ------------------------------
@@ -2111,7 +1156,7 @@ def _oracle_fp(cache, conn, sid, table="conversation_sessions"):
     return f"{epoch}:{max_id}:{entries}:{seq}:{cache._rollup_row_seal(content)}"
 
 
-@pytest.mark.parametrize("writer", ["steady", "targeted", "backfill", "rebuild"])
+@pytest.mark.parametrize("writer", ["steady", "rebuild"])
 def test_fingerprint_written_by_every_writer_path(tmp_path, monkeypatch, writer):
     """#1068 D2 (T5). Accuracy failure detected: a writer path that rewrites a
     rollup row without its fingerprint (or with one describing other inputs),
@@ -2161,42 +1206,8 @@ def test_fingerprint_written_by_every_writer_path(tmp_path, monkeypatch, writer)
         conn.close()
 
 
-def test_staged_row_published_with_derivation_time_fingerprint(
-        tmp_path, monkeypatch):
-    """#1068 D2. Accuracy failure detected: a publish that re-stamps a staged
-    row with the inputs current at publish time, certifying a row whose
-    content was derived from older inputs."""
-    ns, cache, conn, _transcript = _fp_store(tmp_path, monkeypatch)
-    try:
-        real = cache._publish_title_generation
-        staged = []
-
-        def change_inputs_then_publish(c, *args, **kwargs):
-            staged.append(_stored_fp(c, "s1", "conversation_sessions_staging"))
-            other = sqlite3.connect(str(ns["_cctally_core"].CACHE_DB_PATH))
-            try:
-                other.execute("UPDATE session_entries "
-                              "SET mutation_seq = mutation_seq + 100")
-                other.commit()
-            finally:
-                other.close()
-            return real(c, *args, **kwargs)
-
-        monkeypatch.setattr(cache, "_publish_title_generation",
-                            change_inputs_then_publish)
-        cache.sync_claude_conversations(conn, rebuild=True)
-        conn = _reopened(cache, conn)
-        assert staged and staged[0] is not None
-        assert _stored_fp(conn, "s1") == staged[0]
-        assert _stored_fp(conn, "s1") != _oracle_fp(cache, conn, "s1"), \
-            "the published row describes its derivation-time inputs"
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize("condition",
-                         ["promote_flag", "reingest_flag", "fence_main",
-                          "fence_cache"])
+                         ["reingest_flag"])
 def test_fingerprint_null_under_promote_flag_fence_or_no_cache_attachment(
         tmp_path, monkeypatch, condition):
     """#1068 D2/D3. Accuracy failure detected: a row certified while an

@@ -221,12 +221,18 @@ def steady_statistic(samples, deletions=(), *, now_ns, warm_admitted_ns,
         publication_qualified=publications >= MIN_PUBLICATIONS, **common)
 
 
-#: PR-8: the plain phrase for each reason `steady_statistic` gives no rate
-#: or verdict for. Only `warming_up` is the first five minutes; the others
-#: can hold on a dashboard that has run for hours. The doctor summary and the
+#: #938: the reason a `--no-sync` dashboard publishes instead of a statistic.
+#: It takes no regular samples, so none of `steady_statistic`'s reasons, each
+#: of which can still resolve, is true of it.
+SYNC_DISABLED = "sync_disabled"
+
+#: PR-8: the plain phrase for each reason there is no rate or verdict for.
+#: Only `warming_up` is the first five minutes; the others can hold on a
+#: dashboard that has run for hours. The doctor summary and the
 #: `dashboard-perf` row share them.
 STATISTIC_REASON_PHRASES = {
     "warming_up": "no samples yet (needs 5 minutes)",
+    SYNC_DISABLED: "not measured in --no-sync mode",
     "insufficient_samples": "not enough samples in the last 5 minutes",
     "insufficient_coverage": "the last 5 minutes were not fully sampled",
     "invalid_samples": "a counter reading in the last 5 minutes failed",

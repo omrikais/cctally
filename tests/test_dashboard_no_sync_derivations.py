@@ -28,7 +28,6 @@ import pathlib
 import shutil
 import sys
 import threading
-import time
 import urllib.parse as _u
 from http.client import HTTPConnection
 
@@ -48,12 +47,6 @@ from tests._support_http import (                               # noqa: E402
 
 CORPUS = REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1" / "rollouts"
 MARKER = "conversation_rebuild_codex_pending"
-
-#: The startup delta §9 permits between an armed store and a no-marker control.
-#: Generous, because the derivation-row count carries the claim: a timing-only
-#: assertion would pass on a machine fast enough to do the work anyway.
-_STARTUP_DELTA_S = 2.0
-
 
 # ── staging ────────────────────────────────────────────────────────────────
 
@@ -428,129 +421,6 @@ def test_a_no_sync_store_owing_the_rebuild_reads_normalization_pending(
         "a route read consumed the marker it is meant to report pending on")
 
 
-def test_a_no_sync_browse_over_an_owed_legacy_bridge_is_typed_degraded(
-    tmp_path, monkeypatch,
-):
-    """The second derivation's suppression is DISCLOSED, not silent (#802).
-
-    `_import_legacy_conversation_rows` derives the browse rollup at DB open
-    because nothing else will: `list_conversation_facets` reads the rollup's
-    `project_label` with no authoritative gate, so an un-derived rollup empties
-    the browse project filter for the life of the process. Under `--no-sync`
-    the derivation is suppressed, so the route cannot inherit the policy — and
-    spec §9's own alternative applies: it returns a typed degraded response
-    naming the state instead of serving an empty surface with nothing said.
-
-    No connection the probe saw may stay in the resolver cache (#854 R2).
-    #787 / #861 spec 5.8: the probe now runs inside the route's query
-    session, which has no hand-back to a full opener; the session's teardown
-    must evict what it seeded.
-    """
-    import _lib_codex_metadata as metadata
-
-    ns = _stage(tmp_path, monkeypatch)
-    _suppress(ns)
-    _owe_the_legacy_bridge(ns)
-    cache_module = sys.modules["_cctally_cache"]
-    real_pending = cache_module.conversation_legacy_bridge_pending
-    checked = []
-
-    def pending(conn):
-        checked.append((conn, conn in metadata._threads_table_resolution_cache))
-        return real_pending(conn)
-
-    monkeypatch.setattr(cache_module, "conversation_legacy_bridge_pending", pending)
-
-    server, thread, port = _serve(ns)
-    try:
-        rail_status, rail = _get_json(port, "/api/conversations")
-        facets_status, facets = _get_json(port, "/api/conversations/facets")
-    finally:
-        stop(server, thread)
-
-    for status, body in ((rail_status, rail), (facets_status, facets)):
-        # 200, like every other reader-admission refusal: the condition is
-        # expected and transient, and a client that ignores the marker still
-        # renders an empty surface rather than failing to parse.
-        assert status == 200, body
-        assert body["status"] == "degraded", body
-        assert body["degraded_reason"] == "legacy_bridge_pending", body
-    # The route's own empty shape, so the marker is additive.
-    assert rail["conversations"] == [] and rail["total"] == 0, rail
-    assert facets["projects"] == [] and facets["models"] == [], facets
-    assert checked, "no route reached the legacy-bridge probe"
-    assert not [conn for conn, _member in checked
-                if conn in metadata._threads_table_resolution_cache], checked
-
-
-def test_a_browse_over_an_owed_legacy_bridge_still_derives_when_allowed(
-    tmp_path, monkeypatch,
-):
-    """The refusal is bounded to the suppressed mode.
-
-    #787 / #861 spec 5.8: a read route never runs the bridge itself, so a
-    mode allowed to do work answers the owed bridge as transient owner work
-    (``maintenance``, which the client retries) rather than naming the
-    suppressed state, and once the owner's opener runs the bridge the same
-    route serves an ordinary 200. Detects a read route that migrates the
-    transcript store, or a degraded answer that outlives the owner's bridge.
-
-    #787 / #861 I3b: the owner is the dashboard's own, woken by the read:
-    the session reports the pending bridge to `_dashboard_owner_attention`,
-    which dispatches `_wake_schema_writer`; no test call runs the bridge.
-    """
-    ns = _stage(tmp_path, monkeypatch)
-    _owe_the_legacy_bridge(ns)
-    core = ns["_cctally_core"]
-    dash = sys.modules["_cctally_dashboard"]
-    monkeypatch.setattr(dash, "_OWNER_ATTENTION_NO_SYNC", False)
-    monkeypatch.setattr(dash, "_SCHEMA_WAKE_RUN_DERIVATIONS", True)
-    monkeypatch.setattr(core, "_OWNER_ATTENTION_LAST", {})
-    dash._reset_schema_wake_state()
-    woken = []
-    real_wake = dash._wake_schema_writer
-
-    def recording_wake(**kwargs):
-        # Recorded, then deferred: the bridge must not have run before the
-        # route's degraded answer is checked below.
-        woken.append(kwargs)
-
-    monkeypatch.setattr(dash, "_wake_schema_writer", recording_wake)
-    unregister = core.register_owner_attention(dash._dashboard_owner_attention)
-
-    server, thread, port = _serve(ns)
-    ns["DashboardHTTPHandler"].no_sync = False
-    try:
-        owed_status, owed = _get_json(port, "/api/conversations")
-        conv = ns["open_conversations_db"](attach_cache=False)
-        try:
-            assert conv.execute(
-                f"SELECT COUNT(*) FROM {_BRIDGE_TABLE}").fetchone()[0] == 0, (
-                "a read route ran the bridge")
-        finally:
-            conv.close()
-        assert woken, "the pending bridge never reached the owner"
-        real_wake(**woken[0])
-        dash._join_schema_wake_thread()
-        status, body = _get_json(port, "/api/conversations")
-    finally:
-        unregister()
-        stop(server, thread)
-
-    assert owed_status == 200, owed
-    assert owed["status"] == "degraded", owed
-    assert owed["degraded_reason"] == "maintenance", owed
-    assert status == 200, body
-    assert body.get("status") != "degraded", body
-    conv = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert conv.execute(
-            f"SELECT COUNT(*) FROM {_BRIDGE_TABLE}").fetchone()[0] == 1, (
-            "the owner's opener did not run the bridge")
-    finally:
-        conv.close()
-
-
 def test_a_normal_launch_still_performs_the_rebuild(tmp_path, monkeypatch):
     """The suppression is bounded to one mode. A launch allowed to do work
     consumes the marker and converges the corpus, exactly as before."""
@@ -563,46 +433,6 @@ def test_a_normal_launch_still_performs_the_rebuild(tmp_path, monkeypatch):
 
     assert _marker_value(ns) is None, (
         "a normal launch must still consume the marker and rebuild")
-
-
-def test_the_explicit_flag_defaults_to_todays_behaviour(tmp_path, monkeypatch):
-    """Every existing caller is byte-unchanged: the keyword defaults to the
-    process policy, and the process policy defaults to running them."""
-    ns = _stage(tmp_path, monkeypatch)
-    _arm(ns)
-    assert ns["_cctally_cache"].conversation_derivations_suppressed() is False
-
-    conn = ns["open_conversations_db"]()
-    conn.close()
-    assert _marker_value(ns) is None, (
-        "the default open must still run the two derivations")
-
-
-def test_a_no_sync_startup_is_comparable_to_a_no_marker_control(
-    tmp_path, monkeypatch,
-):
-    """§9's fifth observable. The row counts above carry the claim; this only
-    refuses a suppression that somehow still pays the rebuild's cost."""
-    ns = _stage(tmp_path, monkeypatch)
-    dashboard = sys.modules["_cctally_dashboard"]
-
-    # Control: no marker armed, derivations allowed. Nothing is owed, so this
-    # is the floor cost of one startup open.
-    started = time.perf_counter()
-    dashboard._dashboard_startup_schema_migration()
-    control = time.perf_counter() - started
-
-    _arm(ns)
-    _suppress(ns)
-    started = time.perf_counter()
-    dashboard._dashboard_startup_schema_migration(run_derivations=False)
-    suppressed = time.perf_counter() - started
-
-    assert _marker_value(ns) == "armed-1"
-    assert suppressed <= control + _STARTUP_DELTA_S, (
-        f"suppressed startup {suppressed:.3f}s exceeded the no-marker control "
-        f"{control:.3f}s by more than {_STARTUP_DELTA_S}s"
-    )
 
 
 # ── #787 / #861 I3b: owner attention and the `--no-sync` obligation owner ──

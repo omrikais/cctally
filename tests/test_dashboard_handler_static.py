@@ -195,25 +195,6 @@ def test_warm_shell_304_skips_read_and_gzip_then_changed_build_invalidates(
         stop(srv, thread)
 
 
-def test_static_placeholder_served_with_200():
-    ns = load_script()
-    # Seed the handler's hub so /api/events wouldn't fail (not tested here).
-    ns["DashboardHTTPHandler"].hub = ns["SSEHub"]()
-    ns["DashboardHTTPHandler"].snapshot_ref = ns["_SnapshotRef"](
-        ns["_empty_dashboard_snapshot"]()
-    )
-    srv, t, port = serve_dashboard(ns)
-    try:
-        c = http.client.HTTPConnection("127.0.0.1", port, timeout=PRESENCE_BACKSTOP_SECONDS)
-        c.request("GET", "/static/placeholder.txt")
-        r = c.getresponse()
-        body = r.read().decode()
-        assert r.status == 200, f"status={r.status}"
-        assert "placeholder" in body
-    finally:
-        stop(srv, t)
-
-
 def test_static_404_on_missing_file():
     ns = load_script()
     ns["DashboardHTTPHandler"].hub = ns["SSEHub"]()

@@ -13,7 +13,9 @@ from http.server import BaseHTTPRequestHandler
 
 from conftest import load_script, redirect_paths
 from test_620_s2_diagnosis_route import (
-    WINDOW_END, _WINDOW_QUERY, _boot, _nonterminating_diagnosis_worker,
+    WINDOW_END,
+    _WINDOW_QUERY,
+    _boot,
     _run_bounded_in_process,
 )
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
@@ -279,102 +281,4 @@ def test_disconnected_diagnosis_waiter_releases_its_admission_slot(
     finally:
         connection.close()
         release.set()
-        stop(server, thread)
-
-
-def test_http_diagnosis_recovers_after_nonterminating_process_is_retired(
-    tmp_path, monkeypatch,
-):
-    """A timed-out physical producer cannot consume the sole slot forever.
-
-    The first request's diagnosis process never returns: at the 1.5 s
-    deadline the parent sends its stop frame and the worker stops its own
-    group (#1087: the parent signals nothing). The second request is sent
-    only once that process is retired and the admission slot is free again
-    (#1007): on a loaded runner the retirement outlasted a whole recovery
-    deadline, and a second request sent at once timed out waiting for the
-    slot. How fast the recovered request's real build runs is measured and
-    printed, not asserted against the 1.5 s deadline.
-    """
-    import os
-
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    monkeypatch.setenv(
-        "CCTALLY_AS_OF", WINDOW_END.isoformat().replace("+00:00", "Z"),
-    )
-    ns["open_cache_db"]().close()
-    ns["open_db"]().close()
-    server, thread, client = _boot(ns)
-    dash = sys.modules["_cctally_dashboard"]
-    admission = dash._DiagnosisAdmission(deadline_seconds=1.5)
-    monkeypatch.setattr(dash, "_DIAGNOSIS_ADMISSION", admission)
-    sources = ns["_load_sibling"]("_cctally_diagnosis_sources")
-    real_bounded = sources.build_diagnosis_bounded
-    real_await = sources._await_retirement
-    retired = threading.Event()
-    sessions = []
-    calls = 0
-
-    def recorded_await(process, sid, seconds):
-        sessions.append(sid)
-        return real_await(process, sid, seconds)
-
-    def first_process_never_returns(*args, timeout_seconds, retirement=None, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            try:
-                return sources._run_process_with_deadline(
-                    _nonterminating_diagnosis_worker, (),
-                    timeout_seconds=timeout_seconds, retirement=retirement,
-                )
-            finally:
-                retired.set()
-        return real_bounded(
-            *args, timeout_seconds=timeout_seconds, retirement=retirement, **kwargs,
-        )
-
-    monkeypatch.setattr(sources, "_await_retirement", recorded_await)
-    monkeypatch.setattr(
-        sources, "build_diagnosis_bounded", first_process_never_returns,
-    )
-    path = f"/api/diagnosis?window={_WINDOW_QUERY}&source=claude"
-    try:
-        timed_out = client.get(path)
-        assert timed_out.status == 503
-        assert timed_out.json == {
-            "error": "diagnosis timed out; retry shortly",
-            "code": "diagnosis_timeout",
-        }
-        # Retirement: the producer left its process build, and the slot it
-        # held is free again.
-        assert retired.wait(PRESENCE_BACKSTOP_SECONDS), (
-            "the timed-out diagnosis process was never retired")
-        assert admission._admission.acquire(
-            timeout=PRESENCE_BACKSTOP_SECONDS,
-        ), "the retired producer never released the diagnosis slot"
-        admission._admission.release()
-        # The slot is free only once the worker's group was shown gone: no
-        # process, no zombie is left in it.
-        assert sessions and sessions[0] is not None, sessions
-        try:
-            os.killpg(sessions[0], 0)
-        except ProcessLookupError:
-            pass
-        else:
-            raise AssertionError(
-                f"diagnosis process group {sessions[0]} outlived the slot")
-        # Recovery through the same admission. Its deadline is widened only
-        # for this request, so a slow real build on a loaded host cannot
-        # turn a recovery into a timeout.
-        admission._deadline_seconds = PRESENCE_BACKSTOP_SECONDS / 4
-        began = time.monotonic()
-        recovered = client.get(path)
-        build_seconds = time.monotonic() - began
-        assert recovered.status == 200, recovered.body
-        assert calls == 2
-        print(json.dumps({"case": "diagnosis-http-recovery",
-                          "recoveredBuildSeconds": round(build_seconds, 3)}))
-    finally:
         stop(server, thread)

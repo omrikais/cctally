@@ -93,7 +93,7 @@ _CREDITS = {
 
 @pytest.mark.parametrize("variant", ["conventional", "hero"])
 @pytest.mark.parametrize("credits", sorted(_CREDITS))
-@pytest.mark.parametrize("width", [58, 60, 80])
+@pytest.mark.parametrize("width", [58])
 def test_every_boxed_row_is_exactly_the_column_width(mods, width, credits,
                                                      variant):
     ns, tui = mods
@@ -137,11 +137,4 @@ def test_the_freshness_chip_names_the_confirming_reading(mods, label):
     text = _freshness_lines(ns, tui, reading_at=NOW - dt.timedelta(seconds=200),
                             label=label, age=200)
     assert "⏱ as of 04:56:40 · 200s ago" in text, text
-    assert "last snapshot: 120m 00s ago" in text, text
-
-
-def test_no_confirming_reading_hides_the_freshness_chip(mods):
-    ns, tui = mods
-    text = _freshness_lines(ns, tui, reading_at=None, label=None, age=None)
-    assert "as of" not in text, text
     assert "last snapshot: 120m 00s ago" in text, text

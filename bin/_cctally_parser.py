@@ -2750,7 +2750,70 @@ def _build_antigravity_parser(subparsers, name, *, help_text, xref=None):
                        antigravity_command=f"antigravity {leaf}")
     _build_antigravity_quota_parser(
         sub, "quota", help_text="Show Antigravity quota from the agy status line")
+    _build_antigravity_percent_breakdown_parser(
+        sub, "percent-breakdown",
+        help_text="Show per-percent Antigravity cost milestones for a quota cycle")
     return group
+
+
+def _build_antigravity_percent_breakdown_parser(subparsers, name, *, help_text):
+    """Build `cctally antigravity percent-breakdown` (canonical weekly/cycle
+    per-percent table matching Claude and Codex `percent-breakdown`)."""
+    import _lib_antigravity_quota
+    c = _cctally()
+    p = subparsers.add_parser(
+        name, help=help_text, formatter_class=CLIHelpFormatter,
+        description=textwrap.dedent(
+            """\
+            Per-percent cumulative and marginal Antigravity cost milestones for
+            one quota cycle, rendered in the same canonical table design as
+            `cctally percent-breakdown` and `cctally codex percent-breakdown`.
+
+            Defaults to the active `gemini-weekly` cycle. Use `--sync` to
+            capture a live snapshot via `agy usage --json` and sync local
+            Antigravity stores before rendering.
+
+            Examples:
+              cctally antigravity percent-breakdown
+              cctally antigravity percent-breakdown --sync
+              cctally antigravity percent-breakdown --bucket 3p-weekly
+              cctally antigravity percent-breakdown --reset-at 2027-01-04T06:57:20Z
+              cctally antigravity percent-breakdown --json
+            """
+        ),
+    )
+    p.add_argument(
+        "--bucket", default="gemini-weekly",
+        choices=_lib_antigravity_quota.BUCKET_IDS,
+        help="Quota bucket to break down (default: gemini-weekly).")
+    p.add_argument(
+        "--reset-at", default=None, metavar="ISO-8601",
+        help="Select a retained cycle by reset timestamp (date-only is "
+             "rejected; naive means UTC). Defaults to the active cycle.")
+    p.add_argument(
+        "--profile", default=None, metavar="KEY_PREFIX",
+        help="Select one agy profile by its profileKey prefix.")
+    p.add_argument(
+        "--account", metavar="REF", default=None,
+        help="Scope output to one Antigravity account (label, unique "
+             "account-key prefix, or 'unattributed').")
+    p.add_argument(
+        "--sync", action="store_true",
+        help="Capture current quota via `agy usage --json` and sync local "
+             "Antigravity stores before rendering.")
+    p.add_argument(
+        "--config", default=None, metavar="PATH",
+        help="Read display settings from PATH for this invocation only.")
+    p.add_argument(
+        "--tz", default=None, metavar="TZ",
+        help="Display timezone for this call (local, utc, or an IANA zone).")
+    p.add_argument(
+        "--json", action="store_true",
+        help="Emit stamped schemaVersion:1 JSON.")
+    p.set_defaults(func=c.cmd_antigravity_percent_breakdown,
+                   antigravity_leaf=True,
+                   antigravity_command="antigravity percent-breakdown")
+    return p
 
 
 def _add_antigravity_quota_common_args(parser) -> None:
@@ -3166,17 +3229,23 @@ def _build_setup_parser(subparsers, name, *, help_text, xref=None):
                       cctally setup --dry-run          # show planned changes, change nothing
                       cctally setup --status           # report current install state
                       cctally setup --uninstall        # remove hooks + symlinks (keep data)
-                      cctally setup --uninstall --purge   # also wipe ~/.local/share/cctally/
+                      cctally setup --uninstall --purge   # also wipe cctally's data folder
+                      cctally setup --data-dir <folder>   # install, and keep the data there
 
-                    Antigravity (opt-in; cctally's only write under ~/.gemini):
-                      cctally setup --antigravity      # record agy quota from its status line
-                      cctally setup --antigravity --status | --dry-run | --uninstall
+                    Antigravity (opt-in):
+                      cctally setup --antigravity          # record agy quota from its status line
+                      cctally setup --antigravity-hooks    # record App/IDE quota via global hooks
+                      cctally setup --antigravity[-hooks] --status | --dry-run | --uninstall
                     """
                 ),
     )
     sp.add_argument("--antigravity", action="store_true",
                     help="Install, inspect or remove agy's status-line registration "
                          "instead of the Claude/Codex setup")
+    sp.add_argument("--antigravity-hooks", action="store_true",
+                    dest="antigravity_hooks",
+                    help="Install, inspect or remove global Antigravity App/IDE "
+                         "quota hooks (~/.gemini/config/hooks.json)")
     mode = sp.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="Report current install state")
     mode.add_argument("--uninstall", action="store_true",
@@ -3184,7 +3253,11 @@ def _build_setup_parser(subparsers, name, *, help_text, xref=None):
     mode.add_argument("--dry-run", action="store_true", dest="dry_run",
                       help="Show planned changes without modifying anything")
     sp.add_argument("--purge", action="store_true",
-                    help="With --uninstall: also wipe ~/.local/share/cctally/")
+                    help="With --uninstall: also wipe cctally's data folder")
+    sp.add_argument("--data-dir", metavar="FOLDER", dest="data_dir",
+                    help="Install only: keep the data in FOLDER, for example on another "
+                         "disk. Data that is already there is used. To move existing "
+                         "data, use `cctally data-dir move`")
     sp.add_argument("--yes", "-y", action="store_true",
                     help="Skip confirmations")
     sp.add_argument("--json", action="store_true",
@@ -3202,6 +3275,56 @@ def _build_setup_parser(subparsers, name, *, help_text, xref=None):
         help="Auto-skip the legacy-bespoke-hook migration prompt (install only).",
     )
     sp.set_defaults(func=c.cmd_setup)
+
+def _build_data_dir_parser(subparsers, name, *, help_text, xref=None):
+    """Build the `data-dir` parser (#1001): the bare form reports, `move` moves."""
+    c = _cctally()
+    parser = subparsers.add_parser(
+        name,
+        help=help_text,
+        formatter_class=CLIHelpFormatter,
+        description=textwrap.dedent(
+            """\
+            Show where cctally keeps its data, or move the data to another folder
+            or disk.
+
+              cctally data-dir                          # show the folder and any kept copies
+              cctally data-dir move <folder>            # preview a move, change nothing
+              cctally data-dir move <folder> --yes      # move
+              cctally data-dir move --default --yes     # move back to ~/.local/share/cctally
+
+            A move to another disk copies the data, checks every byte, and keeps the
+            original until you remove it. Stop a running dashboard first. To choose the
+            folder of a new installation, use `cctally setup --data-dir <folder>`.
+            """
+        ),
+    )
+    parser.add_argument("--json", action="store_true", dest="emit_json",
+                        help="Emit machine-readable output")
+    actions = parser.add_subparsers(dest="data_dir_action", metavar="move")
+    move = actions.add_parser(
+        "move",
+        help="Preview or run a move of the data folder",
+        formatter_class=CLIHelpFormatter,
+        description=textwrap.dedent(
+            """\
+            Move cctally's data. Without --yes this only shows what would happen and
+            what stands in the way.
+
+            Exit codes: 0 done or nothing in the way, 2 unsuitable folder or wrong
+            usage, 3 refused because of the current state, or failed.
+            """
+        ),
+    )
+    move.add_argument("target", nargs="?", metavar="FOLDER",
+                      help="The new data folder. The folder above it has to exist")
+    move.add_argument("--default", action="store_true", dest="to_default",
+                      help="Move back to ~/.local/share/cctally")
+    move.add_argument("--yes", "-y", action="store_true", help="Move now")
+    move.add_argument("--json", action="store_true", dest="emit_json",
+                      default=argparse.SUPPRESS, help="Emit machine-readable output")
+    move.set_defaults(func=c.cmd_data_dir)
+    parser.set_defaults(func=c.cmd_data_dir)
 
 def _build_transcript_parser(subparsers, name, *, help_text, xref=None):
     """Build the `transcript` parser (#281 S4) — nested export|search subgroup,
@@ -3719,6 +3842,10 @@ def _build_doctor_parser(subparsers, name, *, help_text, xref=None):
                     category renders a severity (✓ ok / ⚠ warn / ✗ fail) and
                     actionable remediation guidance for non-OK rows.
 
+                    By default conversations.db (your transcripts) is opened
+                    but not read in full, and the Integrity row says so. Add
+                    --deep to check all of it for damage.
+
                     Exit code: 0 unless any check is FAIL (then exit 2). WARN
                     rows do not change the exit code — doctor never changes
                     your data and warn-class findings are advisories.
@@ -3731,6 +3858,11 @@ def _build_doctor_parser(subparsers, name, *, help_text, xref=None):
     doctor_p.add_argument(
         "--json", action="store_true",
         help="Emit machine-readable JSON to stdout (schema_version: 1)",
+    )
+    doctor_p.add_argument(
+        "--deep", action="store_true",
+        help=("Also read all of conversations.db to check it for damage; "
+              "this can take minutes on a large transcript store"),
     )
     doctor_mutex = doctor_p.add_mutually_exclusive_group()
     doctor_mutex.add_argument(
@@ -4025,6 +4157,25 @@ def _build_telemetry_beat_parser(subparsers, name, *, help_text, xref=None):
                 ),
     )
     tb.set_defaults(func=c.cmd_telemetry_beat_internal)
+
+def _build_pricing_update_parser(subparsers, name, *, help_text, xref=None):
+    """Build the hidden `_pricing-update` parser (#1185)."""
+    c = _cctally()
+    pu = subparsers.add_parser(
+        name,
+        help=help_text,
+        formatter_class=CLIHelpFormatter,
+        description=textwrap.dedent(
+                    """\
+                    Internal subcommand: detached worker that fetches the
+                    published model prices, checks them and keeps the last good
+                    copy (#1185). Does nothing while pricing updates are off or
+                    the last attempt is less than 6 hours old. Always returns 0;
+                    pricing-update-state.json holds the outcome.
+                    """
+                ),
+    )
+    pu.set_defaults(func=c.cmd_pricing_update_internal)
 
 def _build_codex_quota_verify_parser(subparsers, name, *, help_text, xref=None):
     """Build the `_codex-quota-verify` parser (public #5 spec §2)."""
@@ -4326,6 +4477,7 @@ _REGISTRATION = (
     _Reg('setup', _build_setup_parser, "Install provider hooks/handlers + symlinks", None, None),
     _Reg('db', _build_db_parser, "Migration / DB management (status, skip, unskip)", None, None),
     _Reg('explain', _build_explain_parser, "Explain where locally retained usage went, ranked with evidence", None, None),
+    _Reg('data-dir', _build_data_dir_parser, "Show or move the folder with cctally's data", None, None),
     _Reg('doctor', _build_doctor_parser, "Diagnose data freshness and install state", None, None),
     _Reg('dashboard-perf', _build_dashboard_perf_parser, "Read a running dashboard's tick cost; arm its phase trace", None, None),
     _Reg('pricing-check', _build_pricing_check_parser, "Detect stale or missing embedded model pricing", None, None),
@@ -4335,6 +4487,7 @@ _REGISTRATION = (
     _Reg('update', _build_update_parser, "Update cctally to the latest version", None, None),
     _Reg('_update-check', _build_update_check_parser, argparse.SUPPRESS, None, None),
     _Reg('_telemetry-beat', _build_telemetry_beat_parser, argparse.SUPPRESS, None, None),
+    _Reg('_pricing-update', _build_pricing_update_parser, argparse.SUPPRESS, None, None),
     _Reg('_codex-quota-verify', _build_codex_quota_verify_parser, argparse.SUPPRESS, None, None),
     _Reg('_stats-epoch-rebuild', _build_stats_epoch_rebuild_parser, argparse.SUPPRESS, None, None),
     _Reg('_stats-corruption-heal', _build_stats_corruption_heal_parser, argparse.SUPPRESS, None, None),

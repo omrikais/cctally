@@ -1357,6 +1357,21 @@ def _epoch_of(when) -> "float | None":
     return None if when is None else when.timestamp()
 
 
+def _is_outside(root: pathlib.Path, raw: str) -> bool:
+    relative = os.path.relpath(raw, str(root))
+    return relative == os.pardir or relative.startswith(os.pardir + os.sep)
+
+
+def _names_member(root: pathlib.Path, member_id: str, paths) -> bool:
+    """Whether one of the recorded absolute ``paths`` is this member.
+
+    A path outside ``root`` was recorded while the folder was reached by another
+    path (#1001 §4.10). It counts for the member whose relative path it ends
+    with, which can only protect more."""
+    return str(root / member_id) in paths or any(
+        path.endswith(f"/{member_id}") and _is_outside(root, path) for path in paths)
+
+
 def _reference_id(root: pathlib.Path, raw, known) -> "str | None":
     """A recorded absolute path as a stable relative id, or a dangling token.
 
@@ -1373,6 +1388,12 @@ def _reference_id(root: pathlib.Path, raw, known) -> "str | None":
     except ValueError:
         return f"!unresolved:{raw}"
     if relative.startswith(os.pardir) or os.path.isabs(relative):
+        # Recorded under a former path of this folder (see `_names_member`).
+        parts = pathlib.PurePath(raw).parts[1:] if os.path.isabs(raw) else ()
+        for start in range(len(parts)):
+            member = "/".join(parts[start:])
+            if member in known:
+                return member
         return f"!outside-root:{raw}"
     if relative not in known:
         return f"!missing:{relative}"
@@ -1422,7 +1443,7 @@ def _read_control_markers(root: pathlib.Path, top_names) -> "dict[str, object]":
 
 
 def _is_active(root: pathlib.Path, member_id: str, active_paths) -> bool:
-    return str(root / member_id) in active_paths
+    return _names_member(root, member_id, active_paths)
 
 
 def _backup_family_name(stem_name: str) -> str:
@@ -1602,7 +1623,7 @@ def gather_retained_artifacts(
             finalized=_kernel.incident_is_finalized(
                 manifest=manifest,
                 pending_marker_present=(
-                    str(root / record["id"]) in pending_incidents
+                    _names_member(root, record["id"], pending_incidents)
                 ),
             ),
             active=_is_active(root, record["id"], active_paths),
@@ -1940,13 +1961,7 @@ def would_block_prod_retention(root=None) -> bool:
         return False
     if not (_cctally_core._repo_root() / ".git").exists():
         return False
-    try:
-        return (
-            pathlib.Path(_reclaim_root(root)).resolve()
-            == _cctally_core._real_prod_data_dir().resolve()
-        )
-    except OSError:
-        return False
+    return _cctally_core.is_protected_data_dir(_reclaim_root(root))
 
 
 # --------------------------------------------------------------------------

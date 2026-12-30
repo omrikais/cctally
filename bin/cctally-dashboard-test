@@ -61,15 +61,11 @@ BIN="$REPO_ROOT/bin/cctally"
 # coverage. `reset-week` stays the BOUNDARY-SHIFT control beside them.
 # `all-decorated-live` / `codex-partial-metadata` (#862): the populated states
 # the field matrix listed as code-only (`field-matrix.md`).
-fixture_scenarios=(ok warn over reset-week credited-week credited-week-same-day no-data utc-tz tz-override projected-alerts command-secret codex-cache-active codex-cache-idle all-combined all-combined-decorated all-combined-account-unresolved all-budget-account-focus all-decorated-both codex-account-fallback non-monday-anchor block-week-straddle alerts-weekly alerts-five-hour alerts-project-budget all-decorated-live codex-partial-metadata)
+fixture_scenarios=(ok warn over reset-week credited-week credited-week-same-day no-data utc-tz tz-override projected-alerts command-secret codex-cache-active codex-cache-idle all-combined all-combined-decorated all-combined-account-unresolved all-budget-account-focus all-decorated-both codex-account-fallback non-monday-anchor block-week-straddle alerts-weekly alerts-five-hour alerts-project-budget all-decorated-live codex-partial-metadata antigravity-mixed)
 
-# Test regime reset, session 2 (spec 4.3). A normal run excludes the cases
-# tests/quarantine.json lists for this harness (`harness:dashboard::<case>`),
-# names them on an `excluded:` line and counts them as neither passes nor
-# failures. `--cases a,b` runs exactly those scenarios, quarantined or not,
-# without the banner and golden-shape checks (the CI quarantine leg); an
-# unknown name is a usage error. `--list-cases` prints the scenario inventory
-# the quarantine list is validated against.
+# `--cases a,b` runs exactly those scenarios, without the banner and
+# golden-shape checks; an unknown name is a usage error. `--list-cases` prints
+# the scenario names.
 usage () {
     echo "usage: cctally-dashboard-test [--list-cases | --cases NAME[,NAME...]]" >&2
     exit 2
@@ -84,7 +80,6 @@ while [ "$#" -gt 0 ]; do
         *) echo "cctally-dashboard-test: unknown argument: $1" >&2; usage ;;
     esac
 done
-excluded_cases=()
 if [ "$cases_given" = 1 ]; then
     [ -n "$selected_cases" ] || { echo "cctally-dashboard-test: --cases needs at least one name" >&2; usage; }
     IFS=, read -r -a wanted <<<"$selected_cases"
@@ -102,25 +97,6 @@ if [ "$cases_given" = 1 ]; then
         for w in "${wanted[@]}"; do
             if [ "$s" = "$w" ]; then kept+=("$s"); break; fi
         done
-    done
-    fixture_scenarios=(${kept[@]+"${kept[@]}"})
-else
-    # A list that cannot be read fails the run; it never silently runs
-    # (or silently skips) the cases it was meant to name.
-    if ! quarantined=$(python3 "$REPO_ROOT/bin/_lib_quarantine.py" --repo "$REPO_ROOT" \
-                       harness-cases dashboard); then
-        echo "FAIL quarantine: tests/quarantine.json could not be applied"
-        echo
-        echo "passed: 0   failed: 1"
-        exit 1
-    fi
-    kept=()
-    for s in "${fixture_scenarios[@]}"; do
-        if printf '%s\n' "$quarantined" | grep -qxF -- "$s"; then
-            excluded_cases+=("$s")
-        else
-            kept+=("$s")
-        fi
     done
     fixture_scenarios=(${kept[@]+"${kept[@]}"})
 fi
@@ -210,6 +186,13 @@ if "data_version" in env:
 for source_state in (env.get("sources") or {}).values():
     if isinstance(source_state, dict) and "data_version" in source_state:
         source_state["data_version"] = "__VER__"
+# #1146: Antigravity coverage names the embedded price snapshot, which every
+# pricing sync moves. Only its presence belongs in a dashboard golden.
+antigravity = ((env.get("sources") or {}).get("antigravity") or {}).get("data") or {}
+for coverage in (antigravity.get("coverage"),
+                 (antigravity.get("hero") or {}).get("coverage")):
+    if coverage and "pricing_snapshot_date" in coverage:
+        coverage["pricing_snapshot_date"] = "__PRICING_DATE__"
 # Doctor block sentinel mirrors the `update` block treatment below:
 # the _DashboardUpdateCheckThread runs concurrently with the HTTP
 # fetch, so update-state.json may or may not exist when the doctor
@@ -346,6 +329,11 @@ _run_scenario_inner () {
     # $SCRATCH_ROOT on harness exit.
     local GOLDEN_DIFF_TMPDIR="$scratch_home"
     local hold="$scratch_home/.hold"
+    # `antigravity-mixed` names the store root its rows were stored under. It
+    # is not on this machine: the server reads what the cache retains (#1146).
+    local antigravity_dir=""
+    antigravity_dir=$(grep '^ANTIGRAVITY_DATA_DIR=' "$dir/input.env" | head -1 | cut -d= -f2-)
+    ANTIGRAVITY_DATA_DIR="$antigravity_dir" \
     CCTALLY_AS_OF="$as_of" HOME="$scratch_home" TZ=Etc/UTC \
         hold_start "$hold" child -- "$BIN" dashboard --port 0 --no-browser --no-sync \
         --sync-interval 9999 --host 127.0.0.1 $extra_flags >"$log" 2>&1
@@ -420,7 +408,7 @@ _run_scenario_inner () {
     # a loaded runner), which is indistinguishable from a genuine "no JS
     # asset" regression. Public CI run 30115369729 hit exactly that — a FAIL
     # whose own "got:" listing plainly contained the bundle, against the same
-    # committed dashboard.html that passed on the 3.12 and 3.13 matrix legs.
+    # committed dashboard.html that passed on hosted Linux.
     # `case` forks nothing, so the verdict can only come from the data.
     # Issue #356.
     local has_js=0
@@ -525,8 +513,8 @@ def need(cond, msg):
     if not cond:
         errs.append(msg)
 
-need(d.get("source_schema_version") == 14,
-     "source_schema_version != 14: %r" % (d.get("source_schema_version"),))
+need(d.get("source_schema_version") == 15,
+     "source_schema_version != 15: %r" % (d.get("source_schema_version"),))
 
 sources = d.get("sources") or {}
 claude = sources.get("claude") or {}
@@ -987,12 +975,14 @@ print("ok")
         fi
     fi
 
-    # /api/events: grab the first update frame. --max-time keeps the
-    # connection from blocking forever on an idle server; the header
-    # flush + first publish should land well under 3s.
-    local sse_body
-    sse_body=$(curl -sN --max-time 3 "$base/api/events" 2>/dev/null | head -c 32768 || true)
-    if ! grep -q 'event: update' <<<"$sse_body"; then
+    # /api/events: read up to the first update frame, then hang up. (`curl |
+    # head` waited out curl's whole --max-time, because curl notices a closed
+    # pipe only at its next write.)
+    if ! python3 -c '
+import sys, urllib.request
+with urllib.request.urlopen(sys.argv[1], timeout=3) as stream:
+    sys.exit(0 if any(b"event: update" in line for line in stream) else 1)
+' "$base/api/events" 2>/dev/null; then
         echo "FAIL $name: /api/events did not emit an update frame"
         ok=0
     fi
@@ -1649,8 +1639,5 @@ for golden in "$GOLDEN_ROOT"/*/golden-data.json; do
 done
 
 echo
-if [ "${#excluded_cases[@]}" -gt 0 ]; then
-    echo "excluded: ${excluded_cases[*]}"
-fi
 echo "passed: $pass_count   failed: $fail_count"
 [ "$fail_count" = "0" ]

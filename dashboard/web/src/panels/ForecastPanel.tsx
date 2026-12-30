@@ -21,6 +21,13 @@ import {
 import { SourceChip } from './sourcePanel';
 import { BudgetComposition } from '../components/BudgetBlock';
 import { basisShort, causeShort } from '../lib/quotaCopy';
+import { AntigravityBudget } from '../components/AntigravityBudget';
+import { AntigravityPanel, AntigravitySection } from '../components/AntigravityPanel';
+import { QuotaForecasts } from '../components/AntigravityQuota';
+import { useScopedSnapshot } from '../hooks/useScopedSnapshot';
+import { envelopeNow } from '../lib/alertScope';
+import { allProviders } from '../lib/allComposition';
+import { unreadCopy } from '../lib/antigravity';
 import type { Envelope } from '../types/envelope';
 
 /**
@@ -117,7 +124,7 @@ function ForecastProviderSummary({
   // dashes come from one place; `presentationForecastComposition` calls the
   // same function over the same envelope.
   const substituted = section.value == null;
-  const value = section.value ?? presentationForecast(env, section.source, focused);
+  const value = section.value ?? presentationForecast(env, section.source === 'codex' ? 'codex' : 'claude', focused);
   const basis = forecastBasisLine(focused);
   const verdict = perAccount || substituted ? null : resolveVerdict(value.verdict);
   const verdictClass = verdict?.cls ?? 'good';
@@ -216,6 +223,28 @@ function ForecastProviderSummary({
 // summaries inside one shell. The adapter keeps the legacy top-level Claude
 // forecast from leaking into the Codex section.
 export function ForecastPanel() {
+  const source = useSyncExternalStore(subscribeStore, () => getState().activeSource);
+  return source === 'antigravity' ? <AntigravityForecastPanel /> : <ProviderForecastPanel />;
+}
+
+function AntigravityForecastPanel() {
+  const env = useScopedSnapshot('antigravity');
+  return (
+    <AntigravityPanel kind="forecast" title="Forecast" icon="crystal-ball" accent="accent-purple" share>
+      <AntigravityForecast env={env} />
+      <AntigravityBudget env={env} />
+    </AntigravityPanel>
+  );
+}
+
+function AntigravityForecast({ env }: { env: Envelope | null }) {
+  const quota = env?.sources?.antigravity?.data?.quota;
+  return quota == null
+    ? <div className="panel-empty">{unreadCopy(env?.sources?.antigravity)}</div>
+    : <QuotaForecasts quota={quota} nowMs={envelopeNow(env).getTime()} />;
+}
+
+function ProviderForecastPanel() {
   const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
   const { env, scope, focused, composition, reads, canShare } = useForecastView(activeSource);
   const share = canShare && (
@@ -238,12 +267,13 @@ export function ForecastPanel() {
     ? sourceAccounts(env?.sources?.codex ?? null) != null && scope.accountKey == null
     : scope.scopesSupported && scope.accountKey == null;
   if (activeSource === 'all') {
+    const antigravity = allProviders(env).includes('antigravity');
     return (
       <section
         className="panel accent-purple fc-tile"
         id="panel-forecast"
         role="region"
-        aria-label="Forecast panel · Claude and Codex"
+        aria-label={`Forecast panel · ${antigravity ? 'Claude, Codex and Antigravity' : 'Claude and Codex'}`}
         data-panel-kind="forecast"
         data-source="all"
         onClick={cardRegionClick(() => dispatch({ type: 'OPEN_MODAL', kind: 'forecast' }))}
@@ -280,10 +310,17 @@ export function ForecastPanel() {
             />
           ))}
           <BudgetComposition env={env} selection="all" surface="panel" />
+          {antigravity && (
+            <>
+              <AntigravitySection id="forecast-panel" title="forecast"><AntigravityForecast env={env} /></AntigravitySection>
+              <AntigravityBudget env={env} />
+            </>
+          )}
         </div>
       </section>
     );
   }
+  if (activeSource === 'antigravity') return null;
   const fc = presentationForecast(env, activeSource, focused);
   // #620 S1 D4 (F9) — the provider section for THIS tab. `compositionSources`
   // returns exactly one source for a single-provider selection, so this is the

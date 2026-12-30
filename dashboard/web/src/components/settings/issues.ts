@@ -44,6 +44,7 @@ export const GROUP_OWNERS: Record<string, SectionId | null> = {
   alerts: 'alerts',
   budget: 'alerts',
   'budget.codex': 'alerts',
+  'budget.antigravity': 'alerts',
   dashboard: 'viewer',
   update: 'access',
   'update.check': 'access',

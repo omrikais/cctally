@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 // #503 S3 §5 — the reserved-tab lifecycle, which is what makes a blocked or
 // a vanished tab reportable instead of silently successful.
 import { afterEach, describe, expect, it, vi } from 'vitest';

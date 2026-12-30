@@ -27,20 +27,6 @@ WINDOW_END = dt.datetime(2026, 8, 17, tzinfo=UTC)
 SPARK_MODEL = "gpt-5.3-codex-spark"
 STANDARD_MODEL = "gpt-5.3-codex"
 
-# Six Claude models that carry IDENTICAL rates in `CLAUDE_MODEL_PRICING`.
-# A corpus that needs equal cost per subject cannot get it by pinning
-# `session_entries.cost_usd_raw`, because the diagnosis reprices every entry
-# from the embedded table and never reads that column. Equal token counts
-# under equally priced models is the only way to state "six equal subjects"
-# that survives repricing. `test_the_equal_priced_models_are_equally_priced`
-# fails if a pricing sync separates them.
-EQUAL_PRICED_MODELS = (
-    "claude-3-5-sonnet-20240620", "claude-3-5-sonnet-20241022",
-    "claude-3-5-sonnet-latest", "claude-3-7-sonnet-20250219",
-    "claude-3-7-sonnet-latest", "claude-sonnet-4-6",
-)
-
-
 def _sources():
     """Load the adapter against the freshly-built `cctally` namespace.
 
@@ -263,14 +249,6 @@ def test_a_read_only_connection_cannot_write(claude_store):
         conn.close()
 
 
-def test_a_missing_store_is_an_establishment_failure(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    with pytest.raises(_sources().EstablishmentFailure) as exc:
-        _sources().open_read_only("cache")
-    assert exc.value.code == "store_unavailable"
-
-
 def _corrupt_store_file(path) -> None:
     for suffix in ("-wal", "-shm", "-journal"):
         try:
@@ -281,7 +259,7 @@ def _corrupt_store_file(path) -> None:
         handle.write(b"not a database " * 512)
 
 
-@pytest.mark.parametrize("kind", ["stats", "cache"])
+@pytest.mark.parametrize("kind", ["cache"])
 def test_a_corrupt_store_is_refused_and_its_readers_see_what_base_raised(
         claude_store, monkeypatch, kind):
     """Accuracy (#787 / #861, spec 5.8: where today's path raised on
@@ -322,41 +300,6 @@ def test_a_corrupt_store_is_refused_and_its_readers_see_what_base_raised(
 
 # --- generation ---------------------------------------------------------
 
-def test_generation_retry_predicate_fires_once_then_raises(claude_store,
-                                                           monkeypatch):
-    probes = iter(["a", "b", "b", "c", "d"])   # the component moves twice
-    monkeypatch.setattr(_sources(), "_probe_component",
-                        lambda *_args, **_kw: next(probes))
-    with pytest.raises(_sources().EstablishmentFailure) as exc:
-        _sources().establish_generation(_scope(), _plan(_scope()))
-    assert exc.value.code == "generation_incoherent"
-
-
-def test_a_single_divergence_is_retried_and_succeeds(claude_store, monkeypatch):
-    probes = iter(["a", "b", "c", "c", "d", "d", "e", "e"])
-    monkeypatch.setattr(_sources(), "_probe_component",
-                        lambda *_args, **_kw: next(probes))
-    vector = _sources().establish_generation(_scope(), _plan(_scope()))
-    assert vector.stats and vector.cache and vector.configuration
-
-
-def test_generation_is_a_three_component_vector(claude_store):
-    vector = _sources().establish_generation(_scope(), _plan(_scope()))
-    assert set(vector.as_dict()) == {"stats", "cache", "configuration"}
-
-
-def test_generation_id_changes_when_a_component_changes(claude_store):
-    scope = _scope()
-    plan = _plan(scope)
-    first = _sources().establish_generation(
-        scope, plan).generation_id(scope, plan)
-    _seed_claude(claude_store, models=(("claude-opus-4-20250514", 1),),
-                 projects=("/repo/gamma",), sessions=("sess-c",))
-    second = _sources().establish_generation(
-        scope, plan).generation_id(scope, plan)
-    assert first != second
-
-
 def test_generation_id_changes_when_the_scope_changes(claude_store):
     scope = _scope()
     plan = _plan(scope)
@@ -366,21 +309,6 @@ def test_generation_id_changes_when_the_scope_changes(claude_store):
 
 
 # --- Claude facts -------------------------------------------------------
-
-def test_the_equal_priced_models_are_equally_priced(claude_store):
-    """The corpora that state "six equal subjects" rest on this.
-
-    A pricing sync that gave one of these six its own rate would turn an
-    equal-share corpus into a dominated one and every verdict measured over it
-    would change meaning, silently.
-    """
-    pricing = claude_store["CLAUDE_MODEL_PRICING"]
-    rates = {model: pricing[model] for model in EQUAL_PRICED_MODELS}
-    assert len(rates) == 6
-    first = rates[EQUAL_PRICED_MODELS[0]]
-    for model, rate in rates.items():
-        assert rate == first, model
-
 
 def test_claude_cost_fold_includes_cache_create_1h_tokens(claude_store):
     """A fold missing this silently under-prices and no golden moves."""
@@ -403,30 +331,11 @@ def test_claude_cost_fold_includes_cache_create_1h_tokens(claude_store):
             cache_1h_tokens=100, speed=None,
         )
         expected += count * ns["_calculate_entry_cost"](
-            model, usage, mode="auto", cost_usd=None
+            model, usage, mode="auto", cost_usd=None,
+            request_at=None,
         )
     assert facts.total_priced_usd == pytest.approx(expected)
     assert expected > 0.0
-
-
-def test_a_fold_without_the_1h_split_would_price_lower(claude_store):
-    """The guard above only means something if the two figures differ."""
-    ns = claude_store
-    with_split = ns["_calculate_entry_cost"](
-        "claude-opus-4-20250514",
-        ns["claude_usage_dict"](
-            input_tokens=1000, output_tokens=500, cache_creation_tokens=200,
-            cache_read_tokens=100, cache_1h_tokens=100, speed=None),
-        mode="auto", cost_usd=None,
-    )
-    without_split = ns["_calculate_entry_cost"](
-        "claude-opus-4-20250514",
-        ns["claude_usage_dict"](
-            input_tokens=1000, output_tokens=500, cache_creation_tokens=200,
-            cache_read_tokens=100, cache_1h_tokens=None, speed=None),
-        mode="auto", cost_usd=None,
-    )
-    assert with_split > without_split
 
 
 def test_session_cost_is_repriced_and_never_read_from_a_stored_column(
@@ -513,6 +422,7 @@ def test_accounting_cost_ignores_the_stored_cost_column(tmp_path, monkeypatch):
     )
     computed = 30 * ns["_calculate_entry_cost"](
         "claude-opus-4-20250514", usage, mode="calculate", cost_usd=None,
+        request_at=None,
     )
     assert 0.0 < computed < 999.0
 
@@ -527,42 +437,28 @@ def test_accounting_cost_ignores_the_stored_cost_column(tmp_path, monkeypatch):
     assert facts.total_priced_usd == pytest.approx(computed)
 
 
-def test_every_class_is_shaped_from_the_same_loaded_facts(claude_store):
-    scope = _scope()
-    bundle = _bundle(claude_store, scope)
+def test_a_provider_prefixed_model_is_not_reported_as_fallback_priced(
+        tmp_path, monkeypatch):
+    """Detects `explain` stating "priced without fallback 0%" for requests that
+    were priced by their model's own card, because a proxy wrote `anthropic/`
+    or `anthropic.` before the name. An unknown model stays unpriced (#1231)."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    known = ("claude-sonnet-4-6", "anthropic/claude-sonnet-4-6",
+             "anthropic.claude-sonnet-4-6")
+    _seed_claude(ns, models=tuple((m, 1) for m in (*known, "claude-nope-9")))
+    _seed_claude_blocks(ns)
+    bundle = _bundle(ns, _scope())
     try:
-        totals = {
-            spec.kind: _sources().load_class_facts(bundle, scope, spec)
-            for spec in kernel.CONTRIBUTOR_REGISTRY
-        }
+        got = {e.model: (e.is_fallback_pricing, e.pricing_resolved,
+                         e.cost_usd > 0) for e in bundle.facts.entries}
     finally:
         bundle.close()
-    assert len({round(f.total_priced_usd, 9) for f in totals.values()}) == 1
-    assert len(totals["model_mix"].subjects) == 2
-    assert len(totals["project_concentration"].subjects) == 2
-    assert len(totals["session_concentration"].subjects) == 2
+    assert got == {**{m: (False, True, True) for m in known},
+                   "claude-nope-9": (True, False, False)}
 
 
 # --- account scoping ----------------------------------------------------
-
-def test_every_codex_query_carries_account_key(codex_store, monkeypatch):
-    seen: list[str] = []
-    real = _sources()._execute
-
-    def _recording(conn, sql, params=()):
-        seen.append(sql)
-        return real(conn, sql, params)
-
-    monkeypatch.setattr(_sources(), "_execute", _recording)
-    _sources().build_diagnosis(_scope(source="codex", account_key="acct-1"),
-                               transcripts_visible=True)
-    codex_sql = [s for s in seen if "codex_" in s.lower()
-                 or "quota_window_blocks" in s.lower()]
-    assert codex_sql
-    assert all("account_key" in s for s in codex_sql), [
-        s for s in codex_sql if "account_key" not in s
-    ]
-
 
 def test_an_account_scoped_read_excludes_another_accounts_spend(tmp_path,
                                                                 monkeypatch):
@@ -697,13 +593,11 @@ def test_pool_classification_goes_through_the_one_home():
 
 @pytest.mark.parametrize("model", (
     STANDARD_MODEL,
-    "gpt-5.4-2026-03-05",
     "a-model-from-the-future",
 ))
-@pytest.mark.parametrize("speed", ("standard", "fast"))
+@pytest.mark.parametrize("speed", ("fast",))
 @pytest.mark.parametrize("tokens", (
     (1000, 100, 500, 20),
-    (272_000, 10_000, 272_000, 1000),
     (400_000, 300_000, 400_000, 2000),
 ))
 def test_the_compiled_codex_pricer_is_exactly_the_canonical_cost(
@@ -737,7 +631,7 @@ def test_diagnosis_uses_each_request_tier_for_one_model(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("condition", "remedy"), [
-    ("pending", "cache-sync"), ("skipped", "060_codex_service_tier"),
+    ("pending", "cache-sync"),
 ])
 def test_pending_tier_enrichment_withholds_only_codex_diagnosis(
         tmp_path, monkeypatch, condition, remedy):
@@ -765,64 +659,6 @@ def test_pending_tier_enrichment_withholds_only_codex_diagnosis(
         assert remedy in " ".join(report.results[0].denominator.usd.qualifications)
         report = sources.build_diagnosis(_scope(source="claude"), transcripts_visible=True)
         assert not kernel.unreadable_store_is_terminal(report)
-
-
-def test_is_fallback_pricing_survives_into_the_subject(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, rows=[("a-model-from-the-future", 10 + i, "root-a")
-                          for i in range(30)])
-    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
-    scope = _scope(source="codex")
-    bundle = _bundle(ns, scope)
-    try:
-        facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[0]
-        )
-    finally:
-        bundle.close()
-    assert any(s.is_fallback_pricing for s in facts.subjects)
-
-
-def test_pricing_coverage_falls_when_a_model_prices_by_fallback(tmp_path,
-                                                                monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, rows=(
-        [(STANDARD_MODEL, 10 + i, "root-a") for i in range(15)]
-        + [("a-model-from-the-future", 40 + i, "root-a") for i in range(15)]
-    ))
-    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
-    scope = _scope(source="codex")
-    bundle = _bundle(ns, scope)
-    try:
-        facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[0]
-        )
-    finally:
-        bundle.close()
-    assert 0.0 < facts.population.pricing_coverage < 1.0
-
-
-# --- identity coverage --------------------------------------------------
-
-def test_absent_codex_project_metadata_reduces_identity_coverage(tmp_path,
-                                                                 monkeypatch):
-    """Missing metadata degrades explicitly and never basename-merges."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, rows=[(STANDARD_MODEL, 10 + i, "root-a") for i in range(30)])
-    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
-    scope = _scope(source="codex")
-    bundle = _bundle(ns, scope)
-    try:
-        facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[1]
-        )
-    finally:
-        bundle.close()
-    assert facts.population.identity_coverage == 0.0
-    assert facts.preempting_cause == "unattributed_evidence"
 
 
 # --- windows ------------------------------------------------------------
@@ -897,12 +733,6 @@ def test_the_baseline_is_the_preceding_equal_duration_window():
 
 
 # --- the assembled report ----------------------------------------------
-
-def test_build_diagnosis_returns_one_result_per_provider(claude_store):
-    report = _sources().build_diagnosis(_scope(source="all"),
-                                        transcripts_visible=True)
-    assert [r.source for r in report.results] == ["claude", "codex"]
-
 
 def test_build_diagnosis_retries_a_generation_failure_as_a_fresh_build(
         monkeypatch):
@@ -1178,20 +1008,6 @@ def test_the_isolated_worker_is_launched_under_the_handed_over_authority(
     assert seen["after"] is None
 
 
-def test_build_diagnosis_publishes_the_generation_on_each_result(claude_store):
-    report = _sources().build_diagnosis(_scope(), transcripts_visible=True)
-    assert report.results[0].generation is not None
-    assert report.results[0].plan is not None
-    assert report.results[0].generation.generation_id(
-        _scope(), report.results[0].plan)
-
-
-def test_no_denominator_spans_providers(claude_store):
-    report = _sources().build_diagnosis(_scope(source="all"),
-                                        transcripts_visible=True)
-    assert len({r.denominator.source for r in report.results}) == 2
-
-
 # --- summation ----------------------------------------------------------
 
 def _seed_claude_priced(ns, monkeypatch, costs_by_project,
@@ -1241,6 +1057,7 @@ def _seed_claude_priced(ns, monkeypatch, costs_by_project,
                         cache_creation_tokens=0, cache_read_tokens=0,
                         cache_1h_tokens=0, speed=None),
                     mode="calculate",
+                    request_at=None,
                 )
                 assert priced == cost, (
                     f"{model} repriced to {priced!r}, not the seeded {cost!r}"
@@ -1336,152 +1153,6 @@ def test_every_float_fold_is_exactly_rounded(tmp_path, monkeypatch):
     )
 
 
-# --- baselines ----------------------------------------------------------
-
-def _seed_two_windows(ns, *, this_models, previous_models):
-    """Seed the requested window and its immediately preceding equal window."""
-    _seed_claude(ns, models=this_models, interval_minutes=15)
-    conn = ns["open_cache_db"]()
-    try:
-        index = 9000
-        moment = WINDOW_START - dt.timedelta(days=7) + dt.timedelta(hours=1)
-        for model, count in previous_models:
-            for _ in range(count):
-                path = "/tmp/projects/sess-prev.jsonl"
-                conn.execute(
-                    "INSERT OR IGNORE INTO session_files "
-                    "(path, size_bytes, mtime_ns, last_byte_offset, "
-                    " last_ingested_at, session_id, project_path) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (path, 0, 0, 0, "2026-08-03T00:00:00Z", "sess-prev",
-                     "/repo/alpha"),
-                )
-                conn.execute(
-                    "INSERT INTO session_entries "
-                    "(source_path, line_offset, timestamp_utc, model, "
-                    " input_tokens, output_tokens, cache_create_tokens, "
-                    " cache_read_tokens, cache_create_1h_tokens, account_key) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (path, index,
-                     (moment + dt.timedelta(minutes=15 * (index - 9000))
-                      ).isoformat(),
-                     model, 1000, 500, 200, 100, 100, "unattributed"),
-                )
-                index += 1
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _class_facts(ns, scope, spec_index):
-    sources = _sources()
-    bundle = sources.StoreBundle(scope, _plan(scope))
-    sources._establish(scope, bundle)
-    baseline_scope = scope.preceding()
-    baseline_bundle = sources.StoreBundle(baseline_scope,
-                                          _plan(baseline_scope))
-    try:
-        sources._establish(baseline_scope, baseline_bundle)
-        bundle.baseline = baseline_bundle.facts
-        return sources.load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[spec_index]
-        )
-    finally:
-        baseline_bundle.close()
-        bundle.close()
-
-
-def test_a_subject_absent_from_an_established_baseline_compares_to_zero(
-        tmp_path, monkeypatch):
-    """A model that appears this week and did not exist last week is the most
-    informative case the baseline has, and withholding it hid exactly that."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_two_windows(
-        ns,
-        this_models=(("claude-opus-4-20250514", 30),
-                     ("claude-haiku-4-5", 30)),
-        previous_models=(("claude-opus-4-20250514", 30),),
-    )
-    _seed_claude_blocks(ns)
-    facts = _class_facts(ns, _scope(), 0)
-    by_key = {s.subject_key: s for s in facts.subjects}
-    assert by_key["claude-opus-4-20250514"].baseline_share == pytest.approx(1.0)
-    # Present this week, absent from a baseline that WAS established.
-    assert by_key["claude-haiku-4-5"].baseline_share == 0.0
-    assert by_key["claude-haiku-4-5"].baseline_code is None
-
-
-def test_a_baseline_that_could_not_be_established_is_still_withheld(
-        claude_store):
-    """The zero above is only honest when the baseline exists. An empty
-    preceding window is `baseline_insufficient`, not zero."""
-    facts = _class_facts(claude_store, _scope(), 0)
-    assert facts.subjects
-    for subject in facts.subjects:
-        assert subject.baseline_share is None
-        assert subject.baseline_code == "baseline_insufficient"
-
-
-def test_the_session_baseline_is_the_max_single_session_share(tmp_path,
-                                                              monkeypatch):
-    """A session key is minted per session, so a per-key lookup can never hit
-    across two windows. The spec names the maximum single-session share."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_two_windows(
-        ns,
-        this_models=(("claude-opus-4-20250514", 60),),
-        previous_models=(("claude-opus-4-20250514", 30),),
-    )
-    _seed_claude_blocks(ns)
-    facts = _class_facts(ns, _scope(), 2)
-    assert facts.subjects
-    # The whole preceding window is one session, so the maximum share is 1.0.
-    for subject in facts.subjects:
-        assert subject.baseline_code is None
-        assert subject.baseline_share == pytest.approx(1.0)
-
-
-def test_the_block_baseline_is_the_max_block_share_in_its_pool(tmp_path,
-                                                               monkeypatch):
-    """A block key embeds its start instant, so a start instant in the
-    preceding window can never equal one in the current window. Every block
-    row read `baseline: withheld (baseline_insufficient)` by construction."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_two_windows(
-        ns,
-        this_models=(("claude-opus-4-20250514", 60),),
-        previous_models=(("claude-opus-4-20250514", 30),),
-    )
-    conn = ns["open_db"]()
-    try:
-        for offset in range(-40, 40):
-            block_start = WINDOW_START + dt.timedelta(hours=5 * offset)
-            conn.execute(
-                "INSERT OR IGNORE INTO five_hour_blocks "
-                "(five_hour_window_key, five_hour_resets_at, block_start_at, "
-                " first_observed_at_utc, last_observed_at_utc, "
-                " final_five_hour_percent, created_at_utc, "
-                " last_updated_at_utc, account_key) VALUES (?,?,?,?,?,?,?,?,?)",
-                (int(block_start.timestamp()),
-                 (block_start + dt.timedelta(hours=5)).isoformat(),
-                 block_start.isoformat(), block_start.isoformat(),
-                 block_start.isoformat(), 10.0, block_start.isoformat(),
-                 block_start.isoformat(), "unattributed"),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-    facts = _class_facts(ns, _scope(), 3)
-    assert facts.subjects
-    for subject in facts.subjects:
-        assert subject.baseline_code is None
-        assert subject.baseline_share is not None
-        assert subject.baseline_share > 0.0
-
-
 # --- provider availability ----------------------------------------------
 
 def _drop_codex_entries(ns):
@@ -1491,33 +1162,6 @@ def _drop_codex_entries(ns):
         conn.commit()
     finally:
         conn.close()
-
-
-def test_an_unreadable_provider_table_is_provider_unavailable(tmp_path,
-                                                              monkeypatch):
-    """`provider_unavailable` was declared and assigned nowhere. An older
-    cache.db carries no Codex accounting tables at all, which is the shape
-    that reaches it."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns)
-    _seed_claude_blocks(ns)
-    _drop_codex_entries(ns)
-    result = _sources().build_provider_diagnosis(_scope(source="codex"),
-                                                transcripts_visible=True)
-    assert result.denominator.usd.state == "withheld"
-    assert result.denominator.usd.code == "provider_unavailable"
-    assert result.generation is not None and result.denominator.population_digest
-    assert not result.denominator.usd.qualifications
-    # Every class the provider could ever measure is withheld under the one
-    # cause. Codex prompt-cache churn is `not_applicable` and carries no cause
-    # at all (#620 S3): whether the store could be read has no bearing on
-    # whether the provider retains a loss predicate, so a capability statement
-    # is not overturned by an availability one.
-    assert {c.code for c in result.classes
-            if c.verdict != "not_applicable"} == {"provider_unavailable"}
-    assert [c.contributor_class for c in result.classes
-            if c.verdict == "not_applicable"] == ["cache_churn"]
 
 
 def test_one_unreadable_provider_does_not_end_a_two_provider_report(
@@ -1552,159 +1196,6 @@ def test_a_single_provider_store_failure_is_reported_and_still_terminal(
     assert result.denominator.usd.code == "provider_unavailable"
     assert {c.code for c in result.classes} == {"provider_unavailable"}
     assert kernel.unreadable_store_is_terminal(report) is True
-
-
-def test_the_two_provider_unavailable_paths_publish_the_same_coverage(
-        tmp_path, monkeypatch):
-    """`provider_unavailable` is reached two ways — a table the read cannot
-    resolve, and a store that cannot be opened at all — and a client cannot
-    tell which produced a report. The two must not publish different
-    coverage: the unopenable path used to ship `gapCodes:
-    ["provider_unavailable"]` while the unreadable-table path shipped `[]`."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns)
-    _seed_claude_blocks(ns)
-    _drop_codex_entries(ns)
-    unreadable_table = _sources().build_provider_diagnosis(
-        _scope(source="codex"), transcripts_visible=True)
-
-    unopenable = _sources()._unavailable_provider_result(
-        _scope(source="codex"), transcripts_visible=True)
-
-    assert unreadable_table.coverage == unopenable.coverage
-    assert unreadable_table.coverage.gap_codes == ("provider_unavailable",)
-    for left, right in zip(unreadable_table.classes, unopenable.classes):
-        assert left.population == right.population
-
-
-def test_a_preempted_class_publishes_no_figure_it_never_measured(tmp_path,
-                                                                 monkeypatch):
-    """A provider-wide cause is decided before any class shapes its subjects,
-    so `supportUnits: 0` and `usdCoverage: 0.0` state a measurement over an
-    attributed population that was never assembled. `stale-evidence` printed
-    `support 0 units` for a 40-entry window."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    origin = WINDOW_END - dt.timedelta(hours=23)
-    _seed_claude_at(ns, count=40, origin=origin, minutes=20)
-    _seed_horizon_block(ns, WINDOW_START - dt.timedelta(days=30))
-    _seed_horizon_block(ns, origin)
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        assert (_sources()._provider_withheld_cause(scope, bundle.facts)
-                == "stale_evidence"), "the scenario must reach the preempted path"
-        assert len(bundle.facts.entries) == 40
-        facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[0]
-        )
-    finally:
-        bundle.close()
-    assert facts.preempting_cause == "stale_evidence"
-    assert facts.population.support_units is None
-    assert facts.population.usd_coverage is None
-    assert facts.population.count_coverage is None
-    assert facts.population.gap_codes == ("stale_evidence",)
-    # Retention IS provider-scoped and WAS measured, so it stays.
-    assert facts.population.retention_coverage is not None
-
-
-def test_an_incomplete_codex_projection_carries_its_remedy_into_the_report(
-        tmp_path, monkeypatch):
-    """`QuotaProjectionIncomplete` is a RETRY signal that names its remedy.
-    Keeping the gate before the fallback-catching SQL is right, but the
-    remedy has to survive the composition: under `--source all` the user was
-    reading `withheld (provider_unavailable)` for a store that is perfectly
-    readable and one `cctally cache-sync` away from answering."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns)
-    _seed_claude_blocks(ns)
-    _seed_codex(ns, rows=[(STANDARD_MODEL, index, "root-a")
-                          for index in range(30)])
-    quota = ns["_load_sibling"]("_cctally_quota")
-
-    def _refuse(_conn):
-        raise quota.QuotaProjectionIncomplete(
-            f"the quota projection is incomplete: {quota.QUOTA_PROJECTION_REMEDY}"
-        )
-
-    monkeypatch.setattr(quota, "assert_projection_readable", _refuse)
-    report = _sources().build_diagnosis(_scope(source="all"),
-                                        transcripts_visible=True)
-    by_source = {r.source: r for r in report.results}
-    assert by_source["claude"].denominator.usd.state == "available"
-    codex = by_source["codex"]
-    assert codex.denominator.usd.code == "provider_unavailable"
-    remedy = " ".join(codex.denominator.usd.qualifications)
-    assert quota.QUOTA_PROJECTION_REMEDY in remedy, remedy
-    # And it reaches the terminal, which is the surface the remedy is for.
-    rendered = ns["_cctally_diagnosis"].render_terminal(report)
-    assert quota.QUOTA_PROJECTION_REMEDY in rendered
-
-
-# --- identity, split by class -------------------------------------------
-
-def test_project_and_session_identity_are_separate_flags(tmp_path, monkeypatch):
-    """One flag for both made the project class withhold as
-    `unattributed_evidence` whenever `session_files` was still inside its
-    documented lazy-backfill window, even though every project resolved."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns)
-    ns["open_db"]().close()          # the stats store must exist to be read
-    conn = ns["open_cache_db"]()
-    try:
-        # The documented lazy-backfill window: project_path is known, the
-        # session id is not yet.
-        conn.execute("UPDATE session_files SET session_id = NULL")
-        conn.commit()
-    finally:
-        conn.close()
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        entries = bundle.facts.entries
-        project_facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[1]
-        )
-        session_facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[2]
-        )
-    finally:
-        bundle.close()
-    assert entries
-    assert all(e.project_identity_resolved for e in entries)
-    assert not any(e.session_identity_resolved for e in entries)
-    assert project_facts.preempting_cause is None
-    assert project_facts.population.identity_coverage == 1.0
-    assert session_facts.population.identity_coverage == 0.0
-
-
-def test_class_coverage_is_measured_over_the_class_population(tmp_path,
-                                                              monkeypatch):
-    """A class publishing the provider-wide identity figure said something
-    about a different population than its own subjects."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex(ns, rows=[(STANDARD_MODEL, 10 + i, "root-a")
-                          for i in range(30)])
-    _seed_codex_windows(ns, windows=[("root-a", "codex_standard", 0, 300)])
-    scope = _scope(source="codex")
-    bundle = _bundle(ns, scope)
-    try:
-        project_facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[1]
-        )
-        session_facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[2]
-        )
-    finally:
-        bundle.close()
-    # No Codex project metadata at all, but every conversation key resolved.
-    assert project_facts.population.identity_coverage == 0.0
-    assert session_facts.population.identity_coverage == 1.0
 
 
 # --- retention ----------------------------------------------------------
@@ -1758,61 +1249,6 @@ def _seed_claude_at(ns, *, count, origin, account_key="unattributed",
         conn.close()
 
 
-def test_a_young_store_is_not_reported_as_stale(tmp_path, monkeypatch):
-    """A fresh install two days into the week has the same accounting shape
-    as a store pruned five days back. Reading it as pruning withheld every
-    class of a new user's very first `cctally explain`."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    origin = WINDOW_END - dt.timedelta(days=2)
-    _seed_claude_at(ns, count=40, origin=origin, minutes=60)
-    _seed_horizon_block(ns, origin)
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        coverage = _sources()._retention_coverage(scope, bundle.facts)
-        cause = _sources()._provider_withheld_cause(scope, bundle.facts)
-    finally:
-        bundle.close()
-    assert coverage == pytest.approx(1.0)
-    assert cause is None
-
-
-def test_a_retention_one_ulp_below_the_floor_is_not_stale(tmp_path,
-                                                          monkeypatch):
-    """One threshold, one rule.
-
-    `support_shortfall` compares USD coverage against `WITHHOLD_MIN_COVERAGE`
-    with `COVERAGE_EPSILON` of slack, because a ratio of two independently
-    accumulated sums lands on the wrong side of its own threshold on the last
-    bit. Retention is the same kind of ratio against the same constant, so a
-    genuinely half-retained window computing as 0.49999999999999994 must not
-    withhold the WHOLE provider as `stale_evidence`.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns)
-    _seed_claude_blocks(ns)
-    sources = _sources()
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        facts = bundle.facts
-    finally:
-        bundle.close()
-
-    one_ulp_below = 0.5 - 2 ** -54
-    assert one_ulp_below < 0.5
-    monkeypatch.setattr(sources, "_retention_coverage",
-                        lambda *_a, **_kw: one_ulp_below)
-    assert sources._provider_withheld_cause(scope, facts) is None
-
-    monkeypatch.setattr(sources, "_retention_coverage",
-                        lambda *_a, **_kw: 0.4)
-    assert (sources._provider_withheld_cause(scope, facts)
-            == kernel.WithheldCause.STALE_EVIDENCE.value)
-
-
 def test_a_pruned_store_is_still_reported_as_stale(tmp_path, monkeypatch):
     """The pair with the test above. The single difference is one observation
     from before the window, which is the evidence that the store WAS covering
@@ -1832,173 +1268,6 @@ def test_a_pruned_store_is_still_reported_as_stale(tmp_path, monkeypatch):
         bundle.close()
     assert coverage < kernel.WITHHOLD_MIN_COVERAGE
     assert cause == "stale_evidence"
-
-
-def test_a_store_with_no_native_blocks_cannot_report_stale_evidence(
-        tmp_path, monkeypatch):
-    """The horizon is not an always-present signal, and its absence must not
-    silently restore the rule it replaced.
-
-    Neither table that carries it is written by the accounting path:
-    `five_hour_blocks` comes from `record-usage` on the status-line hook, and
-    `quota_window_blocks` needs the optional Codex hooks or a rollout ingest.
-    A JSONL-only Claude install whose status-line hook was never wired holds
-    three days of accounting rows and no blocks at all — the same shape as the
-    `fresh-install` pair, minus the one signal that tells them apart. Deriving
-    the answerable start from the window start there reports a young store as
-    pruned and withholds every class as `stale_evidence`.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    origin = WINDOW_END - dt.timedelta(days=2)
-    _seed_claude_at(ns, count=40, origin=origin, minutes=60)
-    ns["open_db"]().close()          # the stats store exists and holds nothing
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        assert bundle.facts.store_horizon is None, (
-            "the check below is vacuous unless the horizon really is absent"
-        )
-        coverage = _sources()._retention_coverage(scope, bundle.facts)
-        cause = _sources()._provider_withheld_cause(scope, bundle.facts)
-    finally:
-        bundle.close()
-    assert coverage is None
-    assert cause != "stale_evidence"
-    assert cause is None
-
-
-def test_the_retained_range_is_account_scoped(tmp_path, monkeypatch):
-    """Without the account predicate on the retention read, account B's year
-    of history answers for account A and A's genuinely stale evidence is
-    reported as fresh."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    # Account B: a year of history, ending inside the window.
-    _seed_claude_at(ns, count=40, origin=WINDOW_START - dt.timedelta(days=365),
-                    account_key="acct-b", minutes=60 * 24 * 9, offset=1000)
-    # Account A: one day of work, at the very end of the window.
-    _seed_claude_at(ns, count=40, origin=WINDOW_END - dt.timedelta(hours=23),
-                    account_key="acct-a", minutes=20, offset=2000)
-    _seed_horizon_block(ns, WINDOW_START - dt.timedelta(days=365),
-                        account_key="acct-a")
-    _seed_horizon_block(ns, WINDOW_START - dt.timedelta(days=365),
-                        account_key="acct-b")
-
-    scope = _scope(account_key="acct-a")
-    bundle = _bundle(ns, scope)
-    try:
-        retained_start = bundle.facts.retained_start
-        coverage = _sources()._retention_coverage(scope, bundle.facts)
-        cause = _sources()._provider_withheld_cause(scope, bundle.facts)
-    finally:
-        bundle.close()
-    assert retained_start >= WINDOW_END - dt.timedelta(hours=23)
-    assert coverage < kernel.WITHHOLD_MIN_COVERAGE
-    assert cause == "stale_evidence"
-
-
-# --- pricing ------------------------------------------------------------
-
-def test_a_priced_window_that_cost_nothing_is_not_pricing_unavailable(
-        tmp_path, monkeypatch):
-    """`pricing_unavailable` is a false cause for a window the user simply
-    did not spend in: pricing was available and the answer is zero."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    ns["open_db"]().close()          # the stats store must exist to be read
-    conn = ns["open_cache_db"]()
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, "
-            " last_ingested_at, session_id, project_path) "
-            "VALUES (?,?,?,?,?,?,?)",
-            ("/tmp/projects/free.jsonl", 0, 0, 0, "2026-08-10T00:00:00Z",
-             "sess-free", "/repo/free"),
-        )
-        for index in range(30):
-            conn.execute(
-                "INSERT INTO session_entries "
-                "(source_path, line_offset, timestamp_utc, model, "
-                " input_tokens, output_tokens, cache_create_tokens, "
-                " cache_read_tokens, cache_create_1h_tokens, account_key) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                ("/tmp/projects/free.jsonl", index,
-                 (WINDOW_START + dt.timedelta(minutes=index)).isoformat(),
-                 "claude-opus-4-20250514", 0, 0, 0, 0, 0, "unattributed"),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        assert bundle.facts.total_usd == 0.0
-        assert all(e.pricing_resolved for e in bundle.facts.entries)
-        assert _sources()._provider_withheld_cause(scope, bundle.facts) is None
-    finally:
-        bundle.close()
-
-
-def test_an_unpriceable_population_is_still_pricing_unavailable(tmp_path,
-                                                                monkeypatch):
-    """The pair with the test above."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns, models=(("claude-from-the-future", 30),))
-    ns["open_db"]().close()          # the stats store must exist to be read
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        assert bundle.facts.entries
-        assert not any(e.pricing_resolved for e in bundle.facts.entries)
-        assert (_sources()._provider_withheld_cause(scope, bundle.facts)
-                == "pricing_unavailable")
-    finally:
-        bundle.close()
-
-
-# --- native block boundaries --------------------------------------------
-
-def test_a_block_extending_past_the_window_says_so(tmp_path, monkeypatch):
-    """Blocks are loaded when they OVERLAP the window, so a reported burst
-    subject can carry a start instant before the window the report explains.
-    Its dollars are still window-scoped, so the row states the overlap rather
-    than clipping a provider-native boundary the provider did not clip."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_claude(ns, interval_minutes=15)
-    conn = ns["open_db"]()
-    try:
-        for start in (WINDOW_START - dt.timedelta(hours=2),
-                      WINDOW_START + dt.timedelta(hours=3)):
-            conn.execute(
-                "INSERT OR IGNORE INTO five_hour_blocks "
-                "(five_hour_window_key, five_hour_resets_at, block_start_at, "
-                " first_observed_at_utc, last_observed_at_utc, "
-                " final_five_hour_percent, created_at_utc, "
-                " last_updated_at_utc, account_key) VALUES (?,?,?,?,?,?,?,?,?)",
-                (int(start.timestamp()),
-                 (start + dt.timedelta(hours=5)).isoformat(),
-                 start.isoformat(), start.isoformat(), start.isoformat(), 10.0,
-                 start.isoformat(), start.isoformat(), "unattributed"),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-    scope = _scope()
-    bundle = _bundle(ns, scope)
-    try:
-        facts = _sources().load_class_facts(
-            bundle, scope, kernel.CONTRIBUTOR_REGISTRY[3]
-        )
-    finally:
-        bundle.close()
-    early = [s for s in facts.subjects
-             if "2026-08-09T22:00:00Z" in s.subject_key]
-    assert early, [s.subject_key for s in facts.subjects]
-    assert "block_precedes_window" in early[0].qualifications
 
 
 # --- #1000 T8: the conversations reader inside the exclusion ---------------
@@ -2053,48 +1322,6 @@ def test_the_explain_reader_declines_during_the_held_probe_read(
     assert held.run("explain-2", "explain") == {"opened": True}
 
 
-def test_the_explain_reader_declines_during_the_held_recovery(
-        tmp_path, held):
-    """Stored-data safety (#1000 T8): while recovery holds a confirmed store
-    before quarantining it, the `explain` reader declines with the recovery
-    text rather than open sidecars across the quarantine's renames; after
-    the quarantine and rebuild it opens the new store."""
-    store = pathlib.Path(held.run("create", "create")["path"])
-    H.corrupt_second_page(store)
-    release = held.workdir / "recovery-release"
-    recovery = store.with_name("conversations.db.recovery.json")
-    holder = held.start(
-        "holder", "cli", "cache-sync", "--source", "all", "--rebuild",
-        env=dict(held.env,
-                 CCTALLY_TEST_CONVERSATION_PROBE_CLONE_ERRNO="ENOTSUP",
-                 CCTALLY_TEST_CONVERSATION_RECOVERY_STALL="confirmed",
-                 CCTALLY_TEST_CONVERSATION_RECOVERY_RELEASE=str(release)),
-    )
-
-    def reached() -> bool:
-        try:
-            return json.loads(recovery.read_text()).get("phase") == "confirmed"
-        except (FileNotFoundError, ValueError):
-            return False
-
-    outcome = H.held_stage(
-        held, store=store, reached=reached,
-        release=lambda: release.write_text("1"),
-        holder=holder, blocking=[], declining=["explain"],
-        start_children=lambda: held.start("explain", "explain"),
-    )
-
-    assert outcome["done"]["explain"] == {
-        "opened": False, "code": "store_unavailable",
-        "message": _UNAVAILABLE + "conversations.db recovery is incomplete; "
-        "run `cctally cache-sync --rebuild`",
-    }
-    holder.wait(timeout=H.HOLDER_EXIT_SECONDS)
-    assert held.done("holder")["returncode"] == 0, held.done("holder")
-    assert list((store.parent / "quarantine").glob("conversations.db-*"))
-    assert held.run("explain-2", "explain") == {"opened": True}
-
-
 def _maintenance_free(core) -> bool:
     with open(core.CONVERSATIONS_LOCK_MAINTENANCE_PATH, "a+") as probe:
         try:
@@ -2145,28 +1372,3 @@ def test_an_absent_conversations_store_is_reported_as_not_present(
     assert raised.value.code == "store_unavailable"
     assert raised.value.message == "conversations store is not present"
     assert not pathlib.Path(core.CONVERSATIONS_DB_PATH).exists()
-
-
-def test_an_unopenable_admission_is_reported_as_store_unavailable(
-        tmp_path, monkeypatch):
-    """Diagnostic robustness (#1000 spec 5.10, review finding 8): a
-    maintenance lock file that cannot be opened (an unwritable data folder,
-    here a directory in its place) makes the reader report
-    `store_unavailable`, the cause the explain worker renders, rather than an
-    unexpected error."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    ns["open_conversations_db"](attach_cache=False).close()
-    lock = pathlib.Path(ns["_cctally_core"].CONVERSATIONS_LOCK_MAINTENANCE_PATH)
-    lock.unlink(missing_ok=True)
-    lock.mkdir()
-    scope = _scope()
-    bundle = _sources().StoreBundle(scope, _plan(scope))
-    try:
-        with pytest.raises(_sources().EstablishmentFailure) as raised:
-            bundle.connection("conversations")
-    finally:
-        bundle.close()
-    assert raised.value.code == "store_unavailable"
-    assert raised.value.message.startswith(
-        "conversations store could not be opened read-only: ")

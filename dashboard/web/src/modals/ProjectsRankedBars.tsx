@@ -21,11 +21,14 @@ import { ProjectLabel } from '../components/ProjectLabel';
 export function ProjectsRankedBars({
   series,
   onProjectSelect,
+  total: windowTotal,
 }: {
   series: PreparedSeries[];
+  // The whole window's cost, when `series` is only its largest projects.
+  total?: number;
   onProjectSelect?: (key: string) => void;
 }) {
-  const total = series.reduce((s, p) => s + p.cost, 0) || 1;
+  const total = (windowTotal ?? series.reduce((s, p) => s + p.cost, 0)) || 1;
   const top = Math.max(...series.map((p) => p.cost), 0.01);
   return (
     <div className="projects-ranked" data-testid="projects-ranked-bars">

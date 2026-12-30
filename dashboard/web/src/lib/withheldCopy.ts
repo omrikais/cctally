@@ -1,3 +1,4 @@
+import { PROVIDER_LABEL, isSourceName } from './providers';
 import type { ForecastEnvelope } from '../types/envelope';
 import type { AggregateWithheld } from './dashboardPresentation';
 
@@ -15,7 +16,7 @@ import type { AggregateWithheld } from './dashboardPresentation';
 // an unheard-of code must render generic copy rather than nothing.
 
 function providerName(provider: string | undefined): string {
-  return provider === 'codex' ? 'Codex' : provider === 'claude' ? 'Claude' : 'A provider';
+  return isSourceName(provider) ? PROVIDER_LABEL[provider] : 'A provider';
 }
 
 /**
@@ -33,7 +34,7 @@ export function withheldMessage(result: AggregateWithheld, noun: string): string
     case 'claude_fold_failed':
       return `Claude's totals for the shared range could not be computed, so the combined ${noun} is withheld.`;
     case 'retained_range_mismatch':
-      return `The two providers describe different ranges, so the combined ${noun} is withheld.`;
+      return `The providers describe different ranges, so the combined ${noun} is withheld.`;
     case 'rows_absent':
       return `This page is talking to a server that does not publish the combined ${noun}. Reload to pick up the current one.`;
     default:

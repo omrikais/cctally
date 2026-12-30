@@ -95,6 +95,19 @@ open-time work is done and owns the checkpoint itself (Q13), and revision 13
   as ``"shrink"``, then one TRUNCATE only after a complete PASSIVE, both with
   no busy wait, so the backfill happens outside the writer lock.
 
+* The checkpoint between two batches (#1257). A caller that rewrites a large
+  derived table in committed batches empties the WAL after each one
+  (``checkpoint_batch``), because the 60 s cooldown after a failed attempt is
+  longer than the whole refill and its batches would pile up in the WAL. Its
+  PASSIVE (kind ``"batch"``) ignores the cooldown and, unless it is complete,
+  publishes nothing: the ordinary policy answers as if it had not been made.
+  A complete PASSIVE is not enough there. It covers the frames it saw when it
+  started, so a commit made meanwhile, or a reader that is still in the WAL,
+  keeps the next writer from starting the WAL over: beside one busy writer
+  and one reader every attempt was complete and the WAL still grew by every
+  batch. One TRUNCATE follows it, which holds the writer lock only for what
+  is left to copy and for the readers of that moment.
+
 Reclaim's and the deletion connection's settings are not touched here (§5.4).
 ``CCTALLY_TEST_W9_DISABLE=1`` is a test-only seam that leaves every connection
 at SQLite's default and opens no keeper, timer or exit attempt (P3's "W9
@@ -122,6 +135,13 @@ TIMER_SECONDS = 60.0
 #: Real seconds between two rounds of the timer thread. Read before every
 #: wait, so a test that injects it before the first arm gets a fast thread.
 TIMER_INTERVAL_SECONDS = 10.0
+#: A checkpoint between two batches (#1257): the seconds between its
+#: attempts, how often it is repeated until the WAL is empty, and how long
+#: each TRUNCATE waits for a reader while it holds the writer lock. All of it
+#: takes at most about 3 s.
+BATCH_RETRY_SECONDS = 0.25
+BATCH_RETRIES = 8
+BATCH_RESTART_BUSY_MS = 100
 #: Seconds a failed #297 end-of-sync shrink waits before the next one.
 SHRINK_RETRY_SECONDS = 60.0
 #: The test-only seam that turns W9 off for a whole process.
@@ -440,18 +460,24 @@ def frame_source_available(conn: sqlite3.Connection) -> bool:
 
 #: The admission kinds (#1176 S2 spec §5.1). Each ordinary kind's due
 #: predicate is evaluated again under the policy lock at admission;
-#: ``"terminal"`` (the finalizers' exit PASSIVE) is always admitted.
-ATTEMPT_KINDS = frozenset(("size", "timer", "boundary", "shrink", "terminal"))
+#: ``"terminal"`` (the finalizers' exit PASSIVE) is always admitted, and
+#: ``"batch"`` (#1257) whenever no other attempt is in flight.
+ATTEMPT_KINDS = frozenset(
+    ("size", "timer", "boundary", "shrink", "terminal", "batch"))
 
 
 class AttemptToken(NamedTuple):
     """One admitted attempt (#1176 S2): its kind, the frame generation at
     admission and its grant sequence. Settled exactly once, through
-    ``finish_attempt`` or ``release_attempt``."""
+    ``finish_attempt`` or ``release_attempt``. ``at`` and ``frames`` are the
+    time and the counted frames at admission, which a ``"batch"`` attempt
+    accounts for only once it is complete (#1257)."""
 
     kind: str
     gen: int
     seq: int
+    at: float = 0.0
+    frames: int = 0
 
 
 class WalCheckpointPolicy:
@@ -558,7 +584,8 @@ class WalCheckpointPolicy:
         either; ``"shrink"``: none), and, for ``"shrink"``, while the last
         attempt was unsuccessful less than ``TIMER_SECONDS`` ago.
         ``"terminal"`` is always admitted. A grant applies the attempt's
-        accounting and returns a token that must be settled exactly once."""
+        accounting and returns a token that must be settled exactly once;
+        the accounting of a ``"batch"`` waits for a complete settlement."""
         if kind not in ATTEMPT_KINDS:
             raise ValueError(f"unknown W9 attempt kind {kind!r}")
         with self._lock:
@@ -577,12 +604,15 @@ class WalCheckpointPolicy:
                         and self.last_attempt is not None
                         and self.now() - self.last_attempt < TIMER_SECONDS):
                     return None
-            self.last_attempt = self.now()
-            self.frames_since_attempt = 0
+            at, frames = self.now(), self.frames_since_attempt
+            if kind != "batch":
+                self.last_attempt = at
+                self.frames_since_attempt = 0
             self.attempts += 1
             self._inflight += 1
             self._grant_seq += 1
-            return AttemptToken(kind, self.frames_gen, self._grant_seq)
+            return AttemptToken(kind, self.frames_gen, self._grant_seq,
+                                at, frames)
 
     def finish_attempt(self, token: AttemptToken, row) -> bool:
         """Settle an admitted attempt with its PASSIVE row (None for a
@@ -592,10 +622,19 @@ class WalCheckpointPolicy:
         when no frames were recorded since the token's admission. The result
         publishes (``last_result`` and the failure cooldown) only when the
         token is newer than the last published one, so an older settlement
-        never overwrites a newer result."""
+        never overwrites a newer result. An incomplete ``"batch"`` publishes
+        nothing; a complete one also counts as the last attempt from here
+        on."""
         complete = checkpoint_complete(row)
         with self._lock:
             self._inflight = max(0, self._inflight - 1)
+            if token.kind == "batch":
+                if not complete:
+                    return False
+                if token.seq > self._published_seq:
+                    self.last_attempt = token.at
+                    self.frames_since_attempt = max(
+                        0, self.frames_since_attempt - token.frames)
             if complete:
                 self.completions += 1
                 if self.frames_gen == token.gen:
@@ -1514,6 +1553,53 @@ def checkpoint_if_size_due(db_path) -> None:
             _keeper_attempt_locked(key, policy, kind="size")
     except sqlite3.Error:
         pass  # checkpoint policy must never fail a sync
+
+
+def checkpoint_batch(conn: sqlite3.Connection) -> bool:
+    """Empty the WAL after a committed batch of a larger rewrite (#1257);
+    True when it is empty, so the next batch writes from its start.
+
+    A PASSIVE copies the batch without the writer lock, and once it is
+    complete one TRUNCATE copies the few frames that came meanwhile and
+    resets the WAL. While a reader still needs older frames, or another
+    attempt is running, both are repeated every ``BATCH_RETRY_SECONDS``,
+    ``BATCH_RETRIES`` times. After that the WAL is left to the ordinary
+    policy, which an incomplete PASSIVE has not changed. A connection that
+    is not armed gets the same without the policy: SQLite's automatic
+    checkpoint is a PASSIVE too. Nothing inside a transaction, or for a
+    database that has no WAL. No maintenance fence is read, because the
+    caller holds the writer flock that every maintenance needs."""
+    try:
+        if conn.in_transaction or disabled() or str(conn.execute(
+                "PRAGMA main.journal_mode").fetchone()[0]).lower() != "wal":
+            return False
+        policy = policy_for(conn) if armed(conn) else None
+        if policy is not None:
+            policy.record_frames(take_frames(conn) or 0)
+        for attempt in range(BATCH_RETRIES + 1):
+            if attempt:
+                time.sleep(BATCH_RETRY_SECONDS)
+            complete = (
+                checkpoint_complete(run_passive_checkpoint(conn))
+                if policy is None else policy.attempt(conn, kind="batch"))
+            if complete and _truncate_wal(conn):
+                return True
+        return False
+    except sqlite3.Error:
+        return False  # checkpoint policy must never fail a sync
+
+
+def _truncate_wal(conn: sqlite3.Connection) -> bool:
+    """One TRUNCATE that waits at most ``BATCH_RESTART_BUSY_MS`` at a time;
+    True when it reset the WAL. The connection's own busy timeout is
+    restored."""
+    saved = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    try:
+        conn.execute(f"PRAGMA busy_timeout={int(BATCH_RESTART_BUSY_MS)}")
+        row = conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchone()
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={saved}")
+    return row is not None and row[0] == 0
 
 
 def at_boundary(conn: sqlite3.Connection, *,

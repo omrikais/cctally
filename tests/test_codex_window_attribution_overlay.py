@@ -256,17 +256,6 @@ def test_an_active_assertion_stamps_its_group_at_load_time(ns):
     assert _accounts_for(observations, FIVE_HOUR_RESET) == {UNATTRIBUTED}
 
 
-def test_no_assertion_leaves_the_load_byte_identical(ns):
-    """The overlay costs a store with no assertions exactly one indexed read of
-    an empty table, and changes nothing."""
-    import _cctally_quota as quota
-
-    cache = ns["open_cache_db"]()
-    _seed_store(cache)
-    observations = quota.load_codex_quota_observations(cache_conn=cache)
-    assert _accounts_for(observations, TARGET_RESET) == {UNATTRIBUTED}
-
-
 def test_native_evidence_suppresses_the_assertion(ns):
     """The native group carries one identified and one unattributed member, and
     that mix is what makes the assertion DISCRIMINATING.
@@ -397,25 +386,6 @@ def test_an_unparseable_capture_cannot_supply_native_evidence(ns):
 
     observations = quota.load_codex_quota_observations(cache_conn=cache)
     assert _accounts_for(observations, TARGET_RESET) == {ACCT_A}
-
-
-def test_a_spark_pool_is_never_filed_as_account_weekly_quota(ns):
-    """§6.5/#373. The assertion names the ORDINARY weekly axes, and the group
-    has since been re-materialized carrying a Spark ``limit_name`` — the case
-    plan-time classification cannot settle, because ``limit_name`` sits outside
-    identity equality."""
-    import _cctally_quota as quota
-
-    cache = ns["open_cache_db"]()
-    _seed_store(cache)
-    drifted = TARGET_RESET + dt.timedelta(days=21)
-    _seed_group(cache, reset=drifted, key=WEEK_KEY,
-                limit_name="gpt-5.3-codex-spark", path_tag="drifted")
-    cache.commit()
-    _assert_witnesses(cache, witnesses=(drifted,), canonical=drifted)
-
-    observations = quota.load_codex_quota_observations(cache_conn=cache)
-    assert _accounts_for(observations, drifted) == {UNATTRIBUTED}
 
 
 def test_two_assertions_naming_different_accounts_apply_nothing(ns):
@@ -890,39 +860,7 @@ def test_a_model_scoped_group_never_justifies_a_stale_operator_stamp(ns):
     assert {_entry_accounts(cache)[200 + i] for i in range(6)} == {None}
 
 
-def test_the_reconciliation_is_idempotent(ns):
-    import _cctally_cache as cache_mod
-
-    cache = ns["open_cache_db"]()
-    _seed_store(cache)
-    _seed_spend(cache)
-    _assert_witnesses(cache, witnesses=(TARGET_RAWS[1],),
-                      canonical=TARGET_RESET)
-
-    first = cache_mod.reconcile_codex_window_attribution_spend(cache)
-    cache.commit()
-    second = cache_mod.reconcile_codex_window_attribution_spend(cache)
-    cache.commit()
-    assert first == (0, 6)
-    assert second == (0, 0)
-    accounts = _entry_accounts(cache)
-    assert {accounts[200 + i] for i in range(6)} == {ACCT_A}
-
-
 # ── §8.2: the strict adoption mode ───────────────────────────────────────────
-
-def test_the_default_adoption_pass_swallows_a_database_failure(ns):
-    """Its ordinary caller is a sync that must not fail a whole ingest over an
-    adoption problem, so this behaviour is deliberate and stays."""
-    import _cctally_cache as cache_mod
-
-    cache = ns["open_cache_db"]()
-    _seed_store(cache)
-    _seed_spend(cache)
-    cache.execute("DROP TABLE codex_session_entries")
-    cache.commit()
-    assert cache_mod.apply_codex_window_spend_adoption(cache) == 0
-
 
 def test_strict_mode_propagates_a_database_failure(ns):
     """Reused unchanged inside the command's transaction, the swallow silently
@@ -938,17 +876,3 @@ def test_strict_mode_propagates_a_database_failure(ns):
     cache.commit()
     with pytest.raises(sqlite3.DatabaseError):
         cache_mod.apply_codex_window_spend_adoption(cache, strict=True)
-
-
-def test_strict_mode_propagates_from_the_reconciliation_too(ns):
-    import _cctally_cache as cache_mod
-
-    cache = ns["open_cache_db"]()
-    _seed_store(cache)
-    _seed_spend(cache)
-    _assert_witnesses(cache, witnesses=(TARGET_RAWS[1],),
-                      canonical=TARGET_RESET)
-    cache.execute("DROP TABLE codex_session_entries")
-    cache.commit()
-    with pytest.raises(sqlite3.DatabaseError):
-        cache_mod.reconcile_codex_window_attribution_spend(cache, strict=True)

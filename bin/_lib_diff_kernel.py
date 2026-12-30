@@ -529,6 +529,7 @@ def _diff_aggregate_overall(
             ),
             mode="auto",
             cost_usd=e.cost_usd,
+            request_at=e.timestamp,
         )
         ti += e.input_tokens
         to += e.output_tokens
@@ -568,6 +569,7 @@ def _diff_aggregate_models(
                 cache_1h_tokens=getattr(e, "cache_1h_tokens", None),
                 speed=getattr(e, "speed", None)),
             mode="auto", cost_usd=e.cost_usd,
+            request_at=e.timestamp,
         )
         b["ti"] += e.input_tokens
         b["to"] += e.output_tokens
@@ -612,6 +614,7 @@ def _diff_aggregate_projects(
                 cache_1h_tokens=getattr(e, "cache_1h_tokens", None),
                 speed=getattr(e, "speed", None)),
             mode="auto", cost_usd=e.cost_usd,
+            request_at=e.timestamp,
         )
         b["ti"] += e.input_tokens
         b["to"] += e.output_tokens
@@ -661,6 +664,7 @@ def _diff_aggregate_cache(
                 cache_1h_tokens=getattr(e, "cache_1h_tokens", None),
                 speed=getattr(e, "speed", None)),
             mode="auto", cost_usd=e.cost_usd,
+            request_at=e.timestamp,
         )
         tcr += e.cache_read_tokens
         tcw += e.cache_creation_tokens

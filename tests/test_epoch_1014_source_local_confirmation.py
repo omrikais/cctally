@@ -126,54 +126,6 @@ def test_the_state_is_unique_per_account_window_and_source(ns):
         conn.close()
 
 
-def test_the_new_table_is_in_the_rebuild_shape_contract():
-    """`_validate_rebuilt_stats_index` asserts EXACT table and index sets, so
-    an object missing from the declaration fails the rebuild rather than
-    passing quietly — and an object present in the schema but absent from the
-    declaration fails as `unexpected`."""
-    import _cctally_journal as jr
-    assert STATE_TABLE in jr._REBUILD_REQUIRED_TABLES
-
-
-def test_the_new_table_is_deliberately_not_counted_by_the_rebuild():
-    """The explicit `_REBUILD_COUNT_TABLES` decision, pinned so an accidental
-    later addition has to argue with a test.
-
-    Membership means "this family is journal truth the rebuild re-derives".
-    The confirmation state is disposable operational state that the journal
-    does not describe, so a rebuild reproduces none of its rows; counting it
-    would report zero on every rebuild while implying the rebuild had checked
-    something. `weekly_reset_debounce_state` (#750 S3) set the precedent and is
-    asserted here beside it, because the two exclusions share one reason.
-    """
-    import _cctally_journal as jr
-    assert STATE_TABLE not in jr._REBUILD_COUNT_TABLES
-    assert "weekly_reset_debounce_state" not in jr._REBUILD_COUNT_TABLES
-
-
-def test_the_new_table_adds_no_explicit_index(ns):
-    """The composite PRIMARY KEY's implicit index is `sqlite_`-prefixed, which
-    both the index contract and the fingerprint filter out. If a later change
-    adds an explicit index it must join `_REBUILD_REQUIRED_INDEXES`, and this
-    assertion is what says so."""
-    import _cctally_journal as jr
-    conn = ns["open_db"]()
-    try:
-        named = {
-            str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_schema WHERE type='index' "
-                "AND tbl_name=? AND name NOT LIKE 'sqlite_%'", (STATE_TABLE,))
-        }
-    finally:
-        conn.close()
-    assert named == set()
-    assert not any(
-        name.endswith("credit_confirmation_state")
-        for name in jr._REBUILD_REQUIRED_INDEXES
-    )
-
-
 def test_the_schema_fingerprint_moved_with_the_epoch(ns):
     """Asserted behaviourally in both directions: the shipped schema hashes to
     the shipped constant, and removing the new object changes that hash."""

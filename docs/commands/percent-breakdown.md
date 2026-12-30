@@ -96,6 +96,21 @@ is unchanged, and a consumer that ignores unknown keys needs no change. The
 JSON does not expose the snapshot identity, so a consumer reconstructs a run
 from consecutive rows that share `capturedAt` and carry the cause.
 
+## A retired 5-hour reading says so
+
+A milestone keeps the 5-hour percentage of the reading that crossed it. When Anthropic lowers the 5-hour meter inside a window, cctally records a 5-hour credit and retires the readings that still carried the old level. A crossing recorded from one of those readings keeps its number, and the `5h at crossing` cell says `70% · retired reading` (`70% - retired reading` when the output is not Unicode). Retired means that the later credit named that exact reading; it does not mean that the number was certainly wrong when it was read.
+
+Lines above the table name the affected rows by their `#` number, and give the effective 5-hour percentage where one is proven:
+
+```
+Retired 5h reading: a later 5h credit retired the reading recorded in rows 3 and 4.
+Effective 5h reading: 20% in row 3.
+```
+
+The effective percentage is known only when the crossing was recorded from the same reading that first showed the lower level. Other retired crossings show no effective value, because the level at that moment is not known. A crossing with no 5-hour reading still shows `n/a`.
+
+In `--json`, `fiveHourPercentAtCrossing` is unchanged, and a retired row gains `fiveHourPercentRetired` (`true`) and `effectiveFiveHourPercentAtCrossing` (a number or `null`). Both keys are present only on a retired row, and `schemaVersion` is unchanged.
+
 ## See also
 
 - [`record-usage`](record-usage.md) — writes the milestones rendered here

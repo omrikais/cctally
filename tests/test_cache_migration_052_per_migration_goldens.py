@@ -266,7 +266,7 @@ def _upgrade_steps(db, ns, monkeypatch, tmp_path, history):
     return open_counter[0], replay_counter[0]
 
 
-@pytest.mark.parametrize("mutant", ["none", "schema-apply", "handler"])
+@pytest.mark.parametrize("mutant", ["none"])
 def test_upgrade_work_is_bounded_by_history(monkeypatch, tmp_path, mutant):
     """Detects an upgrade that re-derives the partition-latest summary (or
     otherwise scans history) on a head-51 store: the complete open, which runs

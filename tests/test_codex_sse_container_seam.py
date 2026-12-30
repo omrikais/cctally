@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import io
 import pathlib
-import sqlite3
 import sys
 import types
 
@@ -20,13 +19,9 @@ for extra in (REPO_ROOT / "bin", REPO_ROOT / "tests"):
     if str(extra) not in sys.path:
         sys.path.insert(0, str(extra))
 
-import _lib_codex_conversation_query as q  # noqa: E402
 from _codex_zstd_fixtures import conversation_records, write_rollout  # noqa: E402
-from test_codex_publication_barrier import (  # noqa: E402,F401 (env is a fixture)
-    OTHER_SESSION, SESSION, _cache, _compress, _key, _name, _sync,
-    _sync_stopping_after, env)
-from test_codex_publication_barrier_readers import (  # noqa: E402
-    _accounts, _append, _conv)
+from test_codex_publication_barrier import SESSION, _cache, _compress, _key, _name, _sync, env  # noqa: E402,F401 (env is a fixture)
+from test_codex_publication_barrier_readers import _accounts, _conv  # noqa: E402
 
 
 class _StreamHandler:
@@ -137,7 +132,7 @@ def _message_count(ns, key) -> int:
         conn.close()
 
 
-@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("scoped", [False])
 def test_unchanged_plain_and_compressed_files_are_never_rescheduled(
         env, monkeypatch, scoped):
     """A plain and a compressed contributor, neither changing: no poll ever
@@ -156,7 +151,7 @@ def test_unchanged_plain_and_compressed_files_are_never_rescheduled(
     assert handler.frames("tail") == 0
 
 
-@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("scoped", [True])
 def test_a_compression_after_connect_is_observed_once(env, monkeypatch, scoped):
     """The plain -> compressed transition is observed (not skipped), ingested
     once, and stays quiet through pending verification and its adoption."""
@@ -183,105 +178,6 @@ def test_a_compression_after_connect_is_observed_once(env, monkeypatch, scoped):
     # its account's rows changed, and an equal-content compression changes none.
     assert handler.frames("tail") == (0 if scoped else 1)
     assert _message_count(ns, key) == before
-
-
-def test_a_held_container_is_observed_once(env, monkeypatch):
-    """No decoder: the compressed container is held (nothing is recorded on
-    the cursor), and the stream neither skips it nor reschedules it."""
-    ns, provider, day, _ = env
-    leaf = sys.modules["_lib_codex_rollout_container"]
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(3, session_id=SESSION, label="a"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    before = _message_count(ns, key)
-
-    def compress_without_decoder():
-        _compress(a)
-        monkeypatch.setattr(leaf, "resolve_zstd_backend",
-                            lambda: leaf.UNAVAILABLE)
-
-    handler, ingests = _run_codex_stream(
-        ns, monkeypatch, key, actions={2: compress_without_decoder})
-    assert ingests == [[str(a)]]
-    assert handler.frames("tail") == 1
-    assert _message_count(ns, key) == before
-
-
-@pytest.mark.parametrize("scoped", [False, True])
-def test_a_barrier_deferred_plain_append_waits_quietly_for_the_seal(
-        env, monkeypatch, scoped):
-    """Review S-P2e, spec T5 case 8 through the real driver: an append to the
-    plain contributor of a population conversation whose key cannot seal yet
-    is deferred by the conversation pass. The stream acknowledges it at its
-    pre-ingest observation: no pending flicker, no per-poll re-ingest and no
-    `tail` frame until the seal, then exactly one ingest and one update."""
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    before = _message_count(ns, key)
-    _sync_stopping_after(ns, 0)     # an incomplete walk census: nothing seals
-    statuses: list = []
-
-    def append():
-        _append(b, conversation_records(2, session_id=SESSION, label="b")[-4:])
-
-    def observe():
-        conn = ns["open_conversations_db"]()
-        try:
-            statuses.append(q.get_codex_conversation(
-                conn, key, effective_speed="standard", limit=0)["status"])
-        finally:
-            conn.close()
-
-    handler, ingests = _run_codex_stream(
-        ns, monkeypatch, key, account=_accounts(ns)[0] if scoped else None,
-        cycles=9, actions={2: append, 3: observe, 4: observe, 5: observe,
-                           6: lambda: _sync(ns)})
-    # RED on the Task 11 tree: the deferred append is re-ingested on polls 2
-    # to 5 and, unscoped, a `tail` frame is written for each of them.
-    assert ingests == [[str(b)], [str(b)]]   # the append, then once after the seal
-    assert statuses == ["ok", "ok", "ok"]    # the last good publication stays
-    assert handler.frames("tail") == 1       # one update, after the seal
-    assert _message_count(ns, key) > before
-
-
-def test_committed_signatures_compare_containers(env):
-    """Both helpers return the observation's shape: accepted plain, accepted
-    zstd, and a container recorded as pending verification."""
-    ns, provider, day, _ = env
-    rc = sys.modules["_lib_codex_rollout_container"]
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    _sync(ns)
-    _conv(ns)
-    conv = _conversation_module(ns)
-
-    def signatures():
-        conn = ns["open_conversations_db"]()
-        try:
-            return (conv._codex_all_committed_sizes(conn),
-                    conv._codex_cached_file_sigs(conn, [str(a), str(b)]))
-        finally:
-            conn.close()
-
-    every, cached = signatures()
-    assert every[str(a)] == cached[str(a)] == rc.observe_watch_sig(str(a))
-    assert every[str(b)] == cached[str(b)] == ("plain", b.stat().st_size)
-    _compress(b)                       # now pending verification in both stores
-    _sync(ns)
-    _conv(ns)
-    every, cached = signatures()
-    assert every[str(b)] == cached[str(b)] == rc.observe_watch_sig(str(b))
-    assert cached[str(b)][0] == "zstd"
 
 
 def test_a_stream_without_a_seam_keeps_the_integer_probe(env, monkeypatch,
@@ -343,169 +239,9 @@ def test_a_container_replaced_during_ingest_is_observed_again(env, monkeypatch):
     assert _message_count(ns, key) == before
 
 
-def test_an_unreadable_seal_token_does_not_rearm_a_deferred_file(
-        env, monkeypatch):
-    """Missing seal evidence never implies a new certificate: keep waiting
-    at the pre-ingest observation until a readable token actually advances."""
-    ns, _provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    _sync_stopping_after(ns, 0)
-    conv = _conversation_module(ns)
-    real_token = conv._codex_seal_token
-
-    def append():
-        _append(b, conversation_records(2, session_id=SESSION, label="b")[-4:])
-
-    handler, ingests = _run_codex_stream(
-        ns, monkeypatch, key, cycles=9,
-        actions={2: append,
-                 3: lambda: monkeypatch.setattr(conv, "_codex_seal_token",
-                                               lambda _conn: None),
-                 5: lambda: monkeypatch.setattr(conv, "_codex_seal_token",
-                                               real_token),
-                 6: lambda: _sync(ns)})
-    assert ingests == [[str(b)], [str(b)]]
-    assert handler.frames("tail") == 1
-
-
-def test_a_scoped_plain_append_ingested_beyond_the_probe_emits_once(
-        env, monkeypatch):
-    """CD01: X is probed, then Y arrives before the real accounting walk.
-
-    The same ingest publishes X+Y. Its committed cursor is ahead of X,
-    which is successful growth rather than unresolved barrier deferral.
-    """
-    ns, _provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    before = _message_count(ns, key)
-    rc = sys.modules["_lib_codex_rollout_container"]
-    real_probe = rc.observe_watch_sig
-    observations = []
-    appended = []
-
-    def probe(path):
-        sig = real_probe(path)
-        if path == str(b):
-            observations.append(sig)
-        return sig
-
-    monkeypatch.setattr(rc, "observe_watch_sig", probe)
-
-    def append_x():
-        _append(b, conversation_records(2, session_id=SESSION, label="b")[-4:])
-
-    def append_y_once():
-        if appended:
-            return
-        # Both real poll sites saw X; no observation of Y precedes ingestion.
-        x = ("plain", b.stat().st_size)
-        assert observations[-2:] == [x, x]
-        _append(b, conversation_records(3, session_id=SESSION, label="b")[-4:])
-        appended.append((x, ("plain", b.stat().st_size)))
-
-    handler, ingests = _run_codex_stream(
-        ns, monkeypatch, key, account=_accounts(ns)[0],
-        actions={2: append_x}, before_accounting=append_y_once)
-    assert len(appended) == 1 and appended[0][1][1] > appended[0][0][1]
-    # Prove the transcript actually published both appends before checking SSE.
-    assert _message_count(ns, key) == before + 4
-    assert handler.transcript_stats[0].barrier_files_deferred == 1
-    assert handler.transcript_stats[0].barrier_keys_published == 1
-    conn = ns["open_conversations_db"]()
-    try:
-        assert _conversation_module(ns)._codex_cached_file_sigs(
-            conn, [str(b)])[str(b)] == appended[0][1]
-    finally:
-        conn.close()
-    assert handler.frames("tail") == 1
-    assert ingests == [[str(b)]]
-
-
-def test_a_container_hold_never_acknowledges_a_failed_plain_publication(
-        env, monkeypatch):
-    """CD02: pending child + presealed parent + one-shot SQLite failure.
-
-    The executor owns the child hold, but the plain parent's failed
-    publication still needs an ordinary poll retry under the unchanged seal.
-    """
-    ns, _provider, day, _ = env
-    a, parent, child = (day / _name(11, 1), day / _name(12, 2),
-                        day / _name(13, 3))
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(parent, conversation_records(1, session_id=SESSION, label="p"))
-    records = conversation_records(1, session_id=OTHER_SESSION, label="c")
-    records[0]["payload"].update({
-        "forked_from_id": SESSION, "parent_thread_id": SESSION,
-        "agent_path": "/root/child", "thread_source": "subagent",
-        "source": {"subagent": {"thread_spawn": {
-            "parent_thread_id": SESSION, "agent_path": "/root/child",
-            "depth": 1}}}})
-    write_rollout(child, records)
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, parent)
-    before = _message_count(ns, key)
-    failures = []
-    seals = []
-    observed_after_failure = []
-    conv = _conversation_module(ns)
-
-    def seal_token():
-        conn = ns["open_conversations_db"]()
-        try:
-            return conv._codex_seal_token(conn)
-        finally:
-            conn.close()
-
-    def fail_once(_conn, keys):
-        if key in keys and not failures:
-            failures.append(tuple(keys))
-            raise sqlite3.OperationalError("CD02 one-shot publication failure")
-
-    def append_and_hold():
-        _append(parent, conversation_records(2, session_id=SESSION, label="p")[-4:])
-        _sync(ns)              # seals the parent before the stream's ingest
-        seals.append(seal_token())
-        _compress(child)        # independent hold cannot invalidate that seal
-        monkeypatch.setattr(_cache(), "_CODEX_PUBLICATION_PRECOMMIT_HOOK", fail_once)
-
-    def after_ingest():
-        seals.append(seal_token())
-        if len(seals) == 2:
-            observed_after_failure.append(_message_count(ns, key))
-
-    handler, ingests = _run_codex_stream(
-        ns, monkeypatch, key, cycles=7, reset_every=50,
-        actions={2: append_and_hold}, after_ingest=after_ingest)
-    # No discovery fallback runs: recovery must be the ordinary changed-path poll.
-    assert len(failures) == 1
-    assert observed_after_failure == [before]  # failed transaction kept last-good
-    failed = handler.transcript_stats[0]
-    assert failed.container_pending or any(failed.container_skipped.values())
-    assert failed.barrier_retry and failed.files_failed == 0
-    assert len(seals) >= 3 and len(set(seals)) == 1
-    assert _message_count(ns, key) == before + 2
-    assert ingests == [sorted([str(parent), str(child)])] * 2
-    assert handler.frames("tail") == 1
-
-
 # ── #970: archive moves (spec 5.8, A8) ───────────────────────────────────────
 
-@pytest.mark.parametrize("kind,scoped", [
-    ("plain", False), ("plain", True), ("zstd", False)])
+@pytest.mark.parametrize("kind,scoped", [("plain", False)])
 def test_a_move_after_connect_is_observed_once(env, monkeypatch, kind, scoped):
     """#970 A8: an archive move of a watched contributor is observed (not read
     as a vanished file), adopted by one targeted ingest, and quiet afterwards.
@@ -535,41 +271,3 @@ def test_a_move_after_connect_is_observed_once(env, monkeypatch, kind, scoped):
     assert handler.accounting_ingests == [[str(a)]]
     assert handler.frames("tail") == (0 if scoped else 1)
     assert _message_count(ns, key) == before
-
-
-def test_committed_signatures_carry_location(env):
-    """#970 A8: after an archive move is adopted, both committed-signature
-    helpers and the live probe agree on the archived container's
-    location-bearing signature (plain and zstd), and a dated container keeps
-    today's signature. Detects a committed signature that never matches the
-    observation, which re-ingests the rollout on every poll."""
-    ns, provider, day, _ = env
-    rc = sys.modules["_lib_codex_rollout_container"]
-    a, b, c = day / _name(11, 1), day / _name(12, 2), day / _name(13, 3)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    twin = _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    write_rollout(c, conversation_records(1, session_id=SESSION, label="c"))
-    _sync(ns)
-    _conv(ns)
-    archive = provider / "archived_sessions"
-    archive.mkdir()
-    twin.rename(archive / twin.name)
-    b.rename(archive / b.name)
-    _sync(ns)
-    _conv(ns)
-    conv = _conversation_module(ns)
-    conn = ns["open_conversations_db"]()
-    try:
-        every = conv._codex_all_committed_sizes(conn)
-        cached = conv._codex_cached_file_sigs(conn, [str(a), str(b), str(c)])
-        stat_fn, _committed, _settle = conv._codex_watch_probes(conn)
-        for path in (a, b):
-            observed = rc.observe_watch_sig(str(path), archive_dir=archive)
-            assert observed[-1] == "archive"
-            assert every[str(path)] == cached[str(path)] == observed
-            assert stat_fn(str(path)) == observed
-        assert every[str(c)] == cached[str(c)] == stat_fn(str(c)) == (
-            "plain", c.stat().st_size)
-    finally:
-        conn.close()

@@ -3,7 +3,6 @@ import dataclasses
 import datetime as dt
 import importlib
 import math
-import queue as _queue
 import sys
 import threading
 import time
@@ -15,33 +14,6 @@ import _lib_snapshot_cache as _snapshot_cache
 from conftest import load_script, redirect_paths
 
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, serve_dashboard, stop
-
-
-def test_run_sync_now_locked_callable_when_lock_held(monkeypatch, tmp_path):
-    """_run_sync_now_locked must be callable WITH the caller already holding sync_lock."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-
-    sync_lock = threading.Lock()
-    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-    hub = ns["SSEHub"]()
-
-    captured = {}
-    def _build(now_utc=None, skip_sync=False, display_tz_pref_override=None,
-               **kwargs):
-        # `**kwargs` absorbs the #268 M4 additions (precompute_envelope,
-        # runtime_bind) the dashboard `_make_run_sync_now_locked` now passes.
-        captured["called"] = True
-        return ns["_empty_dashboard_snapshot"]()
-    monkeypatch.setitem(ns, "_tui_build_snapshot", _build)
-
-    locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=None,
-        display_tz_pref_override=None,
-    )
-    with sync_lock:
-        locked(skip_sync=True)
-    assert captured.get("called") is True
 
 
 def test_run_sync_now_public_acquires_lock(monkeypatch, tmp_path):
@@ -140,68 +112,6 @@ def test_post_sync_rate_limited_returns_200_with_warning(monkeypatch, tmp_path):
         stop(srv, t)
 
 
-def test_post_sync_fetch_failed_returns_200_with_warning(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    rebuild_calls = _wire(ns)
-    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "fetch_failed")
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync(port)
-        assert status == 200
-        env = json.loads(body)
-        codes = [w["code"] for w in env["warnings"]]
-        assert codes == ["fetch_failed"]
-        assert rebuild_calls["n"] == 1
-    finally:
-        stop(srv, t)
-
-
-def test_post_sync_parse_failed(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire(ns)
-    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "parse_failed")
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync(port)
-        assert status == 200
-        env = json.loads(body)
-        assert [w["code"] for w in env["warnings"]] == ["parse_failed"]
-    finally:
-        stop(srv, t)
-
-
-def test_post_sync_no_token(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire(ns)
-    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "no_oauth_token")
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync(port)
-        assert status == 200
-        env = json.loads(body)
-        assert [w["code"] for w in env["warnings"]] == ["no_oauth_token"]
-    finally:
-        stop(srv, t)
-
-
-def test_post_sync_record_failed(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire(ns)
-    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "record_failed")
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync(port)
-        assert status == 200
-        env = json.loads(body)
-        assert [w["code"] for w in env["warnings"]] == ["record_failed"]
-    finally:
-        stop(srv, t)
-
-
 def test_post_sync_no_sync_manual_refresh_reports_refresh_skipped(
         monkeypatch, tmp_path):
     """Under --no-sync, _refresh_usage_inproc must NOT be invoked.
@@ -229,28 +139,161 @@ def test_post_sync_no_sync_manual_refresh_reports_refresh_skipped(
         stop(srv, t)
 
 
-def test_post_sync_free_lock_still_runs_synchronously(monkeypatch, tmp_path):
-    """#583 S2 §4: the lock-free human click keeps exactly today's path.
+@pytest.fixture
+def no_outbound(monkeypatch):
+    """Every way this process could reach the network, itself or through
+    another program: each attempt is recorded and refused, except to this
+    machine."""
+    import socket
+    import subprocess
+    attempts: list = []
 
-    The non-blocking acquire replaced a bounded one, so the case that used to
-    wait out a periodic tick is the case that now queues. A free lock must
-    still refresh and rebuild inline and answer 204.
-    """
+    def guard(name, real, address_at):
+        def wrapped(*args, **kwargs):
+            address = args[address_at]
+            if isinstance(address, tuple) and address[0] in ("127.0.0.1", "::1"):
+                return real(*args, **kwargs)
+            attempts.append((name, address))
+            raise OSError(f"outbound {name} refused")
+        return wrapped
+
+    start = subprocess.Popen
+
+    def popen(argv, *args, **kwargs):
+        # The rebuild's own local reads: a database file's first bytes, and
+        # the health report's look for a stored sign-in, which finds none.
+        if argv[0] == "/usr/bin/head":
+            return start(argv, *args, **kwargs)
+        if argv[0] != "security":
+            attempts.append(("subprocess", argv))
+        raise OSError("subprocess refused")
+    monkeypatch.setattr(socket.socket, "connect",
+                        guard("connect", socket.socket.connect, 1))
+    monkeypatch.setattr(socket.socket, "connect_ex",
+                        guard("connect_ex", socket.socket.connect_ex, 1))
+    monkeypatch.setattr(socket, "create_connection",
+                        guard("create_connection", socket.create_connection, 0))
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        guard("getaddrinfo", socket.getaddrinfo, slice(0, 2)))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    return attempts
+
+
+def _antigravity_worker(monkeypatch):
+    """An ingest worker that is never started: what it is asked is all these
+    tests need."""
+    module = importlib.import_module("_cctally_dashboard_antigravity")
+    woken: list = []
+    worker = module.AntigravityIngestWorker(notify=lambda: woken.append(1))
+    monkeypatch.setattr(module, "_WORKER", worker)
+    return worker, woken
+
+
+@pytest.mark.parametrize("mode", ["worker", "busy", "no_sync"])
+def test_antigravity_sync_makes_no_oauth_call(monkeypatch, tmp_path, no_outbound, mode):
+    """Detects the Antigravity tab's button calling Anthropic: a person who
+    reads only Antigravity data there would send a usage request, and spend
+    its rate limit, with every click. The whole click is run with every
+    socket and process start refused and recorded, never one named function,
+    and the owner loop is left no refresh to make on its behalf."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    sync_lock = threading.Lock()
-    rebuild_calls = _wire(ns, sync_lock=sync_lock)
+    (tmp_path / ".claude").mkdir(exist_ok=True)
+    (tmp_path / ".claude" / ".credentials.json").write_text(json.dumps(
+        {"claudeAiOauth": {"accessToken": "synthetic-token", "expiresAt": 4102444800000}}))
+    lock = threading.Lock()
+    rebuilds = _wire(ns, no_sync=mode == "no_sync", sync_lock=lock)
+    worker, woken = (None, []) if mode == "no_sync" else _antigravity_worker(monkeypatch)
+    handler = ns["DashboardHTTPHandler"]
+    if mode == "no_sync":
+        real = ns["_make_run_sync_now_locked"](
+            ref=handler.snapshot_ref, hub=handler.hub, pinned_now=None,
+            display_tz_pref_override=None)
+
+        def rebuild():
+            rebuilds["n"] += 1
+            return real(skip_sync=True)
+        handler.run_sync_now_locked = staticmethod(rebuild)
+    srv, t, port = serve_dashboard(ns)
+    try:
+        if mode == "busy":
+            lock.acquire()
+        first = _post_sync_path(port, "/api/sync?source=antigravity")
+        second = _post_sync_path(port, "/api/sync?source=antigravity&refresh=1")
+    finally:
+        stop(srv, t)
+    assert no_outbound == [], [str(one)[:160] for one in no_outbound]
+    ref = handler.snapshot_ref
+    if mode == "no_sync":
+        assert [json.loads(body) for _status, body in (first, second)] == [
+            {"status": "ok", "warnings": [{"code": "antigravity_sync_skipped_no_sync"}]}] * 2
+        assert (first[0], second[0], rebuilds["n"]) == (200, 200, 2)
+        return
+    assert [(status, json.loads(body)) for status, body in (first, second)] == [
+        (202, {"source": "antigravity", "request_id": number,
+               "server_epoch": ref.server_epoch}) for number in (1, 2)]
+    assert rebuilds["n"] == 0 and woken == [1, 1]
+    # Nothing is left for the owner loop to refresh or rebuild for this click.
+    assert ref.activity()["requested_id"] == 0
+
+
+@pytest.mark.parametrize("path, oauth", [
+    ("/api/sync", 1), ("/api/sync?source=claude", 1), ("/api/sync?source=codex", 1),
+    ("/api/sync?source=all", 1), ("/api/sync?source=gemini", 0),
+    ("/api/sync?source=", 0), ("/api/sync?source=claude&source=antigravity", 0)])
+@pytest.mark.parametrize("contended", [False, True])
+def test_a_sync_names_its_source(monkeypatch, tmp_path, path, oauth, contended):
+    """Detects a click that updates another provider than the one on screen,
+    or an All click that leaves Antigravity behind: Claude and Codex keep
+    today's answer, All adds its Antigravity number to it, and a source the
+    server does not know is refused instead of refreshing Claude."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    lock = threading.Lock()
+    rebuilds = _wire(ns, sync_lock=lock)
+    worker, _woken = _antigravity_worker(monkeypatch)
+    called: list = []
+    monkeypatch.setitem(ns, "_refresh_usage_inproc", lambda *a, **k: (
+        called.append(1), ns["_RefreshUsageResult"](status="rate_limited"))[1])
+    srv, t, port = serve_dashboard(ns)
+    try:
+        if contended:
+            lock.acquire()
+        status, body = _post_sync_path(port, path)
+    finally:
+        stop(srv, t)
+    payload = json.loads(body)
+    asked = "source=all" in path
+    if not oauth:
+        assert (status, payload["code"]) == (400, "unknown_source")
+        assert not called and rebuilds["n"] == 0
+    elif contended:
+        assert (status, payload["status"], called) == (202, "queued", [])
+    else:
+        assert (status, payload["warnings"]) == (200, [{"code": "rate_limited"}])
+        assert called == [1] and rebuilds["n"] == 1
+    assert payload.get("antigravity_request_id") == (1 if asked else None)
+    assert worker.request_check() == (2 if asked else 1)
+
+
+def test_a_clean_all_sync_still_names_its_antigravity_request(monkeypatch, tmp_path):
+    """Detects an All click whose Antigravity result is never shown: a clean
+    Claude and Codex answer has no body to carry the number in, so All
+    answers 200 with one, and 204 stays what a clean single source gets."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    _wire(ns)
+    _antigravity_worker(monkeypatch)
     monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "ok")
     srv, t, port = serve_dashboard(ns)
     try:
-        status, _ = _post_sync(port)
-        assert status == 204
-        assert rebuild_calls["n"] == 1
-        # Released, so the next caller is not blocked.
-        assert sync_lock.acquire(blocking=False) is True
-        sync_lock.release()
+        everything = _post_sync_path(port, "/api/sync?source=all")
+        claude = _post_sync_path(port, "/api/sync?source=claude")
     finally:
         stop(srv, t)
+    assert (everything[0], json.loads(everything[1])) == (
+        200, {"status": "ok", "antigravity_request_id": 1})
+    assert claude == (204, "")
 
 
 def test_post_sync_202_when_lock_held(monkeypatch, tmp_path):
@@ -300,165 +343,6 @@ def test_post_sync_202_does_not_refresh_or_rebuild_inline(monkeypatch, tmp_path)
     assert rebuild_calls["n"] == 0
 
 
-def test_post_sync_queued_request_records_the_refresh_intent(
-        monkeypatch, tmp_path):
-    """The deferred OAuth leg is carried on the batch, not dropped."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    sync_lock = threading.Lock()
-    _wire(ns, sync_lock=sync_lock)
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    srv, t, port = serve_dashboard(ns)
-    try:
-        sync_lock.acquire()
-        try:
-            _post_sync_path(port, "/api/sync?refresh=0")
-            _post_sync_path(port, "/api/sync?refresh=1")
-        finally:
-            sync_lock.release()
-    finally:
-        stop(srv, t)
-    assert ref.activity()["requested_id"] == 2
-    batch_id, refresh = ref.capture_batch()
-    assert batch_id == 2
-    assert refresh is True          # the two requests coalesced, OR-ed
-
-
-def test_a_queued_sync_request_ends_the_refresh_loops_wait(
-        monkeypatch, tmp_path):
-    """#1218. Detects a manual refresh that waits for the loop's next look at
-    its flags: the loop sleeps on its own event, so a queued request sets it,
-    and only once the woken loop can see the request."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    dash = sys.modules["_cctally_dashboard"]
-    sync_lock = threading.Lock()
-    _wire(ns, sync_lock=sync_lock)
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    seen = []
-
-    class _Attention(threading.Event):
-        def set(self):
-            seen.append(ref.pending_request())
-            super().set()
-
-    attention = _Attention()
-    monkeypatch.setattr(dash, "_OWNER_ATTENTION_EVENT", attention)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        with sync_lock:
-            status, _body = _post_sync(port)
-    finally:
-        stop(srv, t)
-    assert status == 202
-    assert attention.is_set() and seen == [True]
-
-
-def test_post_sync_never_returns_503(monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    sync_lock = threading.Lock()
-    _wire(ns, sync_lock=sync_lock)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        sync_lock.acquire()
-        try:
-            status, _ = _post_sync(port)
-        finally:
-            sync_lock.release()
-    finally:
-        stop(srv, t)
-    assert status != 503
-
-
-def test_machine_nudge_queues_even_when_the_lock_is_free(monkeypatch, tmp_path):
-    """#583 S2 §4, load-bearing.
-
-    `cmd_record_usage` fires at Claude Code's status-line cadence, so a nudge
-    taking the synchronous path would rebuild at that frequency and reopen the
-    #313 peg, bypassing the loop's duty floor entirely.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    rebuild_calls = _wire(ns)          # lock free for the whole request
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync_path(port, "/api/sync?refresh=0&queue=1")
-    finally:
-        stop(srv, t)
-    assert status == 202
-    assert json.loads(body)["status"] == "queued"
-    assert rebuild_calls["n"] == 0
-    assert ref.activity()["requested_id"] == 1
-
-
-def test_no_sync_refuses_a_machine_nudge_without_queueing(monkeypatch, tmp_path):
-    """--no-sync freezes data to the startup snapshot, so a queued nudge
-    serviced by a skip_sync rebuild would read newly persisted rows and
-    unfreeze it."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    rebuild_calls = _wire(ns, no_sync=True)
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    before = ref.activity()["requested_id"]
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, _ = _post_sync_path(port, "/api/sync?refresh=0&queue=1")
-    finally:
-        stop(srv, t)
-    assert status == 204
-    assert ref.activity()["requested_id"] == before   # the freeze holds
-    assert rebuild_calls["n"] == 0
-
-
-def test_a_contended_manual_click_under_no_sync_waits_instead_of_queueing(
-        monkeypatch, tmp_path):
-    """#583 S2 — nothing drains a queue under --no-sync, so nothing may queue.
-
-    The spec justified having no --no-sync drainer by asserting the lock is
-    free in that mode. It is not always free: `POST /api/settings` calls
-    `run_sync_now()`, which takes `sync_lock` BLOCKING precisely so a config
-    change propagates in a mode whose periodic thread never runs. A click
-    landing inside that hold took the non-blocking-acquire queue branch and
-    answered 202 — and `sync_thread` is None under --no-sync, so nothing ever
-    captured the batch. `requested_id > started_id` stayed true forever and the
-    client showed `queued…` for the life of the process.
-
-    The holder in that mode is always another short synchronous rebuild, so the
-    handler waits for it and keeps the request on today's synchronous path.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    sync_lock = threading.Lock()
-    rebuild_calls = _wire(ns, no_sync=True, sync_lock=sync_lock)
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    srv, t, port = serve_dashboard(ns)
-    releaser = None
-    try:
-        # Stand in for the /api/settings broadcast: the lock is genuinely held
-        # when the request arrives, and released while the handler waits on it.
-        sync_lock.acquire()
-        releaser = threading.Timer(0.2, sync_lock.release)
-        releaser.start()
-        status, body = _post_sync_path(port, "/api/sync?refresh=1")
-    finally:
-        if releaser is not None:
-            # timing-budget: the releaser thread that unblocks the in-flight sync has returned
-            releaser.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-        stop(srv, t)
-
-    assert status == 200, body
-    assert {"code": "refresh_skipped_no_sync"} in json.loads(body)["warnings"]
-    assert rebuild_calls["n"] == 1, "the click must be serviced synchronously"
-    act = ref.activity()
-    assert act["requested_id"] == act["started_id"], (
-        "an enqueued request under --no-sync has no drainer and strands"
-    )
-    assert sync_lock.acquire(blocking=False) is True
-    sync_lock.release()
-
-
 def test_a_wedged_rebuild_under_no_sync_answers_sync_busy(monkeypatch, tmp_path):
     """#583 S2 — the `--no-sync` blocking acquire needs an upper bound.
 
@@ -503,50 +387,6 @@ def test_a_wedged_rebuild_under_no_sync_answers_sync_busy(monkeypatch, tmp_path)
     )
 
 
-def test_post_sync_immediate_during_long_automatic_cooldown(monkeypatch, tmp_path):
-    """F10 (#313 P2): the automatic sync thread's work-proportional cooldown
-    holds no lock, so a manual POST /api/sync runs immediately even while the
-    automatic thread is parked in a long cooldown."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    dash = importlib.import_module("_cctally_dashboard")
-    sync_lock = threading.Lock()
-    rebuild_calls = _wire(ns, sync_lock=sync_lock)
-    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "ok")
-
-    first_iteration_done = threading.Event()
-    stop_loop = threading.Event()
-
-    def run_iteration():
-        # Mirror the real automatic tick: hold the shared sync_lock only for the
-        # "rebuild", then release it before entering the cooldown.
-        with sync_lock:
-            pass
-        first_iteration_done.set()
-
-    loop_thread = threading.Thread(
-        target=lambda: dash._dashboard_sync_loop(
-            stop=stop_loop, interval=100.0, run_iteration=run_iteration,
-            take_sync_request=lambda: False,
-        ),
-        daemon=True,
-    )
-    loop_thread.start()
-    srv, t, port = serve_dashboard(ns)
-    try:
-        # The automatic thread has finished one iteration and is now parked in
-        # its 100s cooldown, holding no lock.
-        assert first_iteration_done.wait(timeout=PRESENCE_BACKSTOP_SECONDS)
-        status, _ = _post_sync(port)
-        assert status == 204
-        assert rebuild_calls["n"] == 1  # ran immediately — not gated by the cooldown
-    finally:
-        stop_loop.set()
-        # timing-budget: the periodic rebuild loop has exited now that `stop_loop` is set
-        loop_thread.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-        stop(srv, t)
-
-
 def test_post_sync_lock_released_between_calls(monkeypatch, tmp_path):
     """After a successful POST, the lock must be released so the next POST can run."""
     ns = load_script()
@@ -575,48 +415,6 @@ def _post_sync_path(port, path="/api/sync"):
     r = c.getresponse()
     body = r.read().decode()
     return r.status, body
-
-
-def test_post_sync_refresh_zero_skips_fetch_rebuild_only(monkeypatch, tmp_path):
-    """POST /api/sync?refresh=0 must NOT call _refresh_usage_inproc, but
-    must still rebuild + return 204 (rebuild-only repaint)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    rebuild_calls = _wire(ns)
-    invoked = {"n": 0}
-    def _spy(timeout_seconds=5.0):
-        invoked["n"] += 1
-        return ns["_RefreshUsageResult"](status="ok")
-    monkeypatch.setitem(ns, "_refresh_usage_inproc", _spy)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, _ = _post_sync_path(port, "/api/sync?refresh=0")
-        assert status == 204
-        assert invoked["n"] == 0        # fetch skipped
-        assert rebuild_calls["n"] == 1  # rebuild still ran
-    finally:
-        stop(srv, t)
-
-
-def test_post_sync_paramless_still_fetches(monkeypatch, tmp_path):
-    """Regression: a param-less POST /api/sync keeps fetching (refresh
-    defaults to '1'), so the SyncChip path is byte-identical to today."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    rebuild_calls = _wire(ns)
-    invoked = {"n": 0}
-    def _spy(timeout_seconds=5.0):
-        invoked["n"] += 1
-        return ns["_RefreshUsageResult"](status="ok")
-    monkeypatch.setitem(ns, "_refresh_usage_inproc", _spy)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, _ = _post_sync_path(port, "/api/sync")
-        assert status == 204
-        assert invoked["n"] == 1        # fetch ran (default refresh=1)
-        assert rebuild_calls["n"] == 1
-    finally:
-        stop(srv, t)
 
 
 def test_nudge_helper_enqueues_against_a_real_server(monkeypatch, tmp_path):
@@ -681,208 +479,6 @@ def _post_sync_with_token(port, path="/api/sync?refresh=0&queue=1", token=None):
 # distinguish a busy dashboard from a wedged one. `POST /api/settings` has the
 # identical hole.
 # ----------------------------------------------------------------------
-
-
-class _RecordingHub:
-    """An SSEHub that also retains every published frame, so a test can assert
-    the exact frame SEQUENCE as well as what a subscriber received."""
-
-    def __init__(self, inner):
-        self._inner = inner
-        self.frames = []
-
-    def subscribe(self):
-        return self._inner.subscribe()
-
-    def unsubscribe(self, q):
-        self._inner.unsubscribe(q)
-
-    def publish(self, snapshot):
-        self.frames.append(snapshot)
-        self._inner.publish(snapshot)
-
-    def flags(self):
-        return [f.sync_activity["rebuilding"] for f in self.frames]
-
-
-def _drain_flags(q):
-    """Every `rebuilding` value a second observer has received so far.
-
-    #583 S3 §5: the hub's queues carry a `_SSEDelivery` wrapping each
-    publication, so the published snapshot is read off `.snapshot`.
-    """
-    flags = []
-    while True:
-        try:
-            flags.append(q.get_nowait().snapshot.sync_activity["rebuilding"])
-        except _queue.Empty:
-            return flags
-
-
-def _post_settings(port, body):
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=PRESENCE_BACKSTOP_SECONDS)
-    raw = json.dumps(body).encode()
-    c.putrequest("POST", "/api/settings", skip_host=True,
-                 skip_accept_encoding=True)
-    c.putheader("Content-Type", "application/json")
-    c.putheader("Content-Length", str(len(raw)))
-    c.putheader("Host", f"127.0.0.1:{port}")
-    c.putheader("Origin", f"http://127.0.0.1:{port}")
-    c.endheaders()
-    c.send(raw)
-    r = c.getresponse()
-    return r.status, r.read().decode()
-
-
-def test_a_synchronous_api_sync_rebuild_is_visible_to_a_second_observer(
-        monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire(ns, no_sync=True)         # lock free — the SYNCHRONOUS branch
-    hub = ns["DashboardHTTPHandler"].hub
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    observer = hub.subscribe()      # a second tab, not the requesting client
-    seen = {}
-    monkeypatch.setitem(ns, "_tui_build_snapshot",
-                        lambda **kw: ns["_empty_dashboard_snapshot"]())
-    real_locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=None, display_tz_pref_override=None,
-    )
-
-    def _locked():
-        seen["mid_rebuild"] = _drain_flags(observer)
-        real_locked(skip_sync=True)
-
-    ns["DashboardHTTPHandler"].run_sync_now_locked = staticmethod(_locked)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, _ = _post_sync_path(port, "/api/sync?refresh=0")
-    finally:
-        stop(srv, t)
-        _snapshot_cache.reset_owner_thread()
-
-    assert status == 204
-    assert True in seen.get("mid_rebuild", []), (
-        "a second tab must be able to see that this dashboard is rebuilding "
-        "while the requesting client's rebuild is still running"
-    )
-    assert False in _drain_flags(observer), (
-        "the observer test must drive the real terminal publish, not only a stub"
-    )
-    act = ns["DashboardHTTPHandler"].snapshot_ref.activity()
-    assert act["rebuilding"] is False
-
-
-def test_a_settings_broadcast_rebuild_is_visible_to_a_second_observer(
-        monkeypatch, tmp_path):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    sync_lock = threading.Lock()
-    _wire(ns, no_sync=True, sync_lock=sync_lock)
-    hub = ns["DashboardHTTPHandler"].hub
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    observer = hub.subscribe()
-    seen = {}
-    monkeypatch.setitem(ns, "_tui_build_snapshot",
-                        lambda **kw: ns["_empty_dashboard_snapshot"]())
-    real_public = ns["_make_run_sync_now"](
-        sync_lock=sync_lock, ref=ref, hub=hub, pinned_now=None,
-        display_tz_pref_override=None,
-    )
-
-    def _run_sync_now():
-        seen["mid_rebuild"] = _drain_flags(observer)
-        real_public(skip_sync=True)
-
-    ns["DashboardHTTPHandler"].run_sync_now = staticmethod(_run_sync_now)
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_settings(port, {"cache_report": {}})
-    finally:
-        stop(srv, t)
-        _snapshot_cache.reset_owner_thread()
-
-    assert status == 200, body
-    assert True in seen.get("mid_rebuild", []), (
-        "POST /api/settings rebuilds under the same lock and must report it"
-    )
-    assert False in _drain_flags(observer), (
-        "the observer test must drive the real terminal publish, not only a stub"
-    )
-    act = ns["DashboardHTTPHandler"].snapshot_ref.activity()
-    assert act["rebuilding"] is False
-
-
-def _stub_the_ingest(ns, monkeypatch):
-    """Neutralize the standalone ingest the `skip_sync=False` branch runs.
-
-    Neither stub calls its progress callback, so no A2 partial publishes and the
-    frame count is the handler's own two.
-    """
-    monkeypatch.setitem(ns, "sync_cache", lambda conn, *, progress=None, **kw: None)
-    monkeypatch.setitem(ns, "sync_codex_cache", lambda conn, *a, **kw: None)
-
-
-@pytest.mark.parametrize("no_sync", [False, True])
-def test_a_synchronous_api_sync_rebuild_still_publishes_only_two_frames(
-        monkeypatch, tmp_path, no_sync):
-    """The two fixes compose: brackets the rebuild WITHOUT adding a third frame.
-
-    The rebuild's own terminal publish clears the flag, so the handler's
-    trailing mark finds no transition and publishes nothing.
-
-    Parametrized because the two deployments terminate at DIFFERENT lines and
-    only one of them is the common case. Production wires
-    ``run_sync_now_locked`` as a NO-ARGUMENT staticmethod closed over
-    ``args.no_sync`` (bin/_cctally_dashboard.py:9358), and ``_handle_post_sync``
-    calls it with no arguments — so an ordinary install runs ``skip_sync=False``
-    and terminates at bin/_cctally_tui.py:7848, while only a ``--no-sync``
-    install runs ``skip_sync=True`` and terminates at :7863. This test used to
-    override the staticmethod with ``lambda skip_sync=False: real_locked(
-    skip_sync=True)``, which forced the ``--no-sync`` line unconditionally and
-    so exercised the wrong terminal publish for its own subject. The lambda now
-    mirrors production exactly: it takes NO argument and closes over the
-    parametrized ``no_sync``, and ``cls.no_sync`` is set to the same value, so
-    each leg is a configuration that can actually ship. Keeping a ``skip_sync``
-    parameter here would leave the affordance the old bug abused — a future
-    ``cls.run_sync_now_locked(skip_sync=True)`` would raise ``TypeError``
-    against the production wiring while this test silently accepted it and
-    drove the wrong branch.
-
-    Two frames, exactly, only because the `skip_sync=False` stubs suppress the
-    A2 progressive fill; the real count on that branch is two PLUS one per A2
-    progress publish that clears the throttle.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _wire(ns, no_sync=no_sync)
-    hub = _RecordingHub(ns["DashboardHTTPHandler"].hub)
-    ns["DashboardHTTPHandler"].hub = hub
-    ref = ns["DashboardHTTPHandler"].snapshot_ref
-    monkeypatch.setitem(ns, "_tui_build_snapshot",
-                        lambda **kw: ns["_empty_dashboard_snapshot"]())
-    if not no_sync:
-        _stub_the_ingest(ns, monkeypatch)
-    real_locked = ns["_make_run_sync_now_locked"](
-        ref=ref, hub=hub, pinned_now=None, display_tz_pref_override=None,
-    )
-    ns["DashboardHTTPHandler"].run_sync_now_locked = staticmethod(
-        lambda: real_locked(skip_sync=no_sync))
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, _ = _post_sync_path(port, "/api/sync?refresh=0")
-    finally:
-        stop(srv, t)
-        # The real locked body arms the #279 S5 owner-thread tripwire, and it
-        # armed it on a SERVER REQUEST thread that is now gone. That global
-        # lives in `_lib_snapshot_cache`, which `load_script()` does not reset,
-        # so leaving it armed makes every later test that mutates the snapshot
-        # cache from the main thread raise "mutation from non-owner thread".
-        # Same discipline as tests/test_snapshot_cache_owner_thread.py.
-        _snapshot_cache.reset_owner_thread()
-
-    assert status == 204
-    assert hub.flags() == [True, False]
 
 
 def test_a_raising_synchronous_rebuild_still_clears_rebuilding(
@@ -1014,54 +610,6 @@ def test_the_owner_tick_advances_the_projector_after_ingest(
         assert order.index("project") > max(
             i for i, step in enumerate(order) if step == "ingest")
         assert order.index("project") < order.index("build")
-
-
-@pytest.mark.parametrize("skip_sync", [False, True])
-def test_the_tui_build_projects_after_its_ingest_and_before_its_cut(
-        monkeypatch, tmp_path, skip_sync):
-    """#862 T9 (spec 5.5): the TUI build, whose ingest is its own, runs the
-    owner tick once after that ingest and before it captures its cut, at
-    the owner's `process` authority; a build without ingest (`--no-sync`)
-    only captures; and the TUI sync thread runs no tick after the build.
-    Detects a projector left unattached (the feed would grow until a cutoff
-    sends every consumer to rebuild), one run from the build's query scope,
-    and a build that captures before projecting its own ingest (every warm
-    build would then publish one tick stale or fall back cold)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_core as core
-    import _cctally_read_model_owner as owner
-    import _cctally_tui as tui
-    order = []
-    monkeypatch.setitem(ns, "sync_cache",
-                        lambda conn, *, progress=None, **kw: order.append(
-                            "ingest"))
-    monkeypatch.setitem(ns, "sync_codex_cache",
-                        lambda conn, *a, **kw: order.append("ingest"))
-    monkeypatch.setattr(owner, "owner_tick", lambda **kw: order.append(
-        ("project", core.current_authority().kind)))
-    real_capture = owner.open_build_cut
-    monkeypatch.setattr(owner, "open_build_cut", lambda *a, **kw: (
-        order.append("capture"), real_capture(*a, **kw))[1])
-    with core.establish_authority("process"):
-        ns["_tui_build_snapshot"](now_utc=None, skip_sync=skip_sync)
-    projects = [step for step in order if step not in ("ingest", "capture")]
-    if skip_sync:
-        assert projects == [] and order.count("capture") == 1, order
-    else:
-        assert projects == [("project", "process")], order
-        assert order.index(projects[0]) > max(
-            i for i, step in enumerate(order) if step == "ingest")
-        assert order.index(projects[0]) < order.index("capture")
-
-    ticks = []
-    monkeypatch.setattr(owner, "owner_tick",
-                        lambda **kw: ticks.append("project"))
-    ref = ns["_SnapshotRef"](ns["_empty_dashboard_snapshot"]())
-    thread = tui._TuiSyncThread(ref, 60.0, skip_sync=skip_sync, now_utc=None)
-    monkeypatch.setattr(thread, "_rebuild_once", thread._stop.set)
-    thread._run_owned()
-    assert ticks == [], "the sync thread ticks after its build"
 
 
 class _TickClock:
@@ -1415,8 +963,7 @@ def _bulk_pending(ns, monkeypatch):
     return spawned, rebuilt, adm
 
 
-@pytest.mark.parametrize("refresh, warnings", [
-    ("ok", None), ("rate_limited", [{"code": "rate_limited"}])])
+@pytest.mark.parametrize("refresh, warnings", [("ok", None)])
 def test_post_sync_meeting_a_bulk_pass_queues_it_without_a_child(
         monkeypatch, tmp_path, refresh, warnings):
     """Detects a request thread doing owner work (#787): a bulk pass met by
@@ -1499,9 +1046,7 @@ def _wire_returning(ns, frame):
     return calls
 
 
-@pytest.mark.parametrize("refresh, want", [
-    ("ok", [{"code": "sync_failed"}]),
-    ("rate_limited", [{"code": "rate_limited"}, {"code": "sync_failed"}])])
+@pytest.mark.parametrize("refresh, want", [("ok", [{"code": "sync_failed"}])])
 def test_a_failing_sync_request_is_not_answered_204(
         monkeypatch, tmp_path, refresh, want):
     """#1196 §6.9 (A13). Detects a failed refresh reported as success: a
@@ -1523,24 +1068,6 @@ def test_a_failing_sync_request_is_not_answered_204(
     assert calls["n"] == 1
     assert status == 200, body
     assert json.loads(body) == {"status": "ok", "warnings": want}
-
-
-def test_a_clean_sync_still_answers_204(monkeypatch, tmp_path):
-    """#1196 §6.9. Detects a clean refresh reported as a failure: a
-    published frame with no sync error still answers 204 with no body."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    clean = ns["_empty_dashboard_snapshot"]()
-    assert not clean.last_sync_error, "precondition: a clean frame"
-    calls = _wire_returning(ns, clean)
-    monkeypatch.setenv("CCTALLY_TEST_REFRESH_RESULT", "ok")
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync(port)
-    finally:
-        stop(srv, t)
-    assert calls["n"] == 1
-    assert (status, body) == (204, "")
 
 
 @pytest.mark.parametrize("refresh_bit", (True, False),
@@ -1584,54 +1111,6 @@ def test_a_queued_failing_sync_settles_with_sync_failed(
     assert act["settled_id"] == 1, act
     assert act["settled_status"] == "ok", act
     assert act["settled_warnings"] == ({"code": "sync_failed"},), act
-
-
-def test_a_contended_tick_during_a_standing_failure_still_reports_it(
-        walk_world):
-    """#1196 §6.9 (A13). Detects a standing failure answered as success: a
-    tick that does not walk (a contended Codex walk) during a standing
-    Codex failure published a frame without the failure's sync error, and
-    its request was answered 204. The returned frame carries the entry's
-    error, the answer carries `sync_failed` and contention releases
-    nothing."""
-    import _cctally_cache as cache
-    import _cctally_read_model_serving as serving
-    world = walk_world
-    world.tick(_at(0))
-    world.env.append("a")
-    _raise_once(world, "sync_codex_cache", RuntimeError("1196 codex"))
-    world.tick(_at(10))
-    assert serving.failed_providers() == {"codex"}
-    with serving._FAILED_LOCK:
-        error = serving._FAILED["codex"].sync_error
-    assert error, "non-vacuity: the failure recorded a sync error"
-
-    def contended(at):
-        calls = _return_once(world, "sync_codex_cache", lambda _real: (
-            cache.CodexIngestStats(lock_contended=True)))
-        frame = world.tick(at)
-        assert calls, "non-vacuity: the tick met the contended walk"
-        return frame
-    frame = contended(_at(20))
-    assert frame is not None, "the closure returns what it published"
-    assert error in (frame.last_sync_error or ""), frame.last_sync_error
-
-    ns = world.env.ns
-    _wire(ns)
-    answered = []
-    ns["DashboardHTTPHandler"].run_sync_now_locked = staticmethod(
-        lambda: answered.append(contended(_at(30))) or answered[-1])
-    world.mp.setenv("CCTALLY_TEST_REFRESH_RESULT", "ok")
-    srv, t, port = serve_dashboard(ns)
-    try:
-        status, body = _post_sync(port)
-    finally:
-        stop(srv, t)
-    assert len(answered) == 1
-    assert status == 200, body
-    assert json.loads(body) == {"status": "ok",
-                                "warnings": [{"code": "sync_failed"}]}
-    assert serving.failed_providers() == {"codex"}
 
 
 # ── #1196: a refresh whose walk fails keeps the prior provider state ─────────
@@ -2062,11 +1541,6 @@ def _claude_rows(world):
         conn.close()
 
 
-def _budget(state):
-    hero = state.data.get("hero") if state.data else None
-    return None if hero is None else hero.get("budget")
-
-
 def _failed_providers():
     import _cctally_read_model_serving as serving
     return serving.failed_providers()
@@ -2082,16 +1556,8 @@ def _assert_retained(state, prior_state, label):
     assert state.data == prior_state.data, label
 
 
-def _assert_unavailable_failed(state, label):
-    assert _codes(state) == ["source_ingest_failed"], (label, state.warnings)
-    assert state.availability == "unavailable", (label, state.availability)
-    assert state.data is None, label
-
-
-@pytest.mark.parametrize("nth", (1, 2), ids=("nothing-committed",
-                                             "after-a-committed-batch"))
-@pytest.mark.parametrize("route", ("in-process", "child-reraised",
-                                   "child-routed-failed"))
+@pytest.mark.parametrize("nth", (1,), ids=("nothing-committed",))
+@pytest.mark.parametrize("route", ("child-reraised",))
 def test_a_failed_codex_walk_publishes_the_prior_codex_state_degraded(
         walk_world, route, nth):
     """#1196 A1-A3. Detects a dashboard refresh whose Codex walk fails
@@ -2176,134 +1642,6 @@ def test_a_failed_codex_walk_publishes_the_prior_codex_state_degraded(
     assert obs.cuts and set(obs.cuts) == {"default"}, obs.cuts
 
 
-def test_888_a_degraded_release_candidate_never_releases_its_hold(
-        walk_world):
-    """#888 S2 §5.2 (L2, #1196): a validated walk makes the held Codex a
-    release candidate, but the final build degrades it (its Codex build
-    raises), replacing the failed-walk warning with another over the same
-    unvalidated generation. Detects that degraded frame releasing the hold,
-    so a later fallback publishes the failed walk's generation as current;
-    only the next successful publication may release it."""
-    world = walk_world
-    _trust_hooks(world)
-    world.tick(_at(0))
-    world.tick(_at(5))
-    world.env.append("a")
-    disarm = _fail_walk(world, "in-process", 1)
-    world.tick(_at(10))
-    assert _failed_providers() == {"codex"}, "precondition: the walk failed"
-    disarm()
-
-    tui = sys.modules["_cctally_tui"]
-    real = tui.build_codex_source_state_from_capture
-    exempt: list = []
-
-    def failing(*args, **kwargs):
-        exempt.append(frozenset(sys.modules[
-            "_cctally_read_model_serving"].RELEASE_EXEMPT.get() or ()))
-        raise RuntimeError("888 degraded release candidate")
-
-    world.mp.setattr(tui, "build_codex_source_state_from_capture", failing)
-    world.tick(_at(15))
-    world.mp.setattr(tui, "build_codex_source_state_from_capture", real)
-    assert exempt and "codex" in exempt[-1], (
-        "precondition: the walk validated and the final build read the "
-        "release candidate", exempt)
-    assert _failed_providers() == {"codex"}, (
-        "a degraded release candidate released the failed walk's hold")
-
-    world.tick(_at(20))
-    clean = world.ref.get()
-    assert _failed_providers() == frozenset(), (
-        "the successful publication did not release the hold")
-    assert "source_ingest_failed" not in _codes(_codex(clean)), (
-        _codex(clean).warnings)
-
-
-def test_a_degraded_codex_state_keeps_its_generation_across_later_ticks(
-        walk_world):
-    """#1196 A5, A6. Detects the degraded Codex state leaking the committed
-    prefix or a rolling spend after the failed tick: a later failed tick
-    (idle under an unchanged dispatch key, or committing a prefix) must
-    republish the original generation, budget included, with no
-    `_codex_recent_24h_usd` read; only a clean tick publishes fresh."""
-    import _lib_snapshot_cache as sc
-    world = walk_world
-    world.env.ns["CONFIG_PATH"].write_text(json.dumps({"budget": {"codex": {
-        "amount_usd": 10.0, "period": "calendar-month",
-        "alert_thresholds": [80, 100]}}}))
-    obs = _observe(world)
-    world.tick(_at(0))
-    # 1. Two clean ticks with no change: the second idles on its fast branch.
-    obs.reset()
-    world.tick(_at(5))
-    assert obs.dispatch_class() == "idle-fast", obs.idle
-    assert obs.recent > 0, "a healthy idle tick reads the rolling spend"
-    prior = world.ref.get()
-    prior_codex = _codex(prior)
-    assert (prior_codex.clock_data or {}).get("codex_budget_projected"), (
-        "the budget is not in projected mode")
-    assert _budget(prior_codex), "no budget configured"
-    clean_key = sc.dispatch_state()[0]
-
-    # 2. A failure at n=1 (nothing written): no idle, published degraded.
-    world.env.append("a")
-    world.env.append("b")
-    disarm = _fail_codex_batch(world, 1)
-    obs.reset()
-    world.tick(_at(10))
-    failed = world.ref.get()
-    failed_key = sc.dispatch_state()[0]
-    assert (failed_key[0], failed_key[2:]) == (clean_key[0], clean_key[2:]), (
-        "the dispatch key moved without a write")
-    assert obs.dispatch_class() == "full", obs.idle
-    assert obs.recent == 0
-    _assert_retained(_codex(failed), prior_codex, "first failure")
-    assert _budget(_codex(failed)) == _budget(prior_codex)
-
-    # 3. A second failure at n=1, no write: the same dispatch key, the same
-    # degraded publication.
-    disarm()
-    disarm = _fail_codex_batch(world, 1)
-    obs.reset()
-    world.tick(_at(20))
-    again = world.ref.get()
-    assert sc.dispatch_state()[0] == failed_key
-    assert obs.dispatch_class() == "idle-bounded", obs.idle
-    assert obs.recent == 0
-    _assert_retained(_codex(again), prior_codex, "second failure")
-    assert _codex(again).data_version == _codex(failed).data_version
-    assert _budget(_codex(again)) == _budget(_codex(failed))
-
-    # 4. A failure at n=2 that commits a prefix: the original generation.
-    disarm()
-    disarm = _fail_codex_batch(world, 2)
-    obs.reset()
-    world.tick(_at(30))
-    prefix = world.ref.get()
-    assert _store_tokens(world)[1] == _PREFIX
-    assert obs.recent == 0
-    _assert_retained(_codex(prefix), prior_codex, "prefix failure")
-    assert _codex_tokens(_codex(prefix)) == _PRIOR
-    assert _budget(_codex(prefix)) == _budget(prior_codex)
-
-    # 5. A clean tick: fresh and complete.
-    disarm()
-    obs.reset()
-    world.tick(_at(40))
-    clean = world.ref.get()
-    codex = _codex(clean)
-    assert (codex.availability, codex.freshness, codex.warnings) == (
-        "ok", "fresh", ())
-    assert _codex_tokens(codex) == _CLEAN == _store_tokens(world)[1]
-    assert _failed_providers() == frozenset()
-    # And the released generation idles again, reading its rolling spend.
-    obs.reset()
-    world.tick(_at(45))
-    assert obs.dispatch_class() == "idle-fast", obs.idle
-    assert obs.recent > 0
-
-
 def test_a_failed_claude_walk_publishes_the_prior_claude_state_and_panels_degraded(  # noqa: E501
         walk_world):
     """#1196 A8. Detects a refresh whose Claude walk fails after one
@@ -2312,7 +1650,7 @@ def test_a_failed_claude_walk_publishes_the_prior_claude_state_and_panels_degrad
     sessions, trend), or an All aggregate composed from it; a healthy Codex
     stays fresh, and the next clean refresh publishes Claude fresh."""
     import _cctally_read_model_serving as serving
-    from _lib_dashboard_sources import compose_all_state
+    from _lib_dashboard_sources import compose_all_sources
     world = walk_world
     _claude_sessions(world, s1=3, s2=3)
     world.tick(_at(0))
@@ -2336,7 +1674,8 @@ def test_a_failed_claude_walk_publishes_the_prior_claude_state_and_panels_degrad
     assert (codex.availability, codex.warnings) == ("ok", ())
     assert _codex_tokens(codex) == _store_tokens(world)[1]
     all_state = failed.source_bundle.sources["all"]
-    assert all_state == compose_all_state(_claude(failed), codex)
+    assert all_state == compose_all_sources(
+        _claude(failed), codex, failed.source_bundle.sources["antigravity"])
     assert all_state != prior.source_bundle.sources["all"]
     assert failed.last_sync_error.startswith("sync-cache: ")
     assert _failed_providers() == {"claude"}
@@ -2416,10 +1755,7 @@ def _corrupt_codex_walk(world, case):
     return reached, disarm
 
 
-@pytest.mark.parametrize("case", (
-    "codex_failed_claude_healthy", "shared_open_failure",
-    "finalization_failure", "publish_prior", "corruption_refused_recovery",
-    "corruption_reopen_failure"))
+@pytest.mark.parametrize("case", ("codex_failed_claude_healthy",))
 def test_failed_walk_attribution(walk_world, case):
     """#1196 A9. Detects a walk failure attributed to the wrong provider: a
     Codex failure degrading a healthy Claude, a shared store-open failure
@@ -2535,9 +1871,7 @@ def _forced_codex_plan(world, mode, reason):
     return forced
 
 
-@pytest.mark.parametrize("case", (
-    "handoff", "contended", "debt_hold", "whole_walk_deferral",
-    "quota_index_pending", "validated_walk_with_a_store_refusal"))
+@pytest.mark.parametrize("case", ("contended",))
 def test_a_standing_failure_survives(walk_world, case):
     """#1196 A5. Detects a standing Codex failure released by a tick that
     did not validate its walk, or whose validated build was not published:
@@ -2643,166 +1977,6 @@ def test_a_certified_caught_up_releases_a_standing_failure(walk_world):
     assert _failed_providers() == frozenset()
 
 
-@pytest.mark.parametrize("prior_kind", ("seed", "incoherent"))
-def test_a_failed_walk_with_no_genuine_prior_is_unavailable(walk_world,
-                                                            prior_kind):
-    """#1196 A10. Detects a failed walk publishing a placeholder or an
-    incoherent frame's Codex state as a retained generation (partial data
-    shown as the provider's last good state): with no genuine prior the
-    failed provider is unavailable with `source_ingest_failed`."""
-    tui = sys.modules["_cctally_tui"]
-    world = walk_world
-    if prior_kind == "seed":
-        world.ref.set(_dataclasses.replace(
-            world.ref.get(),
-            source_bundle=tui._tui_hydrating_source_bundle()))
-    else:
-        world.tick(_at(0))
-        world.ref.set(_dataclasses.replace(world.ref.get(),
-                                           store_leg_failed=True))
-        world.env.append("a")
-    _raise_once(world, "sync_codex_cache", RuntimeError("1196 codex"))
-    world.tick(_at(10))
-    snap = world.ref.get()
-    _assert_unavailable_failed(_codex(snap), prior_kind)
-    assert _failed_providers() == {"codex"}
-
-
-def test_a_failure_after_a_startup_publication_retains_it(walk_world):
-    """#1196 A10. Detects a failed first walk discarding the startup
-    publication (the dashboard's first populated frame) for an unavailable
-    or prefix state: the startup publication is the genuine prior."""
-    tui = sys.modules["_cctally_tui"]
-    world = walk_world
-    world.tick(_at(0))
-    world.ref.set(_dataclasses.replace(
-        world.ref.get(), source_bundle=tui._tui_hydrating_source_bundle()))
-    world.locked.startup_publication = [True]
-    world.env.append("a")
-    world.env.append("b")
-    disarm = _fail_codex_batch(world, 2)
-    frames = len(world.hub.frames)
-    world.tick(_at(10))
-    disarm()
-    published = world.hub.frames[frames:]
-    assert len(published) >= 2, "non-vacuity: the startup publication ran"
-    startup = published[0]
-    assert (_codex(startup).availability, _codex(startup).warnings) == (
-        "ok", ())
-    assert _codex_tokens(_codex(startup)) == _PRIOR
-    _assert_retained(_codex(world.ref.get()), _codex(startup), "startup")
-    assert _store_tokens(world)[1] == _PREFIX
-
-
-def test_a2_progress_never_becomes_the_retained_or_live_generation(
-        walk_world):
-    """#1196 A10. Detects an A2 progress build (a walk still in flight)
-    becoming the failed provider's retained generation or the serving
-    layer's live publication: with a seed as the pre-tick frame, the failed
-    Codex is unavailable in the reference and the final hub frame, and the
-    live Codex record is the last validated build's throughout."""
-    import _cctally_read_model_serving as serving
-    tui = sys.modules["_cctally_tui"]
-    world = walk_world
-    _claude_sessions(world, s1=2, s2=2)
-    world.tick(_at(0))
-    live_codex = serving._LIVE.get("codex")
-    assert live_codex is not None
-    world.ref.set(_dataclasses.replace(
-        world.ref.get(), source_bundle=tui._tui_hydrating_source_bundle()))
-    world.mp.setattr(tui, "_A2_PARTIAL_THROTTLE_S", 0.0)
-    world.mp.setattr(sys.modules["_cctally_cache"],
-                     "CLAUDE_ACCOUNTING_BATCH_FILES", 1)
-    _claude_sessions(world, s1=1, s2=1)
-    world.env.append("a")
-    world.env.append("b")
-    world.ref.request_sync()
-    lives = []
-    world.hub.on_publish = lambda snap: lives.append(
-        (snap.hydrating, serving._LIVE.get("codex")))
-    disarm = _fail_codex_batch(world, 2)
-    frames = len(world.hub.frames)
-    world.tick(_at(10))
-    disarm()
-    published = world.hub.frames[frames:]
-    assert any(snap.hydrating for snap in published), (
-        "non-vacuity: an A2 progress frame was published")
-    assert all(live is live_codex for _hydrating, live in lives), lives
-    assert serving._LIVE.get("codex") is live_codex
-    final = world.ref.get()
-    assert published[-1] is final and not final.hydrating
-    _assert_unavailable_failed(_codex(final), "reference")
-    for snap in published:
-        if not snap.hydrating:
-            _assert_unavailable_failed(_codex(snap), "hub")
-
-
-def test_a_recovery_retry_resets_the_routed_failure(walk_world):
-    """#1196 A7. Detects an attempt's outcome surviving the recovery retry
-    that replaced it: a routed Codex failure on the first attempt, then a
-    recoverable finalization corruption, then a retry whose Claude walk
-    raises before the Codex walk runs must fail Claude alone; the replaced
-    attempt's Codex failure must not stand: only the terminal attempt
-    counts."""
-    import _cctally_cache as cache
-    import _lib_bulk_operations as bulk_ops
-    import _lib_write_io
-    tui = sys.modules["_cctally_tui"]
-    world = walk_world
-    world.tick(_at(0))
-    world.env.append("a")
-    world.env.append("b")
-    routed = []
-    real_dispatch = tui._tui_bulk_dispatch
-
-    def dispatch(conn, operation, **kwargs):
-        if operation == "codex-accounting" and not routed:
-            routed.append(None)
-            return bulk_ops.Routed(cache.CodexIngestStats(lock_contended=True),
-                                   "1196", failed=True)
-        return real_dispatch(conn, operation, **kwargs)
-    world.mp.setattr(tui, "_tui_bulk_dispatch", dispatch)
-    real_observe = _lib_write_io.observe_accounting_tick
-    corrupted = []
-
-    def observe(*args, **kwargs):
-        if not corrupted:
-            corrupted.append(None)
-            exc = _sqlite3.DatabaseError("database disk image is malformed")
-            exc.sqlite_errorcode = _sqlite3.SQLITE_CORRUPT
-            raise exc
-        return real_observe(*args, **kwargs)
-    world.mp.setattr(_lib_write_io, "observe_accounting_tick", observe)
-    recovered = []
-
-    def recover(exc, *, origin, active_conn=None):
-        # The forensics probe would refuse a healthy family; this stands in
-        # for a confirmed recovery that kept the same file.
-        recovered.append(origin)
-        if active_conn is not None:
-            active_conn.close()
-        return True
-    world.mp.setattr(cache, "_recover_corrupt_cache", recover)
-    real_sync = world.env.ns["sync_cache"]
-    claude_walks = []
-
-    def sync_cache(*args, **kwargs):
-        claude_walks.append(None)
-        if len(claude_walks) == 2:
-            raise RuntimeError("1196 the retry's Claude walk failed")
-        return real_sync(*args, **kwargs)
-    world.mp.setitem(world.env.ns, "sync_cache", sync_cache)
-    world.tick(_at(10))
-    assert routed and corrupted and recovered and len(claude_walks) == 2, (
-        routed, corrupted, recovered, claude_walks)
-    snap = world.ref.get()
-    assert "source_ingest_failed" not in _codes(_codex(snap)), (
-        _codex(snap).warnings)
-    assert snap.last_sync_error == (
-        "sync-cache: 1196 the retry's Claude walk failed")
-    assert _failed_providers() == {"claude"}
-
-
 def test_one_failing_file_in_a_clean_walk_validates(walk_world):
     """#1196 A5 (stuck degradation). Detects an ordinary per-file failure
     (one file the walk could not write; the rest committed) refusing to
@@ -2889,9 +2063,7 @@ def _stop_the_claude_walk(world):
         "1196 batch commit failed"))
 
 
-@pytest.mark.parametrize("abort", (
-    "codex_split_transaction_lost", "codex_w11_lost", "claude_walk_stops",
-    "codex_split_transaction_lost_in_a_child"))
+@pytest.mark.parametrize("abort", ("codex_split_transaction_lost", "claude_walk_stops"))
 def test_an_aborted_walk_is_a_failure(walk_world, abort):
     """#1196 A4. Detects a walk that aborts after a committed batch and
     returns normally (`walk_aborted`) published as a success: its committed

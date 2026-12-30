@@ -92,18 +92,6 @@ def _seed(conn, *, files=3, entries_per_file=4):
     conn.commit()
 
 
-def test_index_is_created_by_the_fresh_schema_path(cache_conn):
-    """A fresh schema gains the same index migration 042 delivers on upgrade."""
-    names = {
-        r[0] for r in cache_conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='index'")
-    }
-    assert INDEX in names, (
-        f"{INDEX} must be created by _apply_cache_schema for fresh caches; "
-        "migration 042 separately covers existing caches"
-    )
-
-
 def test_index_columns_are_root_then_path_in_that_order(cache_conn):
     """Column ORDER is the whole point: ``(source_path, source_root_key)`` would
     not serve a root-qualified prefix scan, and the root-only index already

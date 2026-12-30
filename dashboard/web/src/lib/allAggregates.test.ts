@@ -62,6 +62,9 @@ function withAggregates(patch: Partial<AllAggregates>): Envelope {
   return env;
 }
 
+const dailyLegs = (env: Envelope, date: string) =>
+  Object.fromEntries(presentationDailyLegs(env, date).map((leg) => [leg.source, leg.row]));
+
 describe('the All aggregates adapter carries a typed outcome (§3.5.1, §3.7)', () => {
   it('publishes the ranking and the resolved range on an available outcome', () => {
     const projects = presentationProjects(v6Fixture(), 'all');
@@ -236,7 +239,7 @@ describe('the merged All daily row (§6.1, §6.2, §6.3)', () => {
   it('supplies the date-matched provider legs the drill-down renders', () => {
     // §6.3 — the breakdown #312 §7.4 requires in exchange for the
     // aggregation, built client-side from rows already in the snapshot.
-    const legs = presentationDailyLegs(withDay(), '2026-04-24');
+    const legs = dailyLegs(withDay(), '2026-04-24');
     expect(legs.claude?.cost_usd).toBeCloseTo(8, 9);
     expect(legs.claude?.models.map((m) => m.model)).toEqual(['claude-opus-4-8']);
     expect(legs.codex?.cost_usd).toBeCloseTo(12, 9);
@@ -244,7 +247,7 @@ describe('the merged All daily row (§6.1, §6.2, §6.3)', () => {
   });
 
   it('returns no leg for a provider with no activity that day', () => {
-    const legs = presentationDailyLegs(withDay(), '2026-04-23');
+    const legs = dailyLegs(withDay(), '2026-04-23');
     expect(legs.claude).toBeNull();
     expect(legs.codex).toBeNull();
   });
@@ -264,7 +267,7 @@ describe('the merged All daily row (§6.1, §6.2, §6.3)', () => {
     expect(day.source).toBe('codex');
     expect(day.models.map((model) => model.model)).toEqual(['gpt-5']);
 
-    const legs = presentationDailyLegs(env, '2026-04-24');
+    const legs = dailyLegs(env, '2026-04-24');
     expect(legs.claude).toBeNull();
     expect(legs.codex?.cost_usd).toBeCloseTo(12, 9);
   });

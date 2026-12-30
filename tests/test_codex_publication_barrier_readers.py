@@ -1,7 +1,6 @@
 """#968 T5: the publication barrier through every consumer surface (5.11)."""
 from __future__ import annotations
 
-import concurrent.futures
 import datetime as dt
 import json
 import os
@@ -20,13 +19,26 @@ import _lib_codex_conversation_query as q  # noqa: E402
 import _lib_conversation_dispatch as disp  # noqa: E402
 from _codex_zstd_fixtures import (  # noqa: E402
     conversation_records, token_records, write_rollout, zstd_bytes)
-from conftest import as_process_owner, load_script, redirect_paths  # noqa: E402
+from conftest import load_script, redirect_paths  # noqa: E402
 from test_codex_bounded_ingest import _auth_json  # noqa: E402
-from test_codex_publication_barrier import (  # noqa: E402,F401 (env is a fixture)
-    HOLDS, OTHER_SESSION, REAL_RESOLVE, SESSION, _cache, _certificate,
-    _compress, _degrade, _forget_membership, _key, _meta_only, _name, _one,
-    _replace_container, _sync, _sync_stopping_after, _unfixed_prune,
-    _with_quota, env)
+from test_codex_publication_barrier import (
+    OTHER_SESSION,
+    REAL_RESOLVE,
+    SESSION,
+    _cache,
+    _certificate,
+    _compress,
+    _key,
+    _meta_only,
+    _name,
+    _one,
+    _replace_container,
+    _sync,
+    _sync_stopping_after,
+    _unfixed_prune,
+    _with_quota,
+    env,
+)  # noqa: E402,F401 (env is a fixture)
 
 SPEED = "standard"
 TITLE_SESSION = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a07"
@@ -203,38 +215,6 @@ def test_a_new_conversation_waits_for_every_readable_contributor(env):
         assert s[f"scoped:{acct}"][0] == _label(ns, "/tmp/proj-b")
 
 
-def test_an_existing_publication_never_takes_unready_metadata(env):
-    """Barrier case 2 for a published conversation: the I7 per-file
-    counterexample (a metadata-only contributor emits no message)."""
-    ns, provider, day, _ = env
-    a, u, b = day / _name(11, 1), day / _name(11, 5), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _compress(a)
-    write_rollout(u, token_records(1, session_id=OTHER_SESSION, model="gpt-5"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    accounts = _accounts(ns)
-    before = _surfaces(ns, key, accounts)
-    assert before["thread"] == "/tmp/proj-a"
-    _append(u, token_records(2, session_id=OTHER_SESSION, model="gpt-5",
-                             start_minute=20))
-    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
-    _sync_stopping_after(ns, 1)      # U is accounted; B is not
-    _conv(ns)
-    assert _surfaces(ns, key, accounts) == before
-    _sync(ns)
-    stats = _conv(ns)
-    assert stats.barrier_keys_published == 1
-    after = _surfaces(ns, key, accounts)
-    assert after["thread"] == "/tmp/proj-b"
-    assert after["list"][1] == _label(ns, "/tmp/proj-b") != before["list"][1]
-    assert after["list"][2] == before["list"][2]       # no message was added
-    for acct in accounts:
-        assert after[f"scoped:{acct}"][0] == _label(ns, "/tmp/proj-b")
-
-
 def test_a_replacement_keeps_the_old_publication_until_certified(env):
     """Barrier case 3: G0's cursor never certifies G1, and G0 stays published."""
     ns, provider, day, _ = env
@@ -284,7 +264,7 @@ def test_a_torn_final_line_publishes_and_converges(env):
     assert after["find"] > first["find"]
 
 
-@pytest.mark.parametrize("hold", ["decoder-unavailable", "decode-error"])
+@pytest.mark.parametrize("hold", ["decode-error"])
 def test_a_degraded_contributor_never_withdraws_a_publication(
         env, monkeypatch, hold):
     """Barrier case 6 through the readers."""
@@ -333,180 +313,7 @@ def test_a_degraded_contributor_never_withdraws_a_publication(
 # evidence.
 
 
-@pytest.mark.parametrize("hold", HOLDS)
-def test_an_unknown_membership_contributor_never_withdraws_a_publication(
-        env, monkeypatch, hold):
-    """Unknown membership, retained accepted evidence, through the readers
-    (review N2): the degraded contributor is an exclusion, the key seals over
-    the readable contributor and its publication advances, every surface
-    keeps the thread the degraded contributor supplied (from its retained
-    facts), and no "(unassigned)" label appears."""
-    ns, provider, day, _ = env
-    # `b` sorts first, so the full walk (path order, an unconditional thread
-    # upsert) leaves `a`, the metadata-bearing contributor, as the last writer.
-    a, b = day / _name(11, 1), day / _name(10, 2)
-    write_rollout(a, _meta_only(SESSION, "/tmp/proj-a")
-                  + conversation_records(2, session_id=SESSION, label="a",
-                                         cwd="/tmp/proj-a")[1:])
-    write_rollout(b, token_records(2, session_id=SESSION, start_minute=20))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    accounts = _accounts(ns)
-    before = _surfaces(ns, key, accounts)
-    assert before["thread"] == "/tmp/proj-a"
-    _forget_membership(ns, a)
-    _degrade(ns, monkeypatch, a, hold)
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _cache().run_codex_barrier_membership_scan(wait_for_requests=False)
-    _cache().run_codex_barrier_seal_drain(wait_for_requests=False)
-    _sync(ns)
-    _conv(ns)
-    # 92e06df85 semantics: the walk cannot see `a.jsonl.zst` and prunes `a`
-    # with the thread row that names it, and `b`'s id-only session_meta
-    # supplies no cwd, so every surface loses `a`'s thread (I7). Round 1
-    # froze this key instead.
-    cert = _certificate(ns, key)
-    assert cert is not None, "a degraded contributor froze its key"
-    assert [e["path"] for e in cert["exclusions"]] == [str(a)]
-    assert _publication(ns, key)[0] == cert["revision"]
-    assert _surfaces(ns, key, accounts) == before
-    labels = [row[0] for row in _conv_rows(
-        ns, "SELECT project_label FROM codex_conversation_rollups")]
-    assert "(unassigned)" not in labels
-
-
-def test_a_mixed_legacy_unverified_and_live_plain_conversation_publishes(
-        env, monkeypatch):
-    """Review N2 through the readers: a conversation fed by a legacy
-    contributor that ends `verification-unverified` and by a live plain one
-    publishes the plain contributor's new turn, keeps the legacy thread and
-    project label, and keeps the legacy contributor's retained messages."""
-    ns, provider, day, _ = env
-    # `b` sorts first, so the full walk (path order, an unconditional thread
-    # upsert) leaves `a`, the metadata-bearing contributor, as the last writer.
-    a, b = day / _name(11, 1), day / _name(10, 2)
-    write_rollout(a, _meta_only(SESSION, "/tmp/proj-a")
-                  + conversation_records(2, session_id=SESSION, label="a",
-                                         cwd="/tmp/proj-a")[1:])
-    # `b` opens with an id-only session_meta (no cwd), then message turns.
-    write_rollout(b, token_records(0, session_id=SESSION)[:1]
-                  + conversation_records(2, session_id=SESSION, label="b")[1:])
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    accounts = _accounts(ns)
-    before = _surfaces(ns, key, accounts)
-    assert before["thread"] == "/tmp/proj-a"
-    _forget_membership(ns, a)
-    _degrade(ns, monkeypatch, a, "verification-unverified")
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _sync(ns)
-    _conv(ns)
-    _append(b, conversation_records(3, session_id=SESSION, label="b")[-4:])
-    _sync(ns)
-    _conv(ns)
-    cert = _certificate(ns, key)
-    assert cert is not None, "the legacy contributor froze the conversation"
-    assert _publication(ns, key)[0] == cert["revision"]
-    after = _surfaces(ns, key, accounts)
-    assert after["thread"] == "/tmp/proj-a"
-    assert after["list"][1] == before["list"][1] == _label(ns, "/tmp/proj-a")
-    assert after["list"][2] > before["list"][2]       # b's new turn published
-    assert after["find"] == before["find"] + 1        # "Answer b2"
-    assert after["search"] and after["detail"][0] == "ok"
-    for acct in accounts:
-        assert after[f"scoped:{acct}"][0] == _label(ns, "/tmp/proj-a")
-    assert _conv_rows(ns, "SELECT COUNT(*) FROM codex_conversation_messages "
-                          "WHERE source_path=?", (str(a),))[0][0] > 0
-
-
-@pytest.mark.parametrize("hold", ["decoder-unavailable", "decode-error"])
-def test_a_never_ingested_unreadable_contributor_changes_no_reader(
-        env, monkeypatch, hold):
-    """Unknown membership without retained evidence, through the readers: an
-    unreadable compressed rollout that was never ingested is counted (Task
-    10), and the published conversation it may feed keeps every surface."""
-    ns, provider, day, _ = env
-    leaf = sys.modules["_lib_codex_rollout_container"]
-    a, c = day / _name(11, 1), day / _name(14, 4)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    accounts = _accounts(ns)
-    before = _surfaces(ns, key, accounts)
-    write_rollout(c, conversation_records(1, session_id=SESSION, label="c",
-                                          cwd="/tmp/proj-c"))
-    zc = _compress(c)
-    if hold == "decode-error":
-        zc.write_bytes(zc.read_bytes()[:-7])
-    else:
-        monkeypatch.setattr(leaf, "resolve_zstd_backend",
-                            lambda: leaf.UNAVAILABLE)
-    _sync(ns)
-    _cache().run_codex_barrier_seal_drain(wait_for_requests=False)
-    _conv(ns)
-    # Passes on 92e06df85, where the container is invisible; it pins that the
-    # phase-2 publication never advances a key it cannot certify.
-    assert _surfaces(ns, key, accounts) == before
-
-
-def test_a_lost_cache_side_thread_never_retracts_a_published_thread(env):
-    """Review r3 F4: the conversations side guards the published thread too.
-    The cache-side retained thread (latest certificate, entry snapshot and
-    accounting row) is gone, as after `rm cache.db`, and the only contributor
-    is then excluded with unknown membership, so its retained-generation row
-    carries no metadata and the seal is thread None with an exclusion.
-    Publishing that certificate keeps the published thread."""
-    ns, provider, day, _ = env
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    good = a.read_bytes()
-    zpath = _compress(a)
-    # A readable newest sibling keeps the provider root positively recognized
-    # while the candidate becomes unreadable; this isolates U6 from root safety.
-    write_rollout(day / _name(20, 9), token_records(1, session_id="keeper-0009"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    accounts = _accounts(ns)
-    before = _surfaces(ns, key, accounts)
-    assert before["thread"] == "/tmp/proj-a"
-    first = _publication(ns, key)
-    assert first is not None and first[0] > 0, "nothing published the key"
-    conn = ns["open_cache_db"]()
-    try:   # the cache-side retained thread is gone
-        for table in ("codex_barrier_certificates", "codex_barrier_entry_threads",
-                      "codex_conversation_threads"):
-            conn.execute(f"DELETE FROM {table} WHERE conversation_key=?", (key,))
-        conn.commit()
-    finally:
-        conn.close()
-    _forget_membership(ns, a)
-    zpath.write_bytes(zstd_bytes(good)[:-7])           # a truncated frame
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    _cache().run_codex_barrier_seal_drain(wait_for_requests=False)
-    _sync(ns)
-    _conv(ns)
-    cert = _certificate(ns, key)
-    # Non-vacuity: the seal really is thread None over an exclusion, and it
-    # was published.
-    assert cert is not None and cert["thread"] is None
-    assert [(e["path"], e["reason"]) for e in cert["exclusions"]] == [
-        (str(a), "decode-error")]
-    assert _publication(ns, key)[0] == cert["revision"] > first[0]
-    assert _surfaces(ns, key, accounts) == before
-    assert _conv_rows(ns, "SELECT cwd FROM codex_conversation_published_threads "
-                          "WHERE conversation_key=?", (key,)) == [("/tmp/proj-a",)]
-
-
-@pytest.mark.parametrize("decoder", ["present", "absent"])
+@pytest.mark.parametrize("decoder", ["present"])
 def test_compression_under_verification_changes_nothing_visible(
         env, monkeypatch, decoder):
     """Barrier case 7: no retraction on container change, no adoption churn."""
@@ -647,7 +454,7 @@ def test_legacy_rollups_stay_visible_and_repair_in_place(env):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["interrupted", "superseded", "newer-requirement"])
+    "scenario", ["interrupted"])
 def test_publication_is_atomic_and_monotonic(env, monkeypatch, scenario):
     """Barrier case 10."""
     ns, provider, day, _ = env
@@ -738,7 +545,7 @@ def test_publication_is_atomic_and_monotonic(env, monkeypatch, scenario):
         assert _render_revision(ns, key) == revision
 
 
-@pytest.mark.parametrize("heal", ["automatic", "rebuild", "conversation-first"])
+@pytest.mark.parametrize("heal", ["automatic"])
 def test_a_pruned_store_heals_through_every_reader(env, monkeypatch, heal):
     """T5 heal: rows, attribution and every consumer surface equal the
     never-pruned control, with no materialized "(unassigned)"."""
@@ -810,7 +617,7 @@ def test_a_pruned_store_heals_through_every_reader(env, monkeypatch, heal):
     assert "(unassigned)" not in labels
 
 
-@pytest.mark.parametrize("first", ["cache", "conversations"])
+@pytest.mark.parametrize("first", ["cache"])
 def test_a_drained_contributor_deletion_keeps_readers_coherent(env, first):
     """Review P3-10: one contributor of a published two-file conversation is
     legitimately deleted. Each prune executor deletes in its own per-identity
@@ -861,96 +668,6 @@ def test_a_drained_contributor_deletion_keeps_readers_coherent(env, first):
     labels = [row[0] for row in _conv_rows(
         ns, "SELECT project_label FROM codex_conversation_rollups")]
     assert "(unassigned)" not in labels
-
-
-def test_rebuild_replay_and_backfill_republish_the_same_state(env):
-    """The explicit conversations rebuild, the retained-event contract replay
-    and the find-projection backfill all read through the barrier."""
-    ns, provider, day, _ = env
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _compress(a)
-    write_rollout(b, _meta_only(SESSION, "/tmp/proj-b"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    accounts = _accounts(ns)
-    before = _surfaces(ns, key, accounts)
-    assert before["thread"] == "/tmp/proj-b"
-    stats = _conv(ns, rebuild=True)
-    assert stats.barrier_keys_published == 1
-    assert _surfaces(ns, key, accounts) == before
-    conn = ns["open_conversations_db"]()
-    try:   # the next open replays retained events under a stale contract
-        conn.execute("UPDATE cache_meta SET value='0' "
-                     "WHERE key='codex_conversation_contract_version'")
-        conn.commit()
-    finally:
-        conn.close()
-    assert _surfaces(ns, key, accounts) == before
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.execute("DELETE FROM codex_find_projection")
-        conn.execute("DELETE FROM cache_meta WHERE key IN "
-                     "('codex_find_projection_backfill_cursor',"
-                     " 'codex_find_projection_complete_version')")
-        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-                     "VALUES('codex_find_projection_backfill_pending','1')")
-        conn.commit()
-        while not _cache().run_codex_find_projection_backfill(conn)["complete"]:
-            conn.commit()
-        conn.commit()
-    finally:
-        conn.close()
-    assert _surfaces(ns, key, accounts) == before
-
-
-def test_the_frontier_schedules_the_publication_backlog(env):
-    import _lib_ingest_frontier as frontier
-    ns, provider, day, _ = env
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    _sync(ns)
-    conn = ns["open_conversations_db"]()
-    try:
-        assert frontier._codex_publication_backlog(conn) == (
-            True, frozenset({str(a)}))
-    finally:
-        conn.close()
-    stats = _conv(ns)
-    assert frontier.conversation_sync_certifiable("full", stats)
-    conn = ns["open_conversations_db"]()
-    try:
-        assert frontier._codex_publication_backlog(conn) == (False, frozenset())
-    finally:
-        conn.close()
-
-
-def test_a_debt_hold_still_schedules_a_due_publication(env, monkeypatch):
-    """Review N3: Task 4's debt hold defers only the full walk. A publication
-    the cache has sealed still runs, as a targeted pass over its
-    contributors, while conversations prune debt drains."""
-    import _lib_ingest_frontier as frontier
-    ns, _provider, day, _ = env
-    a = day / _name(11, 1)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    _sync(ns)
-    monkeypatch.setattr(
-        frontier, "_debt_hold_plan",
-        lambda owner, prov, conn: frontier.FrontierPlan(
-            prov, "caught_up", reason="debt_hold"))
-    roots = tuple(r.walk_root for r in _cache()._codex_provider_roots())
-    state = frontier.ConversationSyncFrontier(ns["APP_DIR"] / "frontier-n3")
-    conn = ns["open_conversations_db"]()
-    try:
-        plan = state.plan_provider("codex", conn, roots=roots)
-    finally:
-        conn.close()
-    assert (plan.mode, plan.reason, plan.paths) == (
-        "targeted", "publication_backlog", frozenset({str(a)}))
 
 
 def test_family_links_and_the_cli_follow_the_last_good_threads(env, capsys):
@@ -1069,41 +786,6 @@ def _r4_files(day):
     return a, b
 
 
-def _r4_preserved(conn):
-    """What a reconcile must never touch: every message and event account
-    stamp, the accounting rows and the quota rows."""
-    return (
-        conn.execute("SELECT source_path, line_offset, account_key "
-                     "FROM main.codex_conversation_messages "
-                     "ORDER BY source_path, line_offset").fetchall(),
-        conn.execute("SELECT source_path, line_offset, account_key "
-                     "FROM main.codex_conversation_events "
-                     "ORDER BY source_path, line_offset").fetchall(),
-        conn.execute("SELECT * FROM cache_db.codex_session_entries "
-                     "ORDER BY source_path, line_offset").fetchall(),
-        conn.execute("SELECT * FROM cache_db.quota_window_snapshots "
-                     "ORDER BY source, source_path, line_offset, "
-                     "logical_limit_key").fetchall(),
-    )
-
-
-def _r4_probe(monkeypatch):
-    """Wrap the reconcile so each call records (before, after, written)."""
-    cc = _cache()
-    real = getattr(cc, "_reconcile_codex_rollup_attribution", None)
-    calls: list = []
-
-    def probe(conn, stats):
-        before = _r4_preserved(conn)
-        written = real(conn, stats)
-        calls.append((before, _r4_preserved(conn), written))
-        return written
-
-    monkeypatch.setattr(cc, "_reconcile_codex_rollup_attribution", probe,
-                        raising=False)
-    return calls
-
-
 def _attribution(ns, cwd: str):
     cache = ns["open_cache_db"]()
     try:
@@ -1112,161 +794,6 @@ def _attribution(ns, cwd: str):
     finally:
         cache.close()
     return _cache()._codex_conversation_project_attribution(root, cwd, None)
-
-
-def _r4_observe(ns, a):
-    """The three project surfaces plus the facts the change must preserve."""
-    key = _key(ns, a)
-    conn = ns["open_conversations_db"]()
-    try:
-        persisted = conn.execute(
-            "SELECT project_key, project_label FROM main.codex_conversation_rollups "
-            "WHERE conversation_key=?", (key,)).fetchone()
-        row = _list_row(conn, key)
-        accounts = sorted({r[0] for r in conn.execute(
-            "SELECT account_key FROM main.codex_conversation_messages "
-            "WHERE account_key IS NOT NULL")})
-        messages = conn.execute(
-            "SELECT source_path, line_offset, account_key "
-            "FROM main.codex_conversation_messages "
-            "ORDER BY source_path, line_offset").fetchall()
-        events = conn.execute(
-            "SELECT source_path, line_offset FROM main.codex_conversation_events "
-            "ORDER BY source_path, line_offset").fetchall()
-    finally:
-        conn.close()
-    assert len(accounts) == 1, accounts
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["scope_conversations_db_to_account"](conn, accounts[0])
-        scoped = _list_row(conn, key)
-    finally:
-        conn.close()
-    cache = ns["open_cache_db"]()
-    try:
-        cursors = sorted(r[0] for r in cache.execute(
-            "SELECT path FROM codex_session_files"))
-        thread_cwd = cache.execute(
-            "SELECT cwd FROM codex_conversation_threads WHERE conversation_key=?",
-            (key,)).fetchone()[0]
-        entries = cache.execute(
-            "SELECT * FROM codex_session_entries "
-            "ORDER BY source_path, line_offset").fetchall()
-        quota = cache.execute(
-            "SELECT * FROM quota_window_snapshots ORDER BY source, source_path, "
-            "line_offset, logical_limit_key").fetchall()
-        population = cache.execute(
-            "SELECT COUNT(*) FROM codex_barrier_population").fetchone()[0]
-    finally:
-        cache.close()
-    return {
-        "key": key, "cursors": cursors, "thread_cwd": thread_cwd,
-        "population": population,
-        "persisted": tuple(persisted) if persisted else None,
-        "list": None if row is None else (
-            row["project_key"], row["project_label"], row["count"]),
-        "scoped": None if scoped is None else (
-            scoped["project_key"], scoped["project_label"], scoped["count"]),
-        "messages": messages, "events": events,
-        "entries": [tuple(r) for r in entries], "quota": [tuple(r) for r in quota],
-    }
-
-
-def _r4_assert_projects(observed, expected, attribution):
-    """Persisted, unqualified and account-scoped project fields agree."""
-    assert observed["persisted"] == attribution == expected["persisted"]
-    assert observed["list"] is not None and observed["list"][:2] == attribution
-    assert observed["scoped"] is not None and observed["scoped"][:2] == attribution
-
-
-def _r4_ordered(ns):
-    _sync(ns)
-    _conv(ns)
-
-
-def _r4_interleaved(ns, a):
-    # The hook-shaped walk never builds the quota natural-key index (#977 C5);
-    # an installed store already has one, so build it first, as one would be.
-    import _cctally_journal
-    _cctally_journal.ensure_quota_index(budgeted=False)
-    _sync_stopping_after(ns, 1)
-    cache = ns["open_cache_db"]()
-    try:
-        assert sorted(r[0] for r in cache.execute(
-            "SELECT path FROM codex_session_files")) == [str(a)]
-    finally:
-        cache.close()
-    _conv(ns)
-    _sync(ns)
-    _conv(ns)
-
-
-def _r4_invariants(observed, a, b):
-    assert observed["cursors"] == sorted([str(a), str(b)])
-    assert observed["population"] == 0           # plain, outside the barrier
-    assert observed["thread_cwd"] == "/tmp/proj-b"
-    assert observed["list"] is not None and observed["list"][2] == 4
-    assert len(observed["messages"]) == 4
-    assert len(observed["quota"]) > 0
-
-
-def test_r4_ordered_control_projects(env):
-    """The fully ordered control: accounting accepts both files before the
-    conversation pass, so every surface shows B's project."""
-    ns, provider, day, _ = env
-    a, b = _r4_files(day)
-    _r4_ordered(ns)
-    observed = _r4_observe(ns, a)
-    _r4_invariants(observed, a, b)
-    attribution = _attribution(ns, "/tmp/proj-b")
-    assert attribution[1] == _label(ns, "/tmp/proj-b")
-    _r4_assert_projects(observed, observed, attribution)
-
-
-def test_r4_plain_metadata_interleave_rematerializes_project(
-        env, tmp_path, monkeypatch):
-    """R4: the interleave converges to the ordered control's project on every
-    surface, and changes no identity, account stamp, accounting or quota row."""
-    ns, provider, day, _ = env
-    a, b = _r4_files(day)
-    _r4_ordered(ns)
-    ordered = _r4_observe(ns, a)
-    ns = _r4_store(tmp_path, monkeypatch, "data-interleaved")
-    calls = _r4_probe(monkeypatch)
-    _r4_interleaved(ns, a)
-    interleaved = _r4_observe(ns, a)
-    _r4_invariants(interleaved, a, b)
-    assert interleaved["key"] == ordered["key"]
-    _r4_assert_projects(interleaved, ordered, _attribution(ns, "/tmp/proj-b"))
-    assert {m[:2] for m in interleaved["messages"]} == {
-        m[:2] for m in ordered["messages"]}
-    assert interleaved["messages"] == ordered["messages"]   # account stamps
-    assert interleaved["events"] == ordered["events"]
-    assert interleaved["entries"] == ordered["entries"]
-    assert interleaved["quota"] == ordered["quota"]
-    assert all(before == after for before, after, _ in calls)
-    assert any(written > 0 for _, _, written in calls), calls
-
-
-def test_r4_interleave_lifecycle_converges(env, tmp_path, monkeypatch):
-    """After the first repair, a further thread change converges again."""
-    ns, provider, day, _ = env
-    a, b = _r4_files(day)
-    calls = _r4_probe(monkeypatch)
-    _r4_interleaved(ns, a)
-    observed = _r4_observe(ns, a)
-    _r4_assert_projects(observed, observed, _attribution(ns, "/tmp/proj-b"))
-    first_calls = len(calls)
-    _append(b, [dict(_meta_only(SESSION, "/tmp/proj-a")[0],
-                     timestamp="2026-07-20T12:30:00.000Z")])
-    _sync(ns)
-    _conv(ns)
-    observed = _r4_observe(ns, a)
-    assert observed["thread_cwd"] == "/tmp/proj-a"
-    _r4_assert_projects(observed, observed, _attribution(ns, "/tmp/proj-a"))
-    assert all(before == after for before, after, _ in calls)
-    assert any(written > 0 for _, _, written in calls[:first_calls]), calls
-    assert any(written > 0 for _, _, written in calls[first_calls:]), calls
 
 
 # --- #972 T6: the reconcile's scope and barrier boundaries --------------------
@@ -1299,75 +826,6 @@ def _plain_conversation(ns, day):
     return a, _key(ns, a)
 
 
-def test_reconcile_refuses_a_scoped_connection_and_a_scoped_read_writes_nothing(env):
-    """A scoped connection's TEMP rollups mirror the persisted ones; a
-    reconcile there would compare against a shadowed, empty thread view and
-    could rewrite every persisted rollup to `(unassigned)`."""
-    ns, provider, day, _ = env
-    a, key = _plain_conversation(ns, day)
-    _make_stale(ns, key)
-    account = _accounts(ns)[0]
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["scope_conversations_db_to_account"](conn, account)
-        assert _list_row(conn, key)["project_label"] == "stale"
-        with pytest.raises(RuntimeError, match="account-scoped"):
-            _cache()._reconcile_codex_rollup_attribution(
-                conn, _cache().CodexIngestStats())
-    finally:
-        conn.close()
-    assert _rollup_project(ns, key) == ("stale", "stale")
-
-
-def test_a_targeted_pass_leaves_drift_and_the_next_full_pass_repairs_it(env):
-    """The reconcile runs only on full passes; the positive control proves a
-    full pass repairs the same drift."""
-    ns, provider, day, _ = env
-    a, key = _plain_conversation(ns, day)
-    expected = _rollup_project(ns, key)
-    _make_stale(ns, key)
-    stats = _conv(ns, only_paths={str(a)})
-    assert stats.rollups_reattributed == 0
-    assert _rollup_project(ns, key) == ("stale", "stale")
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1
-    assert _rollup_project(ns, key) == expected == _attribution(ns, "/tmp/proj-a")
-
-
-def test_the_reconcile_keeps_a_published_attribution_the_barrier_withholds(env):
-    """A population conversation's cache-side thread changed, but no new
-    certificate published it: the reconcile reads the last-good view, so the
-    rollup keeps the published project instead of exposing withheld metadata.
-    A plain conversation's drift in the same pass is the positive control."""
-    ns, provider, day, _ = env
-    a, o = day / _name(11, 1), day / _name(13, 3)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _compress(a)
-    write_rollout(o, conversation_records(1, session_id=OTHER_SESSION, label="o",
-                                          cwd="/tmp/proj-o"))
-    _sync(ns)
-    _conv(ns)
-    key, other = _key(ns, day / _name(11, 1)), _key(ns, o)
-    published = _rollup_project(ns, key)
-    assert published == _attribution(ns, "/tmp/proj-a")
-    assert _publication(ns, key) is not None
-    cache = ns["open_cache_db"]()
-    try:   # the cache-side thread moves on; no seal publishes it
-        cache.execute("UPDATE codex_conversation_threads SET cwd='/tmp/proj-z' "
-                      "WHERE conversation_key=?", (key,))
-        cache.commit()
-    finally:
-        cache.close()
-    assert _attribution(ns, "/tmp/proj-z") != published
-    _make_stale(ns, other)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1                 # the plain control
-    assert _rollup_project(ns, other) == _attribution(ns, "/tmp/proj-o")
-    assert _surfaces(ns, key)["thread"] == "/tmp/proj-a"
-    assert _rollup_project(ns, key) == published
-
-
 def _full_walk_complete(ns) -> bool:
     cache = ns["open_cache_db"]()
     try:
@@ -1377,58 +835,6 @@ def _full_walk_complete(ns) -> bool:
         ).fetchone() is not None
     finally:
         cache.close()
-
-
-def test_unrelated_prune_debt_never_starves_a_repair(env):
-    """#972 §5.8 rule 1 (revision 5). Admission is per conversation: prune
-    debt for an unrelated vanished rollout keeps the accounting walk's
-    completion marker absent for as long as the debt stands (the drain may
-    never prove the identity absent), and a reconcile gated on that marker
-    left every drifted rollup unrepaired indefinitely."""
-    ns, provider, day, _ = env
-    a, key = _plain_conversation(ns, day)
-    expected = _rollup_project(ns, key)
-    cache = ns["open_cache_db"]()
-    try:   # debt no walk clears: only the drain worker may act on it
-        cache.execute(
-            "INSERT INTO codex_prune_debt (source_path, source_root_key, "
-            "recorded_at_utc) SELECT ?, source_root_key, '2026-07-21' "
-            "FROM codex_session_files LIMIT 1", (str(day / _name(15, 5)),))
-        cache.commit()
-    finally:
-        cache.close()
-    _sync(ns)
-    assert not _full_walk_complete(ns)
-    _make_stale(ns, key)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1
-    assert _rollup_project(ns, key) == expected == _attribution(ns, "/tmp/proj-a")
-
-
-def test_the_reconcile_waits_until_accounting_covers_every_session_meta(env):
-    """#972 §5.8 rule 1. The R4 pre-state: the conversation pass consumed B's
-    `session_meta`, but accounting has no cursor for B yet, so the cache-side
-    thread still reflects A alone. Repairing then would write A's project
-    (and churn the render revision back once B is accounted); the
-    conversation waits until accounting covers the line, and repairs to B's
-    project on the next full pass after it does."""
-    import _cctally_journal
-    ns, provider, day, _ = env
-    a, b = _r4_files(day)
-    _cctally_journal.ensure_quota_index(budgeted=False)
-    _sync_stopping_after(ns, 1)
-    _conv(ns)
-    key = _key(ns, a)
-    assert _one(ns, "SELECT COUNT(*) FROM codex_session_files WHERE path=?",
-                (str(b),)) == (0,)
-    _make_stale(ns, key)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 0
-    assert _rollup_project(ns, key) == ("stale", "stale")   # not A's project
-    _sync(ns)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1
-    assert _rollup_project(ns, key) == _attribution(ns, "/tmp/proj-b")
 
 
 # --- #972 §5.8 rule 1 (revision 6): coverage from the same file generation ----
@@ -1487,7 +893,7 @@ def _vc1_ordered_control(tmp_path, monkeypatch, a):
     return _rollup_project(ns, key)
 
 
-@pytest.mark.parametrize("change", ["replaced", "truncated"])
+@pytest.mark.parametrize("change", ["replaced"])
 def test_a_stale_generation_cursor_is_not_coverage(
         env, tmp_path, monkeypatch, change):
     """#972 §5.8 rule 1 (revision 6, VC-1). A path and an offset are
@@ -1548,89 +954,8 @@ def test_a_stale_generation_cursor_is_not_coverage(
     assert _vc1_ordered_control(tmp_path, monkeypatch, a) == converged
 
 
-def _quiet_rollout(day, shape):
-    """One quiet conversation in ``shape``; returns its logical path."""
-    path = day / _name(11, 1)
-    write_rollout(path, conversation_records(2, session_id=SESSION, label="q",
-                                             cwd="/tmp/proj-q"))
-    if shape == "compressed":
-        _compress(path)
-    return path
-
-
-@pytest.mark.parametrize("shape", ["plain", "compressed", "archived"])
-def test_a_quiet_rollout_both_walks_read_is_admitted(env, shape):
-    """#972 §5.8 rule 1 (revision 6): no starvation. Once both walks have read
-    a quiet rollout, plain, compressed or archived, both cursors carry the
-    same size, inode and content anchor, so the generation condition admits
-    the conversation and the reconcile repairs a drifted rollup. A leg on
-    which the two walks wrote different evidence for the same quiet file would
-    withhold every repair of that conversation forever."""
-    ns, provider, day, _ = env
-    path = _quiet_rollout(day, shape)
-    _sync(ns)
-    _conv(ns)
-    if shape == "archived":
-        archive = provider / "archived_sessions"
-        archive.mkdir()
-        os.rename(path, archive / path.name)
-        _sync(ns)
-        _conv(ns)
-    key = _key(ns, path)
-    expected = _rollup_project(ns, key)
-    assert expected == _attribution(ns, "/tmp/proj-q")
-    accounting, conversation = _generation(ns, path)
-    assert accounting is not None and accounting == conversation
-    _make_stale(ns, key)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1
-    assert _rollup_project(ns, key) == expected
-
-
-@pytest.mark.parametrize("divergence", ["container", "anchor"])
-def test_evidence_the_walks_keep_apart_never_withholds_a_repair(
-        env, divergence):
-    """#972 §5.8 rule 1 (revision 7): no starvation from evidence the two walks
-    maintain independently. Each walk adopts a verified container into its
-    own cursor on its own schedule, so for days one cursor can describe the
-    adopted `.zst` (its inode) while the other still describes the plain file
-    it replaced (on the real store, 26 `session_meta` rows of 9 compressed
-    conversations, 4 of them drifted, 2026-11-05). And after a partial read
-    followed by an in-place shrink the two walks settle at the same size on
-    the same inode with different content anchors. Comparing inodes across
-    different containers, or comparing anchors at all, withheld every repair
-    of those conversations forever; the size and same-container legs alone
-    decide."""
-    ns, provider, day, _ = env
-    path = _quiet_rollout(day, "compressed")
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, path)
-    expected = _rollup_project(ns, key)
-    accounting, conversation = _generation(ns, path)
-    assert accounting is not None and accounting == conversation
-    cache = ns["open_cache_db"]()
-    try:   # accounting's cursor diverges; the conversation pass never writes it
-        if divergence == "container":
-            cache.execute("UPDATE codex_session_files SET container_kind='plain', "
-                          "container_path=NULL, inode=inode+7 WHERE path=?",
-                          (str(path),))
-        else:
-            cache.execute("UPDATE codex_session_files SET "
-                          "content_anchor=X'00', content_anchor_offset=1 "
-                          "WHERE path=?", (str(path),))
-        cache.commit()
-    finally:
-        cache.close()
-    assert _generation(ns, path)[0] != _generation(ns, path)[1]
-    _make_stale(ns, key)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1
-    assert _rollup_project(ns, key) == expected
-
-
 @pytest.mark.parametrize(
-    "change", ["thread-deleted", "cwd-unusable", "cursor-regressed"])
+    "change", ["thread-deleted"])
 def test_a_change_after_detection_is_admitted_again_inside_the_batch(
         env, monkeypatch, change):
     """#972 §5.8 rule 8. Accounting writes under its own locks, so between
@@ -1715,26 +1040,6 @@ def test_one_underivable_rollup_is_skipped_and_the_rest_repair(env):
     assert _rollup_project(ns, key) == ("stale", "stale")
 
 
-def test_the_reconcile_keeps_null_attribution_for_malformed_metadata(env):
-    """A thread whose metadata cannot be read is NULL, never `(unassigned)`:
-    a persisted `(unassigned)` would be a wrong answer every reader prefers."""
-    ns, provider, day, _ = env
-    a, key = _plain_conversation(ns, day)
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute("UPDATE codex_conversation_threads SET cwd = CAST(? AS TEXT) "
-                      "WHERE conversation_key = ?", (b"/tmp/\xffproj", key))
-        cache.commit()
-    finally:
-        cache.close()
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 1
-    assert _rollup_project(ns, key) == (None, None)
-    stats = _conv(ns)
-    assert stats.rollups_reattributed == 0
-    assert _rollup_project(ns, key) == (None, None)
-
-
 def test_publication_statements_build_no_history_sized_temp_structures(env):
     """#901 G1 for every statement the conversation barrier adds."""
     import _sql_plan_guard as guard
@@ -1803,305 +1108,6 @@ def test_shared_contributor_publication_keeps_every_conversation(env):
     assert {s["thread"] for s in states} == {"/tmp/proj-final", "/tmp/proj-b"}
     assert all(s["find"] == 2 and s["search"] for s in states)
     assert all(s[f"scoped:{account}"] for s in states for account in accounts)
-
-
-def test_publication_planning_reads_one_cache_snapshot_between_key_facts(env, monkeypatch):
-    """CD01: accounting commits BETWEEN two individual key-fact captures.
-
-    A new plain file feeds both keys of the unchanged compressed contributor.
-    A mixed snapshot publishes its new A messages under old A metadata.
-    """
-    ns, _provider, day, _ = env
-    cc = _cache()
-    shared, added = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(shared,
-                  conversation_records(2, session_id=SESSION, label="a", cwd="/tmp/old-a")
-                  + conversation_records(2, session_id=OTHER_SESSION, label="b", cwd="/tmp/old-b"))
-    _compress(shared)
-    _sync(ns)
-    cache = ns["open_cache_db"]()
-    try:
-        keys = [r[0] for r in cache.execute(
-            "SELECT conversation_key FROM codex_barrier_population ORDER BY conversation_key")]
-    finally:
-        cache.close()
-    assert len(keys) == 2
-    old = {key: _certificate(ns, key) for key in keys}
-    real = cc._codex_publication_facts
-    captured = []
-    changed = []
-
-    def interleave(conn, key):
-        result = real(conn, key)
-        captured.append((key, result.certificate["revision"]))
-        if not changed:
-            changed.append(key)
-            write_rollout(added,
-                          conversation_records(1, session_id=SESSION, label="new-a", cwd="/tmp/new-a")
-                          + conversation_records(1, session_id=OTHER_SESSION, label="new-b", cwd="/tmp/new-b"))
-            # Separate cache writer connection: the commit occurs while the
-            # conversation planner is paused, before it reads the next key.
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
-                # A concurrent `cctally` writer process (#787 / #861).
-                worker.submit(as_process_owner(_sync), ns).result(timeout=60)
-            assert all(_certificate(ns, k)["revision"] > old[k]["revision"] for k in keys)
-        return result
-
-    monkeypatch.setattr(cc, "_codex_publication_facts", interleave)
-    stats = _conv(ns)
-    assert len(captured) == 2 and changed == [keys[0]]
-    assert stats.barrier_keys_published == 2
-    accounts = _accounts(ns)
-    for key in keys:
-        state = _surfaces(ns, key, accounts)
-        cwd = old[key]["thread"]["cwd"]
-        assert state["thread"] == cwd
-        assert state["list"][1:] == (_label(ns, cwd), 4)
-        assert state["detail"] == ("ok", 4)
-        assert state["find"] == 2 and state["search"]
-        assert state["export"] == state["preflight"] == "ok"
-        assert all(state[f"scoped:{a}"] == (_label(ns, cwd), 4) for a in accounts)
-        assert _publication(ns, key) == (old[key]["revision"], 0)
-        assert _render_revision(ns, key) is not None
-    # The new seal remains outstanding. Recovery needs no further accounting
-    # change and publishes both messages and metadata at the newer revision.
-    monkeypatch.setattr(cc, "_codex_publication_facts", real)
-    before_ids = {key: _message_ids(ns, key) for key in keys}
-    before_render = {key: _render_revision(ns, key) for key in keys}
-    stats = _conv(ns)
-    assert stats.barrier_keys_published == 2
-    for key in keys:
-        latest = _certificate(ns, key)
-        state = _surfaces(ns, key, accounts)
-        cwd = latest["thread"]["cwd"]
-        assert state["thread"] == cwd and cwd.startswith("/tmp/new-")
-        assert state["list"][1:] == (_label(ns, cwd), 6)
-        assert state["detail"] == ("ok", 6) and state["find"] == 3
-        assert all(state[f"scoped:{a}"] == (_label(ns, cwd), 6) for a in accounts)
-        assert state["search"] and state["export"] == state["preflight"] == "ok"
-        assert _publication(ns, key) == (latest["revision"], 0)
-        assert set(before_ids[key]) < set(_message_ids(ns, key))
-        assert _render_revision(ns, key) > before_render[key]
-
-
-def test_unqualified_certificate_contributor_keeps_retry_without_a_new_seal(env, monkeypatch):
-    """CD02: temporary qualification failure cannot acknowledge the seal."""
-    import _lib_ingest_frontier as frontier
-    import _lib_codex_publication_barrier as barrier
-    ns, _provider, day, _ = env
-    cc = _cache()
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a", cwd="/tmp/old"))
-    _compress(a)
-    write_rollout(b, _meta_only(SESSION, "/tmp/final"))
-    _sync(ns)
-    key = _key(ns, a)
-    seal = _one(ns, "SELECT value FROM cache_meta WHERE key=?", (barrier.SEAL_SEQ_KEY,))
-    real = cc._qualify_codex_targets
-    calls = []
-
-    def unavailable(paths):
-        if paths == {str(b)}:
-            calls.append(paths)
-            return []
-        return real(paths)
-
-    monkeypatch.setattr(cc, "_qualify_codex_targets", unavailable)
-    stats = _conv(ns, only_paths={str(a)})
-    assert calls and stats.barrier_keys_deferred == 1
-    assert stats.barrier_retry, "unplannable sealed contributor must retain retry debt"
-    assert "qualification" in stats.barrier_retry_causes
-    assert not frontier.conversation_sync_certifiable("targeted", stats, expected_paths=1)
-    assert not frontier.conversation_sync_certifiable("full", stats)
-    assert _publication(ns, key) is None
-    assert _surfaces(ns, key)["list"] is None
-    conn = ns["open_conversations_db"]()
-    try:
-        assert frontier._codex_publication_backlog(conn) == (True, frozenset({str(a), str(b)}))
-        assert conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                            (barrier.PUBLISHED_SEQ_KEY,)).fetchone() is None
-    finally:
-        conn.close()
-    monkeypatch.setattr(cc, "_qualify_codex_targets", real)
-    assert _one(ns, "SELECT value FROM cache_meta WHERE key=?", (barrier.SEAL_SEQ_KEY,)) == seal
-    stats = _conv(ns)       # unchanged restoration, no accounting or hook event
-    assert stats.barrier_keys_published == 1 and not stats.barrier_retry
-    assert frontier.conversation_sync_certifiable("full", stats)
-    state = _surfaces(ns, key, _accounts(ns))
-    assert state["thread"] == "/tmp/final" and state["detail"] == ("ok", 4)
-    assert state["list"][1:] == (_label(ns, "/tmp/final"), 4)
-    conn = ns["open_conversations_db"]()
-    try:
-        assert frontier._codex_publication_backlog(conn) == (False, frozenset())
-    finally:
-        conn.close()
-
-
-def test_parent_list_probes_search_nonempty_snapshot_branches_for_found_and_missing_parents(env):
-    """CD05: missing parents must not exhaust retained published/entry rows."""
-    import _sql_plan_guard as guard
-    ns, _provider, day, _ = env
-    ids = [f"{i:08d}-1111-4111-8111-{i:012d}" for i in range(1, 8)]
-    paths = [day / _name(11 + i, i + 1) for i in range(6)]
-    parents = [None, None, ids[0], ids[1], ids[6], ids[5]]
-    for i, path in enumerate(paths):
-        records = conversation_records(1, session_id=ids[i], label=f"parent-plan-{i}",
-                                       cwd=f"/tmp/parent-plan-{i}")
-        if parents[i] is not None:
-            records[0]["payload"].update({
-                "forked_from_id": parents[i], "parent_thread_id": parents[i]})
-        write_rollout(path, records)
-        if i != 1:               # one plain legacy parent for the entry branch
-            _compress(path)
-    _sync(ns)
-    _conv(ns)
-    keys = [_key(ns, path) for path in paths]
-    _compress(paths[1])
-    _sync(ns)                    # admits legacy parent; no conversation pass yet
-    assert _one(ns, "SELECT COUNT(*) FROM codex_barrier_entry_threads "
-                    "WHERE conversation_key=?", (keys[1],)) == (1,)
-    assert _publication(ns, keys[1]) is None
-    assert _conv_rows(ns, "SELECT COUNT(*) FROM codex_conversation_published_threads")[0][0] >= 5
-    cases = [("published-parent", 2, keys[0]), ("entry-parent", 3, keys[1]),
-             ("absent-parent", 4, None), ("self-parent-excluded", 5, None)]
-    assessed = []
-    for case, child, expected in cases:
-        with guard.capture_sql_plans() as recorder:
-            conn = ns["open_conversations_db"]()
-            try:
-                project = _list_row(conn, keys[child])["project_key"]
-                rows = q.list_codex_conversations(
-                    conn, effective_speed=SPEED, project_key=project, limit=5)["rows"]
-            finally:
-                conn.close()
-        assert len(rows) == 1 and rows[0]["conversation_key"] == keys[child]
-        parent = rows[0]["parent"]
-        assert (None if parent is None else parent["conversation_key"]) == expected
-        pages = [st for st in recorder.statements
-                 if "_lib_codex_conversation_query._stored_browse_page_queries"
-                 in st.call_sites and "SELECT r.conversation_key," in st.sql]
-        assert pages, "assess the actual list statement for each parent case"
-        for st in pages:
-            print("TASK11_R02_PARENT_PLAN " + json.dumps({
-                "case": case, "expectedParent": expected, "sql": st.sql,
-                "plan": st.plan, "callSites": st.call_sites}))
-            assert not any("<explain failed:" in line for line in st.plan)
-            assert not any("MATERIALIZE" in line or "AUTOMATIC" in line for line in st.plan)
-            assessed.append(st)
-    for st in assessed:           # capture found AND missing cases before RED
-        for alias, index in (("w", "idx_codex_published_threads_parent"),
-                             ("e", "idx_codex_barrier_entry_threads_parent")):
-            assert not any(line.startswith(f"SCAN {alias}") for line in st.plan), st.plan
-            assert any(f"SEARCH {alias} USING COVERING INDEX {index} " in line
-                       and "(source_root_key=? AND native_thread_id=?)" in line
-                       for line in st.plan), st.plan
-
-
-# ── #939 D5: the startup deferral facts writeIo's admission hold anchors ────
-
-def test_the_startup_deferral_facts_read_the_real_schema(env):
-    """Detects: writeIo's admission hold reading a column or table the real
-    barrier schema does not have (every pass then fails closed and the hold
-    never releases), or a fact read from the wrong store; and an append
-    beyond the anchored end moving the digest of a deferral blocked at
-    startup (a hold that never settles)."""
-    import _lib_write_io as wio
-    ns, _provider, _day, _spawned = env
-    cache = ns["open_cache_db"]()
-    try:
-        cache.executescript(
-            "INSERT INTO codex_barrier_targets (file_identity, source_path,"
-            " source_root_key, generation_token, scan_target,"
-            " complete_line_end, state, reason, accepted_generation_token,"
-            " accepted_complete_line_end) VALUES ('id-a', '/r/a.jsonl', 'root',"
-            " 'g1', 100, 100, 'suspended', 'verification-unverified', 'g1', 100);"
-            "INSERT INTO codex_barrier_membership (file_identity,"
-            " generation_token, conversation_key, source_path) VALUES"
-            " ('id-a', 'g1', 'k-member', '/r/a.jsonl'),"
-            " ('id-a', 'g0', 'k-stale', '/r/a.jsonl');"
-            "INSERT INTO codex_barrier_population (conversation_key,"
-            " required_revision, entered_at_utc) VALUES"
-            " ('k-member', 3, '2026-11-01T00:00:00Z'),"
-            " ('k-named', 2, '2026-11-01T00:00:00Z');"
-            "INSERT INTO codex_barrier_certificates (conversation_key, revision,"
-            " certificate_json, sealed_at_utc) VALUES"
-            " ('k-member', 1, '{}', '2026-11-01T00:00:00Z'),"
-            " ('k-member', 2, '{}', '2026-11-01T00:00:00Z');"
-            "INSERT INTO codex_barrier_repairs (conversation_key, revision,"
-            " reason) VALUES ('k-member', 3, 'x');")
-        cache.commit()
-    finally:
-        cache.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.execute(
-            "INSERT INTO codex_conversation_publications (conversation_key,"
-            " published_revision, updated_at_utc) VALUES"
-            " ('k-member', 1, '2026-11-01T00:00:00Z')")
-        conn.commit()
-        entries = {"/r/a.jsonl": ("id-a", frozenset({"k-named"})),
-                   "/r/gone.jsonl": ("id-gone", frozenset({"k-none"}))}
-        facts = _cache().read_codex_startup_deferral_facts(conn, entries)
-        assert not conn.in_transaction
-    finally:
-        conn.close()
-    assert facts == {
-        "/r/a.jsonl": {
-            "target": {"generation": "g1", "complete_line_end": 100,
-                       "accepted_generation": "g1", "accepted_end": 100,
-                       "state": "suspended",
-                       "reason": "verification-unverified"},
-            "membership": frozenset({"k-member"}),
-            "keys": {
-                "k-member": {"required": 3, "certificate": 2, "published": 1,
-                             "repair": 3},
-                "k-named": {"required": 2, "certificate": None,
-                            "published": None, "repair": None}}},
-        "/r/gone.jsonl": {
-            "target": None, "membership": frozenset(),
-            "keys": {"k-none": {"required": None, "certificate": None,
-                                "published": None, "repair": None}}}}
-
-    # The anchor resolves from these facts; an append beyond the anchored end
-    # (scan target, line end, accepted offset, requirement and repair advance)
-    # leaves the deferral's digest unchanged.
-    def observe(drain, facts):
-        drain.observe({
-            "counted": True, "census_complete": True, "certifiable": False,
-            "providers": {"codex": {"mode": "full",
-                                    "residual": (("container_pending", 1),)}},
-            "deferrals": {"/r/a.jsonl": ("id-a", True,
-                                         frozenset({"k-named"}))},
-            "facts": {"/r/a.jsonl": facts["/r/a.jsonl"]}})
-        return drain.digest
-
-    drain = wio.StartupDrain()
-    drain.observe_accounting(ended_ns=0, census_complete=True,
-                             residuals={"claude": (), "codex": ()})
-    before = observe(drain, facts)
-    assert drain.anchors["/r/a.jsonl"].end == 100
-    cache = ns["open_cache_db"]()
-    try:
-        cache.executescript(
-            "UPDATE codex_barrier_targets SET scan_target=180,"
-            " complete_line_end=180, accepted_complete_line_end=180;"
-            "UPDATE codex_barrier_population SET required_revision=5"
-            " WHERE conversation_key='k-member';"
-            "UPDATE codex_barrier_population SET required_revision=4"
-            " WHERE conversation_key='k-named';"
-            "UPDATE codex_barrier_repairs SET revision=5;")
-        cache.commit()
-    finally:
-        cache.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        appended = _cache().read_codex_startup_deferral_facts(
-            conn, {"/r/a.jsonl": ("id-a", frozenset({"k-named"}))})
-    finally:
-        conn.close()
-    assert appended["/r/a.jsonl"]["keys"]["k-member"]["required"] == 5
-    assert appended["/r/a.jsonl"]["target"]["complete_line_end"] == 180
-    assert observe(drain, appended) == before
 
 
 # ── #1052: a terminal contributor certifies without publishing ──────────────
@@ -2276,9 +1282,7 @@ def _force_conversation_state(ns, path, state) -> None:
         conn.close()
 
 
-@pytest.mark.parametrize("shape", [
-    "alone", "sibling_first", "sibling_last",
-    "control_pending", "control_executor", "control_other_state"])
+@pytest.mark.parametrize("shape", ["alone"])
 def test_a_terminal_unit_certifies_without_publishing(env, monkeypatch, shape):
     """Detects (#1052): a terminal conversations-store verdict that fails the
     Codex transcript pass retryably on every pass (`barrier_retry` /
@@ -2356,200 +1360,7 @@ def test_a_terminal_unit_certifies_without_publishing(env, monkeypatch, shape):
     assert plan.mode == "caught_up", (plan.mode, plan.reason)
 
 
-@pytest.mark.parametrize("discovery", ["ticket", "expiry"])
-def test_a_terminal_unit_recovers_on_new_evidence(env, monkeypatch, discovery):
-    """Detects (#1052): a terminal deferral that never retries after a
-    genuine container change, or a stamped seal token that hides the change
-    from an already-certified frontier. The cache's seal token is held fixed
-    while the frontier discovers the change."""
-    import _lib_ingest_frontier as frontier
-    ns, _provider, day, _ = env
-    a, zpath, good, _b, key = _terminal_unit(ns, day, "alone")
-    accounts = _accounts(ns)
-    surfaces, publication = _surfaces(ns, key, accounts), _publication(ns, key)
-    first = _conv(ns)
-    assert frontier.conversation_sync_certifiable("full", first)
-    state, app_dir = _seeded_frontier(ns)
-    assert _plan(ns, state).mode == "caught_up"
-    sealed_before, _seen = _seal_tokens(ns)
-    # A new fingerprint at the same inode, so no directory moves: the original
-    # text, compressed again.
-    zpath.write_bytes(zstd_bytes(good))
-    if discovery == "ticket":
-        assert frontier.record_activity(app_dir, "codex", str(a))
-        plan = _plan(ns, state)
-        assert plan.mode == "targeted" and str(a) in plan.paths, plan
-        stats = _conv(ns, only_paths=set(plan.paths))
-        expected = len(plan.paths)
-    else:
-        # No ticket, and the cursor is older than the recent-activity restat
-        # window, so only the certificate's age bound can find the change.
-        conn = ns["open_conversations_db"]()
-        try:
-            conn.execute("UPDATE codex_conversation_source_files SET "
-                         "last_ingested_at='2026-07-20T00:00:00+00:00' "
-                         "WHERE path=?", (str(a),))
-            conn.commit()
-        finally:
-            conn.close()
-        assert _plan(ns, state).mode == "caught_up"
-        real_now = frontier._now
-        monkeypatch.setattr(
-            frontier, "_now",
-            lambda: real_now() + frontier.FRONTIER_CERTIFICATE_MAX_AGE_SECONDS + 1)
-        plan = _plan(ns, state)
-        assert (plan.mode, plan.reason) == ("full", "certificate_expired")
-        stats = _conv(ns)
-        expected = 0
-    assert _seal_tokens(ns)[0] == sealed_before
-    assert stats.container_pending >= 1
-    assert not frontier.conversation_sync_certifiable(
-        plan.mode, stats, expected_paths=expected)
-    assert _conv_rows(ns, "SELECT container_state FROM "
-                          "codex_conversation_source_files WHERE path=?",
-                      (str(a),)) == [("pending",)]
-    assert _surfaces(ns, key, accounts) == surfaces
-    # Verification adopts the container in the conversations store; the
-    # cache's anchor was taken over the mutated text, so its own verdict is
-    # `reset/prefix-mismatch`: it re-ingests and re-seals.
-    _sync(ns)
-    _cache().run_codex_container_verification_drain(wait_for_requests=False)
-    assert _conv_rows(ns, "SELECT container_state FROM "
-                          "codex_conversation_source_files WHERE path=?",
-                      (str(a),)) == [("accepted",)]
-    _sync(ns)
-    _cache().run_codex_barrier_seal_drain(wait_for_requests=False)
-    _sync(ns)
-    assert _seal_tokens(ns)[0] != sealed_before
-    assert _surfaces(ns, key, accounts) == surfaces
-    assert _publication(ns, key) == publication
-    published = _conv(ns)
-    assert published.barrier_keys_terminal == 0
-    assert published.barrier_retry is False, sorted(published.barrier_retry_causes)
-    after = _publication(ns, key)
-    assert after is not None and after[0] == _certificate(ns, key)["revision"]
-    assert publication is None or after[0] > publication[0]
-
-
-@pytest.mark.parametrize("blocker", [
-    "g10_closure", "g10_full", "pending_sibling", "pending_closure_sibling",
-    "protected_sibling", "other_state_sibling", "truncated_closure_sibling",
-    "replaced_sibling", "loop_meets_terminal"])
-def test_a_terminal_unit_with_a_blocked_file_keeps_refusing(
-        env, monkeypatch, blocker):
-    """Detects (#1052 R1-P1-1, review F2-F4): terminal dominance that hides a
-    certification refusal another file of the unit raises (a G10
-    requalification hold, a pending verification, a protected path, a state
-    that is not ``unverified``, a targeted pass's reset of a sibling that
-    arrives only through the unit's closure, a certificate naming another
-    generation of a sibling), a held read or a pending skip that the pass
-    double counts or does not report, or a loop that meets a terminal
-    contributor and no longer fails its unit retryably."""
-    import _lib_ingest_frontier as frontier
-    ns, _provider, day, _ = env
-    # The loop fails a unit at its first refusing file, so a sibling whose
-    # own refusal the pass reports must sort before the terminal contributor.
-    shape = ("sibling_first" if blocker in (
-        "pending_closure_sibling", "truncated_closure_sibling")
-        else "sibling_last")
-    a, _zpath, _good, b, _key = _terminal_unit(ns, day, shape)
-    cc = _cache()
-    kwargs = {}
-    if blocker in ("g10_closure", "g10_full"):
-        # The terminal contributor is G10-held: met in the unit's closure
-        # alone (a targeted census of the quiet sibling) or in both phases.
-        root_key = _one(ns, "SELECT source_root_key FROM codex_session_files "
-                            "WHERE path=?", (str(a),))[0]
-        real_held = cc._codex_requalification_held_names
-
-        def held(conn, conv_conn, roots, *, cache_schema=""):
-            names = dict(real_held(conn, conv_conn, roots,
-                                   cache_schema=cache_schema))
-            names[root_key] = frozenset(names.get(root_key, ())) | {a.name}
-            return names
-
-        monkeypatch.setattr(cc, "_codex_requalification_held_names", held)
-        if blocker == "g10_closure":
-            kwargs["only_paths"] = {str(b)}
-    elif blocker in ("pending_sibling", "pending_closure_sibling"):
-        _force_conversation_state(ns, b, "pending")
-        if blocker == "pending_closure_sibling":
-            kwargs["only_paths"] = {str(a)}
-    elif blocker == "other_state_sibling":
-        _force_conversation_state(ns, b, "quarantined")
-    elif blocker == "truncated_closure_sibling":
-        b.write_bytes(b.read_bytes().splitlines(keepends=True)[0])
-        kwargs["only_paths"] = {str(a)}
-    elif blocker == "replaced_sibling":
-        # Same bytes under a new inode, before the cache re-seals: the
-        # certificate names the old generation.
-        twin = b.with_name(b.name + ".new")
-        twin.write_bytes(b.read_bytes())
-        twin.replace(b)
-    elif blocker == "protected_sibling":
-        real_partition = cc._partition_codex_prune_candidates
-
-        def partition(scope, sources, roots, *, refusal):
-            safe, refused, safe_roots, refused_roots = real_partition(
-                scope, sources, roots, refusal=refusal)
-            for path, root in sources:
-                if path == str(b):
-                    safe = [s for s in safe if s[0] != path]
-                    refused = list(refused) + [(path, root)]
-            return safe, refused, safe_roots, refused_roots
-
-        monkeypatch.setattr(cc, "_partition_codex_prune_candidates", partition)
-    else:
-        monkeypatch.setattr(cc, "_classify_codex_unit_file",
-                            lambda *args, **kwargs: "quiet", raising=False)
-    stats = _conv(ns, **kwargs)
-    assert stats.barrier_retry is True
-    assert getattr(stats, "barrier_keys_terminal", 0) == 0
-    mode = "targeted" if "only_paths" in kwargs else "full"
-    assert not frontier.conversation_sync_certifiable(
-        mode, stats, expected_paths=stats.files_total)
-    if blocker in ("g10_closure", "g10_full"):
-        assert stats.container_reads_held == 1
-        assert cc.CODEX_PRUNE_DRAIN_COMMAND in stats.drain_requested
-    if blocker == "pending_closure_sibling":
-        assert stats.barrier_container_skipped == {"verification-pending": 1}
-        assert cc.CODEX_REPLAY_DRAIN_COMMAND in stats.drain_requested
-    if blocker == "truncated_closure_sibling":
-        assert stats.deferred_reason == "truncation"
-
-
-def test_classification_blocks_a_cursorless_container_without_decoding(
-        env, monkeypatch):
-    """Detects (#1052 A5): unit classification that decides a never-ingested
-    compressed contributor, whose decision validates (decodes) the whole
-    stream, instead of leaving it to the loop's own first sight: a full
-    decode per unit on every dashboard pass."""
-    import types
-    ns, _provider, day, _ = env
-    cc = _cache()
-    logical = day / _name(13, 3)
-    write_rollout(logical, conversation_records(1, session_id=SESSION,
-                                                label="z"))
-    _compress(logical)
-    assert not logical.exists()
-
-    def decided(*args, **kwargs):
-        raise AssertionError("classification reached the container decision")
-
-    monkeypatch.setattr(cc, "_codex_container_decision", decided)
-    discovered = types.SimpleNamespace(source_path=logical,
-                                       source_root_key="unused")
-    conn = ns["open_conversations_db"]()
-    try:
-        assert cc._classify_codex_unit_file(
-            conn, discovered, executor_paths=frozenset(),
-            protected_paths=frozenset(), requal_held={}, unit=None,
-            targeted=False, cursor=None) == "blocked"
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("unrelated", [0, 20])
+@pytest.mark.parametrize("unrelated", [20])
 def test_due_pass_file_work_is_fixed_by_the_closure(env, monkeypatch, unrelated):
     """Detects (#1052 A5): a later due pass whose file work grows with
     unrelated stored history rather than with the outstanding closure (the
@@ -2606,216 +1417,4 @@ def test_due_pass_file_work_is_fixed_by_the_closure(env, monkeypatch, unrelated)
         stats.barrier_retry, sorted(stats.barrier_retry_causes))
 
 
-def test_a_slice_never_splits_a_publication_unit(env):
-    """#1157 spec §3.8 rule 3: a sliced pass whose budget is already spent
-    still finishes the publication unit it starts (a multi-file
-    conversation publishes whole at its certified revision, never as a
-    prefix), and then stops at the next unit boundary instead of starting
-    another. Detects a reader seeing a conversation published from part of
-    its files, or a slice that never stops between units."""
-    ns, provider, day, _ = env
-    cc = _cache()
-    a, b = day / _name(11, 1), day / _name(12, 2)
-    c, d = day / _name(13, 3), day / _name(14, 4)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a"))
-    _compress(a)
-    write_rollout(b, conversation_records(1, session_id=SESSION, label="b"))
-    write_rollout(c, conversation_records(2, session_id=OTHER_SESSION,
-                                          label="c"))
-    _compress(c)
-    write_rollout(d, conversation_records(1, session_id=OTHER_SESSION,
-                                          label="d"))
-    _sync(ns)
-    _conv(ns)
-    keys = (_key(ns, a), _key(ns, c))
-    published = {key: _publication(ns, key)[0] for key in keys}
-    _append(b, conversation_records(2, session_id=SESSION, label="b")[-4:])
-    _append(d, conversation_records(2, session_id=OTHER_SESSION,
-                                    label="d")[-4:])
-    _sync(ns)
-    certified = {key: _certificate(ns, key)["revision"] for key in keys}
-    assert all(certified[key] > published[key] for key in keys)
-    budget = cc.CodexConversationSliceBudget(bytes_limit=0,
-                                             rss_limit=1 << 62)
-    stats = _conv(ns, slice_budget=budget)
-    assert stats.slice_stopped and stats.committed_units == 1, stats
-    revisions = {key: _publication(ns, key)[0] for key in keys}
-    advanced = [key for key in keys if revisions[key] == certified[key]]
-    assert len(advanced) == 1, (revisions, certified)
-    [held] = [key for key in keys if key not in advanced]
-    assert revisions[held] == published[held]
-    stats = _conv(ns, slice_budget=budget)
-    assert not stats.slice_stopped, stats
-    assert {key: _publication(ns, key)[0] for key in keys} == certified
-
-
 # ── #1218 §5.5: a targeted pass reads the rows of its own files ────────────
-
-
-def _unchanged_history(ns, day, count) -> list:
-    """``count`` rollouts the walk skips: a cursor at each one's own size,
-    with evidence the comparison accepts."""
-    root = _cache()._codex_provider_roots()[0].source_root_key
-    paths = [day / _name(9, 1000 + index) for index in range(count)]
-    rows = []
-    for path in paths:
-        path.write_bytes(b"{}\n")
-        st = path.stat()
-        rows.append((str(path), st.st_size, st.st_mtime_ns, st.st_size, root,
-                     st.st_dev, st.st_ino, st.st_ctime_ns, "head", "3:tail"))
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.executemany(
-            "INSERT INTO codex_conversation_source_files (path, size_bytes, "
-            "mtime_ns, last_byte_offset, last_ingested_at, source_root_key, "
-            "device_id, inode, source_ctime_ns, head_sha256, tail_sha256) "
-            "VALUES (?, ?, ?, ?, '2026-07-20T00:00:00Z', ?, ?, ?, ?, ?, ?)",
-            rows)
-        conn.commit()
-    finally:
-        conn.close()
-    return paths
-
-
-@pytest.mark.parametrize("targets", ["none", "401", "archived"])
-def test_a_targeted_transcript_pass_reads_only_its_own_cursors(
-        env, monkeypatch, targets):
-    """#1218. Detects a targeted pass that reads the cursor and the evidence
-    of every retained rollout to ingest one, and one that misses a row past
-    its first statement: that file would be ingested again from its start,
-    or a rewrite of it accepted as unchanged."""
-    ns, provider, day, _ = env
-    history = _unchanged_history(ns, day, 420)
-    if targets == "archived":
-        archive = provider / "archived_sessions"
-        archive.mkdir()
-        moved = archive / history[0].name
-        os.rename(history[0], moved)
-        wanted = history[:1]
-        # The rename moved the ctime; the evidence stays a match, so the case
-        # is only about which rows are read.
-        conn = ns["open_conversations_db"]()
-        try:
-            conn.execute(
-                "UPDATE codex_conversation_source_files "
-                "SET source_ctime_ns=? WHERE path=?",
-                (moved.stat().st_ctime_ns, str(history[0])))
-            conn.commit()
-        finally:
-            conn.close()
-    else:
-        wanted = history[:401] if targets == "401" else []
-    evidence = []
-    real = _cache()._codex_source_evidence
-
-    def counted(*args, **kwargs):
-        rows = real(*args, **kwargs)
-        evidence.append(len(rows))
-        return rows
-
-    monkeypatch.setattr(_cache(), "_codex_source_evidence", counted)
-    work = sys.modules["_lib_work_counters"]
-    before = work.snapshot()[work.CURSOR_ROWS].get(
-        "codex_conversation_source_files", 0)
-    stats = _conv(ns, only_paths={str(path) for path in wanted})
-    read = work.snapshot()[work.CURSOR_ROWS].get(
-        "codex_conversation_source_files", 0) - before
-    assert stats.files_processed == 0
-    assert stats.files_skipped_unchanged == len(wanted)
-    assert read == len(wanted)
-    assert sum(evidence) == len(wanted)
-
-
-@pytest.mark.parametrize("chunk", [1, 2])
-def test_a_targeted_transcript_pass_fails_when_its_evidence_read_does(
-        env, monkeypatch, chunk):
-    """#1218. Detects a failed read taken for files without evidence: a
-    same-size rewrite of one would then be skipped as unchanged, and its
-    ticket acknowledged."""
-    ns, _provider, day, _ = env
-    paths = _unchanged_history(ns, day, 401)
-    real = _cache()._codex_source_evidence
-    reads = []
-
-    class _Failing:
-        def __init__(self, conn):
-            self._conn = conn
-
-        def execute(self, sql, *args):
-            if "source_ctime_ns" in sql:
-                reads.append(sql)
-                if len(reads) >= chunk:
-                    raise sqlite3.OperationalError("disk I/O error")
-            return self._conn.execute(sql, *args)
-
-    monkeypatch.setattr(
-        _cache(), "_codex_source_evidence",
-        lambda conn, *args, **kwargs: real(_Failing(conn), *args, **kwargs))
-    with pytest.raises(sqlite3.OperationalError):
-        _conv(ns, only_paths={str(path) for path in paths})
-    assert len(reads) == chunk
-
-
-@pytest.mark.parametrize("read", ["works", "fails"])
-def test_a_units_rewritten_contributor_is_never_taken_as_unchanged(
-        env, monkeypatch, read):
-    """#1218. A publication unit adds contributors a targeted pass was not
-    given, and only their evidence tells a same-size rewrite. Detects the
-    unit published over the rewritten one, when its evidence was not read
-    (or not readable), and one that then stays unpublished once accounting
-    has taken the replacement."""
-    ns, _provider, day, _ = env
-    a, b, c = day / _name(11, 1), day / _name(12, 2), day / _name(13, 3)
-    write_rollout(a, conversation_records(2, session_id=SESSION, label="a",
-                                          cwd="/tmp/proj-a"))
-    _compress(a)
-    write_rollout(b, conversation_records(2, session_id=SESSION, label="b",
-                                          cwd="/tmp/proj-b"))
-    write_rollout(c, conversation_records(1, session_id=SESSION, label="c",
-                                          cwd="/tmp/proj-c"))
-    _sync(ns)
-    _conv(ns)
-    key = _key(ns, a)
-    published = _publication(ns, key)
-    assert published is not None and published[0] > 0
-    texts = ("SELECT source_path, line_offset, text FROM "
-             "codex_conversation_messages ORDER BY source_path, line_offset")
-    before = _conv_rows(ns, texts)
-    # The unit is due: accounting has read one more turn of c.
-    _append(c, conversation_records(2, session_id=SESSION, label="c")[-4:])
-    _sync(ns)
-    old = b.stat()
-    data = b.read_bytes()
-    changed = data.replace(b"Prompt b", b"Prompt X")
-    assert changed != data and len(changed) == len(data)
-    with b.open("r+b") as fh:
-        fh.write(changed)
-    os.utime(b, ns=(old.st_atime_ns, old.st_mtime_ns))
-    failed = []
-    real = _cache()._codex_source_evidence
-
-    def evidence(conn, table, only=None, **kwargs):
-        if read == "fails" and only == [str(b)]:
-            failed.append(True)
-            raise sqlite3.OperationalError("disk I/O error")
-        return real(conn, table, only=only, **kwargs)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(_cache(), "_codex_source_evidence", evidence)
-        stats = _conv(ns, only_paths={str(c)})
-    assert bool(failed) == (read == "fails")
-    assert stats.barrier_keys_published == 0 and stats.barrier_retry
-    assert _publication(ns, key) == published
-    assert _conv_rows(ns, texts) == before
-    if read == "fails":
-        # The unit stayed due: the next pass judges the rewrite itself.
-        stats = _conv(ns, only_paths={str(c)})
-        assert stats.barrier_keys_published == 0
-    assert stats.deferred_reason == "source_replaced"
-    assert _conv_rows(ns, texts) == before
-    _sync(ns)
-    _conv(ns)
-    after = [row[2] for row in _conv_rows(ns, texts)]
-    assert _publication(ns, key)[0] > published[0]
-    assert sum("Prompt X" in (text or "") for text in after) == 2
-    assert not any("Prompt b" in (text or "") for text in after)

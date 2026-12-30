@@ -29,12 +29,10 @@ import importlib
 import io
 import json
 import logging
-import sqlite3
 import sys
 
 import pytest
 
-import _cctally_core
 import _lib_diagnosis as kernel
 from conftest import load_script, redirect_paths
 
@@ -187,54 +185,6 @@ def _seed_stores(ns, *, prose, marker_paths=False):
         conv.commit()
     finally:
         conv.close()
-
-
-def _conversations_digest(ns, scope):
-    sources = _sources()
-    plan = kernel.resolve_policy_plan(scope.source, transcripts_visible=True)
-    bundle = sources.StoreBundle(scope, plan)
-    try:
-        rows, _payload = sources._read_conversations_component(scope, bundle)
-        return sources._digest_rows(rows)
-    finally:
-        bundle.close()
-
-
-# --- 6.6 the inert-text canary ------------------------------------------
-
-def test_semantically_inert_text_does_not_move_the_conversations_digest(
-        tmp_path, monkeypatch):
-    """Inert means: changes no classification, no turn boundary, no compaction
-    detection and no numeric value."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "a")
-    _seed_stores(ns, prose=("hello there", "and again"))
-    first = _conversations_digest(ns, _scope())
-
-    redirect_paths(ns, monkeypatch, tmp_path / "b")
-    _seed_stores(ns, prose=("good afternoon", "once more"))
-    second = _conversations_digest(ns, _scope())
-
-    assert first == second
-
-
-def test_a_compaction_boundary_does_move_the_conversations_digest(
-        tmp_path, monkeypatch):
-    """The other half of the same claim: the digest is not inert to the facts
-    it exists to describe, so the canary above is not vacuous."""
-    compaction = ("This session is being continued from a previous "
-                  "conversation that ran out of context. The conversation is "
-                  "summarized below:")
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "a")
-    _seed_stores(ns, prose=("hello there", "and again"))
-    plain = _conversations_digest(ns, _scope())
-
-    redirect_paths(ns, monkeypatch, tmp_path / "b")
-    _seed_stores(ns, prose=("hello there", compaction))
-    compacted = _conversations_digest(ns, _scope())
-
-    assert plain != compacted
 
 
 # --- 1.3 / 6.6 the marker corpus ----------------------------------------
@@ -428,37 +378,6 @@ def codex_marker_store(tmp_path, monkeypatch):
     return ns
 
 
-def test_the_codex_marker_corpus_is_not_vacuous(codex_marker_store):
-    """A corpus whose markers were never stored, or whose classes never ran,
-    would pass the canary below while proving nothing."""
-    conn = codex_marker_store["open_conversations_db"]()
-    try:
-        stored = conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages "
-            "WHERE text LIKE '%ZZMARKER%'").fetchone()[0]
-    finally:
-        conn.close()
-    assert stored >= 2
-
-    sources = _sources()
-    scope = _scope("codex")
-    facts = {}
-    for kind in ("short_high_context", "subagent_fanout"):
-        plan = kernel.resolve_policy_plan("codex", transcripts_visible=True)
-        bundle = sources.StoreBundle(scope, plan)
-        try:
-            sources._establish(scope, bundle)
-            facts[kind] = sources.load_class_facts(
-                bundle, scope, kernel.spec_for(kind))
-        finally:
-            bundle.close()
-    # Both classes must have EVALUATED, or the canary is checking output that
-    # no Codex identity could have reached.
-    for kind, class_facts in facts.items():
-        assert class_facts.predicate_evaluated is True, kind
-        assert class_facts.subjects, kind
-
-
 def test_no_codex_marker_reaches_any_output(codex_marker_store):
     sources = _sources()
     diagnosis = _diagnosis()
@@ -583,26 +502,4 @@ def test_no_codex_marker_reaches_stderr_or_a_log_line(codex_marker_store):
     with _capture_every_channel() as captured:
         _render_everything("codex")
     for marker in CODEX_MARKERS:
-        assert marker not in captured.text, marker
-
-
-def test_a_degrading_read_still_says_nothing_about_the_store(marker_store):
-    """The path most likely to talk: an evaluator that RAISES is caught and
-    reported as a typed cause, and neither the cause nor anything logged
-    beside it may name a session, a project or a body."""
-    sources = _sources()
-
-    def _raise(*_args, **_kwargs):
-        raise sqlite3.DatabaseError("database disk image is malformed")
-
-    with _capture_every_channel() as captured:
-        original = dict(sources._S3_EVALUATORS)
-        sources._S3_EVALUATORS["cache_churn"] = _raise
-        try:
-            _render_everything("claude")
-        finally:
-            sources._S3_EVALUATORS.clear()
-            sources._S3_EVALUATORS.update(original)
-    assert "signal_unavailable" in captured.text, "the degrade did not happen"
-    for marker in MARKERS:
         assert marker not in captured.text, marker

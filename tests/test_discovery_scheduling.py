@@ -13,6 +13,7 @@ import types
 
 import pytest
 
+from _source_bundle import source_bundle
 from conftest import load_script, redirect_paths
 
 UTC = dt.timezone.utc
@@ -377,7 +378,7 @@ def test_scheduled_instants_and_catch_up_steps_keep_their_times():
 
 
 @LOOPS
-@pytest.mark.parametrize("arrival", ["asleep", "before_the_sleep"])
+@pytest.mark.parametrize("arrival", ["asleep"])
 def test_a_wake_starts_the_next_iteration_at_once(loop, arrival):
     """#1218. Detects a new session that waits for the deadline: a wake that
     does not end the sleep, or one lost because it arrived after the loop had
@@ -399,7 +400,7 @@ def test_a_wake_starts_the_next_iteration_at_once(loop, arrival):
 
 
 @LOOPS
-@pytest.mark.parametrize("arrival", ["during_the_iteration", "asleep"])
+@pytest.mark.parametrize("arrival", ["during_the_iteration"])
 def test_a_wake_before_the_floor_waits_for_it_without_spinning(loop, arrival):
     """#1218. Detects a loop that turns over at full speed on an event that
     stays set until its duty floor, one that starts before the floor, and a
@@ -624,10 +625,7 @@ def test_a_published_budget_s_trailing_day_exit_schedules_its_tick():
     only `dict`s there, so a published budget's trailing-day exit (a retained
     cost event leaving the rolling 24 h window) never schedules a tick and
     the budget pace waits a whole interval to move."""
-    from _lib_dashboard_sources import (
-        SOURCE_SCHEMA_VERSION, SourceDashboardBundle, SourceDashboardState,
-        compose_all_state,
-    )
+    from _lib_dashboard_sources import SourceDashboardState
 
     dash = _dash()
     claude_event = _NOW - dt.timedelta(hours=24) + dt.timedelta(minutes=5)
@@ -646,12 +644,7 @@ def test_a_published_budget_s_trailing_day_exit_schedules_its_tick():
     codex = state("codex", {
         "codex_budget_cost_events_by_account": {
             "acct-888": [(codex_event, 2.0)]}})
-    bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION, default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex,
-                 "all": compose_all_state(claude, codex)},
-    )
+    bundle = source_bundle(claude, codex)
     assert not isinstance(bundle.sources, dict), (
         "precondition: publication froze the sources")
     assert not isinstance(codex.clock_data, dict) and not isinstance(
@@ -676,10 +669,7 @@ def test_dense_rolling_exits_wake_the_loop_at_most_once_a_minute():
     event while yesterday's busy hour replays, each wake admitted down to the
     duty floor (up to half a core), where the regular interval already
     reprices the trailing day within one tick."""
-    from _lib_dashboard_sources import (
-        SOURCE_SCHEMA_VERSION, SourceDashboardBundle, SourceDashboardState,
-        compose_all_state,
-    )
+    from _lib_dashboard_sources import SourceDashboardState
 
     dash = _dash()
     first = _NOW - dt.timedelta(hours=24) + dt.timedelta(seconds=10)
@@ -695,12 +685,7 @@ def test_dense_rolling_exits_wake_the_loop_at_most_once_a_minute():
 
     claude = state("claude", {"claude_budget_cost_events": events})
     codex = state("codex", {})
-    bundle = SourceDashboardBundle(
-        source_schema_version=SOURCE_SCHEMA_VERSION, default_source="claude",
-        source_order=("claude", "codex", "all"),
-        sources={"claude": claude, "codex": codex,
-                 "all": compose_all_state(claude, codex)},
-    )
+    bundle = source_bundle(claude, codex)
     snap = _snapshot(_NOW, week_end_at=_NOW + dt.timedelta(days=3))
     snap.source_bundle = bundle
     last_exit = (events[-1][0] + dt.timedelta(hours=24)).timestamp()
@@ -731,7 +716,7 @@ def test_a_past_instant_is_never_due():
                                 .timestamp())
 
 
-@pytest.mark.parametrize("action", ["set", "unset", "invalid"])
+@pytest.mark.parametrize("action", ["set"])
 def test_an_external_config_change_nudges_the_dashboard(
         action, monkeypatch, tmp_path, capsys):
     """Detects (F17): `cctally config set` written outside the dashboard

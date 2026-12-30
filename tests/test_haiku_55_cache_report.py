@@ -48,14 +48,14 @@ def _close(a, b):
     return abs(a - b) < 1e-12
 
 
-def _trivial_cost(model, usage, mode, cost_usd):
+def _trivial_cost(model, usage, mode, cost_usd, *, request_at):
     return cost_usd if cost_usd is not None else 0.0
 
 
 def _direct(input_tokens):
     return crk._compute_entry_cache_dollars(
         HAIKU, 40_000, 20_000, input_tokens=input_tokens, pricing=TABLE,
-        cache_1h_tokens=20_000, speed=None)
+        cache_1h_tokens=20_000, speed=None, request_at=None)
 
 
 def test_direct_call_selects_from_the_full_prompt():
@@ -74,7 +74,7 @@ def test_input_tokens_is_a_required_keyword():
     with pytest.raises(TypeError):
         crk._compute_entry_cache_dollars(
             HAIKU, 40_000, 20_000, pricing=TABLE, cache_1h_tokens=20_000,
-            speed=None)
+            speed=None, request_at=None)
 
 
 def _flat_entry():

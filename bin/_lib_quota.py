@@ -926,9 +926,15 @@ def _single_identity_history(observations: Iterable[QuotaObservation]) -> QuotaH
 
 def forecast_quota(
     observations: Iterable[QuotaObservation], as_of: dt.datetime,
+    *, pace_start: dt.datetime | None = None,
 ) -> QuotaForecast:
-    """Forecast reset-scoped quota use from elapsed native-cycle pace."""
+    """Forecast reset-scoped quota use from elapsed native-cycle pace.
+
+    ``pace_start`` measures the pace from a later moment than the cycle's own
+    start. It drops no observation: the caller chooses the readings."""
     _require_aware(as_of, "as_of")
+    if pace_start is not None:
+        _require_aware(pace_start, "pace_start")
     history = _single_identity_history(observations)
     if history is None:
         return _null_forecast("unavailable")
@@ -969,10 +975,10 @@ def forecast_quota(
     remaining_seconds = max(0, int((anchor - as_of).total_seconds()))
     native_window_seconds = baseline.identity.window_minutes * 60
     cycle_start = anchor - dt.timedelta(minutes=baseline.identity.window_minutes)
-    cycle_elapsed_seconds = min(
-        float(native_window_seconds),
-        max(0.0, (as_of - cycle_start).total_seconds()),
-    )
+    if pace_start is not None:
+        cycle_start = max(cycle_start, pace_start)
+    cycle_elapsed_seconds = max(
+        0.0, (min(as_of, anchor) - cycle_start).total_seconds())
     if sample_count > 0 and cycle_elapsed_seconds > 0:
         rate = baseline.used_percent / (cycle_elapsed_seconds / 3600)
         projected = min(100.0, max(

@@ -74,23 +74,6 @@ STATS_AND_CACHE_CHECK_IDS = (
     "db.migrations.applied", "db.migrations.pending", "db.version_ahead")
 
 
-def stats_only_results(checks):
-    """What the checks that read stats.db alone report, ages aside: a hold
-    on cache.db must not change any of it (#1219)."""
-    def without_ages(value):
-        if isinstance(value, dict):
-            return {key: without_ages(item) for key, item in value.items()
-                    if not key.endswith(("_age_s", "_age_seconds"))}
-        return value
-
-    mixed = STATS_AND_CACHE_CHECK_IDS + (
-        "db.integrity", "accounts.claude_cost_attribution")
-    return {check_id: {**without_ages(checks[check_id]), "summary": re.sub(
-        r"\b\d+s ago", "Ns ago", checks[check_id]["summary"])}
-        for check_id in STATS_CHECK_IDS if check_id not in mixed}
-
-
-
 def pin_claude_present(monkeypatch, tmp_path):
     """Claude presence pinned to `present` on every runner (#1053 §8): the
     probe list is a stub at the only probe, so the presence gate never

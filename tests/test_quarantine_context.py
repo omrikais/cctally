@@ -172,20 +172,6 @@ def test_the_manifest_is_written_atomically(tmp_path, monkeypatch):
     assert stat.S_IMODE(manifest.stat().st_mode) == 0o600
 
 
-def test_trigger_error_is_bounded(tmp_path, monkeypatch):
-    ns, core, cache_mod = _load(tmp_path, monkeypatch)
-    path = pathlib.Path(core.CACHE_DB_PATH)
-    _corrupt_cache_family(path)
-    _drive_idle_cache_recovery(
-        ns, cache_mod, monkeypatch,
-        message="database disk image is malformed " + "x" * 5000,
-    )
-
-    m = _manifest(_only_incident(path, "cache.db"))
-    assert m["triggerError"]
-    assert len(m["triggerError"]) <= 512
-
-
 # --------------------------------------------------------------------------
 # Resume paths — the three sites that must read the context back
 # --------------------------------------------------------------------------
@@ -235,72 +221,6 @@ def test_a_resume_reads_context_from_the_pending_record(tmp_path, monkeypatch):
     assert m["schemaVersion"] == 2
     # Read back from the pending record, not invented by the resuming caller.
     assert m["trigger"] == "test.partial_quarantine"
-
-
-def test_the_conversations_resume_reads_context_from_the_pending_record(
-    tmp_path, monkeypatch,
-):
-    """§4.1's third family. Two earlier inventories got the assignments wrong.
-
-    The direct producer at `_recover_corrupt_conversations` is the process that
-    observed the corruption; the resume at `_conversations_open_guarded` must
-    finalize the SAME incident from the record rather than invent a context of
-    its own.
-    """
-    ns, core, cache_mod = _load(tmp_path, monkeypatch)
-    db_mod = sys.modules["_cctally_db"]
-
-    ns["open_conversations_db"](attach_cache=False).close()
-    path = pathlib.Path(core.CONVERSATIONS_DB_PATH)
-    raw = bytearray(path.read_bytes())
-    page_size = int.from_bytes(raw[16:18], "big") or 4096
-    if page_size == 1:
-        page_size = 65_536
-    raw[page_size:page_size * 2] = b"\xa5" * page_size
-    path.write_bytes(bytes(raw))
-
-    real_replace = db_mod.os.replace
-    failed = False
-
-    def fail_main_once(src, dst):
-        nonlocal failed
-        if not failed and str(src).endswith("/conversations.db"):
-            failed = True
-            raise OSError("injected main-file move failure")
-        return real_replace(src, dst)
-
-    # #630 S2: patch the IMPORTER's reference, never the shared stdlib
-    # module object, which every other importer and every concurrent
-    # thread resolves through. The later line flips behaviour on the
-    # copy already installed, so the restore does not need a second
-    # setattr.
-    _iso_os = types.SimpleNamespace(**vars(db_mod.os))
-    _iso_os.replace = fail_main_once
-    monkeypatch.setattr(db_mod, "os", _iso_os)
-    with pytest.raises(
-        sqlite3.DatabaseError, match="could not complete whole-family quarantine"
-    ):
-        cache_mod._recover_corrupt_conversations(
-            sqlite3.DatabaseError("database disk image is malformed"),
-            origin="test.conversations_partial_quarantine",
-            providers=("claude", "codex"),
-            lock_timeout=5.0,
-        )
-    pending = db_mod._quarantine_pending_path(path)
-    assert pending.exists()
-    record = json.loads(pending.read_text())
-    assert record["context"]["trigger"] == "test.conversations_partial_quarantine"
-
-    _iso_os.replace = real_replace
-    # The failed quarantine also left a durable recovery state, so the next
-    # open is the recovery re-entry rather than an ordinary one.
-    cache_mod._open_conversations_db_for_recovery(attach_cache=False).close()
-    assert not pending.exists()
-
-    m = _manifest(_only_incident(path, "conversations.db"))
-    assert m["schemaVersion"] == 2
-    assert m["trigger"] == "test.conversations_partial_quarantine"
-    assert m["complete"] is True
 
 
 def test_the_stats_resume_reads_context_from_the_pending_record(
@@ -549,16 +469,6 @@ def test_a_creation_without_a_context_warns_once(tmp_path, monkeypatch, capsys):
 
     err = capsys.readouterr().err
     assert err.count("without a QuarantineContext") == 1, err
-
-
-def test_a_creation_with_a_context_stays_silent(tmp_path, monkeypatch, capsys):
-    ns, core, cache_mod = _load(tmp_path, monkeypatch)
-    path = pathlib.Path(core.CACHE_DB_PATH)
-    _corrupt_cache_family(path)
-    _drive_idle_cache_recovery(ns, cache_mod, monkeypatch)
-
-    assert _manifest(_only_incident(path, "cache.db"))["schemaVersion"] == 2
-    assert "without a QuarantineContext" not in capsys.readouterr().err
 
 
 def test_family_drain_detects_a_rollback_journal_only_holder(

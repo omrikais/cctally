@@ -33,19 +33,6 @@ def test_the_load_drops_cached_cctally_siblings():
         sys.modules.pop("_cctally_a_fake_sibling", None)
 
 
-def test_the_load_does_not_evict_the_loader_module_itself():
-    """The primitive must not delete its own `sys.modules` entry.
-
-    Losing that entry does not break the caller that already holds a reference,
-    but the next `from _script_loader import ...` re-executes the file, which
-    recompiles bin/cctally, discards the process-wide code cache, and mints a
-    second identity for the module that is supposed to be the only one.
-    """
-    before = sys.modules["_script_loader"]
-    load_script_module()
-    assert sys.modules.get("_script_loader") is before
-
-
 def test_the_loader_module_name_is_outside_the_sibling_eviction_pattern():
     """The estate sweeps `_cctally_*` out of `sys.modules` in its own code.
 

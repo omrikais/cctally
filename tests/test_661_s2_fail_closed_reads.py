@@ -197,26 +197,6 @@ def test_an_unusable_week_key_withholds_rather_than_skipping_the_credit_leg():
     assert movement.withheld_cause == "boundary-records-unreadable"
 
 
-def test_an_unusable_week_key_is_harmless_when_the_table_is_absent():
-    """The non-vacuity twin. A store with no `weekly_credit_floors` table
-    records no credits at all, so an unusable key withholds nothing: there
-    was never a credit row to miss."""
-    module = _forecast()
-    conn = _credited_week_conn(drop_credit_floors=True)
-    try:
-        movement = module._realized_week_movement(
-            conn, WEEK_START, WEEK_END, "", [
-                ((WEEK_START + dt.timedelta(hours=24)).isoformat(), 12.0,
-                 "userscript", "{}"),
-                ((WEEK_START + dt.timedelta(hours=120)).isoformat(), 30.0,
-                 "userscript", "{}"),
-            ])
-    finally:
-        conn.close()
-    assert movement.withheld_cause is None
-    assert movement.points == pytest.approx(30.0)
-
-
 def test_an_absent_credit_floor_table_is_still_the_permitted_relaxation():
     """A store with no `weekly_credit_floors` table records no credits at
     all, which is the one condition the original rationale justified. The

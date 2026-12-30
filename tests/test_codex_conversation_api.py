@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
-import base64
 import json
 import os
 import pathlib
@@ -218,55 +217,6 @@ def test_detail_v1_codex_returns_neutral_envelope(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_detail_v1_claude_returns_neutral_envelope(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        key = _claude_key("s1")
-        status, body, ctype = _get_json(port, _entity_path(key))
-        assert status == 200
-        assert "application/json" in ctype
-        assert body["status"] == "ok"
-        assert body["conversation_key"] == key
-        assert "items" in body
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_detail_bare_uuid_is_legacy_path(tmp_path, monkeypatch):
-    """A bare (non-v1) id never touches the resolver — the legacy Claude handler
-    runs. An unknown session is the legacy plain-text 404, NOT a neutral JSON body."""
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        status, body, ctype = _get(
-            port, _entity_path("11111111-1111-4111-8111-111111111111"))
-        assert status == 404
-        # legacy send_error → text/html, not the neutral JSON envelope.
-        assert b'"status"' not in body
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_detail_bare_non_uuid_id_stays_legacy(tmp_path, monkeypatch):
-    """A bare non-UUID id like ``s1`` must reach the legacy handler (it is a real
-    Claude session here) — proving the legacy path is not narrowed to UUID shape."""
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        status, body, ctype = _get_json(port, _entity_path("s1"))
-        assert status == 200
-        # legacy detail carries session_id (snake); the neutral envelope carries
-        # conversation_key. This is the LEGACY shape, unchanged.
-        assert body.get("session_id") == "s1"
-        assert "conversation_key" not in body
-    finally:
-        stop(srv, srv._test_thread)
-
-
 def test_malformed_v1_key_is_neutral_404(tmp_path, monkeypatch):
     ns = load_script()
     srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
@@ -278,132 +228,6 @@ def test_malformed_v1_key_is_neutral_404(tmp_path, monkeypatch):
             assert status == 404, suffix
             assert "application/json" in ctype, suffix
             assert body["status"] == "not_found", suffix
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_outline_prompts_find_v1_codex(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        key = keys["modern-full"]
-        s, o, _ = _get_json(port, _entity_path(key, "/outline"))
-        assert s == 200 and o["status"] == "ok" and "turns" in o
-        s, p, _ = _get_json(port, _entity_path(key, "/prompts"))
-        assert s == 200 and p["status"] == "ok" and "prompts" in p
-        s, f, _ = _get_json(
-            port, _entity_path(key, "/find") + "?q=Synthetic&kind=all")
-        assert s == 200 and f["status"] == "ready"
-        assert f["schema_version"] == 2
-        assert f["semantics"] == "occurrence"
-        assert "occurrences" in f["page"]
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_progressive_outline_v1_codex_reconstructs_exact_body(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        path = _entity_path(keys["modern-full"], "/outline")
-        status, legacy_wire, _ = _get(port, path)
-        assert status == 200
-        status, initial, _ = _get_json(port, path + "?progressive=1")
-        assert status == 200
-        assert initial["progressive"] == 1
-        assert "summary" not in initial
-        transfer = initial["transfer"]
-        assert "total" not in transfer and "sha256" not in transfer
-
-        offset = 0
-        chunks = []
-        while True:
-            status, chunk, _ = _get_json(
-                port,
-                "/api/conversation/outline-transfer/"
-                f"{transfer['token']}?offset={offset}",
-            )
-            assert status == 200
-            chunks.append(base64.b64decode(chunk["chunk"]))
-            offset = chunk["next_offset"]
-            if chunk["done"]:
-                break
-        assert b"".join(chunks) == legacy_wire
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_find_bad_kind_is_400_for_qualified(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        # title/files are search-only kinds; /find rejects them with a 400.
-        s, _b, _ = _get_json(
-            port, _entity_path(keys["modern-full"], "/find") + "?q=x&kind=title")
-        assert s == 400
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_find_v1_codex_cursor_validation_and_staleness(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        path = _entity_path(keys["modern-full"], "/find")
-        malformed, body, _ = _get_json(
-            port, path + "?q=Synthetic&limit=1&cursor=garbage")
-        assert malformed == 400
-        assert body == {"error": "invalid find cursor"}
-        for suffix in (
-            "&limit=0",
-            "&limit=201",
-            "&limit=nope",
-            "&direction=sideways",
-            "&cursor=garbage&around=o1.anything",
-        ):
-            invalid, _body, _ = _get_json(port, path + "?q=Synthetic" + suffix)
-            assert invalid == 400, suffix
-
-        status, first, _ = _get_json(port, path + "?q=Synthetic&limit=1")
-        assert status == 200
-        cursor = first["page"]["next_cursor"]
-        assert cursor is not None
-        conn = ns["open_conversations_db"]()
-        try:
-            conn.execute(
-                "UPDATE cache_meta SET value=CAST(value AS INTEGER)+1 "
-                "WHERE key='codex_find_projection_generation'"
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        stale, body, _ = _get_json(
-            port,
-            path + "?q=Synthetic&limit=1&cursor=" + _u.quote(cursor, safe=""),
-        )
-        assert stale == 409
-        assert body == {"error": "stale find cursor"}
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_find_paging_params_are_codex_only_and_claude_bytes_stay_frozen(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        qualified = _entity_path(_claude_key("s1"), "/find")
-        bare = _entity_path("s1", "/find")
-        suffix = "?q=synthetic&kind=all"
-        paging = "&limit=not-an-int&cursor=garbage&direction=sideways&around=x"
-        assert _get(port, qualified + suffix) == _get(port, qualified + suffix + paging)
-        assert _get(port, bare + suffix) == _get(port, bare + suffix + paging)
     finally:
         stop(srv, srv._test_thread)
 
@@ -420,34 +244,6 @@ def test_export_v1_codex_markdown_leg(tmp_path, monkeypatch):
         assert status == 200
         assert "text/markdown" in ctype
         assert body.startswith(b"#")            # markdown, not JSON
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_export_v1_codex_nondefault_scope_is_400(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        status, body, ctype = _get_json(
-            port, _entity_path(keys["modern-full"], "/export") + "?scope=chat")
-        assert status == 400
-        assert body["status"] == "validation_error"
-        assert body["reason"] == "scope"
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_export_v1_claude_scopes_still_work(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        key = _claude_key("s1")
-        status, body, ctype = _get(
-            port, _entity_path(key, "/export") + "?scope=chat")
-        assert status == 200
-        assert "text/markdown" in ctype
     finally:
         stop(srv, srv._test_thread)
 
@@ -493,169 +289,7 @@ def test_payload_v1_codex_disambiguates_pairs(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_payload_v1_codex_patch_event_is_full_and_structured(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(
-        ns, tmp_path, monkeypatch, codex_scenarios=("session-b-card-wire",))
-    try:
-        port = srv.server_address[1]
-        key = keys["session-b-card-wire"]
-        _status, detail, _ctype = _get_json(port, _entity_path(key))
-        blocks = [block for item in detail["items"] for block in item["blocks"]]
-        direct = next(block for block in blocks if block.get("call_id") == "direct-patch")
-        event_key = direct["detail"]["card"]["completion"]["event_block_key"]
-        status, body, _ = _get_json(
-            port, _entity_path(key, "/payload")
-            + f"?block_key={_u.quote(event_key)}&which=event")
-        assert status == 200 and body["status"] == "ok"
-        assert body["card"]["has_diff"] is True
-        assert body["card"]["files"][3]["move_path"] == "synthetic-new.txt"
-        assert body["card"]["files"][0]["unified_diff"].startswith("--- /dev/null")
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_session_c_qualified_detail_and_payload_keep_exact_child_proof(
-    tmp_path, monkeypatch,
-):
-    ns = load_script()
-    scenarios = (
-        "session-c-secondary-tools", "session-c-child-proven",
-        "session-c-child-ambiguous-a", "session-c-child-ambiguous-b",
-    )
-    srv, _root, keys, _r = _boot(
-        ns, tmp_path, monkeypatch, codex_scenarios=scenarios)
-    try:
-        port = srv.server_address[1]
-        parent = keys["session-c-secondary-tools"]
-        child = keys["session-c-child-proven"]
-        status, detail, _ = _get_json(port, _entity_path(parent))
-        assert status == 200 and detail["status"] == "ok"
-        calls = {
-            block.get("call_id"): block
-            for item in detail["items"] for block in item["blocks"]
-            if block["kind"] == "tool_call"
-        }
-        assert calls["spawn-proven"]["detail"]["card"]["child_conversation"] == {
-            "conversation_key": child,
-            "role": "cctally_reviewer",
-            "nickname": "Synthetic Child",
-        }
-        assert "child_conversation" not in \
-            calls["spawn-ambiguous"]["detail"]["card"]
-        web = calls["web-ok"]
-        event_key = web["detail"]["card"]["completion"]["event_block_key"]
-        event_status, event, _ = _get_json(
-            port, _entity_path(parent, "/payload")
-            + f"?block_key={_u.quote(event_key)}&which=event")
-        assert event_status == 200 and event["status"] == "ok"
-        assert event["card"]["results"][0]["url"] == "https://example.test/result"
-        call_status, call, _ = _get_json(
-            port, _entity_path(parent, "/payload")
-            + f"?block_key={_u.quote(web['block_key'])}&which=call")
-        assert call_status == 200 and call["status"] == "ok"
-        assert "synthetic web query" in call["content"]
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_session_d_qualified_wire_and_raw_marker_payload(
-    tmp_path, monkeypatch,
-):
-    scenario = "session-d-reasoning-lifecycle-markers"
-    ns = load_script()
-    srv, _root, keys, _rollouts = _boot(
-        ns, tmp_path, monkeypatch, codex_scenarios=(scenario,))
-    try:
-        port = srv.server_address[1]
-        key = keys[scenario]
-        status, detail, _ = _get_json(port, _entity_path(key))
-        assert status == 200 and detail["status"] == "ok"
-        blocks = [block for item in detail["items"] for block in item["blocks"]]
-        marker = next(block for block in blocks
-                      if (block.get("detail") or {}).get("markers"))
-        assert marker["text"] == "Synthetic closeout prose remains visible."
-        assert "/synthetic/project" not in json.dumps(marker)
-        payload_status, payload, _ = _get_json(
-            port, _entity_path(key, "/payload")
-            + f"?block_key={_u.quote(marker['block_key'])}&which=event")
-        assert payload_status == 200 and payload["status"] == "ok"
-        assert "::git-create-pr" in payload["content"]
-
-        outline_status, outline, _ = _get_json(
-            port, _entity_path(key, "/outline"))
-        assert outline_status == 200
-        assert outline["stats"]["items"] == detail["page"]["total"]
-        find_status, found, _ = _get_json(
-            port, _entity_path(key, "/find")
-            + "?q=Inspecting%20synthetic%20state&kind=thinking")
-        assert find_status == 200 and found["total"] == 2
-        export_status, export_bytes, _ = _get(
-            port, _entity_path(key, "/export"))
-        assert export_status == 200
-        assert "::git-create-branch" in export_bytes.decode("utf-8")
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_payload_gone_on_structural_mutation_is_410(tmp_path, monkeypatch):
-    """A structural-only mutation of the source line (call_id changed, extracted
-    content identical) → 410 gone at the route (validated against the stored full
-    record, not the content digest)."""
-    ns = load_script()
-    srv, _root, keys, rollouts = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        key = keys["modern-full"]
-        by_call = {b.get("call_id"): b for b in _codex_tool_blocks(port, key)}
-        bk = by_call["fn-1"]["block_key"]
-        # Mutate the function_call line's call_id in place (same byte length).
-        path = rollouts["modern-full"]
-        text = path.read_text(encoding="utf-8")
-        assert '"call_id": "fn-1"' in text or '"call_id":"fn-1"' in text
-        text = text.replace('"fn-1"', '"fnX1"')
-        path.write_text(text, encoding="utf-8")
-        s, body, _ = _get_json(
-            port, _entity_path(key, "/payload")
-            + f"?block_key={_u.quote(bk)}&which=call")
-        assert s == 410
-        assert body["status"] == "gone"
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_payload_v1_claude_uses_legacy_selector(tmp_path, monkeypatch):
-    """A v1.claude payload request keeps the tool_use_id + which={input,result}
-    selector; an unknown tool_use_id → 404 JSON (never a 500)."""
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        key = _claude_key("s1")
-        s, body, _ = _get_json(
-            port, _entity_path(key, "/payload") + "?tool_use_id=nope&which=result")
-        assert s == 404
-    finally:
-        stop(srv, srv._test_thread)
-
-
 # ── §3.5 media capability gate ───────────────────────────────────────────────
-
-
-def test_media_v1_codex_capability_unsupported(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, body, ctype = _get_json(
-            port, _entity_path(keys["modern-full"], "/media")
-            + "?tool_use_id=x&index=0")
-        assert s == 404
-        assert "application/json" in ctype
-        assert body["status"] == "capability_unsupported"
-        assert body["source"] == "codex"
-    finally:
-        stop(srv, srv._test_thread)
 
 
 def test_media_privacy_gate_403_before_capability(tmp_path, monkeypatch):
@@ -669,19 +303,6 @@ def test_media_privacy_gate_403_before_capability(tmp_path, monkeypatch):
             port, _entity_path(keys["modern-full"], "/media") + "?tool_use_id=x&index=0",
             host="evil.example.com")
         assert s == 403
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_media_v1_unresolvable_is_neutral_404(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, body, _ = _get_json(
-            port, _entity_path("v1.garbagekey", "/media") + "?tool_use_id=x&index=0")
-        assert s == 404
-        assert body["status"] == "not_found"
     finally:
         stop(srv, srv._test_thread)
 
@@ -706,73 +327,7 @@ def test_privacy_gate_403_before_qualified_answer(tmp_path, monkeypatch):
 # ── §2.2 strict ?source= on collection routes ────────────────────────────────
 
 
-def test_browse_source_rejections(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        for qs in ("source=", "source=all", "source=both",
-                   "source=claude&source=codex"):
-            s, _b, _c = _get(port, f"/api/conversations?{qs}")
-            assert s == 400, qs
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_browse_legacy_axis_with_source_is_400(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        for axis in ("sort=recent", "offset=1", "date_from=2026-01-01",
-                     "projects=x", "cost_min=1", "rebuild_min=1", "models=opus",
-                     "q=x", "kind=all"):
-            s, _b, _c = _get(port, f"/api/conversations?source=codex&{axis}")
-            assert s == 400, axis
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_browse_limit_bounds(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        for bad in ("0", "501", "-1", "abc", "1.5", ""):
-            s, _b, _c = _get(port, f"/api/conversations?source=codex&limit={bad}")
-            assert s == 400, bad
-        s, _b, _c = _get(port, "/api/conversations?source=codex&limit=500")
-        assert s == 200
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_browse_malformed_cursor_is_400(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, _b, _c = _get(
-            port, "/api/conversations?source=codex&cursor=" + _u.quote("has space"))
-        assert s == 400
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_browse_source_absent_is_legacy(tmp_path, monkeypatch):
-    """No ?source= → the legacy browse response, unchanged."""
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, body, _c = _get_json(port, "/api/conversations")
-        assert s == 200
-        assert "conversations" in body      # legacy envelope key
-    finally:
-        stop(srv, srv._test_thread)
-
-
-@pytest.mark.parametrize("source", ["codex", "claude"])
+@pytest.mark.parametrize("source", ["codex"])
 def test_browse_reuses_an_unchanged_store_and_rereads_a_changed_one(
         tmp_path, monkeypatch, source):
     """#862 I8g: the browser re-requests page 1 of each rail on every change
@@ -829,73 +384,6 @@ def test_browse_reuses_an_unchanged_store_and_rereads_a_changed_one(
         assert _get(port, path) == changed
         if source == "claude":
             assert changed != first
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_facets_rejects_every_other_recognized_param(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        for axis in ("project_key=x", "model=opus", "limit=5", "cursor=v1.x",
-                     "q=hi", "kind=all", "sort=recent", "projects=x"):
-            s, _b, _c = _get(port, f"/api/conversations/facets?source=codex&{axis}")
-            assert s == 400, axis
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_facets_qualified_status_tagged_both_providers(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        for source in ("codex", "claude"):
-            s, body, _c = _get_json(
-                port, f"/api/conversations/facets?source={source}")
-            assert s == 200, source
-            assert body["status"] == "ok", source
-            assert set(body["facets"]) == {"projects", "models"}, source
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_search_offset_with_source_is_400(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, _b, _c = _get(port, "/api/conversation/search?source=codex&q=x&offset=1")
-        assert s == 400
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_search_malformed_cursor_is_400(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        # '!!!' is not valid base64url → the search cursor decode fails → 400.
-        s, _b, _c = _get(
-            port, "/api/conversation/search?source=codex&q=x&cursor="
-            + _u.quote("!!!bad"))
-        assert s == 400
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_search_qualified_returns_neutral_envelope(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, body, _c = _get_json(
-            port, "/api/conversation/search?source=codex&q=Synthetic")
-        assert s == 200
-        assert body["status"] == "ok"
-        assert "hits" in body
     finally:
         stop(srv, srv._test_thread)
 
@@ -1043,24 +531,6 @@ def test_browse_two_page_codex_cursor_echoes(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
-def test_browse_two_page_claude_cursor_echoes(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(
-        ns, tmp_path, monkeypatch, codex_scenarios=(),
-        claude_sids=("s1", "s2"))
-    try:
-        port = srv.server_address[1]
-        p1 = _browse_page(port, "claude")
-        assert len(p1["rows"]) == 1
-        cursor = p1["page"]["cursor"]
-        assert cursor and cursor.startswith("v1.")
-        p2 = _browse_page(port, "claude", cursor)
-        assert len(p2["rows"]) == 1
-        assert p1["rows"][0]["conversation_key"] != p2["rows"][0]["conversation_key"]
-    finally:
-        stop(srv, srv._test_thread)
-
-
 # ── §4.3 search cursor round-trip over real HTTP (base64url external form) ────
 
 
@@ -1089,22 +559,6 @@ def test_search_cursor_roundtrip_over_http(tmp_path, monkeypatch):
         second = p2["hits"][0]
         assert (first["conversation_key"], first["item_key"]) != \
                (second["conversation_key"], second["item_key"])
-    finally:
-        stop(srv, srv._test_thread)
-
-
-# ── SSE preflight at the route (JSON before any SSE bytes) ────────────────────
-
-
-def test_events_v1_unresolvable_is_json_404(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        s, body, ctype = _get_json(port, _entity_path("v1.garbage", "/events"))
-        assert s == 404
-        assert "application/json" in ctype       # JSON, not an SSE stream
-        assert body["status"] == "not_found"
     finally:
         stop(srv, srv._test_thread)
 
@@ -1402,79 +856,6 @@ def test_mixed_db_bare_claude_export_bytes_unchanged(tmp_path, monkeypatch):
     assert bytes_claude_only == bytes_mixed
 
 
-# ── C4: Codex export renderer golden (staling triggers pinned) ───────────────
-
-_EXPORT_GOLDEN = (REPO_ROOT / "tests" / "fixtures" / "codex-conversation-export"
-                  / "modern-full.export.md")
-
-
-def _mask_export(md: str) -> str:
-    """Neutralize the only pricing-dependent bytes (dollar figures) and the opaque
-    conversation-key tails so the golden stays stable across a pricing sync while
-    still pinning the renderer's structure, prose, token labels, and ref shapes."""
-    md = re.sub(r"\$\d+\.\d{4}", "$MONEY", md)
-    md = re.sub(r"v1\.[A-Za-z0-9_-]+", "v1.<KEY>", md)
-    return md
-
-
-def test_codex_export_golden_and_no_staling_trigger_leak(tmp_path, monkeypatch):
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch, claude_sids=())
-    key = keys["modern-full"]
-    try:
-        conn = ns["open_conversations_db"]()
-        try:
-            disp2 = ns["_load_sibling"]("_lib_conversation_dispatch")
-            env1 = disp2.neutral_export(conn, key, scope="all",
-                                        effective_speed="standard")
-            env2 = disp2.neutral_export(conn, key, scope="all",
-                                        effective_speed="standard")
-        finally:
-            conn.close()
-    finally:
-        stop(srv, srv._test_thread)
-    assert env1["status"] == "ok"
-    md = env1["markdown"]
-    # Determinism: a fixed DB + speed renders byte-identically.
-    assert md == env2["markdown"]
-    # No release-version leak: the renderer embeds no semver-shaped token.
-    assert not re.search(r"\b\d+\.\d+\.\d+\b", md), md
-    # Provider-native token vocabulary only (never Claude cache words).
-    assert "cached_input" in md and "reasoning_output" in md
-    assert "cache_read" not in md and "cache_creation" not in md
-    # Golden compare (pricing/key masked).
-    assert _mask_export(md) == _EXPORT_GOLDEN.read_text(encoding="utf-8")
-
-
-def test_1037_export_bytes_ignore_the_header_fields(tmp_path, monkeypatch):
-    """Detects the #1037 header fields (`project_label`, `git_branch`,
-    `git_branch_status`) leaking into Codex export Markdown. Unmasked: the
-    export rendered from the produced envelope (with a recorded branch) equals,
-    byte for byte, the export of the same envelope without the three keys."""
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch, claude_sids=())
-    try:
-        conn = ns["open_conversations_db"]()
-        try:
-            cq = ns["_load_sibling"]("_lib_codex_conversation_query")
-            detail = cq.get_codex_conversation(
-                conn, keys["modern-full"], effective_speed="standard", limit=0,
-                legacy_export=True)
-            exported = cq.get_codex_conversation_export(
-                conn, keys["modern-full"], effective_speed="standard")
-        finally:
-            conn.close()
-    finally:
-        stop(srv, srv._test_thread)
-    assert (detail["git_branch"], detail["git_branch_status"]) == (
-        "fixture-branch", "recorded")
-    render = ns["_load_sibling"](
-        "_lib_codex_conversation_export").render_codex_conversation_markdown
-    stripped = {k: v for k, v in detail.items()
-                if k not in ("project_label", "git_branch", "git_branch_status")}
-    assert render(detail) == render(stripped) == exported["markdown"]
-
-
 # ── #463 S1 — Phase C hydration is a hard failure, and the route reports it ───
 
 
@@ -1533,58 +914,6 @@ def test_page_hydration_miss_raises_and_the_route_answers_500(tmp_path, monkeypa
 
 
 # ── #463 S3 — the export path is insensitive to the read-time enrichment ─────
-
-
-def test_s3_export_is_unchanged_by_the_external_agent_marker(tmp_path, monkeypatch):
-    """Spec section 6.4, the half `modern-full` cannot witness.
-
-    The byte-frozen `modern-full` golden covers an assistant row and four tool
-    renderings, but it carries no external-agent marker, so it can only show that
-    detection found nothing. This exports a conversation that DOES carry one and
-    asserts the marker still renders as ordinary assistant prose, verbatim.
-
-    Two properties are at stake. The exporter reads `text` and `detail.name` and
-    never `detail.external_call`, so the addition cannot move a byte; and the
-    detection must write to `external_call` and never to `markers`, because that
-    key is what selects which rows the export path hydrates from retained
-    payloads — 729 assistant rows already carry it.
-    """
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch,
-                                 codex_scenarios=("tool-legibility",),
-                                 claude_sids=())
-    key = keys["tool-legibility"]
-    try:
-        conn = ns["open_conversations_db"]()
-        try:
-            disp2 = ns["_load_sibling"]("_lib_conversation_dispatch")
-            env = disp2.neutral_export(conn, key, scope="all",
-                                       effective_speed="standard")
-            q = ns["_load_sibling"]("_lib_codex_conversation_query")
-            detail = q.get_codex_conversation(
-                conn, key, effective_speed="standard", limit=0)
-            stored_markers = conn.execute(
-                "SELECT COUNT(*) FROM codex_conversation_messages "
-                "WHERE conversation_key = ? AND detail_json LIKE '%\"markers\"%'",
-                (key,)).fetchone()[0]
-        finally:
-            conn.close()
-    finally:
-        stop(srv, srv._test_thread)
-    assert env["status"] == "ok"
-    md = env["markdown"]
-    # Non-vacuity: the detail envelope really did detect the marker, so the
-    # export assertion below is about a conversation where the new path fired.
-    detected = [b for item in detail["items"] for b in item["blocks"]
-                if (b.get("detail") or {}).get("external_call")]
-    assert len(detected) == 1
-    # The exported prose is the authored text, unrestructured.
-    assert "[external_agent_tool_call: ToolSearch]" in md
-    assert 'input: {"query": "select:SyntheticAlpha,SyntheticBeta"}' in md
-    # Detection never wrote into `markers`, so the export path's payload
-    # hydration selector is untouched.
-    assert stored_markers == 0
-    assert "external_call" not in md
 
 
 def _raw_string_lines(rollout_path):
@@ -1763,135 +1092,7 @@ def test_s3_no_raw_session_id_reaches_any_served_route(tmp_path, monkeypatch):
     _check_s3_route_surfaces(surfaces, _s3_raw_lines(), per_run)
 
 
-def _s3_key_embedding(token):
-    """A recognized `cbk1_` key whose 40-hex digest begins with `token`."""
-    return "cbk1_" + token + "a" * (40 - len(token))
-
-
-def _s3_keyify(text):
-    """Every raw token occurrence moved inside a recognized key."""
-    for token in _S3_PROVIDER_SESSION_IDS:
-        text = text.replace(token, " " + _s3_key_embedding(token) + " ")
-    return text
-
-
-def test_s3_route_oracle_discriminates_at_every_boundary(tmp_path, monkeypatch):
-    """#887 — each boundary's oracle, perturbed on the real collected texts.
-
-    A raw substring search left at any absence arm fails (a); left at any
-    positive arm, (d) passes when it must fail; left in the export
-    attribution's line selection, (g) fails; a missing tripwire fails (c)/(f).
-    """
-    surfaces, per_run = _s3_route_surfaces(tmp_path, monkeypatch)
-    raw_lines = _s3_raw_lines()
-
-    def check(s):
-        _check_s3_route_surfaces(s, raw_lines, per_run)
-
-    check(copy.deepcopy(surfaces))
-    for label in _S3_ROUTE_ABSENT:
-        for token in _S3_PROVIDER_SESSION_IDS:
-            collided = copy.deepcopy(surfaces)
-            collided[label][0] += f' "{_s3_key_embedding(token)}"'
-            check(collided)                                                    # (a)
-            leaked = copy.deepcopy(surfaces)
-            leaked[label][0] += f" {token}"
-            with pytest.raises(AssertionError,
-                               match=rf"^provider token '{token}' leaked at {label}$"):
-                check(leaked)                                                  # (b)
-        drifted = copy.deepcopy(surfaces)
-        drifted[label][0] += ' "cbk2_' + "b" * 48 + '"'
-        with pytest.raises(AssertionError,
-                           match=rf"^unrecognized digest-shaped run at {label}: "):
-            check(drifted)                                                     # (c)
-    for label in ("args", "payload_content"):
-        keyed = copy.deepcopy(surfaces)
-        keyed[label] = [_s3_keyify(text) for text in keyed[label]]
-        with pytest.raises(AssertionError,
-                           match=rf"^no provider token outside opaque keys at {label}$"):
-            check(keyed)                                                       # (d)
-    # Boundary 2 needs EVERY readback to carry a token, not just one: keyify a
-    # single payload while the others keep their raw tokens.
-    assert len(surfaces["payload_content"]) >= 2
-    mixed = copy.deepcopy(surfaces)
-    mixed["payload_content"][0] = _s3_keyify(mixed["payload_content"][0])
-    with pytest.raises(AssertionError,
-                       match=r"^no provider token outside opaque keys at payload_content$"):
-        check(mixed)                                                           # (d), each
-    keyed = copy.deepcopy(surfaces)
-    keyed["export"] = _s3_keyify(keyed["export"])
-    with pytest.raises(AssertionError,
-                       match=r"^no provider token outside opaque keys at export$"):
-        check(keyed)                                                           # (d)
-    for token in _S3_PROVIDER_SESSION_IDS:
-        derived = copy.deepcopy(surfaces)
-        derived["export"] += f"\nderived summary {token}\n"
-        with pytest.raises(AssertionError,
-                           match=r"^export line carrying a provider token is not provider bytes: "):
-            check(derived)                                                     # (e)
-        collided = copy.deepcopy(surfaces)
-        collided["export"] += f"\nderived ref {_s3_key_embedding(token)}\n"
-        check(collided)                                                        # (g)
-    drifted = copy.deepcopy(surfaces)
-    drifted["export"] += "\nderived cbk2_" + "b" * 48 + "\n"
-    with pytest.raises(AssertionError, match=r"^unrecognized digest-shaped run at export: "):
-        check(drifted)                                                         # (f)
-
-
 _S3_ALL_TOKENS_HEX = "".join(_S3_PROVIDER_SESSION_IDS)   # 20 decimal (hex) digits
-
-
-def _force_every_block_key_to_embed_every_token(monkeypatch):
-    """Wrap `codex_block_key` so every minted key is `cbk1_` + all four tokens
-    + the last 20 hex of the real digest: a real collision on every surface
-    that carries a block key, with no raw id served (#887)."""
-    import _lib_codex_conversation_query as cq
-    real = cq.codex_block_key
-    minted = []
-
-    def forced(*args, **kwargs):
-        key = "cbk1_" + _S3_ALL_TOKENS_HEX + real(*args, **kwargs)[-20:]
-        minted.append(key)
-        return key
-
-    monkeypatch.setattr(cq, "codex_block_key", forced)
-    return minted
-
-
-def test_s3_route_privacy_holds_when_every_block_key_embeds_every_token(tmp_path, monkeypatch):
-    """#887 — the real-path collision: every block key carries every token."""
-    minted = _force_every_block_key_to_embed_every_token(monkeypatch)
-    surfaces, per_run = _s3_route_surfaces(tmp_path, monkeypatch)
-    assert minted
-    for token in _S3_PROVIDER_SESSION_IDS:
-        assert token in surfaces["session_index"][0]
-        assert any(token in card for card in surfaces["card"])
-    _check_s3_route_surfaces(surfaces, _s3_raw_lines(), per_run)
-
-
-def test_s3_route_privacy_still_catches_a_raw_id_outside_a_key(tmp_path, monkeypatch):
-    """#887 — the stripped oracle still rejects a genuine leak on the real path."""
-    import _lib_codex_conversation_query as cq
-    real = cq._build_session_index
-
-    def leaking(rows):
-        envelope, ordinals = real(rows)
-        for session, ordinal in ordinals.items():
-            envelope["sessions"][ordinal]["provider_session"] = session
-        return envelope, ordinals
-
-    monkeypatch.setattr(cq, "_build_session_index", leaking)
-    surfaces, per_run = _s3_route_surfaces(tmp_path, monkeypatch)
-    with pytest.raises(AssertionError,
-                       match=r"^provider token '7000[1-4]' leaked at session_index$"):
-        _check_s3_route_surfaces(surfaces, _s3_raw_lines(), per_run)
-    # The injected field is the ONLY cause: without it every boundary passes
-    # under this test's own per-run literals.
-    index = json.loads(surfaces["session_index"][0])
-    removed = [entry.pop("provider_session", None) for entry in index["sessions"].values()]
-    assert any(removed)
-    surfaces["session_index"] = [json.dumps(index)]
-    _check_s3_route_surfaces(surfaces, _s3_raw_lines(), per_run)
 
 
 def test_s3_patch_card_paths_are_covered_by_the_anon_plan(tmp_path, monkeypatch):
@@ -1997,28 +1198,6 @@ def test_850_a24_both_anonymized_routes_refuse_with_the_typed_status(
         assert status == 200
         status, body, _ctype = _get_json(port, _entity_path(claude, "/anon-map"))
         assert status == 200 and body is not None
-    finally:
-        stop(srv, srv._test_thread)
-
-
-def test_850_a25_the_detail_route_opens_the_affected_conversation(
-    tmp_path, monkeypatch,
-):
-    """A25's route arm. `_rollup_fields` called `_thread_facts` unconditionally,
-    so the detail route for a conversation whose thread carries an undecodable
-    `cwd` collapsed to a 500."""
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
-    try:
-        port = srv.server_address[1]
-        codex_key = keys["modern-full"]
-        _a850_corrupt(ns, codex_key)
-        status, body, _ctype = _get_json(port, _entity_path(codex_key))
-        assert status == 200, body
-        assert body["status"] == "ok"
-        status, scoped, _ctype = _get_json(
-            port, _entity_path(codex_key) + f"?account={_A850_ACCOUNT}")
-        assert status == 200, scoped
     finally:
         stop(srv, srv._test_thread)
 

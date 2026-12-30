@@ -52,5 +52,5 @@ def test_hosted_pr_suite_step_has_its_own_timeout() -> None:
 
     # The job also installs dependencies and runs Vitest/Playwright. Bound the
     # aggregate shell+pytest phase separately so a genuinely wedged harness
-    # cannot consume the whole 60-minute job timeout and hide the stuck phase.
-    assert "timeout --kill-after=30s 30m bin/cctally-test-all" in job
+    # cannot consume the whole 90-minute job timeout and hide the stuck phase.
+    assert "timeout --kill-after=30s 60m bin/cctally-test-all" in job

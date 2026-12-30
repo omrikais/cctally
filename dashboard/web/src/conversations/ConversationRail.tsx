@@ -10,6 +10,7 @@ import { pickBannerLabel } from './pickBannerLabel';
 import { allOneProject, visibleBadges } from './railDiscovery';
 import { modelChipStyle, modelChipSummary } from '../lib/model';
 import { fmt } from '../lib/fmt';
+import { SELECTION_LABEL } from '../lib/providers';
 import { mergeConversationRows, mergeSearchHits } from './conversationComposition';
 import type { ConversationDegradedNotice } from '../lib/conversationTransport';
 import { ALL_ACCOUNTS, resolveAccountFocus } from '../store/accountFocus';
@@ -170,8 +171,54 @@ function activeFilterChips(f: ConversationFilters, source: ConversationSource): 
 // hotkeys stay suppressed while typing. The container carries the
 // `conv-rail-search` class the view shell's '/' binding focuses.
 export function ConversationRail() {
-  const activeSource = useSyncExternalStore(subscribeStore, () => getState().activeSource);
-  const source: ConversationSource | 'all' = activeSource;
+  const source = useSyncExternalStore(subscribeStore, () => getState().activeSource);
+  return source === 'antigravity' ? <AntigravityRail /> : <ProviderRail source={source} />;
+}
+
+// #1146 — the viewer reads no Antigravity conversation yet, and the server
+// answers every such request with a refusal. So nothing is requested, and the
+// buttons stay as the way to the others.
+function AntigravityRail() {
+  return (
+    <aside className="conv-rail">
+      <div className="conv-rail-search">
+        <RailSourceButtons source={null} onSelect={switchRailSource} />
+      </div>
+      <p className="conv-rail-empty">Antigravity conversations aren't available here yet.</p>
+    </aside>
+  );
+}
+
+/** Another provider's list starts clean. */
+function switchRailSource(next: ConversationSource | 'all'): void {
+  dispatch({ type: 'SET_ACTIVE_SOURCE', source: next });
+  // During comparison pick, the selected conversation is the anchor. Keep it
+  // mounted while switching sources so a Claude↔Codex pair can be chosen.
+  if (!getState().comparePick) dispatch({ type: 'SELECT_CONVERSATION', conversationRef: null });
+  dispatch({ type: 'CLEAR_CONVERSATION_FILTERS' });
+  dispatch({ type: 'SET_CONVERSATION_SEARCH', text: '' });
+}
+
+function RailSourceButtons({ source, onSelect }: {
+  source: ConversationSource | 'all' | null;
+  onSelect: (next: ConversationSource | 'all') => void;
+}) {
+  return (
+    <div className="conv-rail-source" role="group" aria-label="Conversation source">
+      {(['claude', 'codex', 'all'] as const).map((item) => (
+        <button
+          key={item}
+          type="button"
+          aria-pressed={source === item}
+          className={`conv-rail-source-btn${source === item ? ' is-on' : ''}`}
+          onClick={() => onSelect(item)}
+        >{SELECTION_LABEL[item]}</button>
+      ))}
+    </div>
+  );
+}
+
+function ProviderRail({ source }: { source: ConversationSource | 'all' }) {
   const snapshot = useSyncExternalStore(subscribeStore, () => getState().snapshot);
   // #556 S5 §5.4 — the rail is the ONE deliberate exclusion from All's account
   // focus, carried over from the multi-account design's R4 decision: a
@@ -240,13 +287,7 @@ export function ConversationRail() {
   // #228 S5 E5 — the cached title (truncated) when known, else the short hash.
   const pickLabel = comparePick ? pickBannerLabel(comparePick.anchor, titles) : null;
   const selectSource = (next: ConversationSource | 'all'): void => {
-    if (next === source) return;
-    dispatch({ type: 'SET_ACTIVE_SOURCE', source: next });
-    // During comparison pick, the selected conversation is the anchor. Keep it
-    // mounted while switching sources so a Claude↔Codex pair can be chosen.
-    if (!comparePick) dispatch({ type: 'SELECT_CONVERSATION', conversationRef: null });
-    dispatch({ type: 'CLEAR_CONVERSATION_FILTERS' });
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: '' });
+    if (next !== source) switchRailSource(next);
   };
 
   return (
@@ -271,17 +312,7 @@ export function ConversationRail() {
         </div>
       )}
       <div className="conv-rail-search">
-        <div className="conv-rail-source" role="group" aria-label="Conversation source">
-          {(['claude', 'codex', 'all'] as const).map((item) => (
-            <button
-              key={item}
-              type="button"
-              aria-pressed={source === item}
-              className={`conv-rail-source-btn${source === item ? ' is-on' : ''}`}
-              onClick={() => selectSource(item)}
-            >{item === 'claude' ? 'Claude' : item === 'codex' ? 'Codex' : 'All'}</button>
-          ))}
-        </div>
+        <RailSourceButtons source={source} onSelect={selectSource} />
         {/* #228 S4 C4 — the search header is now two rows: a full-width input row
             (with a leading magnifier glyph) over a controls row (Filters + Sort).
             The single-row layout starved the input so even its placeholder

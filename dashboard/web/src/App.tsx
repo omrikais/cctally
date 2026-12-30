@@ -13,6 +13,7 @@ import { useSnapshot } from './hooks/useSnapshot';
 import { useConnectionStatus } from './hooks/useConnectionStatus';
 import { deriveAppState } from './lib/appState';
 import { ConnectionBanner } from './components/ConnectionBanner';
+import { PricingNotice } from './components/PricingNotice';
 import { SkeletonGrid } from './components/SkeletonGrid';
 import { CARD_LAYOUT } from './lib/panelIds';
 import { resolveSourceView } from './store/sourceView';
@@ -207,6 +208,7 @@ export function App() {
           <DoctorModal />
         </FeatureLoadBoundary>
       ) : null}
+      <PricingNotice />
       <Toast />
     </>
   );

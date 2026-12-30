@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { _resetForTests, dispatch, getState, updateSnapshot } from './store';
 import { cycleActiveAccount } from './globalBindings';

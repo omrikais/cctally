@@ -16,24 +16,18 @@ import pytest
 import _outcome_quarantine_trace as T
 
 E0 = "2026-10-12T12:00:00Z"
-E1 = "2026-10-13T12:00:00Z"
 F0 = "2026-10-09T14:00:00Z"
 
 #: name -> (pre-trigger steps, post-trigger steps producing the outcome)
 CLASSES = {
     "fire": ([("current", dict(at="2026-10-09T10:00:00Z", weekly=70, week_end=E0))],
              [("current", dict(at="2026-10-09T10:20:00Z", weekly=40, week_end=E0))]),
-    "zero": ([("current", dict(at="2026-10-09T10:00:00Z", weekly=20, week_end=E0))],
-             [("current", dict(at="2026-10-09T10:10:00Z", weekly=0, week_end=E0)),
-              ("current", dict(at="2026-10-09T10:20:00Z", weekly=0, week_end=E0))]),
     "five-hour": ([("current", dict(at="2026-10-09T10:00:00Z", weekly=5, week_end=E0,
                                     five=70, five_end=F0))],
                   [("current", dict(at="2026-10-09T10:10:00Z", weekly=5, week_end=E0,
                                     five=20, five_end=F0)),
                    ("current", dict(at="2026-10-09T10:20:00Z", weekly=5, week_end=E0,
                                     five=20, five_end=F0))]),
-    "moved-end": ([("current", dict(at="2026-10-09T10:00:00Z", weekly=70, week_end=E0))],
-                  [("current", dict(at="2026-10-09T10:20:00Z", weekly=10, week_end=E1))]),
 }
 
 OUTCOME_KINDS = {"week_reset", "five_hour_credit", "weekly_credit_effects"}

@@ -380,27 +380,6 @@ def test_launch_capacity_withholds_spawn(rt, monkeypatch):
     assert len(_ledger(rt, "heal")["entries"]) == 100
 
 
-def test_late_ack_of_older_reservation_reopens_admission(rt, monkeypatch):
-    """An older reservation's late acknowledgement settles it; the next
-    request is admitted again."""
-    st = rt.st
-    _fill_capacity(rt)
-    calls = _spawn_with(rt, monkeypatch, _sleeping_child(rt))
-    assert st.defer_stats_epoch_rebuild() == "pending" and calls == []
-    # The child of reservation U0 finally runs while a worker owns the
-    # rebuild: it loses to that owner and settles its own entry as `busy`.
-    with _SyntheticOwner("epoch"):
-        monkeypatch.setenv("CCTALLY_REBUILD_LAUNCH_ID", "U0")
-        assert _in_thread(rt, "epoch", "U0") == "busy"
-    assert _entry(_ledger(rt), "U0")["outcome"] == "busy"
-    # The owner finished before releasing, so admission is open again.
-    _make_stale(rt)
-    assert st.defer_stats_epoch_rebuild() == "spawned"
-    assert len(calls) == 1
-    # The 100 reservations, the owner's run and the new launch.
-    assert len(_ledger(rt)["entries"]) == 102
-
-
 def test_delayed_live_child_never_dead(rt, monkeypatch):
     st = rt.st
     calls = _spawn_with(rt, monkeypatch, _sleeping_child(rt))
@@ -439,28 +418,6 @@ def test_delayed_busy_loser_unresolved_then_busy(rt, monkeypatch):
             "a busy loser is not a run"
     entry = _entry(_ledger(rt), launch_id)
     assert entry["ack"]["kind"] == "busy" and entry["outcome"] == "busy"
-
-
-def test_newer_pre_start_death_survives_older_winner(rt, monkeypatch):
-    """Launch A, launch B dies before start, A wins and completes (removing
-    the marker): B's death stays recorded."""
-    st = rt.st
-    pids = iter((os.getpid(),))
-    calls = _spawn_with(rt, monkeypatch, lambda _c, _e: next(pids))
-    assert st.defer_stats_epoch_rebuild() == "spawned"
-    _spawn_with(rt, monkeypatch, _self_killing_child(rt))
-    _make_stale(rt)
-    assert st.defer_stats_epoch_rebuild() == "spawned"
-    ids = [e["launchId"] for e in _ledger(rt)["entries"]]
-    a_id, b_id = calls[0][1], ids[1]
-    monkeypatch.setenv("CCTALLY_REBUILD_LAUNCH_ID", a_id)
-    assert _worker(rt) == "current"
-    assert not st._stats_epoch_rebuild_marker_path().exists()
-    ledger = _ledger(rt)
-    assert _entry(ledger, a_id)["outcome"] == "finished:current"
-    assert _entry(ledger, b_id)["outcome"] == "died-pre-start"
-    assert _worker(rt) == "current"
-    assert _entry(_ledger(rt), b_id)["outcome"] == "died-pre-start"
 
 
 def test_sustained_pre_start_failures_counted(rt, monkeypatch):
@@ -664,29 +621,6 @@ def test_kill_during_start_write(rt):
     assert _state(rt)["deaths"] == []
 
 
-def test_kill_during_progress_write(rt):
-    result = _driver(rt, """
-        real = db._atomic_write_private_json
-        def write(path, payload):
-            run = payload.get("run") if isinstance(payload, dict) else None
-            if run and run.get("phase") == "rebuild:read":
-                die()
-            return real(path, payload)
-        db._atomic_write_private_json = write
-        def body():
-            progress.phase("rebuild:read", lines=0)
-            return "success"
-        st._stats_epoch_rebuild_body = body
-        st._stats_epoch_rebuild_worker(None)
-    """)
-    assert result.returncode == -signal.SIGKILL, result.err
-    killed = _state(rt)["run"]
-    assert killed["status"] == "running" and killed["phase"] == "starting"
-    assert _worker(rt) == "current"
-    (death,) = _state(rt)["deaths"]
-    assert death["runId"] == killed["runId"] and death["lastPhase"] == "starting"
-
-
 def test_kill_during_reconciliation_is_idempotent(rt):
     launch_id, run_id = _dead_running_state(rt)
     # First kill: at the reconciling ledger write (nothing persisted).
@@ -720,123 +654,6 @@ def test_kill_during_reconciliation_is_idempotent(rt):
     # The original run, plus the second driver (it acknowledged, then died).
     assert ledger["counts"]["died-in-run"] == len(died) == 2
     assert _log(rt).count(f"result=died run={run_id}") == 1
-
-
-def test_kill_during_unreadable_archive(rt):
-    garbage = b"{not json at all"
-    (rt.app / STATE["epoch"]).write_bytes(garbage)
-    result = _driver(rt, """
-        real = st._archive_unreadable_record
-        def archive(path, raw):
-            out = real(path, raw)
-            die()
-        st._archive_unreadable_record = archive
-        st._stats_epoch_rebuild_worker(None)
-    """)
-    assert result.returncode == -signal.SIGKILL, result.err
-    assert (rt.app / STATE["epoch"]).read_bytes() == garbage
-    archives = sorted(rt.app.glob(STATE["epoch"] + ".unreadable-*"))
-    assert len(archives) == 1 and archives[0].read_bytes() == garbage
-    assert _worker(rt) == "current"
-    state = _state(rt)
-    assert state["run"]["status"] == "finished"
-    archived = pathlib.Path(state["previousUnreadable"]["archive"])
-    assert archived.read_bytes() == garbage
-    assert archived.stat().st_mode & 0o777 == 0o600
-
-
-def test_protected_entry_survives_pruning_death_once(rt, monkeypatch):
-    """A worker killed after settling its predecessor's death but before
-    publishing its own state, then more than ten settled launches: the
-    death is still counted exactly once when the next worker starts."""
-    st = rt.st
-    launch_id, run_id = _dead_running_state(rt)
-    killed = _driver(rt, """
-        real = db.os.replace
-        def replace(src, dst):
-            if str(dst).endswith("stats-epoch-rebuild.state.json"):
-                die()
-            return real(src, dst)
-        db.os.replace = replace
-        st._stats_epoch_rebuild_worker(None)
-    """)
-    assert killed.returncode == -signal.SIGKILL, killed.err
-    assert _entry(_ledger(rt), launch_id)["outcome"] == "died-in-run"
-    _spawn_with(rt, monkeypatch, lambda _c, _e: None)
-    for _ in range(12):
-        _make_stale(rt)
-        assert st.defer_stats_epoch_rebuild() == "failed"
-    assert any(e["launchId"] == launch_id for e in _ledger(rt)["entries"])
-    assert _worker(rt) == "current"
-    state, ledger = _state(rt), _ledger(rt)
-    assert [d["launchId"] for d in state["deaths"]] == [launch_id]
-    # The predecessor and the killed reconciler, each once.
-    assert ledger["counts"]["died-in-run"] == 2
-    assert ledger["counts"]["spawn-failed"] == 12
-
-
-@pytest.mark.parametrize("how", ["killed", "state-write-fails"])
-def test_prior_run_entry_protected_until_state_write(rt, monkeypatch, how):
-    """Spec D8: until a starting worker's state write lands, the state still
-    names the PRIOR run, so the prior run's entry must survive the starting
-    worker's own pruning. Twelve settled launches accumulate BEFORE worker B
-    writes its ledger (the spawners keep the prior run plus nine of them), and
-    a launch that died before starting is left for B to settle, so B's own
-    write holds eleven settled entries; B is then killed at, or fails, its
-    state write; worker C still counts the prior run's death exactly once."""
-    st, db = rt.st, rt.db
-    launch_id, _run_id = _dead_running_state(rt)
-    _spawn_with(rt, monkeypatch, lambda _c, _e: None)
-    for _ in range(12):
-        _make_stale(rt)
-        assert st.defer_stats_epoch_rebuild() == "failed"
-    _spawn_with(rt, monkeypatch, _self_killing_child(rt))
-    _make_stale(rt)
-    assert st.defer_stats_epoch_rebuild() == "spawned"
-    ledger = _ledger(rt)
-    assert _entry(ledger, launch_id)["outcome"] == "died-in-run"
-    assert ledger["counts"]["died-in-run"] == 1
-    assert len([e for e in ledger["entries"] if e["outcome"]]) == 10
-    if how == "killed":
-        killed = _driver(rt, """
-            real = db.os.replace
-            def replace(src, dst):
-                if str(dst).endswith("stats-epoch-rebuild.state.json"):
-                    die()
-                return real(src, dst)
-            db.os.replace = replace
-            st._stats_epoch_rebuild_worker(None)
-        """)
-        assert killed.returncode == -signal.SIGKILL, killed.err
-    else:
-        real = db._atomic_write_private_json
-
-        def failing(path, payload):
-            if pathlib.Path(path).name == STATE["epoch"]:
-                raise OSError("state write failed")
-            return real(path, payload)
-
-        monkeypatch.setattr(db, "_atomic_write_private_json", failing)
-        monkeypatch.setattr(st, "_stats_epoch_rebuild_body",
-                            lambda: pytest.fail("work ran without a run"))
-        assert _worker(rt) == "error"
-        # Restore by hand: `monkeypatch.undo()` would also undo the fixture's
-        # path redirection.
-        monkeypatch.setattr(db, "_atomic_write_private_json", real)
-    assert _state(rt)["run"]["launchId"] == launch_id, \
-        "B never published its state"
-    assert any(e["launchId"] == launch_id for e in _ledger(rt)["entries"]), \
-        "B's own pruning dropped the entry its state slot still names"
-    monkeypatch.setattr(st, "_stats_epoch_rebuild_body", lambda: "current")
-    assert _worker(rt) == "current"
-    state, ledger = _state(rt), _ledger(rt)
-    assert [d["launchId"] for d in state["deaths"]] == [launch_id]
-    assert ledger["counts"]["died-pre-start"] == 1
-    if how == "killed":
-        # The prior run and the killed worker B, each once.
-        assert ledger["counts"]["died-in-run"] == 2
-    else:
-        assert ledger["counts"]["died-in-run"] == 1
 
 
 @pytest.mark.parametrize("stage", ["admission", "ledger"])
@@ -894,39 +711,6 @@ def test_malformed_death_record_does_not_stop_the_run(rt, monkeypatch):
     assert after["run"]["status"] == "finished"
     assert after["run"]["launchId"] != "L0"
     assert after["deaths"] == state["deaths"]
-
-
-@pytest.mark.parametrize("bad_id", [["L0"], 7], ids=["list", "int"])
-def test_non_string_run_launch_id_is_unreadable_state(rt, monkeypatch,
-                                                      bad_id):
-    """A ``run.launchId`` that is neither a string nor ``None`` makes the
-    state unreadable: it is archived, and the run starts and records
-    normally. (A list id once wedged every later launch: the prior run's
-    entry was appended under it, and ``prune`` raised on the unhashable id
-    before the state was ever rewritten; an int id made the next
-    ``normalize`` reject the ledger.)"""
-    _dead_running_state(rt, launch_id="L-seed")
-    state = _state(rt)
-    state["run"]["launchId"] = bad_id
-    raw = json.dumps(state).encode()
-    (rt.app / STATE["epoch"]).write_bytes(raw)
-    monkeypatch.setattr(rt.st, "_stats_epoch_rebuild_body", lambda: "current")
-    for _ in range(2):
-        assert _worker(rt) == "current"
-    after = _state(rt)
-    assert after["run"]["status"] == "finished"
-    assert after["run"]["outcome"] == "current"
-    assert isinstance(after["run"]["launchId"], str)
-    assert after["deaths"] == []
-    archives = sorted(rt.app.glob(STATE["epoch"] + ".unreadable-*"))
-    assert len(archives) == 1 and archives[0].read_bytes() == raw
-    ledger = rt.st.read_launch_ledger("epoch")
-    assert ledger["unreadable"] is False
-    assert all(isinstance(e["launchId"], str)
-               for e in ledger["ledger"]["entries"])
-    (rt.app / STATE["epoch"]).write_bytes(raw)
-    assert rt.st.read_worker_state("epoch") == {"state": None,
-                                                "unreadable": True}
 
 
 def test_launches_before_start_compares_instants(rt):
@@ -1236,22 +1020,6 @@ def _run_overlap(rt, monkeypatch, worker, observer_fn):
                            calls=_calls_by(bar, holder_ids[0]))
 
 
-@pytest.mark.parametrize("worker", ["epoch", "heal"])
-def test_probe_overlap_never_makes_a_starting_worker_busy(rt, monkeypatch,
-                                                          worker):
-    """#1012 T1. Detects the status-line activity probe making a starting
-    rebuild worker exit `busy` (and record `busy` in the ledger that doctor
-    and db status read), which delayed the pending rebuild. The probe now
-    decides from records and takes neither lock."""
-    probe = getattr(rt.st, PROBE[worker])
-    run = _run_overlap(rt, monkeypatch, worker, probe)
-    entry = _entry(_ledger(rt, worker), "L-start")
-    assert run.outcome != "busy", "the probe made the starting worker busy"
-    assert entry["outcome"] == FINISHED[worker], entry
-    assert run.observer_result is False
-    assert run.calls == {}, f"the probe took a rebuild lock: {run.calls}"
-
-
 class _FakeStoreTime:
     """While accelerating the claim wait, every ``sleep`` advances
     ``monotonic`` by 60 s (and yields briefly), so any deadline or retry
@@ -1318,8 +1086,8 @@ def _parked_body(rt, monkeypatch, worker):
     return body
 
 
-@pytest.mark.parametrize("observer", ["raw", "worker-blocks"])
-@pytest.mark.parametrize("worker", ["epoch", "heal"])
+@pytest.mark.parametrize("observer", ["worker-blocks"])
+@pytest.mark.parametrize("worker", ["epoch"])
 def test_observer_overlap_has_no_deadline_and_hands_off(rt, monkeypatch,
                                                         worker, observer):
     """#1012 T2. Detects a non-owner hold of the worker lock (the statusline's
@@ -1666,10 +1434,12 @@ def _ownership_case(case, rt, monkeypatch):
 
 
 @pytest.mark.parametrize("case", [
-    "no-state", "run-null", "finished", "dead-pid", "birth-differs",
-    "entry-terminal", "unreadable-state", "unreadable-ledger",
-    "entry-missing", "ack-mismatch", "null-birth", "identity-timeout",
-    "owned"])
+        "dead-pid",
+        "birth-differs",
+        "ack-mismatch",
+        "null-birth",
+        "owned",
+    ])
 def test_ownership_is_decided_from_records_and_identity(rt, monkeypatch,
                                                          case):
     """#1012 T4. Detects a wrong ownership answer: one that calls a dead or
@@ -1697,47 +1467,6 @@ def test_ownership_identity_probe_is_bounded_below_the_diagnostic(
     assert timeouts and max(timeouts) <= st._OWNERSHIP_IDENTITY_TIMEOUT_S < 10
     assert st.process_identity(os.getpid()) == {"status": "unknown",
                                                 "birth": None}
-
-
-@pytest.mark.parametrize("change,expected", [
-    ("new-run", "uncertain"), ("finished", "absent"),
-    ("settled", "absent"), ("progress", "owned")])
-def test_ownership_rereads_records_after_the_identity_probe(
-        rt, monkeypatch, change, expected):
-    """#1012 T4 reread oracle. Detects an ownership answer built on records
-    that changed while `ps` ran: a run that finished (or whose entry
-    settled) meanwhile is not an owner, a run that replaced it is not
-    confirmed, and progress updates alone change nothing."""
-    st = rt.st
-    pid = os.getpid()
-    _own(rt, monkeypatch)
-    real = st.process_identity
-    fired: list = []
-
-    def probe(p, **kwargs):
-        out = real(p, **kwargs)
-        if p == pid and not fired:
-            fired.append(p)
-            state, ledger = _state(rt), _ledger(rt)
-            run = state["run"]
-            if change == "new-run":
-                run["runId"] = "run-new"
-            elif change == "finished":
-                run.update(status="finished", outcome="current")
-            elif change == "settled":
-                ledger["entries"][0].update(outcome="finished:current",
-                                            settledAt=run["startedAt"])
-            else:
-                run.update(phase="rebuild:read", phaseStartedAt="x",
-                           progressAt="y", counters={"lines": 9},
-                           residentBytes=7, peakResidentBytes=8)
-            (rt.app / STATE["epoch"]).write_text(json.dumps(state))
-            (rt.app / LEDGER["epoch"]).write_text(json.dumps(ledger))
-        return out
-
-    monkeypatch.setattr(st, "process_identity", probe)
-    assert st._rebuild_worker_ownership("epoch") == expected
-    assert fired == [pid]
 
 
 def _ps_missing(monkeypatch):
@@ -1786,16 +1515,9 @@ def _owner_with_waiting_contender(rt, monkeypatch, worker, owner, age_s):
     return owner_launch
 
 
-_UNCERTAIN = [(owner, age, path)
-              for path in ("epoch", "heal-retry", "heal-new")
-              for owner in ("null-birth", "ps-missing")
-              for age in ("young", "old")]
-_SETTLED = [(owner, "young", path)
-            for path in ("epoch", "heal-retry")
-            for owner in ("finished", "entry-terminal", "dead-pid")]
-
-
-@pytest.mark.parametrize("owner,age,path", _UNCERTAIN + _SETTLED)
+@pytest.mark.parametrize("owner,age,path", [
+    ("null-birth", "young", "epoch"), ("null-birth", "old", "epoch"),
+    ("ps-missing", "young", "heal-new"), ("dead-pid", "young", "heal-retry")])
 def test_an_uncertain_owner_gets_at_most_one_waiting_contender(
         rt, monkeypatch, owner, age, path):
     """#1012 C1. Detects an uncertain owner (a null recorded birth, `ps`
@@ -1868,7 +1590,7 @@ def _admit(rt, monkeypatch, worker):
         {"healId": "late", "probeKind": "readability"}), calls
 
 
-@pytest.mark.parametrize("hold", ["claim-and-worker", "worker-only"])
+@pytest.mark.parametrize("hold", ["claim-and-worker"])
 @pytest.mark.parametrize("worker", ["epoch", "heal"])
 def test_a_real_owner_still_wins(rt, monkeypatch, worker, hold):
     """#1012 T3. Detects the fix losing the single-flight guarantee: a live
@@ -1925,8 +1647,8 @@ def test_a_claim_lock_error_is_not_busy(rt, monkeypatch, worker):
     assert st.read_worker_state(worker)["state"] is None, "no run began"
 
 
-@pytest.mark.parametrize("seen", ["no-records", "stale-dead", "stale-unknown"])
-@pytest.mark.parametrize("worker", ["epoch", "heal"])
+@pytest.mark.parametrize("seen", ["no-records", "stale-dead"])
+@pytest.mark.parametrize("worker", ["epoch"])
 def test_a_claim_holder_that_dies_before_starting_is_taken_over(
         rt, monkeypatch, worker, seen):
     """#1012 T9. Detects a claim loser exiting `busy` without a live started

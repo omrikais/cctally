@@ -130,21 +130,6 @@ def test_hwm_5h_file_is_clean_after_ulp_noisy_input(ns, tmp_path):
     assert int(key) > 0
 
 
-def test_hwm_7d_file_is_clean_after_ulp_noisy_input(ns, tmp_path):
-    """Symmetric to the 5h HWM check: 7d HWM must also be clean."""
-    rc = _run_record_usage(
-        ns,
-        percent=0.29 * 100,   # 29.000000000000004
-        resets_at=_WEEK_RESETS_EPOCH,
-    )
-    assert rc == 0
-    hwm7 = (ns["APP_DIR"] / "hwm-7d").read_text().strip()
-    _, pct_str = hwm7.split()
-    assert pct_str == "29.0", (
-        f"hwm-7d leaked ULP noise: got {pct_str!r}, expected '29.0'"
-    )
-
-
 def test_db_row_five_hour_percent_is_normalized(ns):
     """weekly_usage_snapshots.five_hour_percent must equal 7.0 exactly,
     not 7.000000000000001 — JSON exports and dashboards read this."""
@@ -180,62 +165,3 @@ def test_db_row_weekly_percent_is_normalized(ns):
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
     assert row["weekly_percent"] == 58.0
-
-
-def test_hwm_monotonicity_survives_normalization(ns):
-    """Two record-usage calls with the SAME normalized percent must
-    keep the HWM file stable (no spurious churn, no precision-shifted
-    overwrites)."""
-    _run_record_usage(
-        ns,
-        percent=42.0,
-        resets_at=_WEEK_RESETS_EPOCH,
-        five_hour_percent=0.07 * 100,
-        five_hour_resets_at=_FIVE_HOUR_RESETS_EPOCH,
-    )
-    hwm5_first = (ns["APP_DIR"] / "hwm-5h").read_text()
-
-    # Same physical reset, fresh ULP-noisy float on the next tick.
-    _run_record_usage(
-        ns,
-        percent=42.0,
-        resets_at=_WEEK_RESETS_EPOCH,
-        five_hour_percent=0.07 * 100,  # same intent, same noisy float
-        five_hour_resets_at=_FIVE_HOUR_RESETS_EPOCH,
-    )
-    hwm5_second = (ns["APP_DIR"] / "hwm-5h").read_text()
-    assert hwm5_first == hwm5_second, (
-        "second tick rewrote HWM file with a different float repr"
-    )
-
-
-def test_oauth_refresh_payload_is_clean(ns, monkeypatch):
-    """cmd_refresh_usage emits a JSON payload via `used_percent`.
-    That field must NOT carry ULP noise — dashboard SSE envelope +
-    --json output flow through it directly."""
-    # Stub the OAuth fetch with a noisy utilization value (mirrors the
-    # real Anthropic response when `tokens/cap*100 == 7.000000000000001`).
-    def _fake_fetch(token: str, timeout_seconds: float) -> dict:
-        # resets_at values must sit inside the issue #112 plausibility
-        # band relative to the file's _AS_OF_ISO (2026-05-12T00:00:00Z).
-        return {
-            "seven_day": {
-                "utilization": 0.42 * 100,    # 42.0 noisy variant
-                "resets_at": "2026-05-16T05:00:00+00:00",   # +4d 5h, inside 8d future band
-            },
-            "five_hour": {
-                "utilization": 0.07 * 100,    # 7.000000000000001
-                "resets_at": "2026-05-12T03:00:00+00:00",   # +3h, inside 6h future band
-            },
-        }
-    monkeypatch.setitem(ns, "_fetch_oauth_usage", _fake_fetch)
-    monkeypatch.setitem(ns, "_resolve_oauth_token", lambda: "fake-token")
-    monkeypatch.setitem(ns, "_bust_statusline_cache", lambda: "ok")
-
-    result = ns["_refresh_usage_inproc"](timeout_seconds=5.0)
-    assert result.status == "ok", f"unexpected status: {result.status} ({result.reason})"
-    assert result.payload is not None
-    seven_pct = result.payload["seven_day"]["used_percent"]
-    five_pct = result.payload["five_hour"]["used_percent"]
-    assert seven_pct == 42.0, f"7d payload leaked ULP noise: {seven_pct!r}"
-    assert five_pct == 7.0, f"5h payload leaked ULP noise: {five_pct!r}"

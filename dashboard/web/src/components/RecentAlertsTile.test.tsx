@@ -68,6 +68,7 @@ beforeEach(() => {
 describe('#248 Task 6 — Recent Alerts compact tile', () => {
   it('empty → compact "you\'re clear" gauge with used% + fire thresholds (#265 A)', () => {
     updateSnapshot(env(11));
+    ingest([]);
     const { container } = render(<RecentAlertsPanel />);
     const gauge = container.querySelector('.ra-gauge.ra-gauge--compact');
     expect(gauge, 'expected the shared compact gauge').not.toBeNull();

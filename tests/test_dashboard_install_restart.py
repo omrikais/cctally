@@ -18,6 +18,7 @@ import pytest
 
 import _cctally_core
 from conftest import load_script, redirect_paths
+from test_pricing_pack_fetch import _document, app  # noqa: F401 — a fixture
 from test_update import _link, _make_brew_keg, _make_npm_install
 from tests._support_http import (PRESENCE_BACKSTOP_SECONDS,
                                  inert_startup_heap_freeze, serve_dashboard,
@@ -634,3 +635,167 @@ def test_a_failed_restart_leaves_the_dashboard_serving(ns, tmp_path,
     assert post[0] == 202
     assert data_status == 200
     assert alive
+
+
+# --- #1185: a restart that only puts new model prices to use ----------------
+
+
+@pytest.fixture(params=["npm", "brew"])
+def priced(request, app, tmp_path, monkeypatch):  # noqa: F811
+    """A dashboard of an installed cctally, and what its watch did. ``adopt``
+    makes the process price from the stored pack."""
+    import types
+    update = app.ns["_cctally_update"]
+    # The stored pack is for this version.
+    version = app.pp._running_version()
+    if request.param == "npm":
+        root = _npm_env(app.ns, tmp_path, monkeypatch, version)
+        entry = tmp_path / "install/bin/cctally"
+    else:
+        base, entry = _brew_env(app.ns, tmp_path, monkeypatch, version)
+        root = base / f"Cellar/cctally/{version}/libexec"
+    monkeypatch.setattr(update, "_running_root", lambda: root.resolve())
+    worker, events = app.ns["UpdateWorker"](), []
+    monkeypatch.setattr(worker, "_run", lambda run_id, version: None)
+    clock = [1000.0]
+    watch = _watch(app.ns, app.ns["capture_install_boot_state"](), worker,
+                   events, monotonic_fn=lambda: clock[0])
+    handed = []
+
+    def exec_fn(target, argv):
+        handed.append((json.loads(os.environ[app.pp.RESTART_ENV]),
+                       app.ns["_update_lock_is_held"]()))
+        with pytest.raises(app.ns["AutomaticRestartInProgress"], match="prices"):
+            worker.start(None)
+        events.append(("exec", target, list(argv), None))
+        # In life this call does not return.
+        worker.release_automatic_restart()
+    watch._exec = exec_fn
+
+    def poll():
+        clock[0] += 3600
+        return watch.poll_once()
+
+    return types.SimpleNamespace(
+        app=app, ns=app.ns, pp=app.pp, root=root, entry=entry, worker=worker,
+        events=events, handed=handed, poll=poll,
+        publish=lambda days: app.store(_document(app.lib, days=days)),
+        adopt=lambda: monkeypatch.setattr(app.pp, "_adopted", app.pp.select()),
+        drop=lambda: monkeypatch.setattr(app.pp, "_adopted", None))
+
+
+def test_1185_new_prices_restart_the_same_installation(priced):
+    """Fails when an open dashboard keeps its old prices, so a new model stays
+    at $0 until the user restarts it by hand, or when it restarts for ever."""
+    assert priced.poll() == "idle"
+    priced.publish(1)
+    assert priced.poll() == "exec"
+    (_, target, argv, _), = _execs(priced.events)
+    assert str(priced.entry if target != sys.executable
+               else priced.root.resolve() / "bin/cctally") in argv
+    (handed, locked), = priced.handed
+    assert locked, "an update could replace the files under the exec"
+    assert "downloaded" in handed
+    assert priced.pp.RESTART_ENV not in os.environ
+    assert not priced.ns["_update_lock_is_held"]()
+    priced.adopt()
+    assert priced.poll() == "idle"
+
+
+def test_1185_turning_updates_off_restarts_on_the_built_in_prices(priced):
+    """Fails when the switch does nothing for an open dashboard, or when it
+    cannot be turned on again."""
+    priced.publish(1)
+    priced.adopt()
+    assert priced.poll() == "idle"
+    priced.app.config(False)
+    assert priced.poll() == "exec"
+    assert "built-in" in priced.handed[0][0]
+    priced.drop()
+    assert priced.poll() == "idle"
+    priced.app.config(True)
+    assert priced.poll() == "exec"
+
+
+@pytest.mark.parametrize("case", ["changed file", "added file", "other root",
+                                  "update runs", "update admitted"])
+def test_1185_new_prices_never_start_other_files(priced, tmp_path, case):
+    """Fails when the restart starts a half-written installation, such as one
+    that `npm install -g` is replacing, or another one that is first on PATH."""
+    lock = None
+    if case == "changed file":
+        (priced.root / "bin/cctally").write_text("#!/usr/bin/env python3\n#\n")
+    elif case == "added file":
+        (priced.root / "bin/_new.py").write_text("")
+    elif case == "other root":
+        other = _make_npm_install(tmp_path / "other/cctally", "1.0.0")
+        _link(priced.entry, other / "bin/cctally-npm-shim.js")
+    elif case == "update runs":
+        lock = priced.ns["_acquire_update_lock"]()
+    else:
+        assert priced.worker.start(None)[0]
+    priced.publish(1)
+    try:
+        assert [priced.poll() for _ in range(3)] == [
+            "deferred" if case == "update admitted" else "idle"] * 3
+    finally:
+        if lock is not None:
+            priced.ns["_release_update_lock"](lock)
+    # The user is told once why a restart by hand is needed.
+    assert [e[0] for e in priced.events] == (
+        ["log"] if case == "other root" else [])
+
+
+@pytest.mark.parametrize("case", ["file", "link", "update", "prices"])
+def test_1185_a_change_at_the_last_moment_keeps_the_dashboard_serving(
+        priced, tmp_path, monkeypatch, case):
+    """Fails when an installer that starts between the last check and the
+    restart leaves the user with a dashboard that does not come back."""
+    import _lib_bulk_pass
+    locks, reopened = [], []
+
+    def fence():
+        if case == "file":
+            (priced.root / "bin/cctally").write_text("half")
+        elif case == "link":
+            other = _make_npm_install(tmp_path / "other/cctally", "1.0.0")
+            _link(priced.entry, other / "bin/cctally-npm-shim.js")
+        elif case == "update":
+            locks.append(priced.ns["_acquire_update_lock"]())
+        else:
+            priced.app.core.PRICING_PACK_PATH.unlink()
+    monkeypatch.setattr(_lib_bulk_pass, "shutdown_fence", fence)
+    monkeypatch.setattr(_lib_bulk_pass, "reopen_after_fence",
+                        lambda: reopened.append(1))
+    priced.publish(1)
+    try:
+        assert priced.poll() == "failed"
+        assert _execs(priced.events) == [] and reopened == [1]
+        assert priced.pp.RESTART_ENV not in os.environ
+        assert priced.worker.claim_automatic_restart("1.1.0") is True
+    finally:
+        for lock in locks:
+            priced.ns["_release_update_lock"](lock)
+    assert not priced.ns["_update_lock_is_held"]()
+
+
+@pytest.mark.parametrize("change", ["switch", "file"])
+def test_1185_a_restart_that_did_not_change_the_prices_is_not_repeated(
+        priced, monkeypatch, change):
+    """Fails when a dashboard restarts every minute because the new process
+    keeps coming up with the old prices."""
+    priced.publish(1)
+    assert priced.poll() == "exec"
+    # The new process did not take them.
+    monkeypatch.setenv(priced.pp.RESTART_ENV, json.dumps(priced.handed[0][0]))
+    priced.pp.note_dashboard_start()
+    assert priced.pp.RESTART_ENV not in os.environ
+    assert [priced.poll() for _ in range(3)] == ["idle"] * 3
+    # A changed cause is worth another attempt.
+    if change == "switch":
+        priced.app.config(False)
+        assert priced.poll() == "idle"
+        priced.app.config(True)
+    else:
+        priced.publish(2)
+    assert priced.poll() == "exec"

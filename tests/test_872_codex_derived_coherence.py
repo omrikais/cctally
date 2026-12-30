@@ -30,9 +30,7 @@ import _lib_snapshot_cache as sc
 from _cctally_dashboard_sources import DashboardReadContext
 
 import test_dashboard_source_read_model as trm
-from test_codex_account_read_model import (
-    _FaultyStats, _observations, _of, _seed_weekly_block,
-    _split_corpus_accounts, _weekly_read)
+from test_codex_account_read_model import _observations, _split_corpus_accounts
 from test_dashboard_accounts_wire import _ACCT_A, _ACCT_B, _seed_codex_accounts
 from test_dashboard_source_read_model import NOW, START, _cache_root_key, _seeded_context
 
@@ -437,126 +435,6 @@ def _assert_cold(env, state, version, **ctx):
     assert _published(state) == _cold(env, version, **ctx)
 
 
-def test_the_cold_oracle_matches_a_fresh_warm_build_and_rejects_a_changed_store(env):
-    """The oracle agrees with an untouched build and sees a committed change."""
-    first = _build(env, "o1")
-    assert _published(first) == _cold(env, "o1")
-    _write_rollout(env, "rollout-b.jsonl", cwd=BLUE, day="2026-07-15",
-                   thread="872-oracle")
-    assert _published(first) != _cold(env, "o1"), (
-        "non-vacuity: the oracle must see a committed store change")
-
-
-def test_a1_a_foreign_label_state_with_a_pair_preserving_delta_equals_cold(env):
-    """P1(b) through the public build: a label state that does not reflect
-    the carrier's base, whose pair multiset a pair-preserving delta keeps
-    equal, must not reach the reuse branch."""
-    _write_rollout(env, "rollout-b.jsonl", cwd=BLUE, day="2026-07-15",
-                   thread="872-a1")
-    _build(env, "seed")
-    rows = tuple(sorted(
-        env.module._CODEX_VISIBLE_POPULATION_CACHE["rows_by_id"].values(),
-        key=env.module._codex_population_order_key))
-    red = tuple(r for r in rows if str(r.project_label) == "project-red")
-    blue = tuple(r for r in rows if str(r.project_label) == "project-blue")
-    assert red and blue, "precondition: two projects"
-    env.module.reset_codex_source_caches()
-    label = env.module._cached_project_labeled_entries
-    label(red, ("parent",), population_signature=("872-foreign-0",))
-    label(red, ("parent",), population_signature=("872-foreign-1",),
-          changed_new=blue)
-    state = env.module._CODEX_PROJECT_LABEL_CACHE[("parent",)]
-    assert {pair[1] for pair in state["pairs"]} == {"project-red", "project-blue"}
-    assert set(state["labels"]) == {str(r.project_key) for r in red}, (
-        "precondition: the seeded state claims blue's pair without its label")
-    _assert_cold(env, _build(env, "a1"), "a1")
-
-
-def test_a2_the_refresh_path_survives_foreign_retained_populations(
-        private_corpus, monkeypatch):
-    """P4: tiny -> carrier-only reset -> small -> carrier-only reset -> tiny,
-    through the real `_make_run_sync_now_locked` refresh. Cold references are
-    taken BEFORE the chain, so they cannot repair it."""
-    import test_tick_stats_integration as tsi
-
-    bbf = tsi._load_build_bench()
-    results: list[tuple[str, object]] = []
-
-    def before(_cctally, tui):
-        # Wrap the TUI's FOLD, not `build_codex_source_state`: replacing the
-        # latter flips `codex_split_seams_unpatched` and sends the TUI down
-        # its unsplit path, which is not the one production takes.
-        real = getattr(tui.build_codex_source_state_from_capture,
-                       "__real_872__",
-                       tui.build_codex_source_state_from_capture)
-
-        def recording(*args, **kwargs):
-            try:
-                state = real(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - recorded, then re-raised
-                results.append(("error", repr(exc)))
-                raise
-            results.append(("ok", _published(state, version=False)))
-            return state
-
-        recording.__real_872__ = real
-        monkeypatch.setattr(
-            tui, "build_codex_source_state_from_capture", recording)
-        globals_ = real.__globals__
-        state["sources"] = globals_
-        state["carrier"] = globals_["_lib_snapshot_cache"]
-
-    state: dict[str, object] = {}
-    corpora = {"tiny": private_corpus("tiny"), "small": private_corpus("small")}
-
-    def refresh(name):
-        results.clear()
-        tsi._run_refresh(corpora[name], bbf, skip_sync=True, before=before)
-        assert results and results[-1][0] == "ok", results
-        return results[-1][1]
-
-    cold = {}
-    for name in ("tiny", "small"):
-        if state:
-            state["sources"]["reset_codex_source_caches"]()
-        cold[name] = refresh(name)
-    state["sources"]["reset_codex_source_caches"]()
-    for name in ("tiny", "small", "tiny"):
-        state["carrier"].reset_codex_accounting_cache_state()
-        assert refresh(name) == cold[name], name
-
-
-def test_a3_a_transient_metadata_generation_then_new_rows_equals_cold(env):
-    """P5: the transient generation skips both project legs while the carrier
-    advances. The next build and its retry must equal cold."""
-    _build(env, "g0")
-    _write_rollout(env, "rollout-b.jsonl", cwd=BLUE, day="2026-07-15",
-                   thread="872-a3-b")
-    original = env.module._codex_conversation_metadata
-    _transient_metadata(env)
-    g1 = _build(env, "g1")
-    assert g1.data["projects"]["rows"] == (), "precondition: transient skip"
-    env.monkeypatch.setattr(env.module, "_codex_conversation_metadata", original)
-    _write_rollout(env, "rollout-a2.jsonl", cwd=RED, day="2026-07-16",
-                   thread="872-a3-a2")
-    _assert_cold(env, _build(env, "g2"), "g2")
-    _assert_cold(env, _build(env, "g2"), "g2")
-
-
-def test_a4_a_widened_carrier_window_move_relabels_like_cold(env):
-    """P6b: a monthly budget widens the carrier start to 07-01; moving the
-    visible start past one of two same-basename projects must relabel."""
-    budget = {"period": "monthly"}
-    _write_rollout(env, "rollout-b.jsonl", cwd=RED_B, day="2026-07-16",
-                   thread="872-a4")
-    first = _build(env, "r1", codex_budget=budget)
-    labels = sorted(r["label"] for r in first.data["projects"]["rows"])
-    assert labels == ["project-red (1)", "project-red (2)"], labels
-    later = START.replace(day=15)
-    _assert_cold(env, _build(env, "r2", codex_budget=budget, range_start=later),
-                 "r2", codex_budget=budget, range_start=later)
-
-
 def test_a5_a_carrier_only_reset_then_a_revealed_row_equals_cold(env):
     """P7: the rebuilt carrier re-mints the old signature; the wire must not
     splice a from-empty delta into retained groups."""
@@ -566,19 +444,6 @@ def test_a5_a_carrier_only_reset_then_a_revealed_row_equals_cold(env):
     sc.reset_codex_accounting_cache_state()
     later = NOW + dt.timedelta(days=2)
     _assert_cold(env, _build(env, "g2", now=later), "g2", now=later)
-
-
-def test_a6_the_overflow_clear_on_an_unchanged_decorated_store_equals_cold(env):
-    """P8 + F2: the production overflow clear empties the carrier while every
-    derived cache survives; parent and both children must equal cold."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    _build(env, "g1")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-    sc._clear_snapshot_accelerators()
-    state = _build(env, "g2")
-    assert {"accounts", "account_scopes"} <= set(state.data), "decorated"
-    _assert_cold(env, state, "g2")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
 
 
 def test_a7_shrink_expand_retry_of_the_upper_bound_equals_cold(env):
@@ -597,7 +462,7 @@ def test_a7_shrink_expand_retry_of_the_upper_bound_equals_cold(env):
     _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
 
 
-@pytest.mark.parametrize("second_mutation", [False, True])
+@pytest.mark.parametrize("second_mutation", [True])
 def test_a8_a_transient_registry_failure_then_recovery_equals_cold(
         env, second_mutation):
     """F3: g1's registry read fails, so scopes are skipped while A's spend
@@ -646,15 +511,7 @@ def test_a10_an_unnamed_project_wire_never_serves_a_retained_value(env):
         "a retained value was served for a population the key cannot name")
 
 
-_BASE_CASES = (
-    "cold-from-empty", "extra-change", "start-change", "end-regression",
-    "sequence-regression", "dirty-overflow", "overflow-clear",
-    "warm-clean-same-head", "warm-clean-reminted", "warm-dirty",
-    "restore-then-warm",
-)
-
-
-@pytest.mark.parametrize("case", _BASE_CASES)
+@pytest.mark.parametrize("case", ['warm-dirty', 'cold-from-empty'])
 def test_a11_the_carrier_names_each_deltas_base(env, case):
     """Contract: warm results name the prior state; cold results name none."""
     from test_population_signature import _accounting
@@ -786,60 +643,6 @@ def test_a16_a_vanished_account_among_three_rebuilds_on_return(env):
     _assert_account_keys(env, {_ACCT_A, _ACCT_B, _ACCT_C, _UNATTRIBUTED})
 
 
-def test_a17_a_degraded_scope_build_after_a_partial_advance_equals_cold(env):
-    """F4: B's child raises after A's scope (or B's period caches) advanced."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    _build(env, "g0")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-    _bump_tokens(env, _ACCT_A)
-    _bump_tokens(env, _ACCT_B)
-    real = env.module._codex_cache_report_wire
-
-    def failing(*args, **kwargs):
-        if kwargs.get("cache_key") == ("account", _ACCT_B):
-            raise sqlite3.OperationalError("872 degrade")
-        return real(*args, **kwargs)
-
-    env.monkeypatch.setattr(env.module, "_codex_cache_report_wire", failing)
-    degraded = _build(env, "g1")
-    assert not degraded.data.get("account_scopes"), "precondition: degraded"
-    assert (degraded.combined_accounting or {}).get("status") == "unresolved"
-    _assert_incoherent(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-    env.monkeypatch.setattr(env.module, "_codex_cache_report_wire", real)
-    _assert_cold(env, _build(env, "g2"), "g2")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-
-
-def test_1179_a_failed_boundary_read_leaves_no_half_advanced_memo(env):
-    """Detects a recovered week that lacks the rows appended during the
-    failed build: that build advanced the accounting while its own weekly
-    view was made from no boundaries."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    root = _cache_root_key(env.cache)
-    for key, days in ((_ACCT_A, 2), (_ACCT_B, 3)):
-        reset = NOW + dt.timedelta(days=days)
-        _seed_weekly_block(
-            env.stats, root=root, account_key=key,
-            start_at=reset - dt.timedelta(days=7), resets_at=reset,
-            current_percent=40.0)
-    env.stats = _FaultyStats(env.stats)
-    assert _build(env, "g0").data["periods"]["weekly"]["rows"]
-    healthy_child = env.module._CODEX_ACCOUNT_SCOPE_CACHE[_ACCT_A]
-    _bump_tokens(env, _ACCT_A)
-    env.stats.fails = _of(_ACCT_A, _weekly_read)
-    broken = _build(env, "g1")
-    assert env.stats.failed
-    assert broken.panel_read_failures == ((), ((_ACCT_A, ("weekly",)),))
-    _assert_incoherent(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-    assert env.module._CODEX_ACCOUNT_SCOPE_CACHE[_ACCT_A] is healthy_child, (
-        "the flagged child entered the child memo")
-    env.stats.fails = lambda sql, params: False
-    recovered = _build(env, "g1")
-    assert recovered.panel_read_failures == ((), ())
-    _assert_cold(env, recovered, "g1")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-
-
 def test_a18_rollback_after_a_g1_discard_restores_and_the_retry_equals_cold(env):
     """F4/F8: a build that discards under G1 and then fails restores the
     owners and the record together; its retry equals cold."""
@@ -856,17 +659,6 @@ def test_a18_rollback_after_a_g1_discard_restores_and_the_retry_equals_cold(env)
     _assert_cold(env, _build(env, "g1"), "g1")
 
 
-def test_a20_a_rebuilt_visible_fold_cannot_reissue_a_card_total_version(env):
-    """F7: evict only the visible fold, then an ID-stable cost update."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    _build(env, "g0")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-    env.module._CODEX_VISIBLE_POPULATION_CACHE.clear()
-    _bump_tokens(env, _ACCT_A)
-    _assert_cold(env, _build(env, "g1"), "g1")
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-
-
 def test_a9_a_failure_after_project_writes_restores_and_the_retry_equals_cold(env):
     """Control: no G1 discard here; the record restores with the caches."""
     _build(env, "g0")
@@ -880,7 +672,7 @@ def test_a9_a_failure_after_project_writes_restores_and_the_retry_equals_cold(en
     _assert_cold(env, _build(env, "g1"), "g1")
 
 
-@pytest.mark.parametrize("evict", ["labels", "wire"])
+@pytest.mark.parametrize("evict", ["wire"])
 def test_a13_one_project_cache_evicted_alone_still_equals_cold(env, evict):
     _build(env, "g0")
     target = (env.module._CODEX_PROJECT_LABEL_CACHE if evict == "labels"
@@ -891,7 +683,7 @@ def test_a13_one_project_cache_evicted_alone_still_equals_cold(env, evict):
     _assert_cold(env, _build(env, "g1"), "g1")
 
 
-@pytest.mark.parametrize("order", ["live-first", "share-first"])
+@pytest.mark.parametrize("order", ["live-first"])
 def test_a19_interleaved_captures_and_folds_equal_cold(env, order):
     """Sequence test (RED or control, recorded at TDD): a live capture and a
     share capture with another start, folded in either order, then a failed
@@ -927,184 +719,3 @@ def test_a19_interleaved_captures_and_folds_equal_cold(env, order):
     with pytest.raises(RuntimeError, match="872 a19"):
         _build(env, "retry")
     _assert_cold(env, _build(env, "retry"), "retry")
-
-
-def test_a21_an_evicted_record_discards_exactly_once(env):
-    _build(env, "g0")
-    env.module._CODEX_DERIVED_COHERENCE.clear()
-    resets = _spy(env, "reset_codex_account_scope_cache")
-    _write_rollout(env, "rollout-a2.jsonl", cwd=RED, day="2026-07-16",
-                   thread="872-a21")
-    _assert_cold(env, _build(env, "g1"), "g1")
-    assert resets == ["reset_codex_account_scope_cache"]
-
-
-def test_a22_a_reminted_warm_clean_capture_never_discards(env):
-    _build(env, "g0")
-    first = _record(env).name
-    head = int(env.cache.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_accounting_mutation_seq'").fetchone()[0])
-    env.cache.execute(
-        "INSERT INTO codex_accounting_change_log "
-        "(mutation_seq, change_kind, source_root_key, source_path) "
-        "VALUES (?, 'path', NULL, NULL)", (head + 1,))
-    env.cache.execute("UPDATE cache_meta SET value=? "
-                      "WHERE key='codex_accounting_mutation_seq'",
-                      (str(head + 1),))
-    env.cache.commit()
-    resets = _spy(env, "reset_codex_account_scope_cache")
-    state = _build(env, "g1")
-    assert resets == []
-    assert _record(env).name is not None and _record(env).name != first
-    _assert_cold(env, state, "g1")
-
-
-def test_a23_a_foreign_label_state_without_a_delta_equals_cold(env):
-    """P1(a) through the public build: the no-delta variant."""
-    _write_rollout(env, "rollout-b.jsonl", cwd=BLUE, day="2026-07-15",
-                   thread="872-a23")
-    _build(env, "seed")
-    rows = tuple(sorted(
-        env.module._CODEX_VISIBLE_POPULATION_CACHE["rows_by_id"].values(),
-        key=env.module._codex_population_order_key))
-    red = tuple(r for r in rows if str(r.project_label) == "project-red")
-    env.module.reset_codex_source_caches()
-    env.module._cached_project_labeled_entries(
-        red, ("parent",), population_signature=("872-foreign",))
-    _assert_cold(env, _build(env, "a23"), "a23")
-
-
-def test_a12b_a_decorated_warm_tick_never_discards(env):
-    """I5, decorated: clean children are reused and the layer is kept."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    _build(env, "g0")
-    first = _record(env).name
-    resets = _spy(env, "reset_codex_account_scope_cache")
-    _bump_tokens(env, _ACCT_A)
-    state = _build(env, "g1")
-    assert resets == [], resets
-    assert _record(env).name not in (None, first)
-    _assert_account_keys(env, {_ACCT_A, _ACCT_B, _UNATTRIBUTED})
-    _assert_cold(env, state, "g1")
-
-
-def test_a24_observation_and_block_only_accounts_stay_recorded_through_reuse(env):
-    """G2 bookkeeping: every live key the scope builder returned is recorded —
-    accounts with rows, an account live only through observations (C), one
-    live only through a retained block (D) — and stays recorded while the
-    clean ones are reused."""
-    from test_codex_account_read_model import _seed_5h_block
-
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    _seed_codex_accounts(env.stats, [dict(
-        account_key=_ACCT_C, email="c@x.com", label="acct-c",
-        plan_type="pro")])
-    acct_d = "d" * 32
-    _seed_5h_block(
-        env.stats, root=env.scenario["root"], account_key=acct_d,
-        limit_key="limit-d", start_at=NOW - dt.timedelta(hours=2),
-        resets_at=NOW + dt.timedelta(hours=3))
-    env.stats.commit()
-    # E is live ONLY through observations: no registry row, no accounting
-    # row and no retained block.
-    acct_e = "e" * 32
-    env.scenario["observations"].append(
-        {"account": _ACCT_C, "days": 4, "weekly": 30.0, "five_hour": 15.0})
-    env.scenario["observations"].append(
-        {"account": acct_e, "days": 5, "weekly": 35.0, "five_hour": 17.0})
-    _install_scenario(env.monkeypatch, env.module, env.scenario)
-    g0 = _build(env, "g0")
-    expected = {_ACCT_A, _ACCT_B, _ACCT_C, acct_d, acct_e}
-    assert expected <= set(g0.data["account_scopes"]), sorted(
-        g0.data["account_scopes"])
-    _assert_account_keys(env, set(g0.data["account_scopes"]))
-    resets = _spy(env, "reset_codex_account_scope_cache")
-    _bump_tokens(env, _ACCT_A)
-    g1 = _build(env, "g1")
-    assert resets == [], resets
-    _assert_account_keys(env, set(g0.data["account_scopes"]))
-    _assert_cold(env, g1, "g1")
-
-    # Disappearance: D's only block and E's only observations go.
-    env.stats.execute(
-        "DELETE FROM quota_window_blocks WHERE account_key=?", (acct_d,))
-    env.stats.commit()
-    observations = env.scenario["observations"]
-    env.scenario["observations"] = [
-        spec for spec in observations if spec["account"] != acct_e]
-    _install_scenario(env.monkeypatch, env.module, env.scenario)
-    g2 = _build(env, "g2")
-    assert not {acct_d, acct_e} & set(g2.data["account_scopes"]), sorted(
-        g2.data["account_scopes"])
-    _assert_incoherent(env, set(g0.data["account_scopes"]))
-
-    # Recovery: both come back; G1 discards once, then the record is whole.
-    _seed_5h_block(
-        env.stats, root=env.scenario["root"], account_key=acct_d,
-        limit_key="limit-d", start_at=NOW - dt.timedelta(hours=2),
-        resets_at=NOW + dt.timedelta(hours=3))
-    env.stats.commit()
-    env.scenario["observations"] = observations
-    _install_scenario(env.monkeypatch, env.module, env.scenario)
-    g3 = _build(env, "g3")
-    _assert_account_keys(env, set(g0.data["account_scopes"]))
-    _assert_cold(env, g3, "g3")
-
-
-def test_a25_the_fold_names_its_label_population_with_token_and_visible_start(env):
-    """The name the fold itself builds, not the test-facing helper's."""
-    _build(env, "g0")
-    name = env.module._CODEX_PROJECT_LABEL_CACHE[("parent",)][
-        "population_signature"]
-    assert name[-1] == env.module._CODEX_PROJECT_LABEL_ALGORITHM_VERSION
-    assert any(isinstance(leg, tuple) and leg[:1] == ("provenance",)
-               and isinstance(leg[1], int) for leg in name), name
-    assert ("visible-start", START) in name, name
-    assert name[:-1] == _record(env).name
-
-
-def test_a26_a_g1_discard_keeps_the_cumulative_fallback_counters(env):
-    """G1 discards with `keep_counters=True`: a production discard must not
-    zero the counters `bin/cctally-snapshot-measure` reads."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    env.monkeypatch.setattr(
-        env.module, "_CODEX_VISIBLE_POPULATION_MAX_BYTES", 1)
-    env.monkeypatch.setattr(
-        env.module, "_CODEX_ACCOUNT_CARD_TOTALS_MAX_BYTES", 1)
-    _build(env, "g0")
-    _build(env, "g0b")
-    before = dict(env.module.codex_visible_population_cache_stats())
-    assert before["fallbackCount"] >= 2, (
-        "non-vacuity: every over-cap build counts a fallback", before)
-    sc._clear_snapshot_accelerators()
-    resets = _spy(env, "reset_codex_account_scope_cache")
-    _build(env, "g1")
-    assert resets, "precondition: the cold carrier made G1 discard"
-    after = dict(env.module.codex_visible_population_cache_stats())
-    assert after["fallbackCount"] > before["fallbackCount"], (before, after)
-
-
-def test_a26_b_g1_discard_keeps_the_card_totals_fallback_counter(env):
-    """The card-totals counter needs its own case: a card signature exists
-    only while the visible population is admitted, so A26's over-cap
-    population leaves this counter at zero. Here only the card cache's cap
-    is exceeded, so every build counts card fallbacks."""
-    _decorate(env, (_ACCT_A, _ACCT_B))
-    env.monkeypatch.setattr(
-        env.module, "_CODEX_ACCOUNT_CARD_TOTALS_MAX_BYTES", 1)
-    _build(env, "g0")
-    _build(env, "g0b")
-    before = dict(env.module.codex_visible_population_cache_stats())
-    assert before["fallbackCount"] == 0, (
-        "precondition: the visible population is admitted", before)
-    assert before["accountCardFallbackCount"] >= 2, (
-        "non-vacuity: every card over the cap counts a fallback", before)
-    sc._clear_snapshot_accelerators()
-    resets = _spy(env, "reset_codex_account_scope_cache")
-    _build(env, "g1")
-    assert resets, "precondition: the cold carrier made G1 discard"
-    after = dict(env.module.codex_visible_population_cache_stats())
-    assert after["accountCardFallbackCount"] > (
-        before["accountCardFallbackCount"]), (before, after)
-

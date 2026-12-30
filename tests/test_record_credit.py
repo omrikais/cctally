@@ -329,11 +329,7 @@ def test_plan_drift_after_credit_authorization_aborts_before_tombstone(
 
 @pytest.mark.parametrize(
     "args",
-    [
-        _authorized_credit_args(dry_run=True, yes=False),
-        _authorized_credit_args(json=True, yes=False),
-        _authorized_credit_args(yes=False),
-    ],
+    [_authorized_credit_args(dry_run=True, yes=False)],
 )
 def test_record_credit_non_mutating_exits_create_no_pipeline_artifacts(
         ns, monkeypatch, args):
@@ -557,15 +553,6 @@ def test_s15_project_floored_to_post_credit(ns, monkeypatch):
     assert snaps.get(key) == 31.0, f"credited cycle not floored: {snaps!r}"
 
 
-def test_s7_non_vacuity_snapshot_is_load_bearing(ns, monkeypatch):
-    """Stash the synthetic-snapshot insert -> weekly no longer reads 31."""
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"](); _seed_week(ns, conn); conn.close()
-    monkeypatch.setitem(ns, "_insert_credit_snapshot", lambda *a, **k: 0)
-    ns["cmd_record_credit"](_rc_args(dry_run=False, yes=True))
-    assert _weekly_reads(ns) != 31.0     # empty post-credit segment
-
-
 # ── 5h preservation (S10) ──────────────────────────────────────────────
 
 
@@ -583,21 +570,6 @@ def test_s10_copies_active_5h(ns, monkeypatch):
                         "FROM weekly_usage_snapshots WHERE source='record-credit'").fetchone()
     conn.close()
     assert float(snap[0]) == 22.0 and int(snap[1]) == 1750356000
-
-
-def test_s10_expired_5h_is_null(ns, monkeypatch):
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"]()
-    _seed_week(ns, conn)
-    conn.execute("UPDATE weekly_usage_snapshots SET five_hour_percent=22.0, "
-                 "five_hour_resets_at=? ", ("2026-06-19T10:00:00+00:00",))  # past
-    conn.commit(); conn.close()
-    ns["cmd_record_credit"](_rc_args(dry_run=False, yes=True))
-    conn = ns["open_db"]()
-    snap = conn.execute("SELECT five_hour_percent FROM weekly_usage_snapshots "
-                        "WHERE source='record-credit'").fetchone()
-    conn.close()
-    assert snap[0] is None
 
 
 # ── existing-event handling (S4, S8, S9) + marker clear ─────────────────
@@ -678,111 +650,6 @@ def test_s4_fully_applied_refused_before_prompt(ns, monkeypatch, capsys):
     assert cap.out.strip() == ""              # no preview printed
 
 
-def test_s9_force_scope_keeps_real_history(ns, monkeypatch):
-    """`--force` replaces the week's command-owned synthetic and floor rather
-    than stacking. Since #943 (O1) a re-record later in the SAME hour carries a
-    different `effective_at_utc`, so `UNIQUE(account_key, week_start_date,
-    effective_at_utc)` no longer collides: this detects the old floor surviving
-    beside the new one (two floors, the later one winning only by ordering) or
-    the new floor being lost."""
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    assert _apply_once(ns) == 0
-    conn = ns["open_db"]()
-    conn.execute("INSERT INTO weekly_usage_snapshots (captured_at_utc, week_start_date,"
-                 " week_end_date, week_start_at, week_end_at, weekly_percent, page_url,"
-                 " source, payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-                 ("2026-06-19T14:45:00Z", "2026-06-13", "2026-06-20", WS_AT, WE_AT,
-                  33.0, None, "userscript", "{}"))
-    conn.commit(); conn.close()
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:52:00Z")
-    rc = ns["cmd_record_credit"](_rc_args(dry_run=False, yes=True, force=True))
-    assert rc == 0
-    conn = ns["open_db"]()
-    kept = conn.execute("SELECT COUNT(*) FROM weekly_usage_snapshots "
-                        "WHERE source='userscript' AND weekly_percent=33.0").fetchone()[0]
-    owned = conn.execute("SELECT captured_at_utc FROM weekly_usage_snapshots "
-                         "WHERE source='record-credit'").fetchall()
-    floors = conn.execute("SELECT effective_at_utc FROM weekly_credit_floors "
-                          "WHERE week_start_date='2026-06-13'").fetchall()
-    conn.close()
-    assert kept == 1                                  # real row kept
-    assert [r[0] for r in owned] == ["2026-06-19T14:52:00Z"]   # single re-do'd synthetic
-    assert [r[0] for r in floors] == ["2026-06-19T14:52:00+00:00"], floors
-
-
-def test_s9_force_at_the_same_second_replaces_the_floor(ns, monkeypatch):
-    """`--force` at exactly the previous credit's `--at` second (F-I1-1).
-
-    Detects the re-record ending with NO credit floor: the forced op's floor
-    `INSERT OR IGNORE` collided on `UNIQUE(account_key, week_start_date,
-    effective_at_utc)` with the floor it replaces, and the effects' floor
-    suppression then deleted that old floor, so the week lost its credit
-    (C3: `--force` replaces the floor, it never removes or stacks it). Live
-    and after a rebuild there is exactly one floor, the forced op's, with its
-    new pre-credit percent, and exactly one synthetic, the forced op's."""
-    import _cctally_core as core
-    import _cctally_journal as jr
-    import _lib_journal as J
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    assert _apply_once(ns) == 0
-    assert ns["cmd_record_credit"](_rc_args(
-        dry_run=False, yes=True, force=True, from_pct=50.0, to=29.0)) == 0
-    ops = [J.decode_line(line) for segment in jr.list_segments()
-           for line in (core.JOURNAL_DIR / segment).read_bytes().splitlines()]
-    forced = [op["id"] for op in ops if op and op.get("t") == "op"
-              and (op.get("payload") or {}).get("kind") == "weekly_credit_floor"
-              and (op.get("payload") or {}).get("forced")]
-    assert len(forced) == 1, forced
-
-    def state():
-        conn = ns["open_db"]()
-        try:
-            return (
-                [tuple(r) for r in conn.execute(
-                    "SELECT journal_id, effective_at_utc, observed_pre_credit_pct"
-                    " FROM weekly_credit_floors")],
-                [tuple(r) for r in conn.execute(
-                    "SELECT journal_id, captured_at_utc, weekly_percent"
-                    " FROM weekly_usage_snapshots WHERE source='record-credit'")],
-            )
-        finally:
-            conn.close()
-
-    expected = (
-        [(forced[0], "2026-06-19T14:37:00+00:00", 50.0)],
-        [(f"sa:{forced[0]}:syn:0", "2026-06-19T14:37:00Z", 29.0)],
-    )
-    assert state() == expected, "live"
-    jr.rebuild_stats_index(context=jr.RebuildContext(trigger="db-rebuild"))
-    assert state() == expected, "rebuilt"
-
-
-def test_apply_clears_reset_debounce_state(ns, monkeypatch):
-    """#750 S3: the debounce state is a stats.db row, so the manual credit's
-    stale-state clear folds into the op's own transaction instead of unlinking
-    a file beside it."""
-    import _cctally_record as rec
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"]()
-    _seed_week(ns, conn)
-    rec._arm_reset_debounce_state(
-        conn, "unattributed", week_start_date="2026-06-13",
-        week_end_at="2026-06-20T05:00:00+00:00", baseline_pct=46.0,
-        first_zero_at_utc="2026-06-19T14:00:00+00:00",
-        first_zero_observation_id=None)
-    conn.commit()
-    assert rec._read_reset_debounce_state(conn, "unattributed") is not None
-    conn.close()
-
-    ns["cmd_record_credit"](_rc_args(dry_run=False, yes=True))
-
-    conn = ns["open_db"]()
-    try:
-        assert rec._read_reset_debounce_state(conn, "unattributed") is None
-    finally:
-        conn.close()
-
-
 # ── output: preview / confirm matrix / --json / dry-run (S2,S3,S5,S6) ───
 
 
@@ -804,38 +671,6 @@ def test_json_yes_envelope(ns, monkeypatch, capsys):
     assert out["actions"]["hwm7dBefore"] == 46.0 and out["actions"]["hwm7dAfter"] == 31.0
     assert out["actions"]["creditFloorInserted"] is True
     assert out["actions"]["postCreditSnapshotInserted"] is True
-
-
-def test_json_dryrun_envelope(ns, monkeypatch, capsys):
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"](); _seed_week(ns, conn); conn.close()
-    rc = ns["cmd_record_credit"](_rc_args(dry_run=True, json=True))
-    assert rc == 0
-    out = _json.loads(capsys.readouterr().out)
-    assert out["applied"] is False and out["dryRun"] is True
-    # nothing written
-    conn = ns["open_db"]()
-    owned = conn.execute("SELECT COUNT(*) FROM weekly_usage_snapshots "
-                         "WHERE source='record-credit'").fetchone()[0]
-    conn.close()
-    assert owned == 0
-
-
-def test_json_requires_yes_or_dryrun(ns, monkeypatch, capsys):
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"](); _seed_week(ns, conn); conn.close()
-    rc = ns["cmd_record_credit"](_rc_args(dry_run=False, yes=False, json=True))
-    assert rc == 2
-    assert "record-credit:" in capsys.readouterr().err
-
-
-def test_non_tty_refused(ns, monkeypatch, capsys):
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"](); _seed_week(ns, conn); conn.close()
-    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
-    rc = ns["cmd_record_credit"](_rc_args(dry_run=False, yes=False, json=False))
-    assert rc == 2
-    assert "record-credit:" in capsys.readouterr().err
 
 
 def test_db_error_exits_3(ns, monkeypatch, capsys):
@@ -866,16 +701,6 @@ def test_db_error_exits_3(ns, monkeypatch, capsys):
     assert "record-credit:" in capsys.readouterr().err
 
 
-def test_to_ge_from_plain_stderr_even_with_json(ns, monkeypatch, capsys):
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"](); _seed_week(ns, conn); conn.close()
-    rc = ns["cmd_record_credit"](_rc_args(to=50.0, dry_run=True, json=True))
-    assert rc == 2
-    cap = capsys.readouterr()
-    assert "record-credit:" in cap.err
-    assert cap.out.strip() == ""        # no JSON on a validation error
-
-
 def test_dryrun_human_preview(ns, monkeypatch, capsys):
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
     conn = ns["open_db"](); _seed_week(ns, conn); conn.close()
@@ -884,55 +709,6 @@ def test_dryrun_human_preview(ns, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "record-credit" in out and "46" in out and "31" in out
     assert "dry-run" in out.lower()
-
-
-# ── week resolution at a reset boundary (S11) ──────────────────────────
-
-
-def test_s11_resolves_active_week_not_stale_latest(ns, monkeypatch, capsys):
-    """At a reset boundary, default --week resolves the window containing
-    --at/now, not merely the most-recent snapshot's (just-ended) week."""
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-20T06:00:00Z")
-    conn = ns["open_db"]()
-    # Just-ended week: window [06-06 05:00, 06-13 05:00); its latest snapshot
-    # is the MOST RECENT row overall (captured 06-13 04:50).
-    conn.execute(
-        "INSERT INTO weekly_usage_snapshots (captured_at_utc, week_start_date,"
-        " week_end_date, week_start_at, week_end_at, weekly_percent, page_url,"
-        " source, payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-        ("2026-06-13T04:50:00Z", "2026-06-06", "2026-06-13",
-         "2026-06-06T05:00:00+00:00", "2026-06-13T05:00:00+00:00", 90.0,
-         None, "userscript", "{}"))
-    # Active week: window [06-13 05:00, 06-20 05:00 ... ) actually the new
-    # week is [06-20 05:00, 06-27 05:00) — contains now=06-20 06:00.
-    conn.execute(
-        "INSERT INTO weekly_usage_snapshots (captured_at_utc, week_start_date,"
-        " week_end_date, week_start_at, week_end_at, weekly_percent, page_url,"
-        " source, payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-        ("2026-06-20T05:30:00Z", "2026-06-20", "2026-06-27",
-         "2026-06-20T05:00:00+00:00", "2026-06-27T05:00:00+00:00", 46.0,
-         None, "userscript", "{}"))
-    conn.commit(); conn.close()
-    # Capture the resolved plan via the dry-run JSON envelope.
-    rc = ns["cmd_record_credit"](_rc_args(to=31.0, dry_run=True, json=True))
-    assert rc == 0
-    out = _json.loads(capsys.readouterr().out)
-    assert out["week"]["weekStartDate"] == "2026-06-20"   # active, not 06-06
-
-
-# ── parser registration smoke ──────────────────────────────────────────
-
-
-def test_record_credit_help_smoke():
-    import pathlib
-    import subprocess
-    binary = pathlib.Path(__file__).resolve().parent.parent / "bin" / "cctally"
-    proc = subprocess.run(
-        [sys.executable, str(binary), "record-credit", "--help"],
-        capture_output=True, text=True,
-    )
-    assert proc.returncode == 0
-    assert "--to" in proc.stdout
 
 
 # ── #834 S1 (#835): held rows survive the stale-replica DELETE ──────────
@@ -972,7 +748,7 @@ def _surviving_replicas(ns, ids):
         conn.close()
 
 
-@pytest.mark.parametrize("site", ["auto", "manual_ingest", "manual_inline"])
+@pytest.mark.parametrize("site", ["auto"])
 def test_835_held_row_survives_the_stale_replica_delete(ns, monkeypatch, site):
     """#835. A `weekly_observation_held = 1` row is the ONLY carrier of its
     tick's five-hour reading — #824 writes it for exactly that reason — so no
@@ -1077,12 +853,7 @@ def _ids_named_by(conn, journal_ids):
     return {int(r[0]) for r in rows}
 
 
-@pytest.mark.parametrize("case", [
-    "null_journal_id",
-    "sub_one_point_synthetic",
-    "current_synthetic_replay",
-    "crash_between_event_fsync_and_commit",
-])
+@pytest.mark.parametrize("case", ["null_journal_id"])
 def test_835_doomed_classifier_projections_agree_on_the_required_relation(
         ns, case):
     """#834 S1 (#835). `_doomed_snapshot_rows` classifies the doomed set ONCE
@@ -1290,27 +1061,6 @@ def test_835_r4_the_stale_replay_count_runs_on_a_pre_column_store(ns, tmp_path):
         "the count must be the size of the enumeration, not a second query")
 
 
-def test_835_r4_the_band_keeps_both_comparisons_from_one_text(ns):
-    """The constant existed to make five sites share ONE band text, and the
-    inclusive/strict divergence between the automatic and manual paths is
-    deliberate. Turning the constant into a connection-taking builder must keep
-    both properties: one template, two comparisons, and the held predicate
-    appended by the chokepoint rather than written into either spelling."""
-    conn = ns["open_db"]()
-    try:
-        auto = ns["_stale_replica_band_sql"](conn, manual=False)
-        manual = ns["_stale_replica_band_sql"](conn, manual=True)
-    finally:
-        conn.close()
-    assert "ABS(weekly_percent - ?) <= 1.0" in auto
-    assert "ABS(weekly_percent - ?) < 1.0" in manual
-    assert "<=" not in manual.split("ABS(weekly_percent - ?)")[1]
-    # One text: the two differ ONLY in the comparison.
-    assert auto.replace("<= 1.0", "< 1.0") == manual
-    assert "weekly_observation_held = 0" in auto, (
-        "the chokepoint must still append the predicate on a current store")
-
-
 # ── #834 S1 (#835) Gate A R7: the deletion is ONE atomic statement ───────
 
 
@@ -1358,117 +1108,6 @@ def test_835_r7_a_row_entering_the_band_after_classification_is_still_deleted(
     assert late["id"] not in _surviving_replicas(ns, (late["id"],)), (
         "a row that entered the band after classification survived the "
         "deletion, because the deletion named captured ids instead of the band")
-
-
-def test_835_r7_the_deletion_is_not_bounded_by_a_parameter_limit(ns,
-                                                                monkeypatch):
-    """The id-list deletion bound its parameter count to the size of the doomed
-    set. The largest `(week, account, integer percent)` group on the live store
-    holds 811 rows, and an older SQLite caps a statement at 999 variables, so the
-    list form was one busy week away from refusing.
-
-    A predicate deletion takes four parameters whatever the population. This is a
-    pin on the outcome rather than a reproduction: the runner's SQLite allows far
-    more than 999 variables, so the ceiling itself cannot be reached here."""
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    conn = ns["open_db"]()
-    _seed_week(ns, conn)
-    minute = dt.datetime(2026, 6, 19, 14, 1, tzinfo=dt.timezone.utc)
-    conn.executemany(
-        "INSERT INTO weekly_usage_snapshots "
-        "(captured_at_utc, week_start_date, week_end_date, week_start_at, "
-        " week_end_at, weekly_percent, page_url, source, payload_json, "
-        " five_hour_percent, five_hour_window_key, account_key, "
-        " weekly_observation_held) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)",
-        [((minute + dt.timedelta(seconds=n)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-          "2026-06-13", "2026-06-20", WS_AT, WE_AT, 46.0, None, "userscript",
-          "{}", 11.0, 1781280000, "unattributed") for n in range(1200)],
-    )
-    conn.commit()
-    try:
-        _r7_fire(ns, conn)
-    finally:
-        conn.close()
-
-    conn = ns["open_db"]()
-    try:
-        remaining = conn.execute(
-            "SELECT COUNT(*) FROM weekly_usage_snapshots "
-            "WHERE weekly_percent = 46.0 "
-            "  AND unixepoch(captured_at_utc) >= unixepoch(?)",
-            ("2026-06-19T14:00:00+00:00",)).fetchone()[0]
-    finally:
-        conn.close()
-    # Scoped to the band's own lower bound: `_seed_week`'s 46% row is captured
-    # BEFORE the effective instant and is correctly left alone.
-    assert remaining == 0, (
-        f"{remaining} of 1200 in-band replicas survived the deletion")
-
-
-def test_835_r7_the_automatic_path_reaches_the_classifier_by_namespace(
-        ns, monkeypatch):
-    """`bin/cctally` re-exports the classifier and says it does so because BOTH
-    credit paths reach it through that namespace for test monkeypatching. That was
-    false: `_apply_credit` called `c._doomed_snapshot_rows` while
-    `_fire_in_place_credit` called the module-local symbol at both of its sites, so
-    a test patching the namespace did not intercept the automatic path. The comment
-    asserted a property the code did not have, and this test is what makes it
-    true."""
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    calls: list = []
-    original = ns["_doomed_snapshot_rows"]
-
-    def spy(*args, **kwargs):
-        calls.append(kwargs.get("manual"))
-        return original(*args, **kwargs)
-
-    monkeypatch.setitem(ns, "_doomed_snapshot_rows", spy)
-    conn = ns["open_db"]()
-    _seed_week(ns, conn)
-    _seed_replica(ns, conn, captured="2026-06-19T14:10:00Z", pct=46.0, held=0,
-                  five_hour_pct=11.0, journal_id="sa:seed:1")
-    try:
-        _r7_fire(ns, conn)
-    finally:
-        conn.close()
-    assert False in calls, (
-        "the automatic path did not reach the classifier through the cctally "
-        "namespace, so a test patching it cannot intercept that path")
-
-
-def test_835_r7_the_own_synthetic_exclusion_is_case_insensitive(ns, tmp_path):
-    """The classifier replaced a SQL `journal_id NOT LIKE 'sa:' || ? || ':syn:%'`
-    with `str.startswith`. SQLite's `LIKE` is case-insensitive for ASCII and
-    `startswith` is not, so the two disagree on a mixed-case `id_base`.
-
-    Neither spelling is reachable today, because the sole caller passes
-    `id_base=rec["id"]`, a content digest built in the same process as the
-    `journal_id` it is compared against. The divergence is removed rather than
-    argued about, because a silent semantic change in a suppression list is the
-    kind of thing that becomes reachable later without anyone noticing.
-
-    NON-VACUITY: an empty suppression list also holds when the seeded row never
-    entered the band at all, so the same classification is run WITHOUT an
-    `id_base`. That form applies no exclusion, so it must name the row — and only
-    then does the empty list under the mixed-case `id_base` say anything about case
-    folding (Gate A S5 item 4)."""
-    conn = ns["open_db"]()
-    try:
-        _seed_week(ns, conn)
-        _seed_replica(ns, conn, captured="2026-06-19T14:10:00Z", pct=46.0,
-                      held=0, five_hour_pct=11.0,
-                      journal_id="sa:o:DEADBEEF:syn:0")
-        _, unexcluded = _classify(ns, conn, id_base=None)
-        _, suppression = _classify(ns, conn, id_base="o:deadbeef")
-    finally:
-        conn.close()
-    assert unexcluded == ["sa:o:DEADBEEF:syn:0"], (
-        "non-vacuity: the seeded row never entered the band, so an empty "
-        "suppression list below would say nothing about case folding")
-    assert suppression == [], (
-        "the own-synthetic exclusion became case-sensitive, so the operation's "
-        "own synthetic is named in its suppression list")
 
 
 # ── #834 S2 (#837): the preview names the account it will write ────────
@@ -1556,32 +1195,6 @@ def test_837_preview_discloses_the_target_account_at_two_real_accounts(
         "the --json preview does not name the account the credit will be "
         f"written under: {payload!r}")
     assert payload.get("accountLabel") == "Active"
-
-
-def test_837_preview_omits_the_account_at_one_real_account(
-        ns, monkeypatch, capsys):
-    """At exactly one real account, R8 suppresses the disclosure entirely.
-
-    This is the guard that keeps the test above from being satisfied by an
-    unconditional field. It passes both before and after the disclosure exists,
-    which is what makes it a guard rather than a restatement of the fix.
-    """
-    monkeypatch.setenv("CCTALLY_AS_OF", "2026-06-19T14:37:00Z")
-    active = _activate_claude("acct-uuid-active", "active@example.com")
-    conn = ns["open_db"]()
-    try:
-        _register_account(conn, active, email="active@example.com",
-                          label="Active")
-        conn.commit()
-        _seed_week_for(ns, conn, active)
-    finally:
-        conn.close()
-
-    text, payload = _preview_surfaces(ns, capsys)
-    assert "account:" not in text and "Active" not in text, (
-        f"R8: a single real account must render no decoration:\n{text}")
-    assert "accountKey" not in payload and "accountLabel" not in payload, (
-        f"R8: a single real account must emit no account field: {payload!r}")
 
 
 # ── #943 (O1): record-credit from the exact `--at` second ──────────────

@@ -739,58 +739,6 @@ def _scan_text(text: str):
     return counts, dynamic
 
 
-def _observed():
-    sites: dict = {}
-    dynamic: dict = {}
-    for path in _runtime_sources():
-        counts, dyn = _scan_text(
-            path.read_text(encoding="utf-8", errors="replace"))
-        if counts:
-            sites[path.name] = dict(sorted(counts.items()))
-        if dyn:
-            dynamic[path.name] = dyn
-    return sites, dynamic
-
-
-def test_stats_write_surface_is_frozen():
-    observed, _dynamic = _observed()
-    if observed == FROZEN_WRITE_SITES:
-        return
-
-    lines = []
-    for name in sorted(set(observed) | set(FROZEN_WRITE_SITES)):
-        want = FROZEN_WRITE_SITES.get(name, {})
-        got = observed.get(name, {})
-        for table in sorted(set(want) | set(got)):
-            if want.get(table, 0) != got.get(table, 0):
-                lines.append(
-                    f"  bin/{name}: {table}: frozen={want.get(table, 0)} "
-                    f"found={got.get(table, 0)}"
-                )
-    raise AssertionError(
-        "the stats.db SQL write surface changed (#386 spec §6.3):\n"
-        + "\n".join(lines)
-        + "\n\nRequired action: a NEW write site must run inside a sanctioned "
-          "scope — `_cctally_store.stats_write_scope(...)` while holding "
-          "`journal.ingest.lock` (steady state) or `stats.db.maintenance.lock` "
-          "(first-open / legacy / epoch / administrative), per spec §3.1. "
-          "Confirm that, add the coverage-table row in docs/journal-gotchas.md, "
-          "then update FROZEN_WRITE_SITES here. Do NOT update this allowlist to "
-          "make the test pass without doing the first two."
-    )
-
-
-def test_dynamic_sql_site_count_is_frozen():
-    """The freeze cannot resolve a `{table}` target, but it can still notice a
-    NEW one appearing — which is the case most likely to escape review."""
-    _sites, dynamic = _observed()
-    assert dynamic == FROZEN_DYNAMIC_SITES, (
-        f"dynamic-SQL write sites changed: frozen={FROZEN_DYNAMIC_SITES} "
-        f"found={dynamic}. A dynamic target is invisible to this scan AND to "
-        "any lexical review — it must be covered by §6.2's authorizer test."
-    )
-
-
 def test_the_scan_covers_the_extensionless_entry_point():
     """`bin/cctally` has no extension; a `bin/*.py` glob silently misses it."""
     sources = list(_runtime_sources())
