@@ -150,8 +150,13 @@ def test_real_rebuild_doctor_and_dashboard_survive_all_structural_classes(
 
     journal_hash = _sha256(segment)
     alerts_hash = _sha256(alerts_path)
+    # The dashboard looks for Antigravity stores under HOME (#1146), and a test
+    # must not reach the real one.
+    home = tmp_path / "home"
+    home.mkdir()
     env = {
         **os.environ,
+        "HOME": str(home),
         "CCTALLY_DATA_DIR": str(app_dir),
         "CCTALLY_DISABLE_TELEMETRY": "1",
         "PYTHONUNBUFFERED": "1",

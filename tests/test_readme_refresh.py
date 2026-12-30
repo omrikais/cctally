@@ -155,6 +155,25 @@ def test_extract_real_v1810_is_lint_clean():
         assert lint_copy("- " + b) == [], b
 
 
+def test_extract_fills_a_short_target_from_the_same_stable_upgrade():
+    """A stable release that only repairs its beta must not leave the public
+    README with an empty highlights list, or with an older stable's features."""
+    cl = (
+        "## [1.129.1] - 2026-12-30\n\n### Maintenance\n- internal only.\n\n"
+        "## [1.129.0] - 2026-12-30\n\n### Added\n- new tab.\n\n"
+        "### Fixed\n- repaired chart.\n\n"
+        "## [1.128.3] - 2026-12-27\n\n### Added\n- already stable.\n"
+    )
+    assert extract_highlights(cl, "1.129.1", previous_stable="1.128.3") == [
+        "new tab.", "repaired chart."
+    ]
+    assert extract_highlights(
+        cl, "1.129.1", limit=1, previous_stable="1.128.3") == ["new tab."]
+    # No known end of the upgrade: nothing older is claimed for it.
+    assert extract_highlights(cl, "1.129.1", previous_stable="1.127.0") == []
+    assert extract_highlights(cl, "1.129.1") == []
+
+
 def test_extract_drop_bullet_fallback_and_empty_block():
     cl = (
         "## [3.0.0] - 2026-04-04\n"
@@ -492,7 +511,9 @@ def test_committed_latest_stable_block_is_internally_consistent_not_current():
     version, _date, previous_stable, _url = parse_latest_stable_interior(interior)
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    bullets = extract_highlights(changelog, version)
+    bullets = extract_highlights(
+        changelog, version, previous_stable=previous_stable
+    )
     date = changelog_release_date(changelog, version)
     if previous_stable is None:
         block = render_latest_stable_block(version, date, bullets)

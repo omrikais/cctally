@@ -730,13 +730,14 @@ def _volume_without_hard_links(monkeypatch, volume, *, code, only=None, before=N
     """Make ``os.link`` fail with ``code`` for a destination under ``volume``
     (#1048), or only for the destination ``only``; ``before`` runs just before
     that failure. Every other link is real. Rebinds the importing module's
-    ``os`` (#630 S2), never the shared one."""
+    ``os`` (#630 S2), never the shared one. ``dst`` can be relative: before
+    Python 3.12 ``tempfile`` keeps a relative ``dir`` as it was given."""
     db_mod = sys.modules["_cctally_db"]
     iso = types.SimpleNamespace(**vars(db_mod.os))
     real_link = os.link
 
     def link(src, dst):
-        dst = pathlib.Path(dst)
+        dst = pathlib.Path(dst).absolute()
         if volume in dst.parents and only in (None, dst):
             if before is not None:
                 before()

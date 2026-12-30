@@ -176,6 +176,11 @@ _SUBSECTION_KEYS = {name: key for name, key in _SUBSECTIONS}
 _BULLET_RE = re.compile(r"^[-*] ")
 
 
+_ANY_SECTION_HEADING_RE = re.compile(
+    r"^## \[([^\]]+)\] - \d{4}-\d{2}-\d{2}\s*$"
+)
+
+
 def _section_heading_re(version: str) -> "re.Pattern[str]":
     return re.compile(
         r"^## \[" + re.escape(version) + r"\] - (\d{4}-\d{2}-\d{2})\s*$"
@@ -270,10 +275,39 @@ def _collect_raw_bullets(body_lines: "list[str]") -> "dict[str, list[str]]":
     return buckets
 
 
+def _older_span_versions(
+    changelog_text: str, version: str, previous_stable: str
+) -> "list[str]":
+    """The versions listed after *version* and before *previous_stable*.
+
+    Empty when *previous_stable* has no section after *version*: with no known
+    end of the span, no older section is known to belong to it.
+    """
+    versions = [
+        m.group(1)
+        for m in map(_ANY_SECTION_HEADING_RE.match, changelog_text.split("\n"))
+        if m
+    ]
+    if version not in versions:
+        return []
+    older = versions[versions.index(version) + 1:]
+    if previous_stable not in older:
+        return []
+    return older[:older.index(previous_stable)]
+
+
 def extract_highlights(
-    changelog_text: str, version: str, *, limit: int = 3
+    changelog_text: str,
+    version: str,
+    *,
+    limit: int = 3,
+    previous_stable: "str | None" = None,
 ) -> "list[str]":
     """Return up to ``limit`` normalized, lint-clean highlight bullets.
+
+    With ``previous_stable``, a target section that has too few is filled from
+    the older sections of the same stable upgrade, newest first: a beta that
+    only repairs the one before it has nothing of its own to show.
 
     Exact heading match (never prefix), Added > Changed > Fixed priority,
     multiline flattening, one terminal issue-ref stripped, then normalized.
@@ -281,9 +315,13 @@ def extract_highlights(
     the next candidate is taken. Raises ``ChangelogSectionMissing`` if the
     version section is absent.
     """
-    body = _section_body_lines(changelog_text, version)
-    buckets = _collect_raw_bullets(body)
-    candidates = buckets["added"] + buckets["changed"] + buckets["fixed"]
+    versions = [version]
+    if previous_stable is not None:
+        versions += _older_span_versions(changelog_text, version, previous_stable)
+    candidates: "list[str]" = []
+    for name in versions:
+        buckets = _collect_raw_bullets(_section_body_lines(changelog_text, name))
+        candidates += buckets["added"] + buckets["changed"] + buckets["fixed"]
     kept: "list[str]" = []
     for raw in candidates:
         if len(kept) >= limit:
