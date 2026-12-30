@@ -30,15 +30,15 @@ Your Claude Code plan meters you with a percentage that creeps up all week. ccta
 </p>
 
 <!-- cctally:latest-stable:begin -->
-**Latest stable: v1.128.3** (2026-12-27)
+**Latest stable: v1.129.1** (2026-12-30)
 
-Highlights from the `v1.125.1` to `v1.128.3` stable upgrade:
+Highlights from the `v1.128.3` to `v1.129.1` stable upgrade:
 
-- After a Codex Desktop answer, the `Stop` hook avoids rechecking the timestamps of every past quota reading on large histories.
-- In `cctally dashboard`, the `Forecast` panel, its details and shared reports now use the selected Claude account’s own readings and spend for projections, verdicts and daily budgets.
-- On SQLite 3.45, `cctally dashboard` spends less time holding the cache write lock when updating large Claude or Codex histories.
+- `cctally dashboard` has an `Antigravity` tab with cost, tokens, sessions, projects, cache use and budget from local history, plus model quota once it is captured.
+- The All view of `cctally dashboard` now includes Antigravity in its totals, panels, alerts and shared reports, and says when part of its cost or tokens is unknown.
+- `Settings` in `cctally dashboard` can turn Antigravity budget alerts on and off, once `cctally budget set <amount> --vendor antigravity` has set an amount.
 
-[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.128.3)
+[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.129.1)
 <!-- cctally:latest-stable:end -->
 
 ## Quick start
