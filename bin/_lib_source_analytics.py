@@ -1566,7 +1566,8 @@ class AntigravityReportRow:
     label: str                      # terminal/JSON label (keys as prefixes)
     share_label: str                # ordinal profile / account labels
     capability: str                 # usable | not_applicable | disabled | absent
-                                    # | unusable | reset_ambiguous | <install state>
+                                    # | unusable | reset_ambiguous
+                                    # | resets_pending | <install state>
     reason: "str | None"
     freshness: "str | None"
     cycle_reset_at: "dt.datetime | None" = None
@@ -1576,6 +1577,7 @@ class AntigravityReportRow:
     used_at: "dt.datetime | None" = None
     withheld: "tuple[str, ...]" = ()
     decorate_account: bool = False
+    segments: "tuple[dict, ...]" = ()  # of a window with a counted reset (#1260)
 
 
 @dataclass(frozen=True)
@@ -1636,6 +1638,8 @@ class AntigravityReportResult:
         }
         if row.decorate_account:
             body["accountKey"] = row.account_key
+        if row.segments:
+            body["segments"] = [dict(segment) for segment in row.segments]
         return body
 
     @property

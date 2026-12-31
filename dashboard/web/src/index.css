@@ -9208,6 +9208,8 @@ td.project .source-chip--antigravity { margin-left: var(--space-1); }
 .ag-spend { color: var(--text-dim); font-size: var(--fs-meta); }
 .ag-spend strong { color: var(--text); font-size: var(--fs-kpi); font-variant-numeric: tabular-nums; }
 .ag-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: var(--space-4); }
+.ag-weeks { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.ag-weeks .m-chipstrip { margin-bottom: 0; }
 .ag-table-wrap { overflow-x: auto; min-width: 0; }
 .ag-table { width: 100%; border-collapse: collapse; font-size: var(--fs-meta); }
 .ag-table th,

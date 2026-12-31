@@ -926,12 +926,16 @@ def _single_identity_history(observations: Iterable[QuotaObservation]) -> QuotaH
 
 def forecast_quota(
     observations: Iterable[QuotaObservation], as_of: dt.datetime,
-    *, pace_start: dt.datetime | None = None,
+    *, pace_start: dt.datetime | None = None, pace_base: float = 0.0,
+    evidence: Iterable[QuotaObservation] | None = None,
 ) -> QuotaForecast:
     """Forecast reset-scoped quota use from elapsed native-cycle pace.
 
     ``pace_start`` measures the pace from a later moment than the cycle's own
-    start. It drops no observation: the caller chooses the readings."""
+    start and ``pace_base`` from what the meter showed then. They drop no
+    observation: the caller chooses the readings. ``evidence`` replaces the
+    observations that count as samples of use; the current percent and its age
+    always come from ``observations``."""
     _require_aware(as_of, "as_of")
     if pace_start is not None:
         _require_aware(pace_start, "pace_start")
@@ -950,10 +954,13 @@ def forecast_quota(
     # #1222: a supplement is an isolated reading, so it is no sample. It is
     # dropped BEFORE equal runs collapse: it could be the row that stands for
     # a run of ordinary ones.
-    sampled = history.observations
-    if any(row.supplement for row in history.physical_observations):
+    samples = history if evidence is None else _single_identity_history(evidence)
+    if samples is None:
+        samples = history
+    sampled = samples.observations
+    if any(row.supplement for row in samples.physical_observations):
         ordinary = _single_identity_history(
-            row for row in history.physical_observations if not row.supplement)
+            row for row in samples.physical_observations if not row.supplement)
         sampled = () if ordinary is None else ordinary.observations
     points = tuple(
         observation for observation in sampled
@@ -980,7 +987,8 @@ def forecast_quota(
     cycle_elapsed_seconds = max(
         0.0, (min(as_of, anchor) - cycle_start).total_seconds())
     if sample_count > 0 and cycle_elapsed_seconds > 0:
-        rate = baseline.used_percent / (cycle_elapsed_seconds / 3600)
+        rate = (max(0.0, baseline.used_percent - pace_base)
+                / (cycle_elapsed_seconds / 3600))
         projected = min(100.0, max(
             baseline.used_percent,
             baseline.used_percent + rate * (remaining_seconds / 3600),

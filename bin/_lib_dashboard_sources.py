@@ -1248,6 +1248,73 @@ def alerted_at_order_key_sql(column: str = "alerted_at") -> str:
     )
 
 
+#: Every table with stored alert times, in the order its findings are named:
+#: what one row alerts about, and the column that says whose it is.
+_ALERT_TIME_TABLES = (
+    ("percent_milestones", "weekly", None),
+    ("five_hour_milestones", "5-hour", None),
+    ("budget_milestones", "budget", "vendor"),
+    ("projected_milestones", "projected", "metric"),
+    ("project_budget_milestones", "project budget", None),
+    ("quota_threshold_events", "quota", "source"),
+)
+_PROVIDER_NAMES = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+
+
+@dataclass(frozen=True)
+class AlertTimeFinding:
+    """One stored alert whose time cannot be read (#575). ``label`` names it
+    to the user, as in ``Claude weekly``."""
+
+    provider: str
+    table: str
+    row_id: int
+    column: str
+    label: str
+
+
+def unreadable_alert_times(conn: sqlite3.Connection) -> "tuple[AlertTimeFinding, ...]":
+    """Every stored alert that no list can place in time (#575).
+
+    A time is readable when Python parses it as an aware instant and gets the
+    same key as the SQL that ranks the rows before a ``LIMIT``; on any other
+    value the two orders can disagree about which alerts exist. A row without
+    a time was never alerted. A table that the store lacks has no rows."""
+    found = []
+    key = alerted_at_order_key_sql()
+    for table, axis, owner in _ALERT_TIME_TABLES:
+        try:
+            rows = conn.execute(
+                f"SELECT rowid, alerted_at, {key}, {owner or 'NULL'} FROM {table} "
+                "WHERE alerted_at IS NOT NULL").fetchall()
+        except sqlite3.OperationalError as exc:
+            if not str(exc).startswith("no such "):
+                raise
+            continue
+        for row_id, value, ranked, whose in sorted(rows, key=lambda row: row[0]):
+            try:
+                if alerted_at_order_key(value) == ranked:
+                    continue
+            except (ValueError, OverflowError):
+                pass
+            if owner == "metric":
+                provider = "codex" if whose == "codex_budget_usd" else "claude"
+            else:
+                provider = str(whose or "claude")
+            found.append(AlertTimeFinding(
+                provider, table, int(row_id), "alerted_at",
+                f"{_PROVIDER_NAMES.get(provider, provider)} {axis}"))
+    return tuple(found)
+
+
+def exclude_unreadable(findings, table: str, alias: str = "") -> str:
+    """The ``AND`` clause that keeps ``table``'s unreadable rows out of a list
+    before its own limit; empty when it has none."""
+    rows = ", ".join(str(f.row_id) for f in findings if f.table == table)
+    prefix = f"{alias}." if alias else ""
+    return f" AND {prefix}rowid NOT IN ({rows})" if rows else ""
+
+
 def canonical_alerted_at_sql(column: str = "alerted_at") -> str:
     """The SQL twin of :func:`canonical_alerted_at`, for the same spelling.
 
@@ -3001,7 +3068,8 @@ def codex_stats_digest(stats_conn: sqlite3.Connection) -> str:
 
 # #1146 §6.4: what the Antigravity source reads from stats.db. Frames and
 # readings are only ever inserted, so the newest rowid of each stands for the
-# whole history; the pairs, the budget rows and the account labels are few.
+# whole history; the pairs, the resets, the alerts and the account labels are
+# few. A reset never changes once it is stored; a correction is a row of its own.
 _ANTIGRAVITY_STATS_DIGEST_RELATIONS: tuple[tuple, ...] = (
     (
         "antigravity_quota_pairs",
@@ -3016,6 +3084,26 @@ _ANTIGRAVITY_STATS_DIGEST_RELATIONS: tuple[tuple, ...] = (
     (
         "antigravity_quota_readings",
         "SELECT MAX(rowid) FROM antigravity_quota_readings",
+    ),
+    (
+        "antigravity_quota_resets",
+        "SELECT reset_id FROM antigravity_quota_resets ORDER BY reset_id",
+    ),
+    (
+        "antigravity_quota_reset_corrections",
+        "SELECT reset_id, revision, action FROM antigravity_quota_reset_corrections "
+        "ORDER BY reset_id, revision",
+    ),
+    (
+        "antigravity_quota_reset_state",
+        "SELECT id FROM antigravity_quota_reset_state",
+    ),
+    (
+        "quota_threshold_events",
+        "SELECT source_root_key, account_key, observed_slot, resets_at_utc, threshold, "
+        "segment_key, qualifying_percent, severity, disposition, alerted_at, orphaned_at "
+        "FROM quota_threshold_events WHERE source='antigravity'",
+        _sqlite_order_row_key,
     ),
     (
         "budget_milestones",

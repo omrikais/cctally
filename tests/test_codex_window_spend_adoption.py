@@ -581,6 +581,95 @@ def test_a_bounded_pass_never_scans_past_the_windows_it_loaded(ns):
 # The reported defect, end to end through codex_quota_breakdown
 # --------------------------------------------------------------------------
 
+def _unowned_rows(cache, root, low, high):
+    """Adoption's candidates by the rule itself, over every stored row."""
+    second = dt.timedelta(seconds=1)
+    return [
+        (int(row[0]), str(row[1])) for row in sorted(
+            cache.execute(
+                "SELECT id, timestamp_utc, source_root_key, account_key "
+                "FROM codex_session_entries").fetchall(),
+            key=lambda row: (row[1], row[0]))
+        if row[2] == root and row[3] in (None, "", UNATTRIBUTED)
+        and low <= dt.datetime.fromisoformat(
+            row[1].replace("Z", "+00:00")).replace(microsecond=0) <= high]
+
+
+def test_a_unit_reads_every_unowned_entry_once_and_in_order(ns):
+    """User failure: spend that stays on no account, or lands on the wrong
+    one, because the read skips an unowned spelling or an entry of the group
+    of equal timestamps at which a unit ends."""
+    import _cctally_cache as cc
+    low, high = NOMINAL_START, CROSSING
+    tie = low + dt.timedelta(minutes=5)
+    cache = ns["open_cache_db"]()
+    try:
+        offset = 0
+        for stamp in (high + dt.timedelta(seconds=1), high, tie, tie,
+                      low + dt.timedelta(minutes=9), low,
+                      low - dt.timedelta(seconds=1)):
+            for account in (None, "", UNATTRIBUTED, ACCT_B):
+                for root in (ROOT, OTHER_ROOT):
+                    offset += 10
+                    _seed_entry(cache, root=root, timestamp=stamp,
+                                account_key=account, source_path="/s/a.jsonl",
+                                line_offset=offset)
+        cache.commit()
+        expected = _unowned_rows(cache, ROOT, low, high)
+        assert len(expected) > 6
+        seen, cursor = [], None
+        while True:
+            ids, cursor, _stamps = cc._codex_adoption_unit_read(
+                cache, root_key=ROOT, candidate_range=(low, high),
+                cursor=cursor, cap=4, deadline=None, clock=lambda: 0.0)
+            seen += ids
+            if cursor is None:
+                break
+            assert cursor == (dict(expected)[ids[-1]], ids[-1])
+        assert seen == [row[0] for row in expected]
+    finally:
+        cache.close()
+
+
+def test_adoption_reads_only_unowned_entries(ns):
+    """User failure: a slow hook return. Every tick fetched the table row of
+    each entry in the window, about 24,000, to find the few without an
+    owner. The statements must match the partial index already when they are
+    first prepared, before a value is bound."""
+    import _cctally_cache as cc
+    import _sql_plan_guard as guard
+
+    with guard.capture_sql_plans() as recorder:
+        cache = ns["open_cache_db"]()
+        try:
+            _seed_window_with_entries(cache, 3)
+            cc.add_codex_finalization_debt(
+                cache, spans={ROOT: (CROSSING, CROSSING)})
+            cache.commit()
+            assert not cc._codex_finalization_needs_split(cache)
+            for cursor in (None, (_z(CROSSING), 1)):
+                assert cc._codex_adoption_unit_read(
+                    cache, root_key=ROOT,
+                    candidate_range=(NOMINAL_START, RESET), cursor=cursor,
+                    cap=10, deadline=None, clock=lambda: 0.0)[0]
+            reads = [s for s in recorder.statements
+                     if "FROM codex_session_entries WHERE +source_root_key"
+                     in s.sql]
+            assert {s.call_sites[0].rsplit(".", 1)[1] for s in reads} == {
+                "_codex_finalization_needs_split", "_codex_adoption_unit_read"}
+            plans = [s.plan for s in reads]
+            plans += [tuple(row[3] for row in sqlite3.Connection.execute(
+                cache, "EXPLAIN QUERY PLAN " + s.sql,
+                (None,) * s.sql.count("?"))) for s in reads]
+        finally:
+            cache.close()
+    wrong = [plan for plan in plans if not any(
+        "SEARCH codex_session_entries USING INDEX idx_codex_entries_unowned "
+        "(timestamp_utc>? AND timestamp_utc<?)" == step for step in plan)
+        or any(mark in step for step in plan for mark in guard.TEMP_MARKERS)]
+    assert wrong == []
+
+
 def _seed_milestone(stats, *, percent, captured, account_key,
                     source_path, line_offset):
     stats.execute(

@@ -166,11 +166,15 @@ _CLAUDE_EVT_KINDS = frozenset((
 #: Evt kinds admitted without a stamp only when their payload proves a Codex
 #: quota source (``payload.source == "codex"``, the source every Codex quota
 #: identity carries and every Codex quota table filters on).
-_QUOTA_EVT_KINDS = frozenset(("quota_alert_arming", "quota_threshold_event"))
+_QUOTA_EVT_KINDS = frozenset(("quota_alert_arming", "quota_threshold_event",
+                              # #1260 spec 1: always Antigravity's.
+                              "antigravity_quota_reset"))
 #: #1145 S2 spec 6.5 (`_lib_journal.ANTIGRAVITY_RECEIPT_KIND`). An
 #: Antigravity record is admitted by its current stamps like any
 #: non-Codex family: never Codex-only.
 _ANTIGRAVITY_RECEIPT_KIND = "antigravity_quota_receipt"
+#: #1260 spec 1 (`_lib_journal.ANTIGRAVITY_RESET_CORRECTION_KIND`).
+_ANTIGRAVITY_OP_KINDS = frozenset(("antigravity_quota_reset_correction",))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -670,6 +674,8 @@ def _family(record: dict) -> tuple[str, bool]:
     if t == "op":
         if kind in _CODEX_OP_KINDS:
             return ("codex", True)
+        if kind in _ANTIGRAVITY_OP_KINDS:
+            return ("antigravity", False)
         if kind in ("account_observe", "account_label"):
             if payload.get("provider") == "codex":
                 return ("codex", True)

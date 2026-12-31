@@ -487,8 +487,11 @@ function AntigravityBlockDetailView({ d }: { d: AntigravityBlockDetailBody }) {
         <div><span className="k">resets</span><span className="v">{fmt.datetimeShort(d.cycle.reset_at, ctx)}</span></div>
       </div>
       <p className="ag-note">Cost: {NOT_ATTRIBUTED.toLowerCase()}.</p>
+      {d.crossed_seven_day_reset && (
+        <p className="ag-note">⚡ The pool&apos;s weekly quota started again during this window.</p>
+      )}
       <h3 className="m-sec sec-prog"><svg className="icon" aria-hidden="true"><use href="/static/icons.svg#activity" /></svg>Percent milestones</h3>
-      {latest == null
+      {latest == null && d.credits == null
         ? <p className="sd-empty-note">No percent milestones in this window yet.</p>
         : <MilestoneTable name={`${POOL_LABEL[d.pool_id]} · ${windowName(d.window_minutes)}`} rows={d.milestones} credits={d.credits} ctx={ctx} />}
     </div>

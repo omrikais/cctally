@@ -336,6 +336,8 @@ ADDED_CACHE_MIGRATIONS = (
     "061_claude_deferred_incarnation",
     "062_codex_quota_occurrences",
     "063_codex_capture_exceptions",
+    "064_codex_hook_probe_indexes",
+    "065_antigravity_step_call_models",
 )
 
 

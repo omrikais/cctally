@@ -207,12 +207,333 @@ ANTIGRAVITY = (
     'Antigravity quota fold (#1145 S2): one frame and four readings per '
     'journaled receipt, keyed by receipt id, plus per-kind fold diagnostics '
     'and the derived pair and interval summaries it maintains in the same '
-    'transaction (amendment A1); '
+    'transaction (amendment A1); the resets of its windows, their corrections '
+    'and the evaluation marker (#1260); '
     'provider-antigravity rows only, so no Claude automatic credit, moved-end '
     'transition or drop-consensus decision reads any of it.'
 )
 
 REGISTRY: "tuple[AccessContract, ...]" = (
+    # #1260 (epoch 1027): the stored resets of an Antigravity quota window.
+    # The three tables, their two identity indexes and the move of
+    # `quota_threshold_events` to its new unique key run once at open and are
+    # MAINT, as is the recovery shortcut's two-way comparison of the stored
+    # resets and corrections with the journal's. The appliers, the marker and
+    # the detection (which reads whole Antigravity histories, readings and
+    # corrections alike) are the ANTIGRAVITY family: provider-antigravity rows
+    # only, so no Claude decision reads any of it.
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_resets (reset_id TEXT PRIMARY KEY, profile_key TEXT NOT NULL, account_key TEXT NOT NULL, bucket_id TEXT NOT NULL, reset_kind TEXT NOT NULL, effective_at_utc TEXT NOT NULL, resets_at_utc TEXT NOT NULL, previous_resets_at_utc TEXT, prior_receipt_id TEXT NOT NULL, prior_captured_at_utc TEXT NOT NULL, first_receipt_id TEXT NOT NULL, confirming_receipt_id TEXT NOT NULL, confirming_captured_at_utc TEXT NOT NULL, prior_percent REAL NOT NULL, high_percent REAL NOT NULL, first_percent REAL NOT NULL, found_segment TEXT NOT NULL, found_offset INTEGER NOT NULL, rules_version INTEGER NOT NULL)',
+        table='antigravity_quota_resets',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE INDEX IF NOT EXISTS idx_antigravity_quota_resets_identity ON antigravity_quota_resets (profile_key, account_key, bucket_id, effective_at_utc)',
+        table='antigravity_quota_resets',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_reset_corrections (reset_id TEXT NOT NULL, revision INTEGER NOT NULL, action TEXT NOT NULL, at_utc TEXT NOT NULL, journal_segment TEXT NOT NULL, journal_offset INTEGER NOT NULL, profile_key TEXT NOT NULL, account_key TEXT NOT NULL, bucket_id TEXT NOT NULL, reset_kind TEXT, effective_at_utc TEXT, resets_at_utc TEXT, previous_resets_at_utc TEXT, prior_receipt_id TEXT, prior_captured_at_utc TEXT, first_receipt_id TEXT, prior_percent REAL, high_percent REAL, first_percent REAL, PRIMARY KEY (reset_id, revision))',
+        table='antigravity_quota_reset_corrections',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE INDEX IF NOT EXISTS idx_antigravity_quota_reset_corrections_identity ON antigravity_quota_reset_corrections (profile_key, account_key, bucket_id, effective_at_utc)',
+        table='antigravity_quota_reset_corrections',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:open_db',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS antigravity_quota_reset_state (id INTEGER PRIMARY KEY CHECK (id = 1), evaluated_at_utc TEXT NOT NULL)',
+        table='antigravity_quota_reset_state',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_apply_antigravity_quota_reset',
+        sql_fingerprint='INSERT OR IGNORE INTO antigravity_quota_resets (reset_id, profile_key, account_key, bucket_id, reset_kind, effective_at_utc, resets_at_utc, previous_resets_at_utc, prior_receipt_id, prior_captured_at_utc, first_receipt_id, confirming_receipt_id, confirming_captured_at_utc, prior_percent, high_percent, first_percent, found_segment, found_offset, rules_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        table='antigravity_quota_resets',
+        keys=('reset_id',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:_antigravity_resets_marked',
+        sql_fingerprint='SELECT 1 FROM antigravity_quota_reset_state',
+        table='antigravity_quota_reset_state',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM temp.agx_resets EXCEPT SELECT * FROM main.antigravity_quota_resets) LIMIT 1',
+        table='antigravity_quota_resets',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM main.antigravity_quota_resets EXCEPT SELECT * FROM temp.agx_resets) LIMIT 1',
+        table='antigravity_quota_resets',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM temp.agx_corrections EXCEPT SELECT * FROM main.antigravity_quota_reset_corrections) LIMIT 1',
+        table='antigravity_quota_reset_corrections',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:_ag_expected_matches',
+        sql_fingerprint='SELECT 1 FROM (SELECT * FROM main.antigravity_quota_reset_corrections EXCEPT SELECT * FROM temp.agx_corrections) LIMIT 1',
+        table='antigravity_quota_reset_corrections',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_journal:fold_antigravity_reset_correction',
+        sql_fingerprint='INSERT OR IGNORE INTO antigravity_quota_reset_corrections (reset_id, revision, action, at_utc, journal_segment, journal_offset, profile_key, account_key, bucket_id, reset_kind, effective_at_utc, resets_at_utc, previous_resets_at_utc, prior_receipt_id, prior_captured_at_utc, first_receipt_id, prior_percent, high_percent, first_percent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        table='antigravity_quota_reset_corrections',
+        keys=('reset_id', 'revision'),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:stored',
+        sql_fingerprint='SELECT reset_id, reset_kind, effective_at_utc, resets_at_utc, previous_resets_at_utc, prior_receipt_id, prior_captured_at_utc, prior_percent, high_percent, first_receipt_id, first_percent, confirming_receipt_id, confirming_captured_at_utc, found_segment, found_offset FROM antigravity_quota_resets WHERE profile_key = ? AND account_key = ? AND bucket_id = ?',
+        table='antigravity_quota_resets',
+        keys=('profile_key', 'account_key', 'bucket_id'),
+        predicate='profile_key = ? AND account_key = ? AND bucket_id = ?',
+        ordering='',
+        selected=('reset_id', 'reset_kind', 'effective_at_utc', 'resets_at_utc', 'previous_resets_at_utc', 'prior_receipt_id', 'prior_captured_at_utc', 'prior_percent', 'high_percent', 'first_receipt_id', 'first_percent', 'confirming_receipt_id', 'confirming_captured_at_utc', 'found_segment', 'found_offset'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:stored',
+        sql_fingerprint='SELECT reset_id, reset_kind, effective_at_utc, resets_at_utc, previous_resets_at_utc, prior_receipt_id, prior_captured_at_utc, prior_percent, high_percent, first_receipt_id, first_percent, revision, action, journal_segment, journal_offset FROM antigravity_quota_reset_corrections WHERE profile_key = ? AND account_key = ? AND bucket_id = ? ORDER BY journal_segment, journal_offset',
+        table='antigravity_quota_reset_corrections',
+        keys=('profile_key', 'account_key', 'bucket_id'),
+        predicate='profile_key = ? AND account_key = ? AND bucket_id = ?',
+        ordering='journal_segment, journal_offset',
+        selected=('reset_id', 'reset_kind', 'effective_at_utc', 'resets_at_utc', 'previous_resets_at_utc', 'prior_receipt_id', 'prior_captured_at_utc', 'prior_percent', 'high_percent', 'first_receipt_id', 'first_percent', 'revision', 'action', 'journal_segment', 'journal_offset'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:resets_pending',
+        sql_fingerprint='SELECT 1 FROM antigravity_quota_reset_state',
+        table='antigravity_quota_reset_state',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:resets_pending',
+        sql_fingerprint='SELECT 1 FROM antigravity_quota_frames LIMIT 1',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:around',
+        sql_fingerprint='SELECT MIN(lo_reset_ms), MAX(hi_reset_ms) FROM antigravity_quota_intervals WHERE profile_key = ? AND account_key = ? AND bucket_id = ? AND hi_reset_ms >= ? AND lo_reset_ms <= ?',
+        table='antigravity_quota_intervals',
+        keys=('profile_key', 'account_key', 'bucket_id'),
+        predicate='profile_key = ? AND account_key = ? AND bucket_id = ? AND hi_reset_ms >= ? AND lo_reset_ms <= ?',
+        ordering='',
+        selected=('MIN(lo_reset_ms)', 'MAX(hi_reset_ms)'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:evaluate_records',
+        sql_fingerprint="SELECT r.profile_key, r.account_key, r.bucket_id, MIN(r.reset_ms), MAX(r.reset_ms) FROM antigravity_quota_frames f CROSS JOIN antigravity_quota_readings r ON r.receipt_id = f.receipt_id WHERE (f.journal_segment, f.journal_offset) >= (?, ?) AND r.state = 'usable' GROUP BY 1, 2, 3",
+        table='antigravity_quota_frames',
+        keys=('journal_segment', 'journal_offset'),
+        predicate="(f.journal_segment, f.journal_offset) >= (?, ?) AND r.state = 'usable'",
+        ordering='',
+        selected=('r.profile_key', 'r.account_key', 'r.bucket_id', 'MIN(r.reset_ms)', 'MAX(r.reset_ms)'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:evaluate_records',
+        sql_fingerprint='SELECT DISTINCT profile_key, account_key, bucket_id FROM antigravity_quota_reset_corrections WHERE (journal_segment, journal_offset) >= (?, ?)',
+        table='antigravity_quota_reset_corrections',
+        keys=('journal_segment', 'journal_offset'),
+        predicate='(journal_segment, journal_offset) >= (?, ?)',
+        ordering='',
+        selected=('profile_key', 'account_key', 'bucket_id'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:evaluate_all',
+        sql_fingerprint='SELECT 1 FROM antigravity_quota_frames LIMIT 1',
+        table='antigravity_quota_frames',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=('1',),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:evaluate_all',
+        sql_fingerprint='SELECT profile_key, account_key, bucket_id, MIN(lo_reset_ms), MAX(hi_reset_ms) FROM antigravity_quota_intervals GROUP BY 1, 2, 3 ORDER BY 1, 2, 3',
+        table='antigravity_quota_intervals',
+        keys=(),
+        predicate='',
+        ordering='1, 2, 3',
+        selected=('profile_key', 'account_key', 'bucket_id', 'MIN(lo_reset_ms)', 'MAX(hi_reset_ms)'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:evaluate_all',
+        sql_fingerprint='INSERT OR REPLACE INTO antigravity_quota_reset_state (id, evaluated_at_utc) VALUES (1, ?)',
+        table='antigravity_quota_reset_state',
+        keys=('id',),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_antigravity_resets:journal_readings',
+        sql_fingerprint="SELECT f.journal_segment, f.journal_offset, r.receipt_id, r.captured_at_utc, r.used_percent, r.resets_at_utc FROM antigravity_quota_readings r JOIN antigravity_quota_frames f ON f.receipt_id = r.receipt_id WHERE r.profile_key = ? AND r.account_key = ? AND r.bucket_id = ? AND r.state = 'usable' AND r.reset_ms BETWEEN ? AND ? ORDER BY f.journal_segment, f.journal_offset",
+        table='antigravity_quota_readings',
+        keys=('profile_key', 'account_key', 'bucket_id'),
+        predicate="r.profile_key = ? AND r.account_key = ? AND r.bucket_id = ? AND r.state = 'usable' AND r.reset_ms BETWEEN ? AND ?",
+        ordering='f.journal_segment, f.journal_offset',
+        selected=('f.journal_segment', 'f.journal_offset', 'r.receipt_id', 'r.captured_at_utc', 'r.used_percent', 'r.resets_at_utc'),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=ANTIGRAVITY,
+    ),
+    AccessContract(
+        function='_cctally_core:_rekey_quota_threshold_events',
+        sql_fingerprint='dynamic:_cctally_core:_rekey_quota_threshold_events#1',
+        table='quota_threshold_events',
+        keys=(),
+        predicate='dynamic SQL',
+        ordering='',
+        selected=(),
+        effects='read',
+        classes=('cross-period',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:_rekey_quota_threshold_events',
+        sql_fingerprint='DROP TABLE quota_threshold_events',
+        table='quota_threshold_events',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
+    AccessContract(
+        function='_cctally_core:_rekey_quota_threshold_events',
+        sql_fingerprint='dynamic:_cctally_core:_rekey_quota_threshold_events#2',
+        table='quota_threshold_events',
+        keys=(),
+        predicate='',
+        ordering='',
+        selected=(),
+        effects='write',
+        classes=('singleton',),
+        inert_rule=MAINT,
+    ),
     # #1145 S2 T2 (spec 6.5, 6.6): the Antigravity quota fold. The epoch-1025
     # schema (three tables, three indexes) is MAINT; the fold's frame,
     # reading and diagnostic writes are the ANTIGRAVITY family; the
@@ -680,9 +1001,11 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # supersession projection) with its explanatory comments outside the
     # statement. The statement stays a schema-only MAINT write run at open;
     # no detector decision reads either addition, so the contract stands.
+    # #1260 (epoch 1027): `quota_threshold_events` gains `segment_key`, also as
+    # the last column of its unique key. Same schema-only write at open.
     AccessContract(
         function='_cctally_core:_apply_quota_projection_schema',
-        sql_fingerprint='CREATE TABLE IF NOT EXISTS quota_window_blocks ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), limit_id TEXT, limit_name TEXT, resets_at_utc TEXT NOT NULL, nominal_start_at_utc TEXT NOT NULL, first_observed_at_utc TEXT NOT NULL, last_observed_at_utc TEXT NOT NULL, first_percent REAL NOT NULL, current_percent REAL NOT NULL, last_source_path TEXT NOT NULL, last_line_offset INTEGER NOT NULL, generation TEXT NOT NULL, orphaned_at TEXT, account_key TEXT NOT NULL DEFAULT \'unattributed\', -- public #5: the REVERSE MAP. `physical_group_key` records the -- physical window this block was materialized from, so the -- generation sweep can be scoped to the groups a bounded pass -- actually re-materialized instead of to whole roots. -- `physical_group_digest` is that group\'s contribution to its -- root\'s physical signature: the root value is a digest over the -- root\'s sorted (group key, group digest) pairs, which makes it -- ASSOCIATIVE. A bounded pass recomputes only the dirty groups\' -- digests and re-derives the root value from the stored set — -- O(groups), 608 on the real store, against O(observations) at -- 211K. Hanging it off the blocks is what makes it self-maintaining: -- a group swept to nothing loses its blocks and drops out of the -- composition with them. physical_group_key TEXT, physical_group_digest TEXT, UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc) ); CREATE INDEX IF NOT EXISTS idx_quota_blocks_active ON quota_window_blocks(source, source_root_key, account_key, orphaned_at, logical_limit_key, observed_slot, window_minutes, resets_at_utc); CREATE TABLE IF NOT EXISTS quota_percent_milestones ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), resets_at_utc TEXT NOT NULL, percent_threshold INTEGER NOT NULL CHECK(percent_threshold BETWEEN 1 AND 100), captured_at_utc TEXT NOT NULL, source_path TEXT NOT NULL, line_offset INTEGER NOT NULL, high_water_percent INTEGER NOT NULL CHECK(high_water_percent BETWEEN 1 AND 100), generation TEXT NOT NULL, orphaned_at TEXT, account_key TEXT NOT NULL DEFAULT \'unattributed\', UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc, percent_threshold) ); CREATE INDEX IF NOT EXISTS idx_quota_milestones_active ON quota_percent_milestones(source, source_root_key, account_key, orphaned_at, logical_limit_key, observed_slot, window_minutes, resets_at_utc, percent_threshold); CREATE TABLE IF NOT EXISTS quota_threshold_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), resets_at_utc TEXT NOT NULL, threshold INTEGER NOT NULL CHECK(threshold BETWEEN 1 AND 100), qualifying_kind TEXT NOT NULL CHECK(qualifying_kind IN (\'actual\',\'projected\')), qualifying_percent REAL, projected_percent REAL, severity TEXT NOT NULL, created_at_utc TEXT NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN (\'alerted\',\'suppressed_backfill\')), alerted_at TEXT, suppressed_at TEXT, orphaned_at TEXT, account_key TEXT NOT NULL DEFAULT \'unattributed\', CHECK((disposition = \'alerted\' AND alerted_at IS NOT NULL AND suppressed_at IS NULL) OR (disposition = \'suppressed_backfill\' AND suppressed_at IS NOT NULL AND alerted_at IS NULL)), UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc, threshold) ); CREATE INDEX IF NOT EXISTS idx_quota_threshold_events_active ON quota_threshold_events(source, source_root_key, account_key, orphaned_at, logical_limit_key, observed_slot, window_minutes, resets_at_utc, threshold); CREATE TABLE IF NOT EXISTS quota_projection_state ( source_root_key TEXT NOT NULL, account_key TEXT NOT NULL DEFAULT \'unattributed\', generation TEXT NOT NULL, physical_signature TEXT NOT NULL, completed_at_utc TEXT NOT NULL, PRIMARY KEY(source_root_key, account_key) ); -- public #5: everything the incremental projector needs to know about -- its own last pass, keyed by provider source. One row, read once per -- reconcile. -- -- `watermark_seq` is the highest `quota_window_change_log.seq` this -- index has consumed. It is written INSIDE the same stats transaction -- as the projection it describes, so the two commit or roll back -- together; a crash therefore replays a ledger range rather than -- skipping one, which is safe because re-materializing a group is -- idempotent. (Writing it after the commit would need a second stats -- transaction, and `run_stats_ingest` is the sole stats writer.) -- -- `interpretation_version` invalidates the mechanism itself: a -- classification change alters interpreted keys with no row mutation -- for the ledger to observe, so a bump queues one complete pass. -- -- `alerts_enabled` / `next_evaluation_at_utc` are the two alert axes -- that are not functions of window dirtiness — a delivery-gate -- transition, and a future-clocked observation that becomes eligible -- when wall time passes it with no row mutation at all. -- `next_evaluation_by_root_json` owns that scalar minimum: one earliest -- future capture per root, so a due hook tick can reconcile only the -- roots whose instants matured. -- -- `last_full_pass_at` is the periodic verification\'s deadline. Two -- cases a scoped sweep structurally cannot see — a block whose physical -- group is absent from the cache entirely, and a milestone on a historic -- root no longer active — are otherwise repairable only by an -- interpretation bump, a rebuild or a burst overflow, none of which -- happen on a normal install. Every full pass stamps it, whatever -- triggered it, so the deadline is satisfied by whichever caller reaches -- it first and the bound on staleness is one interval rather than -- forever. NULL means "never verified", which reads as due. CREATE TABLE IF NOT EXISTS quota_projection_ledger_state ( source TEXT NOT NULL, watermark_seq INTEGER NOT NULL DEFAULT 0, interpretation_version INTEGER NOT NULL DEFAULT 0, alerts_enabled INTEGER, next_evaluation_at_utc TEXT, last_full_pass_at TEXT, next_evaluation_by_root_json TEXT NOT NULL DEFAULT \'{}\', PRIMARY KEY(source) ); -- #661 S2 §6: a provider metering-rate transition, recorded from the -- first upgrade whether or not notification is enabled (§6.2). The -- row is the durable forward-only latch: its presence is what stops -- the same transition alerting twice, and it survives a stats.db -- rebuild because the journal event that created it carries a -- self-sufficient payload (§6.5). -- -- The identity is `(provider, account_key, effective_from)` and the -- promise is stated at exactly that precision — once per exact key, -- not "once per provider regime". `reduce_state` closes and -- re-creates regimes on a fingerprint change and a revised detector -- can select a different `effective_from` for the same underlying -- transition; separately, R8 can turn a formerly merged identity into -- a real account key. Both produce a new key for a transition a human -- would call the same one. The FINGERPRINT stays out of the key -- deliberately: including it would re-alert on our own algorithm -- revisions. -- #690 / #692 (epoch 1012) adds the last four columns: the disclosure -- evidence captured at DETECTION time, stored as four independent -- facts rather than one merged status taxonomy. Folding the baseline -- count into `withholding_status` would make an otherwise healthy -- successor read as currently withheld. -- -- NULL, an empty array and 0 are THREE distinct states and every -- consumer must preserve the distinction: NULL means legacy or -- unrecoverable evidence, an empty typed set means assessed with no -- such origin, 0 means a clean baseline, and a positive count means -- thin baseline evidence. The #689 regime-recovery route sees stored -- calibration regimes and no `QuotaAnalysis` at all, and all four -- values are analysis-derived, so on that route all four are NULL by -- construction — which is why every one of them is nullable. -- -- `detector_input_causes` and `composition_provenance` hold canonical -- JSON arrays of enum VALUES, never their `repr`, so a sixth -- `CompositionProvenance` origin added later cannot silently alias -- onto an existing one. `baseline_withheld_days` carries -- `baseline_fit.population["withheld"]` — the count of fenced -- observations carrying a cause that fall strictly BEFORE -- `window_start` — as a count rather than a boolean, so zero, one and -- many stay distinguishable and honest copy stays possible. -- -- These comments sit OUTSIDE the statement deliberately: SQLite -- stores the CREATE TABLE text verbatim, so a comment written inside -- it lands in `sqlite_schema.sql`, in every `iterdump()` golden and -- in `_REBUILD_SCHEMA_FINGERPRINT`. CREATE TABLE IF NOT EXISTS meter_rate_change_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, account_key TEXT NOT NULL DEFAULT \'unattributed\', effective_from TEXT NOT NULL, previous_units_per_point REAL NOT NULL, new_units_per_point REAL NOT NULL, severity TEXT NOT NULL, detected_at_utc TEXT NOT NULL, created_at_utc TEXT NOT NULL, notified_at TEXT, withholding_status TEXT, detector_input_causes TEXT, composition_provenance TEXT, baseline_withheld_days INTEGER, fit_lineage TEXT, UNIQUE(provider, account_key, effective_from) ); CREATE INDEX IF NOT EXISTS idx_meter_rate_change_events_key ON meter_rate_change_events(provider, account_key, effective_from); -- #1015 epoch 1022 (spec 5.7). `fit_lineage` above is the canonical -- JSON lineage of the fits a transition compared, NULL on a row -- detected before #1015. `meter_rate_change_supersessions` is the -- terminal, idempotent projection of the journalled -- `meter_rate_change_supersession` event: one row per superseded -- transition identity, `corrections` the canonical JSON op ids. CREATE TABLE IF NOT EXISTS meter_rate_change_supersessions ( provider TEXT NOT NULL, account_key TEXT NOT NULL, effective_from TEXT NOT NULL, reason TEXT NOT NULL, corrections TEXT NOT NULL, superseded_at_utc TEXT NOT NULL, created_at_utc TEXT NOT NULL, PRIMARY KEY (provider, account_key, effective_from) ); CREATE TABLE IF NOT EXISTS quota_alert_arming ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), rule_fingerprint TEXT NOT NULL, activated_at_utc TEXT NOT NULL, account_key TEXT NOT NULL DEFAULT \'unattributed\', UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes) );',
+        sql_fingerprint='CREATE TABLE IF NOT EXISTS quota_window_blocks ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), limit_id TEXT, limit_name TEXT, resets_at_utc TEXT NOT NULL, nominal_start_at_utc TEXT NOT NULL, first_observed_at_utc TEXT NOT NULL, last_observed_at_utc TEXT NOT NULL, first_percent REAL NOT NULL, current_percent REAL NOT NULL, last_source_path TEXT NOT NULL, last_line_offset INTEGER NOT NULL, generation TEXT NOT NULL, orphaned_at TEXT, account_key TEXT NOT NULL DEFAULT \'unattributed\', -- public #5: the REVERSE MAP. `physical_group_key` records the -- physical window this block was materialized from, so the -- generation sweep can be scoped to the groups a bounded pass -- actually re-materialized instead of to whole roots. -- `physical_group_digest` is that group\'s contribution to its -- root\'s physical signature: the root value is a digest over the -- root\'s sorted (group key, group digest) pairs, which makes it -- ASSOCIATIVE. A bounded pass recomputes only the dirty groups\' -- digests and re-derives the root value from the stored set — -- O(groups), 608 on the real store, against O(observations) at -- 211K. Hanging it off the blocks is what makes it self-maintaining: -- a group swept to nothing loses its blocks and drops out of the -- composition with them. physical_group_key TEXT, physical_group_digest TEXT, UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc) ); CREATE INDEX IF NOT EXISTS idx_quota_blocks_active ON quota_window_blocks(source, source_root_key, account_key, orphaned_at, logical_limit_key, observed_slot, window_minutes, resets_at_utc); CREATE TABLE IF NOT EXISTS quota_percent_milestones ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), resets_at_utc TEXT NOT NULL, percent_threshold INTEGER NOT NULL CHECK(percent_threshold BETWEEN 1 AND 100), captured_at_utc TEXT NOT NULL, source_path TEXT NOT NULL, line_offset INTEGER NOT NULL, high_water_percent INTEGER NOT NULL CHECK(high_water_percent BETWEEN 1 AND 100), generation TEXT NOT NULL, orphaned_at TEXT, account_key TEXT NOT NULL DEFAULT \'unattributed\', UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc, percent_threshold) ); CREATE INDEX IF NOT EXISTS idx_quota_milestones_active ON quota_percent_milestones(source, source_root_key, account_key, orphaned_at, logical_limit_key, observed_slot, window_minutes, resets_at_utc, percent_threshold); CREATE TABLE IF NOT EXISTS quota_threshold_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), resets_at_utc TEXT NOT NULL, threshold INTEGER NOT NULL CHECK(threshold BETWEEN 1 AND 100), qualifying_kind TEXT NOT NULL CHECK(qualifying_kind IN (\'actual\',\'projected\')), qualifying_percent REAL, projected_percent REAL, severity TEXT NOT NULL, created_at_utc TEXT NOT NULL, disposition TEXT NOT NULL CHECK(disposition IN (\'alerted\',\'suppressed_backfill\')), alerted_at TEXT, suppressed_at TEXT, orphaned_at TEXT, account_key TEXT NOT NULL DEFAULT \'unattributed\', segment_key TEXT NOT NULL DEFAULT \'\', CHECK((disposition = \'alerted\' AND alerted_at IS NOT NULL AND suppressed_at IS NULL) OR (disposition = \'suppressed_backfill\' AND suppressed_at IS NOT NULL AND alerted_at IS NULL)), UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc, threshold, segment_key) ); CREATE INDEX IF NOT EXISTS idx_quota_threshold_events_active ON quota_threshold_events(source, source_root_key, account_key, orphaned_at, logical_limit_key, observed_slot, window_minutes, resets_at_utc, threshold); CREATE TABLE IF NOT EXISTS quota_projection_state ( source_root_key TEXT NOT NULL, account_key TEXT NOT NULL DEFAULT \'unattributed\', generation TEXT NOT NULL, physical_signature TEXT NOT NULL, completed_at_utc TEXT NOT NULL, PRIMARY KEY(source_root_key, account_key) ); -- public #5: everything the incremental projector needs to know about -- its own last pass, keyed by provider source. One row, read once per -- reconcile. -- -- `watermark_seq` is the highest `quota_window_change_log.seq` this -- index has consumed. It is written INSIDE the same stats transaction -- as the projection it describes, so the two commit or roll back -- together; a crash therefore replays a ledger range rather than -- skipping one, which is safe because re-materializing a group is -- idempotent. (Writing it after the commit would need a second stats -- transaction, and `run_stats_ingest` is the sole stats writer.) -- -- `interpretation_version` invalidates the mechanism itself: a -- classification change alters interpreted keys with no row mutation -- for the ledger to observe, so a bump queues one complete pass. -- -- `alerts_enabled` / `next_evaluation_at_utc` are the two alert axes -- that are not functions of window dirtiness — a delivery-gate -- transition, and a future-clocked observation that becomes eligible -- when wall time passes it with no row mutation at all. -- `next_evaluation_by_root_json` owns that scalar minimum: one earliest -- future capture per root, so a due hook tick can reconcile only the -- roots whose instants matured. -- -- `last_full_pass_at` is the periodic verification\'s deadline. Two -- cases a scoped sweep structurally cannot see — a block whose physical -- group is absent from the cache entirely, and a milestone on a historic -- root no longer active — are otherwise repairable only by an -- interpretation bump, a rebuild or a burst overflow, none of which -- happen on a normal install. Every full pass stamps it, whatever -- triggered it, so the deadline is satisfied by whichever caller reaches -- it first and the bound on staleness is one interval rather than -- forever. NULL means "never verified", which reads as due. CREATE TABLE IF NOT EXISTS quota_projection_ledger_state ( source TEXT NOT NULL, watermark_seq INTEGER NOT NULL DEFAULT 0, interpretation_version INTEGER NOT NULL DEFAULT 0, alerts_enabled INTEGER, next_evaluation_at_utc TEXT, last_full_pass_at TEXT, next_evaluation_by_root_json TEXT NOT NULL DEFAULT \'{}\', PRIMARY KEY(source) ); -- #661 S2 §6: a provider metering-rate transition, recorded from the -- first upgrade whether or not notification is enabled (§6.2). The -- row is the durable forward-only latch: its presence is what stops -- the same transition alerting twice, and it survives a stats.db -- rebuild because the journal event that created it carries a -- self-sufficient payload (§6.5). -- -- The identity is `(provider, account_key, effective_from)` and the -- promise is stated at exactly that precision — once per exact key, -- not "once per provider regime". `reduce_state` closes and -- re-creates regimes on a fingerprint change and a revised detector -- can select a different `effective_from` for the same underlying -- transition; separately, R8 can turn a formerly merged identity into -- a real account key. Both produce a new key for a transition a human -- would call the same one. The FINGERPRINT stays out of the key -- deliberately: including it would re-alert on our own algorithm -- revisions. -- #690 / #692 (epoch 1012) adds the last four columns: the disclosure -- evidence captured at DETECTION time, stored as four independent -- facts rather than one merged status taxonomy. Folding the baseline -- count into `withholding_status` would make an otherwise healthy -- successor read as currently withheld. -- -- NULL, an empty array and 0 are THREE distinct states and every -- consumer must preserve the distinction: NULL means legacy or -- unrecoverable evidence, an empty typed set means assessed with no -- such origin, 0 means a clean baseline, and a positive count means -- thin baseline evidence. The #689 regime-recovery route sees stored -- calibration regimes and no `QuotaAnalysis` at all, and all four -- values are analysis-derived, so on that route all four are NULL by -- construction — which is why every one of them is nullable. -- -- `detector_input_causes` and `composition_provenance` hold canonical -- JSON arrays of enum VALUES, never their `repr`, so a sixth -- `CompositionProvenance` origin added later cannot silently alias -- onto an existing one. `baseline_withheld_days` carries -- `baseline_fit.population["withheld"]` — the count of fenced -- observations carrying a cause that fall strictly BEFORE -- `window_start` — as a count rather than a boolean, so zero, one and -- many stay distinguishable and honest copy stays possible. -- -- These comments sit OUTSIDE the statement deliberately: SQLite -- stores the CREATE TABLE text verbatim, so a comment written inside -- it lands in `sqlite_schema.sql`, in every `iterdump()` golden and -- in `_REBUILD_SCHEMA_FINGERPRINT`. CREATE TABLE IF NOT EXISTS meter_rate_change_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, account_key TEXT NOT NULL DEFAULT \'unattributed\', effective_from TEXT NOT NULL, previous_units_per_point REAL NOT NULL, new_units_per_point REAL NOT NULL, severity TEXT NOT NULL, detected_at_utc TEXT NOT NULL, created_at_utc TEXT NOT NULL, notified_at TEXT, withholding_status TEXT, detector_input_causes TEXT, composition_provenance TEXT, baseline_withheld_days INTEGER, fit_lineage TEXT, UNIQUE(provider, account_key, effective_from) ); CREATE INDEX IF NOT EXISTS idx_meter_rate_change_events_key ON meter_rate_change_events(provider, account_key, effective_from); -- #1015 epoch 1022 (spec 5.7). `fit_lineage` above is the canonical -- JSON lineage of the fits a transition compared, NULL on a row -- detected before #1015. `meter_rate_change_supersessions` is the -- terminal, idempotent projection of the journalled -- `meter_rate_change_supersession` event: one row per superseded -- transition identity, `corrections` the canonical JSON op ids. CREATE TABLE IF NOT EXISTS meter_rate_change_supersessions ( provider TEXT NOT NULL, account_key TEXT NOT NULL, effective_from TEXT NOT NULL, reason TEXT NOT NULL, corrections TEXT NOT NULL, superseded_at_utc TEXT NOT NULL, created_at_utc TEXT NOT NULL, PRIMARY KEY (provider, account_key, effective_from) ); CREATE TABLE IF NOT EXISTS quota_alert_arming ( id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, source_root_key TEXT NOT NULL, logical_limit_key TEXT NOT NULL, observed_slot TEXT NOT NULL, window_minutes INTEGER NOT NULL CHECK(window_minutes > 0), rule_fingerprint TEXT NOT NULL, activated_at_utc TEXT NOT NULL, account_key TEXT NOT NULL DEFAULT \'unattributed\', UNIQUE(source, source_root_key, account_key, logical_limit_key, observed_slot, window_minutes) );',
         table='quota_window_blocks',
         keys=(),
         predicate='',
@@ -4276,6 +4599,9 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     # predicate, ordering, selected column, parameters, execution condition
     # and read-only effect are unchanged, and its contract and MAINT inert
     # rule stand.
+    # #1260: `_REBUILD_COUNT_TABLES` gains `antigravity_quota_resets` and
+    # `antigravity_quota_reset_corrections`, two journal-derived tables that
+    # this read-only count now includes. The contract stands.
     # Reviewed re-pin (#1145 S2 T2, base 17459c721), for _cctally_journal:_rebuild_stats_index_locked#1.
     # Changed: the binding `STATS_INDEX_EPOCH` 1024 -> 1025 (spec 6.6); the binding
     # `_STATS_READ_INDEX_DDL` (the Claude budget digest index predicate becomes
@@ -6115,6 +6441,11 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         # Contract review: still an unordered cross-period read of root keys from
         # the same tables, now restricted to the Codex rows it always meant (every
         # row was Codex before S2), so the dynamic contract and CODEX stand.
+        # #1245 review: the same set of root keys from the same rows, read as one
+        # `MIN(source_root_key)` step per root (`source_root_key > ?`) instead of
+        # one `DISTINCT` per table. Still one execution site, unordered and
+        # cross-period, so the contract and CODEX stand; the digest below is the
+        # retired collector's and was not regenerated.
         sql_shape='sha256:96b7ccda47223d87',
         table='dynamic',
         keys=(),
@@ -6280,6 +6611,8 @@ REGISTRY: "tuple[AccessContract, ...]" = (
     AccessContract(
         function='_cctally_quota:_orphan_unseen_scoped',
         sql_fingerprint='dynamic:_cctally_quota:_orphan_unseen_scoped#2',
+        # #1245 review: the same milestones, now found by rowid from the dirty
+        # blocks. The digest below was not regenerated.
         sql_shape='sha256:b6c101d59a0df239',
         table='dynamic',
         keys=(),

@@ -221,11 +221,11 @@
                     "details": {
                         "path": "$HOME/.local/share/cctally/stats.db",
                         "registry_size": 13,
-                        "user_version": 1026
+                        "user_version": 1027
                     },
                     "id": "db.stats.file",
                     "severity": "ok",
-                    "summary": "version 1026 / 13 known",
+                    "summary": "version 1027 / 13 known",
                     "title": "stats.db"
                 },
                 {
@@ -252,14 +252,14 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 63,
+                            "registry_size": 65,
                             "user_version": 0
                         },
                         "stats.db": {
-                            "epoch": 1026,
+                            "epoch": 1027,
                             "legacy_head": 13,
                             "mismatch": false,
-                            "user_version": 1026
+                            "user_version": 1027
                         }
                     },
                     "id": "db.version_ahead",
@@ -382,7 +382,9 @@
                                     "060_codex_service_tier",
                                     "061_claude_deferred_incarnation",
                                     "062_codex_quota_occurrences",
-                                    "063_codex_capture_exceptions"
+                                    "063_codex_capture_exceptions",
+                                    "064_codex_hook_probe_indexes",
+                                    "065_antigravity_step_call_models"
                                 ],
                                 "skipped": []
                             },
@@ -410,7 +412,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "13/76 applied",
+                    "summary": "13/78 applied",
                     "title": "Migrations"
                 },
                 {
@@ -667,13 +669,21 @@
                             [
                                 "cache.db",
                                 "063_codex_capture_exceptions"
+                            ],
+                            [
+                                "cache.db",
+                                "064_codex_hook_probe_indexes"
+                            ],
+                            [
+                                "cache.db",
+                                "065_antigravity_step_call_models"
                             ]
                         ]
                     },
                     "id": "db.migrations.pending",
                     "remediation": "Run any cctally command \u2014 opens the DB and applies pending migrations",
                     "severity": "warn",
-                    "summary": "63 pending",
+                    "summary": "65 pending",
                     "title": "Pending migrations"
                 },
                 {

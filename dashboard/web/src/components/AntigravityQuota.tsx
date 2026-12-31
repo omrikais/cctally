@@ -1,6 +1,6 @@
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import {
-  countdown, forecastOf, forecastProblem, identityLabel, POOL_LABEL, POOLS, quotaNote, resetText, windowOf,
+  countdown, creditText, forecastOf, forecastProblem, identityLabel, POOL_LABEL, POOLS, quotaNote, resetText, windowOf,
   windowProblem,
 } from '../lib/antigravity';
 import { fmt, type FmtCtx } from '../lib/fmt';
@@ -189,17 +189,14 @@ export function MilestoneTable({ name, rows, credits = [], ctx }: {
     ));
   const oldestFirst = [
     ...crossings(0),
-    ...credits.flatMap((credit, index) => {
-      const change = credit.post_percent - credit.prior_percent;
-      return [
-        <tr key={`credit:${index + 1}`} className="mcw-5h-credit-row">
-          <td colSpan={2} className="mcw-5h-credit-cell">
-            {`⚡ CREDIT ${change > 0 ? '+' : '−'}${Math.abs(change).toFixed(1)}pp @ ${fmt.datetimeShort(credit.credited_at, ctx)}`}
-          </td>
-        </tr>,
-        ...crossings(index + 1),
-      ];
-    }),
+    ...credits.flatMap((credit, index) => [
+      <tr key={`credit:${index + 1}`} className="mcw-5h-credit-row">
+        <td colSpan={2} className="mcw-5h-credit-cell">
+          {`⚡ CREDIT ${creditText(credit)} @ ${fmt.datetimeShort(credit.credited_at, ctx)}`}
+        </td>
+      </tr>,
+      ...crossings(index + 1),
+    ]),
   ];
   return (
     <div className="ag-table-wrap">

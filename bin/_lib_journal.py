@@ -501,6 +501,10 @@ def make_obs(at: str, src: str, provider: str, payload: dict,
 #: it.
 ANTIGRAVITY_RECEIPT_KIND = "antigravity_quota_receipt"
 ANTIGRAVITY_RECEIPT_SRC = "antigravity-statusline"
+#: #1260 spec 1: the event of a reset that the live ingest found in an
+#: Antigravity quota window, and the op that adds, removes or restores one.
+ANTIGRAVITY_RESET_KIND = "antigravity_quota_reset"
+ANTIGRAVITY_RESET_CORRECTION_KIND = "antigravity_quota_reset_correction"
 
 
 def make_antigravity_receipt_obs(receipt: dict) -> dict:

@@ -1461,9 +1461,6 @@ export function SettingsOverlay() {
                         <code>cctally budget set 50 --vendor antigravity</code>
                       </p>
                     )}
-                    <p className="settings-hint">
-                      Antigravity quota alerts go to notifications and the CLI, not to this dashboard.
-                    </p>
                   </fieldset>
                 )}
                 {show('action.test') && (

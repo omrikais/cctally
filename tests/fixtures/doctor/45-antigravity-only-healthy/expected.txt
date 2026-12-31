@@ -22,13 +22,13 @@ Hooks
 Auth
   ✓ OAuth token              not applicable (no Claude Code install)
 Database
-  ✓ stats.db                 version 1026 / 13 known
+  ✓ stats.db                 version 1027 / 13 known
   ⚠ cache.db                 absent (fresh install)
   ✓ Integrity                quick_check ok
   ✓ Version ahead            none ahead
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               13/76 applied
-  ⚠ Pending migrations       63 pending
+  ✓ Migrations               13/78 applied
+  ⚠ Pending migrations       65 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit

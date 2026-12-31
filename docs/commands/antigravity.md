@@ -26,8 +26,8 @@ cctally antigravity <command> [flags]
 | `cctally antigravity diff` | two windows | `cctally diff --source antigravity` ([diff.md](diff.md)) |
 | `cctally antigravity range-cost` | an absolute time range | `cctally range-cost --source antigravity` ([range-cost.md](range-cost.md)) |
 | `cctally antigravity cache-report` | date or session | `cctally cache-report --source antigravity` ([cache-report.md](cache-report.md)) |
-| `cctally antigravity quota …` | quota bucket and reset cycle | cctally-only ([antigravity-quota.md](antigravity-quota.md)) |
-| `cctally antigravity percent-breakdown` | integer-percent crossings of one cycle | cctally-only ([antigravity-percent-breakdown.md](antigravity-percent-breakdown.md)) |
+| `cctally antigravity quota …` | quota bucket and reset cycle, with `quota reset` to correct a reset inside a window | cctally-only ([antigravity-quota.md](antigravity-quota.md)) |
+| `cctally antigravity percent-breakdown` | integer-percent crossings of one cycle, or of one part of it after a reset | cctally-only ([antigravity-percent-breakdown.md](antigravity-percent-breakdown.md)) |
 
 The analytics leaves share the flat command's parser and handler with the source pinned, so they do not accept a `--source` flag. The `quota` leaves read the quota the `agy` CLI reports to its status line once [`cctally setup --antigravity`](setup.md#antigravity-status-line---antigravity) is installed; `report --source antigravity` and `budget --vendor antigravity` are the [report](report.md#antigravity) and [budget](budget.md#antigravity-budget) counterparts.
 
@@ -59,7 +59,7 @@ Without `--offline` each leaf first syncs Antigravity into `cache.db`, as a Code
 - **Native lanes.** Input is uncached input, exclusive of cache read. Output includes thinking; thinking is never added on top of output.
 - **Three cell states.** A lane cell shows the sum over the calls that present the lane, `—` when no call in the row presents it (as for cache write today), and `0` for a measured zero.
 - **Total Tokens** is input + output + cache create + cache read over calls whose token relation is verified (see [cost coverage](../antigravity-cost-coverage.md#verified-token-relation)). Unverified calls keep their raw lanes but are excluded from Total Tokens and Cost.
-- **Models.** A call with no accepted model shows `(unresolved)`.
+- **Models.** The call that compacts a long conversation can be stored with a model number and no name. It takes the name that the other calls of the same conversation give that number. A call without a name shows `(unresolved)`, for example when its conversation does not name the number, when it gives the number two names, or when the call's own records disagree (see [calls without a model name](../antigravity-cost-coverage.md#calls-without-a-model-name)).
 
 A window with no calls prints "No Antigravity usage data found." With no Antigravity store on this machine the leaf prints "No Antigravity data found (no Antigravity store on this machine)." and exits 0.
 

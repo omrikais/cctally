@@ -11,7 +11,7 @@ export interface SyncFailure {
   // joins `detail` + `action`; the one reader of `kind` is ProjectsPanel,
   // which shows its loading skeleton for a null envelope during
   // `maintenance_active` (#787 / #861 revision 35).
-  kind: 'cache_corruption' | 'stats_corruption' | 'cache_busy' | 'maintenance_active' | 'maintenance_stale' | 'quota_projection_incomplete' | 'server_sync';
+  kind: 'cache_corruption' | 'stats_corruption' | 'cache_busy' | 'maintenance_active' | 'maintenance_stale' | 'quota_projection_incomplete' | 'alert_time_unreadable' | 'server_sync';
   label: string;
   detail: string;
   action: string | null;
@@ -2527,6 +2527,18 @@ export interface AntigravityQuotaIdentity {
   account_label?: string;
 }
 
+/** One part of a quota window, between two mid-window resets (#1260).
+ *  Numbered from 0, as on the command line. */
+export interface AntigravitySegment {
+  index: number;
+  count: number;
+  /** The kind of the reset that opened it; null when it began with the window. */
+  opened_by: 'zero' | 'partial' | 'moved' | null;
+  start_at: string;
+  end_at: string;
+  peak_percent: number | null;
+}
+
 export interface AntigravityQuotaWindow extends AntigravityQuotaIdentity {
   key: string;
   /** The newest frame's state; an `absent` window can still be `current`. */
@@ -2543,6 +2555,8 @@ export interface AntigravityQuotaWindow extends AntigravityQuotaIdentity {
   resets_at: string | null;
   /** The last reading, whatever its age. */
   reading: { captured_at: string; resets_at: string | null; used_percent: number | null } | null;
+  /** The part the figures count. Only when a reset splits the current window. */
+  segment?: AntigravitySegment;
 }
 
 export interface AntigravityQuotaForecast extends AntigravityQuotaIdentity {
@@ -2557,7 +2571,12 @@ export interface AntigravityQuotaForecast extends AntigravityQuotaIdentity {
   sample_count: number;
   sample_span_seconds: number | null;
   confidence: 'high' | 'medium' | 'low' | null;
+  segment?: AntigravitySegment;
 }
+
+/** In time order: the nth credit opens part n. `credited_at` is the first
+ *  lower reading, not the time of the credit, which nobody reports. */
+export type AntigravityCredit = { credited_at: string; prior_percent: number; post_percent: number };
 
 export interface AntigravityBlockRow extends AntigravityQuotaIdentity {
   key: string;
@@ -2569,17 +2588,32 @@ export interface AntigravityBlockRow extends AntigravityQuotaIdentity {
   last_observed_at: string;
   reset_at: string;
   ends_at: string;
+  credits?: AntigravityCredit[];
+  /** The pool's weekly quota started again during this 5-hour window. */
+  crossed_seven_day_reset?: true;
 }
 
 export interface AntigravityMilestoneSet extends AntigravityQuotaIdentity {
   key: string;
   cycle: { reset_at: string; nominal_start_at: string; ends_at: string };
   /** `segment` counts the credits before a crossing; a percent can appear once
-   *  in each. It and `credits` are there only when the cycle has a credit. */
+   *  in each. It and `credits` are there only on a 5-hour window with a credit. */
   milestones: Array<{ percent: number; captured_at: string; used_percent: number; segment?: number }>;
-  /** In time order: the nth credit opens segment n. `credited_at` is the first
-   *  lower reading, not the time of the credit, which nobody reports. */
-  credits?: Array<{ credited_at: string; prior_percent: number; post_percent: number }>;
+  credits?: AntigravityCredit[];
+  /** Which part of a week this is, when a reset splits it. */
+  segment?: AntigravitySegment;
+}
+
+/** One retained part of one pool's week; its milestones load by `key`. */
+export interface AntigravityMilestoneEntry extends AntigravityQuotaIdentity {
+  key: string;
+  /** The `key` of the quota window it belongs to. */
+  window_key: string;
+  segment: AntigravitySegment;
+  start_at: string;
+  end_at: string;
+  reset_at: string;
+  current: boolean;
 }
 
 /** The windows of one profile and account. Never add or average across sets. */
@@ -2595,13 +2629,16 @@ export interface AntigravityQuotaSet {
 export interface AntigravityQuotaDomain {
   installation_state:
     | 'current' | 'stale' | 'awaiting_first_reading' | 'app_ide_only'
-    | 'integration_not_installed' | 'unreadable';
+    | 'integration_not_installed' | 'unreadable' | 'resets_pending';
   message: string | null;
   last_reading_at: string | null;
   sets: AntigravityQuotaSet[];
   forecasts: AntigravityQuotaForecast[];
   blocks: { rows: AntigravityBlockRow[]; total: number; withheld: AntigravityQuotaIdentity[] };
+  /** The current part of each pool's week. */
   milestones: AntigravityMilestoneSet[];
+  /** Every retained part, oldest first. */
+  milestone_index: AntigravityMilestoneEntry[];
 }
 
 export interface AntigravityBudgetStatus {
@@ -2620,7 +2657,7 @@ export interface AntigravityBudgetStatus {
   not_applicable: string[];
 }
 
-export interface AntigravityAlertRow {
+export interface AntigravityBudgetAlertRow {
   key: string;
   id: string;
   source: 'antigravity';
@@ -2635,6 +2672,31 @@ export interface AntigravityAlertRow {
   created_at: string;
   alerted_at: string | null;
 }
+
+export interface AntigravityQuotaAlertRow {
+  key: string;
+  id: string;
+  source: 'antigravity';
+  axis: 'quota';
+  pool_id: AntigravityPool;
+  bucket_id: string;
+  window_minutes: 300 | 10080;
+  threshold: number;
+  severity: string;
+  /** The percentage of the window at the crossing. */
+  percent: number;
+  resets_at: string;
+  /** Only when a reset opened the part of the window that crossed. */
+  segment?: Pick<AntigravitySegment, 'opened_by' | 'start_at'>;
+  created_at: string;
+  alerted_at: string | null;
+  /** Only when more than one account is known. */
+  account_key?: string;
+  accountKey?: string;
+  accountLabel?: string;
+}
+
+export type AntigravityAlertRow = AntigravityBudgetAlertRow | AntigravityQuotaAlertRow;
 
 export interface AntigravitySourceData {
   /** These six are all present, or all null while the store is not read. */
@@ -2879,6 +2941,7 @@ export interface AntigravityProjectDetailBody extends AntigravityProjectRow {
 export interface AntigravityBlockDetailBody extends AntigravityMilestoneSet {
   detail_kind: 'antigravity_block';
   source: 'antigravity';
+  crossed_seven_day_reset?: true;
 }
 
 export type SourceDetailBody =

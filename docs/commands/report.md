@@ -49,6 +49,8 @@ envelope still orders `sources` as Claude then Codex but deliberately omits
 
 `report --source antigravity` lists one row per profile, account, pool, window and quota cycle recorded from the `agy` status line (see [`antigravity quota`](antigravity-quota.md)): the cycle's nominal start, the latest used percent and when it was read, and its state and freshness. `--weeks N` keeps the newest N cycles of each bucket.
 
+When Google gave quota back inside a cycle, the row keeps the whole cycle with its current percent, and a line follows for each segment with its times and its last percent. `--json` has the same in `segments`. See [Resets inside a window](antigravity-quota.md#resets-inside-a-window). While stored readings are still being checked for earlier resets, one row says so instead.
+
 `$ / 1%` is always `—` for Antigravity, with the reasons that apply:
 
 - `spend not attributed to an account` — Antigravity spend carries no account evidence, so it cannot be divided by one account's quota (always);

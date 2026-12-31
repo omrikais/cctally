@@ -44,6 +44,7 @@ shorten the cap, the watchdog and the retry delays.
 """
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import datetime as dt
 import fcntl
@@ -54,8 +55,10 @@ import sys
 import threading
 import time
 
+import _cctally_antigravity_resets as AR
 import _lib_antigravity_paths as P
 import _lib_antigravity_quota as Q
+import _lib_antigravity_resets as R
 
 
 #: A life takes work for at most this long (spec §6.4).
@@ -350,17 +353,34 @@ def _folded_ids(conn, receipt_ids) -> "set[str]":
     return found
 
 
-def _settle_candidates(conn, settled: "tuple | None", applied: tuple) -> "list[str]":
-    """Receipts whose start coordinates lie in ``[settled, applied)`` in
-    journal order (spec §6.4 step 3), sought through
-    ``idx_antigravity_quota_frames_coordinate`` (amendment A1)."""
+@dataclasses.dataclass(frozen=True)
+class SettleRecord:
+    """One journal record that settlement decides from: a folded receipt, or
+    a correction of a reset (#1260)."""
+
+    position: "tuple[str, int]"
+    receipt_id: "str | None"
+    reset_id: "str | None" = None
+
+
+def _settle_records(conn, settled: "tuple | None", applied: tuple) -> "list[SettleRecord]":
+    """The receipts and corrections whose start coordinates lie in
+    ``[settled, applied)``, in journal order (spec §6.4 step 3), sought
+    through ``idx_antigravity_quota_frames_coordinate`` (amendment A1)."""
     low = ("", -1) if settled is None else (str(settled[0]), int(settled[1]))
-    return [str(rid) for (rid,) in conn.execute(
-        "SELECT receipt_id FROM antigravity_quota_frames "
+    span = (low[0], low[1], str(applied[0]), int(applied[1]))
+    records = [SettleRecord((segment, int(offset)), str(rid)) for segment, offset, rid
+               in conn.execute(
+        "SELECT journal_segment, journal_offset, receipt_id FROM antigravity_quota_frames "
         "WHERE (journal_segment, journal_offset) >= (?, ?) "
-        "AND (journal_segment, journal_offset) < (?, ?) "
-        "ORDER BY journal_segment, journal_offset, receipt_id",
-        (low[0], low[1], str(applied[0]), int(applied[1])))]
+        "AND (journal_segment, journal_offset) < (?, ?)", span)]
+    records += [SettleRecord((segment, int(offset)), None, str(rid)) for segment, offset, rid
+                in conn.execute(
+        "SELECT journal_segment, journal_offset, reset_id "
+        "FROM antigravity_quota_reset_corrections "
+        "WHERE (journal_segment, journal_offset) >= (?, ?) "
+        "AND (journal_segment, journal_offset) < (?, ?)", span)]
+    return sorted(records, key=lambda r: (r.position, r.receipt_id or ""))
 
 
 def quota_leg(data_dir, *, deadline_mono: float, settle: bool) -> QuotaLegResult:
@@ -374,7 +394,7 @@ def quota_leg(data_dir, *, deadline_mono: float, settle: bool) -> QuotaLegResult
     2. Fold with ``run_stats_ingest(mode="authoritative", timeout_s=2)`` and
        delete each ``appended/`` file whose receipt is now folded.
     3. With ``settle``, once ``applied_through >= appended_through``, settle
-       the receipts that start in ``[settled_through, applied_through)``.
+       the receipts and corrections that start in ``[settled_through, applied_through)``.
     """
     data_dir = pathlib.Path(os.fspath(data_dir))
     base = P.state_dir(data_dir)
@@ -430,8 +450,8 @@ def quota_leg(data_dir, *, deadline_mono: float, settle: bool) -> QuotaLegResult
             settled = _coord(state.get("settled_through"))
             if settled is None or applied > settled:
                 _seam_step("before_settle")
-                candidates = _settle_candidates(conn, settled, applied)
-                outcome = settle_quota(conn, data_dir, candidates,
+                records = _settle_records(conn, settled, applied)
+                outcome = settle_quota(conn, data_dir, records,
                                        now=dt.datetime.now(dt.timezone.utc))
                 after = _coord(P.read_state(data_dir).get("settled_through"))
                 if after is not None and (settled is None or after > settled):
@@ -446,15 +466,16 @@ def quota_leg(data_dir, *, deadline_mono: float, settle: bool) -> QuotaLegResult
     return result
 
 
-def settle_quota(conn, data_dir, candidates: "list[str]", *, now) -> SettleResult:
-    """Settle the folded candidates (spec §6.12, journal-first) and advance
+def settle_quota(conn, data_dir, records: "list[SettleRecord]", *, now) -> SettleResult:
+    """Settle the folded records (spec §6.12, journal-first) and advance
     ``settled_through`` to the applied coordinate the settlement covered.
 
     1. **Pin** ``F = journal_safe_high_water()`` and fold through it, so every
        record before ``F`` (a crashed pass's claim lines included) is in the
-       stats index before anything is computed.
+       stats index before anything is computed. While that index was not
+       checked for resets (#1260), nothing is decided and nothing advances.
     2. **Compute** the arming transitions and threshold claims over the
-       candidates from the folded state (``_evaluate_quota``, pure).
+       records from the folded state (``_evaluate_quota``, pure).
     3. **Append** them through ``append_records_if_clear(frontier=F)``, whose
        conflict is any Antigravity quota event after ``F``; a conflict
        returns to step 1 at most three times. Then record
@@ -484,7 +505,9 @@ def settle_quota(conn, data_dir, candidates: "list[str]", *, now) -> SettleResul
         applied, block = _ingest_through(_coord(pinned), deadline)
         if applied is None:
             return SettleResult(settled_through=None, blocked_by=block)
-        plan = _evaluate_quota(conn, candidates, now=now, gates_on=gates_on)
+        if AR.resets_pending(conn):
+            return SettleResult(settled_through=None, blocked_by="resets:pending")
+        plan = _evaluate_quota(conn, records, now=now, gates_on=gates_on)
         if not plan.records:
             return _finish_settlement(conn, data_dir, claimed=0, dispatched=0)
         end = jr.append_records_if_clear(
@@ -582,6 +605,8 @@ class _Claim:
     disposition: str
     reading: "AntigravityReading"
     record_id: str
+    segment_key: str = ""
+    segment: "SegmentView | None" = None  # of a window with a reset
 
 
 @dataclasses.dataclass
@@ -682,11 +707,25 @@ def _disarm_record(identity, fingerprint: str, disarmed_at: dt.datetime) -> dict
                  "disarmed_at_utc": at, "journal_identity_version": 2})
 
 
+def terminal_event_id(row) -> str:
+    """The natural-key ID of a terminal event, from its payload or its stored
+    row (the Codex ``qte`` order). The id of the reset that opened the segment
+    joins the key only when there is one (#1260), so every other ID stays what
+    it always was."""
+    import _lib_journal as jl
+    parts = [row[name] for name in (
+        "source", "source_root_key", "account_key", "logical_limit_key", "observed_slot",
+        "window_minutes", "resets_at_utc", "threshold")]
+    if row.get("segment_key"):
+        parts.append(row["segment_key"])
+    return jl.evt_id("qte", *parts)
+
+
 def _terminal_record(identity, cycle: "AntigravityCycle", threshold: int,
                      disposition: str, reading: "AntigravityReading",
-                     now: dt.datetime) -> dict:
-    """A terminal event under its natural-key ID (the Codex ``qte`` order);
-    the shared applier keeps the first row for ``source='antigravity'``."""
+                     now: dt.datetime, *, segment_key: str = "") -> dict:
+    """A terminal event under its ``terminal_event_id``; the shared applier
+    keeps the first row for ``source='antigravity'``."""
     import _lib_alert_axes
     import _lib_journal as jl
     base = _identity_payload(identity)
@@ -700,20 +739,18 @@ def _terminal_record(identity, cycle: "AntigravityCycle", threshold: int,
                "alerted_at": created if disposition == "alerted" else None,
                "suppressed_at": created if disposition != "alerted" else None,
                "journal_identity_version": 2}
-    eid = jl.evt_id("qte", base["source"], base["source_root_key"],
-                    base["account_key"], base["logical_limit_key"],
-                    base["observed_slot"], base["window_minutes"],
-                    payload["resets_at_utc"], payload["threshold"])
-    return jl.make_evt(kind="quota_threshold_event", id=eid, at=created,
-                       payload=payload)
+    if segment_key:
+        payload["segment_key"] = segment_key
+    return jl.make_evt(kind="quota_threshold_event", id=terminal_event_id(payload),
+                       at=created, payload=payload)
 
 
-def _candidate_frames(conn, candidates, horizon: dt.datetime,
+def _candidate_frames(conn, records, horizon: dt.datetime,
                       ) -> "dict[tuple[str, str], list[_CandidateFrame]]":
-    """The candidates' frames by ``(profile, account)`` in capture order (a
+    """The records' frames by ``(profile, account)`` in capture order (a
     primary-key read each); future evidence is dropped."""
     out: "dict[tuple[str, str], list[_CandidateFrame]]" = {}
-    for receipt_id in candidates:
+    for receipt_id in [r.receipt_id for r in records if r.receipt_id is not None]:
         row = conn.execute(
             "SELECT captured_at_utc, profile_key, account_key, alert_gates, "
             "alert_rules FROM antigravity_quota_frames WHERE receipt_id = ?",
@@ -730,9 +767,11 @@ def _candidate_frames(conn, candidates, horizon: dt.datetime,
     return out
 
 
-def _frame_before(conn, pair, first: _CandidateFrame, *, gates: "str | None" = None):
+def _frame_before(conn, pair, first: _CandidateFrame, *, gates: "str | None" = None,
+                  journaled: "tuple[str, int] | None" = None):
     """The latest frame of ``pair`` captured before ``first`` (in capture,
-    receipt order), optionally only one whose gates read ``gates``. Uses
+    receipt order), optionally only one whose gates read ``gates``, or one
+    journaled before a position. Uses
     ``idx_antigravity_quota_frames_identity``."""
     profile_key, account_key = pair
     stamp = _ms(first.captured_at)
@@ -743,12 +782,15 @@ def _frame_before(conn, pair, first: _CandidateFrame, *, gates: "str | None" = N
     if gates is not None:
         sql += " AND alert_gates = ?"
         params.append(gates)
+    if journaled is not None:
+        sql += " AND (journal_segment, journal_offset) < (?, ?)"
+        params.extend(journaled)
     sql += " ORDER BY captured_at_utc DESC, receipt_id DESC LIMIT 1"
     row = conn.execute(sql, params).fetchone()
     return None if row is None else (_parse_stored(row[0]), row[1])
 
 
-def _evaluate_quota(conn, candidates, *, now: dt.datetime, gates_on: bool) -> _SettlePlan:
+def _evaluate_quota(conn, records, *, now: dt.datetime, gates_on: bool) -> _SettlePlan:
     """Step 2, pure over the folded state (spec §6.12 *Gates and activation*).
 
     For each candidate ``(profile, account)`` and each bucket, the frames are
@@ -776,7 +818,10 @@ def _evaluate_quota(conn, candidates, *, now: dt.datetime, gates_on: bool) -> _S
     components and their neighbours through ``live_cycles``; the arming row
     by its UNIQUE natural key, and the terminal rows under every member
     reset of each live cycle at the evidence cut — a former anchor
-    included, so a bridge never re-claims a threshold settled under it."""
+    included, so a bridge never re-claims a threshold settled under it.
+
+    An identity with a reset or a correction in a live window is decided
+    record by record instead (``_evaluate_by_record``)."""
     plan = _SettlePlan()
     if not gates_on:
         for row in conn.execute(
@@ -789,24 +834,167 @@ def _evaluate_quota(conn, candidates, *, now: dt.datetime, gates_on: bool) -> _S
         return plan
     horizon = now + dt.timedelta(seconds=FUTURE_EVIDENCE_S)
     rules_cache: dict = {}
-    for pair, frames in sorted(_candidate_frames(conn, candidates, horizon).items()):
+    for pair, frames in sorted(_candidate_frames(conn, records, horizon).items()):
         previous = _frame_before(conn, pair, frames[0])
         for bucket_id in Q.BUCKET_IDS:
-            _evaluate_identity(conn, plan, (pair[0], pair[1], bucket_id), frames,
-                               previous, now=now, horizon=horizon, rules_cache=rules_cache)
+            identity = (pair[0], pair[1], bucket_id)
+            live = _windows_with_resets(conn, identity, now=now, horizon=horizon)
+            if live is None:
+                _evaluate_identity(conn, plan, identity, frames, previous, now=now,
+                                   horizon=horizon, rules_cache=rules_cache)
+            else:
+                _evaluate_by_record(conn, plan, identity, records, frames, live, now=now,
+                                    horizon=horizon, rules_cache=rules_cache)
     return plan
+
+
+def _windows_with_resets(conn, identity, *, now, horizon) -> "tuple[int, int] | None":
+    """The raw reset range of the identity's live windows, or None when no
+    stored reset, a removed one included, lies in any of them."""
+    resets = AR.load_resets(conn, identity)
+    if not resets:
+        return None
+    live = [c for c in antigravity_components(
+        conn, identity, horizon, lo_ms=_floor_ms(now) + 1) if now < c.end]
+    times = {_floor_ms(at) for r in resets
+             for at in (r.resets_at, r.previous_resets_at) if at is not None}
+    if not any(c.lo_ms <= at <= c.hi_ms for c in live for at in times):
+        return None
+    return min(c.lo_ms for c in live), max(c.hi_ms for c in live)
+
+
+def _arming_row(conn, identity) -> "tuple | None":
+    """``(rule_fingerprint, activated_at_utc)`` of an armed identity."""
+    profile_key, account_key, bucket_id = identity
+    pool_id, minutes = Q.BUCKETS[bucket_id]
+    return conn.execute(
+        "SELECT rule_fingerprint, activated_at_utc FROM quota_alert_arming "
+        "WHERE source = ? AND source_root_key = ? AND account_key = ? "
+        "AND logical_limit_key = ? AND observed_slot = ? AND window_minutes = ?",
+        (ANTIGRAVITY_SOURCE, profile_key, account_key, pool_id, bucket_id,
+         minutes)).fetchone()
+
+
+def _evaluate_by_record(conn, plan: _SettlePlan, identity, records, frames, live, *,
+                        now, horizon, rules_cache) -> None:
+    """The claims of an identity with resets (#1260 spec 5): one journal
+    record at a time, each as if it had been a pass of its own, so how the
+    records are split into passes changes nothing.
+
+    After a receipt whose gate is on, every threshold that counts in a
+    segment and has no row is claimed: ``alerted`` when it did not count
+    before that receipt and its crossing reading lies after the cutoff, else
+    ``suppressed_backfill``. A correction, and a receipt whose gate is off,
+    claims nothing; what counts because of it is suppressed later. The
+    arming rules are those of ``_evaluate_identity`` over the same prefix."""
+    profile_key, account_key, bucket_id = identity
+    pool_id, minutes = Q.BUCKETS[bucket_id]
+    pair = (profile_key, account_key)
+    by_receipt = {frame.receipt_id: frame for frame in frames}
+    events, corrections = AR.stored(conn, identity)
+    corrected = {(c.position, c.reset_id) for c in corrections}
+    steps = [r for r in records if r.receipt_id in by_receipt
+             or (r.position, r.reset_id) in corrected]
+    # The live windows and the neighbours that decide their credibility.
+    limit = minutes * 60_000
+    lo_ms, hi_ms = AR.around(conn, identity, live[0] - limit, live[1] + limit)
+    readings = [row for row in AR.journal_readings(conn, identity, lo_ms, hi_ms)
+                if row[1].captured_at <= horizon and row[0] <= steps[-1].position]
+    history = AR.History(identity, events, corrections, at=horizon)
+    fed = 0
+
+    def through(position) -> "list[tuple[AR.Window, dict]]":
+        """What counts in each live, credible window at the position."""
+        nonlocal fed
+        while fed < len(readings) and readings[fed][0] <= position:
+            history.add(readings[fed][1])
+            fed += 1
+        history.advance(position)
+        counted = []
+        for window in history.windows:
+            ended = history.scope(window).ended_by
+            if (now < window.hi and (ended is None or now < ended.effective_at)
+                    and history.credible(window)):
+                counted.append((window.lo, window.hi, window, history.crossings(window)))
+        return counted
+
+    row = _arming_row(conn, identity)
+    armed = row is not None
+    fingerprint = row[0] if armed else None
+    cutoff = Q.parse_utc(row[1]) if armed and row[1] else None
+    if armed and cutoff is None:
+        cutoff = frames[0].captured_at
+    terminal = [(_parse_stored(at), key, int(threshold)) for at, key, threshold
+                in conn.execute(
+        "SELECT resets_at_utc, segment_key, threshold FROM quota_threshold_events "
+        "WHERE source = ? AND source_root_key = ? AND account_key = ? "
+        "AND logical_limit_key = ? AND observed_slot = ? AND window_minutes = ? "
+        "AND resets_at_utc >= ?",
+        (ANTIGRAVITY_SOURCE, profile_key, account_key, pool_id, bucket_id, minutes,
+         _ms(Q.ms_instant(lo_ms))))]
+    before = through((steps[0].position[0], steps[0].position[1] - 1))
+    for step in steps:
+        after = through(step.position)
+        earlier, before = before, after
+        if step.receipt_id is None:
+            continue
+        frame = by_receipt[step.receipt_id]
+        if frame.gates != "on":
+            if armed:
+                plan.records.append(_disarm_record(identity, fingerprint, frame.captured_at))
+                armed, fingerprint, cutoff = False, None, None
+            continue
+        previous = _frame_before(conn, pair, frame, journaled=step.position)
+        current, thresholds = _resolved_rules(rules_cache, identity, frame.rules)
+        if not armed:
+            off = _frame_before(conn, pair, frame, gates="off", journaled=step.position)
+            cutoff = off[0] if off is not None else frame.captured_at
+            if previous is not None and previous[0] > cutoff:
+                cutoff = previous[0]
+            armed, fingerprint = True, current
+            plan.records.append(_arming_record(identity, current, cutoff))
+        elif current != fingerprint:
+            cutoff = max(cutoff, frame.captured_at if previous is None else previous[0])
+            fingerprint = current
+            plan.records.append(_arming_record(identity, current, cutoff))
+        for lo, hi, window, crossings in after:
+            for (key, percent), crossing in crossings.items():
+                if (percent not in thresholds or crossing.reading.captured_at >= hi
+                        or any(lo <= at <= hi and (row_key, threshold) == (key, percent)
+                               for at, row_key, threshold in terminal)):
+                    continue
+                new = not any(lo <= old_hi and old_lo <= hi and (key, percent) in old
+                              for old_lo, old_hi, _window, old in earlier)
+                disposition = ("alerted" if new and crossing.reading.captured_at > cutoff
+                               else "suppressed_backfill")
+                cycle = _window_cycle(history, window)
+                terminal.append((cycle.anchor, key, percent))
+                record = _terminal_record(identity, cycle, percent, disposition,
+                                          crossing.reading, now, segment_key=key)
+                view = window_view(conn, cycle, horizon)
+                plan.records.append(record)
+                plan.claims.append(_Claim(
+                    identity, cycle, percent, disposition, crossing.reading, record["id"],
+                    segment_key=key, segment=next(
+                        (s for s in view.segments if view.has_reset and s.key == key),
+                        None)))
+
+
+def _window_cycle(history: "AR.History", window: "AR.Window") -> "AntigravityCycle":
+    scope = history.scope(window)
+    return AntigravityCycle(
+        identity=history.identity, window_minutes=history.minutes,
+        anchor=window.readings[0].raw_reset, end=window.hi,
+        members=tuple(sorted({r.raw_reset for r in window.readings})),
+        credible=True, reason=None, readings=tuple(window.readings),
+        resets=scope.inside, opened_by=scope.opened_by, ended_by=scope.ended_by)
 
 
 def _evaluate_identity(conn, plan: _SettlePlan, identity, frames, previous, *,
                        now, horizon, rules_cache) -> None:
     profile_key, account_key, bucket_id = identity
     pool_id, minutes = Q.BUCKETS[bucket_id]
-    row = conn.execute(
-        "SELECT rule_fingerprint, activated_at_utc FROM quota_alert_arming "
-        "WHERE source = ? AND source_root_key = ? AND account_key = ? "
-        "AND logical_limit_key = ? AND observed_slot = ? AND window_minutes = ?",
-        (ANTIGRAVITY_SOURCE, profile_key, account_key, pool_id, bucket_id,
-         minutes)).fetchone()
+    row = _arming_row(conn, identity)
     armed = row is not None
     fingerprint = row[0] if armed else None
     cutoff = Q.parse_utc(row[1]) if armed and row[1] else None
@@ -884,9 +1072,12 @@ def _evaluate_identity(conn, plan: _SettlePlan, identity, frames, previous, *,
 
 # ── settlement: delivery (spec §6.12 step 5, labels and payloads) ─────────
 
-def quota_alert_window_key(bucket_id: str, anchor: dt.datetime) -> str:
-    """The ``alerts.log`` window field of an Antigravity quota alert."""
-    return f"antigravity:{bucket_id}@{_iso(anchor)}"
+def quota_alert_window_key(bucket_id: str, anchor: dt.datetime,
+                           segment_key: str = "") -> str:
+    """The ``alerts.log`` window field of an Antigravity quota alert, with
+    the reset that opened its segment when there is one."""
+    return f"antigravity:{bucket_id}@{_iso(anchor)}" + (
+        f"#{segment_key}" if segment_key else "")
 
 
 def quota_alert_title(bucket_id: str, threshold: int) -> str:
@@ -900,17 +1091,23 @@ def _quota_payload(claim: _Claim, *, next_command: str, now: dt.datetime) -> dic
     return antigravity_quota_alert_payload(
         profile_key=profile_key, account_key=account_key, bucket_id=bucket_id,
         anchor=claim.cycle.anchor, threshold=claim.threshold,
-        used_percent=claim.reading.used_percent, next_command=next_command, now=now)
+        used_percent=claim.reading.used_percent, next_command=next_command, now=now,
+        segment_key=claim.segment_key, segment=claim.segment)
 
 
 def antigravity_quota_alert_payload(*, profile_key: str, account_key: str,
                                     bucket_id: str, anchor: dt.datetime,
                                     threshold: int, used_percent: float,
-                                    next_command: str, now: dt.datetime) -> dict:
+                                    next_command: str, now: dt.datetime,
+                                    segment_key: str = "",
+                                    segment: "SegmentView | None" = None) -> dict:
     """The notifier payload of an Antigravity quota crossing (§6.12): the
     shared quota builder plus ``provider``, the title, the next command and
     the ``alerts.log`` window key; the ID includes the account key. Also the
-    ``cctally alerts test --axis antigravity-quota`` synthetic."""
+    ``cctally alerts test --axis antigravity-quota`` synthetic.
+
+    ``segment_key`` names the reset that opened the segment (#1260). A weekly
+    alert then also carries the segment's start, where its period begins."""
     import _cctally_alerts
     pool_id, minutes = Q.BUCKETS[bucket_id]
     payload = _cctally_alerts._build_alert_payload_quota(
@@ -923,12 +1120,17 @@ def antigravity_quota_alert_payload(*, profile_key: str, account_key: str,
     extra = {"provider": ANTIGRAVITY_SOURCE, "bucket_id": bucket_id,
              "title": quota_alert_title(bucket_id, threshold),
              "next_command": next_command,
-             "alert_window_key": quota_alert_window_key(bucket_id, anchor)}
+             "alert_window_key": quota_alert_window_key(bucket_id, anchor, segment_key)}
+    if segment_key:
+        extra["segment_key"] = segment_key
+        if segment is not None and minutes == 10080:
+            extra["segment_start_at"] = _iso(segment.start)
     payload["context"] = {**payload["context"], **extra}
     payload.update(extra)
     payload["id"] = ":".join(("quota", ANTIGRAVITY_SOURCE, profile_key, account_key,
                               pool_id, bucket_id, str(minutes),
-                              _iso(anchor), str(threshold)))
+                              _iso(anchor), str(threshold),
+                              *((segment_key,) if segment_key else ())))
     return payload
 
 
@@ -941,15 +1143,16 @@ def _committed_alerted(conn, claim: _Claim) -> bool:
         "SELECT disposition FROM quota_threshold_events WHERE source = ? "
         "AND source_root_key = ? AND account_key = ? AND logical_limit_key = ? "
         "AND observed_slot = ? AND window_minutes = ? AND resets_at_utc = ? "
-        "AND threshold = ?",
+        "AND threshold = ? AND segment_key = ?",
         (ANTIGRAVITY_SOURCE, profile_key, account_key, pool_id, bucket_id, minutes,
-         _ms(claim.cycle.anchor), claim.threshold)).fetchone()
+         _ms(claim.cycle.anchor), claim.threshold, claim.segment_key)).fetchone()
     return row is not None and row[0] == "alerted"
 
 
 def _deliver_quota(conn, plan: _SettlePlan, *, now: dt.datetime) -> int:
     """Dispatch every appended winner that reads ``alerted``; each carries
-    the breakdown command that selects its cycle (§6.12 *Next commands*)."""
+    the breakdown command that selects its cycle (§6.12 *Next commands*) and,
+    for a weekly window with a reset, its segment."""
     winners = [c for c in plan.claims
                if c.disposition == "alerted" and _committed_alerted(conn, c)]
     if not winners:
@@ -961,9 +1164,13 @@ def _deliver_quota(conn, plan: _SettlePlan, *, now: dt.datetime) -> int:
     for claim in winners:
         view = (QuotaIdentity(*claim.identity)
                 if claim.identity[:2] in population.pairs else None)
-        command = (render.breakdown_command(view, claim.cycle) if view is not None
+        segment = (claim.segment.index if claim.segment is not None
+                   and claim.cycle.window_minutes == 10080 else None)
+        command = (render.breakdown_command(view, claim.cycle, segment=segment)
+                   if view is not None
                    else "cctally antigravity quota breakdown --bucket %s --reset-at %s"
-                   % (claim.identity[2], _iso(claim.cycle.anchor)))
+                   % (claim.identity[2], _iso(claim.cycle.anchor))
+                   + ("" if segment is None else f" --segment {segment}"))
         try:
             _cctally_alerts._dispatch_alert_notification(
                 _quota_payload(claim, next_command=command, now=now))
@@ -1290,8 +1497,16 @@ def cli_drain(data_dir, *, wait_s: float = 2.0) -> None:
                 break
     finally:
         os.close(lease)
+    _hand_owed_work(data_dir)
+
+
+def _hand_owed_work(data_dir) -> None:
+    """After a command released the lease: a worker takes what is still owed,
+    a receipt that arrived meanwhile included."""
+    manifest = _manifest(data_dir)
     registration = manifest.get("registration_id")
     if (isinstance(registration, str) and manifest.get("state") in WORKER_STATES
+            and not _guarded(data_dir, manifest)
             and P.owed_work(data_dir, time.time())):
         P.request_worker(data_dir, registration, interpreter=sys.executable,
                          cctally_path=_cctally_path())
@@ -1656,13 +1871,16 @@ class AntigravityCycle:
     credible: bool
     reason: "str | None"
     readings: "tuple[AntigravityReading, ...]"
+    resets: "tuple[R.Reset, ...]" = ()
+    opened_by: "R.Reset | None" = None
+    ended_by: "R.Reset | None" = None
 
     @property
     def start(self) -> dt.datetime:
         return self.anchor - dt.timedelta(minutes=self.window_minutes)
 
     def live(self, now: dt.datetime) -> bool:
-        return now < self.end
+        return _live(self, now)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1696,13 +1914,19 @@ class ComponentSummary:
 
 @dataclasses.dataclass(frozen=True)
 class AntigravityComponent:
-    """One component of one identity at one cut, without its readings."""
+    """One component of one identity at one cut, without its readings.
+    ``resets`` are the counted resets inside it; ``opened_by`` and
+    ``ended_by`` are the counted moves (#1260) that split its time with a
+    neighbour: this one owns everything from the first and before the second."""
 
     identity: "tuple[str, str, str]"
     window_minutes: int
     summary: ComponentSummary
     credible: bool
     reason: "str | None"
+    resets: "tuple[R.Reset, ...]" = ()
+    opened_by: "R.Reset | None" = None
+    ended_by: "R.Reset | None" = None
 
     @property
     def lo_ms(self) -> int:
@@ -1725,7 +1949,13 @@ class AntigravityComponent:
         return self.anchor - dt.timedelta(minutes=self.window_minutes)
 
     def live(self, now: dt.datetime) -> bool:
-        return now < self.end
+        return _live(self, now)
+
+
+def _live(window, now: dt.datetime) -> bool:
+    """Before its end, and before the move that ended it."""
+    return now < window.end and (window.ended_by is None
+                                 or now < window.ended_by.effective_at)
 
 
 def _ms(when: dt.datetime) -> str:
@@ -1829,29 +2059,53 @@ def _effective(conn, identity, row, cut: str) -> "list[ComponentSummary]":
     return _summaries_of(rows)
 
 
-def _classified(identity, ordered, selected) -> "list[AntigravityComponent]":
+def _classified(identity, ordered, selected, resets) -> "list[AntigravityComponent]":
     """Credibility over the ordered result (§6.7): a component is
     ``reset_ambiguous`` when its raw span is at least ``duration −
-    tolerance`` or a neighbour's anchor is closer than that. ``ordered``
-    includes the neighbours outside the selection."""
+    tolerance`` or a neighbour's anchor is closer than that, unless a
+    counted move explains those two (#1260). ``ordered`` includes the
+    neighbours outside the selection."""
     minutes = Q.BUCKETS[identity[2]][1]
     limit = (minutes * 60 - ANTIGRAVITY_RESET_ANCHOR_TOLERANCE_SECONDS) * 1000
     ambiguous = set()
     for index, summary in enumerate(ordered):
         if summary.hi_ms - summary.lo_ms >= limit:
             ambiguous.add(index)
-        if index and summary.anchor_ms - ordered[index - 1].anchor_ms < limit:
+        if (index and summary.anchor_ms - ordered[index - 1].anchor_ms < limit
+                and not any(_joins(move, ordered[index - 1], summary)
+                            for move in resets if move.kind == R.MOVED)):
             ambiguous.update((index, index - 1))
-    return [AntigravityComponent(
-        identity=tuple(identity), window_minutes=minutes, summary=ordered[i],
-        credible=i not in ambiguous,
-        reason=RESET_AMBIGUOUS if i in ambiguous else None) for i in selected]
+    out = []
+    for i in selected:
+        summary = ordered[i]
+        inside, opened, ended = R.resets_of(
+            resets, Q.ms_instant(summary.lo_ms), Q.ms_instant(summary.hi_ms))
+        out.append(AntigravityComponent(
+            identity=tuple(identity), window_minutes=minutes, summary=summary,
+            credible=i not in ambiguous,
+            reason=RESET_AMBIGUOUS if i in ambiguous else None,
+            resets=R.owned_resets(inside, opened, ended), opened_by=opened,
+            ended_by=ended))
+    return out
+
+
+def _joins(move: R.Reset, one: ComponentSummary, other: ComponentSummary) -> bool:
+    """Whether the move is between these two, in either direction."""
+    previous, new = _floor_ms(move.previous_resets_at), _floor_ms(move.resets_at)
+    return any(a.lo_ms <= previous <= a.hi_ms and b.lo_ms <= new <= b.hi_ms
+               for a, b in ((one, other), (other, one)))
+
+
+def counted_resets(conn, identity, as_of: dt.datetime) -> "tuple[R.Reset, ...]":
+    """The resets of ``identity`` that count for a view of ``as_of``."""
+    return tuple(r for r in AR.load_resets(conn, identity) if r.counts(as_of))
 
 
 def antigravity_components(conn, identity: "tuple[str, str, str]",
                            as_of: dt.datetime, *, lo_ms: "int | None" = None,
                            hi_ms: "int | None" = None,
                            newest: "int | None" = None,
+                           resets: "tuple[R.Reset, ...] | None" = None,
                            ) -> "list[AntigravityComponent]":
     """The identity's components as of ``as_of`` (§6.7, amendment A1),
     ordered by anchor: every one, those overlapping ``[lo_ms, hi_ms]`` in
@@ -1859,10 +2113,13 @@ def antigravity_components(conn, identity: "tuple[str, str, str]",
     just outside the selection. Reads `antigravity_quota_intervals` by its
     primary key and `idx_antigravity_quota_intervals_end`; a straddling
     interval reads its raw readings through
-    `idx_antigravity_quota_readings_reset`."""
+    `idx_antigravity_quota_readings_reset`. The resets that count at
+    ``as_of`` are attached, or the given ``resets`` as if they did."""
     cut = _ms(as_of)
     profile_key, account_key, bucket_id = identity
     key = (profile_key, account_key, bucket_id)
+    if resets is None:
+        resets = counted_resets(conn, key, as_of)
     if newest is not None:
         descending: "list[ComponentSummary]" = []
         for row in conn.execute(
@@ -1878,7 +2135,7 @@ def antigravity_components(conn, identity: "tuple[str, str, str]",
                 break
         ordered = descending[::-1]
         return _classified(key, ordered,
-                           range(max(0, len(ordered) - newest), len(ordered)))
+                           range(max(0, len(ordered) - newest), len(ordered)), resets)
     lo = _BEFORE_ALL_MS if lo_ms is None else int(lo_ms)
     hi = _AFTER_ALL_MS if hi_ms is None else int(hi_ms)
     middle: "list[ComponentSummary]" = []
@@ -1925,7 +2182,7 @@ def antigravity_components(conn, identity: "tuple[str, str, str]",
     offset = 1 if before is not None else 0
     selected = [offset + i for i, piece in enumerate(middle)
                 if piece.hi_ms >= lo and piece.lo_ms <= hi]
-    return _classified(key, ordered, selected)
+    return _classified(key, ordered, selected, resets)
 
 
 def component_readings(conn, component: AntigravityComponent, as_of: dt.datetime,
@@ -1954,7 +2211,9 @@ def as_cycle(conn, component: AntigravityComponent, as_of: dt.datetime,
         identity=component.identity, window_minutes=component.window_minutes,
         anchor=component.anchor, end=component.end,
         members=tuple(sorted({r.raw_reset for r in readings})),
-        credible=component.credible, reason=component.reason, readings=readings)
+        credible=component.credible, reason=component.reason, readings=readings,
+        resets=component.resets, opened_by=component.opened_by,
+        ended_by=component.ended_by)
 
 
 def antigravity_cycles(conn, identity: "tuple[str, str, str]",
@@ -2005,143 +2264,219 @@ def _observations(identity, end: dt.datetime, readings):
         for r in readings]
 
 
-#: What makes a run of low readings a credit rather than a lagging view of
-#: the meter (#1253). The 5-hour meter often starts at 1.0003% while the other
-#: view is still near 0%, so a fall of one point is not enough.
-CREDIT_MIN_DROP_POINTS = 1.05
-#: Successive calls alternate between views, so one or two low readings
-#: prove nothing.
-CREDIT_MIN_CAPTURES = 3
-#: Several calls can be answered by one lagging view within a few minutes.
-CREDIT_MIN_SPAN = dt.timedelta(minutes=15)
+# ── segments: what the readings of a window mean (#1260) ─────────────────
+
+@dataclasses.dataclass(frozen=True)
+class SegmentView:
+    """One segment of a window: the time ``[start, end)`` between two counted
+    resets. ``key`` is the id of the reset that opened it, or empty;
+    ``base_percent`` is what the meter showed at its start; ``peak_percent``,
+    ``first`` and ``last`` come from readings that count."""
+
+    index: int
+    count: int
+    key: str
+    opened_by: "str | None"  # zero | partial | moved
+    start: dt.datetime
+    end: dt.datetime
+    base_percent: float
+    peak_percent: "float | None"
+    first: "AntigravityReading | None"
+    last: "AntigravityReading | None"
 
 
 @dataclasses.dataclass(frozen=True)
-class CycleCrossing:
-    """The first reading at or above ``percent`` in one segment."""
+class WindowView:
+    """One window as a view of one instant understands it. ``has_reset``
+    says that a reset counts here, a move at either end included."""
 
-    percent: int
-    reading: AntigravityReading
-    segment: int
+    component: "AntigravityComponent | AntigravityCycle"
+    readings: "tuple[AntigravityReading, ...]"
+    walk: R.Walk
+    segments: "tuple[SegmentView, ...]"
+    has_reset: bool
+
+    @property
+    def counted(self) -> "tuple[AntigravityReading, ...]":
+        return tuple(r for r in self.readings if r.receipt_id in self.walk.counted)
+
+    @property
+    def credits(self) -> "tuple[R.Reset, ...]":
+        """The resets inside the window; segment ``n + 1`` starts at the
+        ``n``-th. A move that opened the window is none of them."""
+        return tuple(s.reset for s in self.walk.segments[1:])
+
+    def credit_position(self, index: int) -> int:
+        """The index of the crossing that the ``index``-th credit precedes,
+        or the number of crossings when none follows it."""
+        return sum(1 for c in self.walk.crossings if c.segment <= index)
+
+
+def window_view(conn, component, as_of: dt.datetime) -> WindowView:
+    """The segments, crossings and current value of one window at ``as_of``.
+    ``component`` is one, or a cycle, whose readings are already loaded."""
+    readings = (component.readings if isinstance(component, AntigravityCycle)
+                else component_readings(conn, component, as_of))
+    opened, ended = component.opened_by, component.ended_by
+    walk = R.walk(readings, component.resets, opened_by=opened, ended_by=ended)
+    starts = [component.start if opened is None else opened.effective_at,
+              *(s.reset.effective_at for s in walk.segments[1:])]
+    ends = [*starts[1:], component.end if ended is None else ended.effective_at]
+    segments = tuple(SegmentView(
+        index=s.index, count=len(walk.segments),
+        key="" if s.reset is None else s.reset.id,
+        opened_by=None if s.reset is None else s.reset.kind, start=start, end=end,
+        base_percent=s.base_percent, peak_percent=s.peak_percent, first=s.first,
+        last=s.last) for s, start, end in zip(walk.segments, starts, ends))
+    return WindowView(component, readings, walk, segments,
+                      bool(component.resets or opened or ended))
+
+
+def segment_wire(view: WindowView, segment: SegmentView) -> dict:
+    """The JSON ``segment`` object of every quota view."""
+    return {"index": segment.index, "count": segment.count,
+            "openedBy": segment.opened_by, "startAt": _iso(segment.start),
+            "endAt": _iso(segment.end), "peakPercent": segment.peak_percent}
+
+
+def segments_wire(view: WindowView) -> "list[dict]":
+    """Every segment of a window with its last percent, for a view that shows
+    a window in one row. Empty when no reset counts in it."""
+    if not view.has_reset:
+        return []
+    return [{**segment_wire(view, s),
+             "usedPercent": None if s.last is None else s.last.used_percent}
+            for s in view.segments]
+
+
+def segment_line(wire: dict) -> str:
+    """The line of one ``segments_wire`` item, under its window's row."""
+    used = wire["usedPercent"]
+    return (f"  segment {wire['index']} · {wire['startAt']} → {wire['endAt']} · "
+            + ("n/a" if used is None else f"{used:.1f}%"))
+
+
+def _component_at(conn, identity, as_of: dt.datetime, reset_at: dt.datetime,
+                  resets: "tuple[R.Reset, ...] | None" = None,
+                  ) -> "AntigravityComponent | None":
+    """The window that holds the raw reset time ``reset_at`` at the cut."""
+    reset_ms = _floor_ms(reset_at)
+    return next((c for c in antigravity_components(
+        conn, identity, as_of, lo_ms=reset_ms, hi_ms=reset_ms, resets=resets)
+        if c.lo_ms <= reset_ms <= c.hi_ms), None)
+
+
+def _successor(conn, component: AntigravityComponent, as_of: dt.datetime,
+               at: dt.datetime) -> AntigravityComponent:
+    """The window that owns the instant ``at`` after the counted moves."""
+    seen = {component.lo_ms}
+    while (component.ended_by is not None
+           and at >= component.ended_by.effective_at):
+        later = _component_at(conn, component.identity, as_of,
+                              component.ended_by.resets_at)
+        if later is None or later.lo_ms in seen:
+            break
+        seen.add(later.lo_ms)
+        component = later
+    return component
+
+
+def current_component(conn, identity, as_of: dt.datetime,
+                      ) -> "AntigravityComponent | None":
+    """The window of the identity's newest reading at the cut or, from a
+    move's effective time on, the later window: a view can go on showing the
+    earlier one for a while."""
+    newest = _newest_reading(conn, identity, as_of)
+    if newest is None:
+        return None
+    component = _component_at(conn, identity, as_of, newest.raw_reset)
+    return None if component is None else _successor(conn, component, as_of, as_of)
+
+
+_WEEKLY_OF_5H = {five: weekly for weekly, five in Q.SIBLING_5H_BUCKET.items()}
+
+
+def _weekly_restarts(conn, identity, as_of: dt.datetime) -> "list[tuple[int, int]]":
+    """When the weekly quota of a 5-hour identity's pool started again, in
+    order: ``(ms, 1)`` for a counted reset and ``(ms, 0)`` for the start of a
+    weekly window that no move opened. Empty for a weekly identity."""
+    profile_key, account_key, bucket_id = identity
+    if bucket_id not in _WEEKLY_OF_5H:
+        return []
+    weekly = (profile_key, account_key, _WEEKLY_OF_5H[bucket_id])
+    return sorted(
+        [(_floor_ms(r.effective_at), 1) for r in counted_resets(conn, weekly, as_of)]
+        + [(c.summary.anchor_ms - c.window_minutes * 60_000, 0)
+           for c in antigravity_components(conn, weekly, as_of)
+           if c.credible and c.opened_by is None])
+
+
+def _restarted(restarts, start_ms: int, last_ms: int) -> bool:
+    """Whether one of them lies in the time that a 5-hour window owns: a
+    reset at its very start does, a weekly window that begins with it not."""
+    index = bisect.bisect_left(restarts, (start_ms, 1))
+    return index < len(restarts) and restarts[index][0] <= last_ms
+
+
+def crossed_seven_day_reset(conn, view: WindowView, as_of: dt.datetime) -> bool:
+    """Whether the pool's weekly quota started again in the time that a
+    5-hour window owns, to its last reading that counts: by a counted reset,
+    or because a weekly window that no move opened starts there."""
+    counted = view.counted
+    return bool(counted) and _restarted(
+        _weekly_restarts(conn, view.component.identity, as_of),
+        _floor_ms(view.segments[0].start), _floor_ms(counted[-1].captured_at))
 
 
 @dataclasses.dataclass(frozen=True)
-class CycleCredit:
-    """A fall to below 1% inside one unchanged window. ``before`` is the last
-    corroborated reading before it and ``first`` the first lower one; when
-    the credit was given is not known."""
+class FiveHourBeside:
+    """The 5-hour percent of the capture that crossed a weekly percent.
+    ``retired``: it counted then and no longer does, because a later capture
+    confirmed a reset; ``effective`` is then the value that counts for that
+    instant, or None."""
 
-    segment: int  # the segment this credit opens, from 1
-    before: AntigravityReading
-    first: AntigravityReading
-
-
-@dataclasses.dataclass(frozen=True)
-class CycleProgress:
-    crossings: "tuple[CycleCrossing, ...]"
-    credits: "tuple[CycleCredit, ...]"
-
-    def credit_position(self, credit: CycleCredit) -> int:
-        """The index of the crossing the credit precedes, or the number of
-        crossings when none follows it."""
-        return sum(1 for c in self.crossings if c.segment < credit.segment)
+    percent: float
+    retired: bool
+    effective: "float | None"
 
 
-@dataclasses.dataclass
-class _PendingPercent:
-    """A percent seen after a credit that nothing has corroborated yet."""
+def five_hour_beside(conn, crossing: R.Crossing, identity_5h, as_of: dt.datetime,
+                     ) -> "FiveHourBeside | None":
+    """The 5-hour reading of the crossing's own capture, or None when there
+    is none or it already waited when it was captured."""
+    row = conn.execute(
+        "SELECT receipt_id, captured_at_utc, used_percent, resets_at_utc "
+        "FROM antigravity_quota_readings WHERE receipt_id = ? AND bucket_id = ? "
+        "AND profile_key = ? AND account_key = ? AND state = 'usable'",
+        (crossing.reading.receipt_id, identity_5h[2], identity_5h[0],
+         identity_5h[1])).fetchone()
+    if row is None:
+        return None
+    reading = _reading(row)
+    percent, order = reading.used_percent, (reading.captured_at, reading.receipt_id)
 
-    opening: AntigravityReading
-    captures: "list[dt.datetime]"  # at or above the percent, opening included
+    whole = _component_at(conn, identity_5h, as_of, reading.raw_reset)
+    if not (whole.resets or whole.opened_by or whole.ended_by):
+        return FiveHourBeside(percent, False, None)  # every reading counts
 
+    def upto(cut: dt.datetime):
+        """The window of the reading, its later readings left out."""
+        component = _component_at(conn, identity_5h, cut, reading.raw_reset)
+        owner = _successor(conn, component, cut, reading.captured_at)
+        return [R.walk(
+            [r for r in component_readings(conn, c, cut)
+             if (r.captured_at, r.receipt_id) <= order],
+            [r for r in c.resets if (r.effective_at, r.first_receipt_id) <= order],
+            opened_by=c.opened_by, ended_by=c.ended_by) for c in (component, owner)]
 
-def _eligible(reading: AntigravityReading) -> bool:
-    """Whether a reading may count as credit evidence. Its own reset decides,
-    never the cycle's end, which a later receipt can move."""
-    return reading.captured_at < reading.raw_reset
-
-
-def _sustained(captures: "list[dt.datetime]") -> bool:
-    return (len(set(captures)) >= CREDIT_MIN_CAPTURES
-            and captures[-1] - captures[0] >= CREDIT_MIN_SPAN)
-
-
-def cycle_progress(cycle: AntigravityCycle) -> CycleProgress:
-    """The percent crossings and credits of one cycle (#1253 §2): one pass
-    over its readings in stored order, so a later reading never changes an
-    earlier result. Without a credit it is the first reading at or above
-    each integer percent (§6.7). ``docs/antigravity-gotchas.md`` has the
-    evidence behind each step."""
-    import math
-    crossings: "list[CycleCrossing]" = []
-    credits: "list[CycleCredit]" = []
-    segment = 0
-    reached = 0  # the highest percent accepted in this segment
-    level: "AntigravityReading | None" = None  # what a later drop starts from
-    high = 0.0  # the highest ``level`` of this segment
-    ceiling = 0.0  # the largest ``high`` of all earlier segments
-    pending: "dict[int, _PendingPercent]" = {}
-    before: "AntigravityReading | None" = None  # set while a candidate is open
-    lows: "list[AntigravityReading]" = []
-    for reading in cycle.readings:
-        used = reading.used_percent
-        whole = math.floor(used + 1e-9)
-        eligible = _eligible(reading)
-
-        # 1. An open candidate is cancelled, extended or confirmed.
-        if before is not None:
-            if whole < 1 and used < before.used_percent:
-                if eligible:
-                    lows.append(reading)
-                    if _sustained([low.captured_at for low in lows]):
-                        segment += 1
-                        credits.append(CycleCredit(segment, before, lows[0]))
-                        ceiling = max(ceiling, high)
-                        reached = 0
-                        high = max(low.used_percent for low in lows)
-                        level = reading
-                        before = None
-                continue
-            before = None
-
-        # 2. A fall to below 1%, far enough under the high, opens one.
-        if (eligible and level is not None and whole == 0
-                and used < level.used_percent
-                and high - used >= CREDIT_MIN_DROP_POINTS):
-            before, lows = level, [reading]
-            pending.clear()
-            continue
-
-        # 3. An ordinary reading. After a credit a value at or under the old
-        # high may be a stale replay, so its percents wait for support.
-        for percent in [p for p in pending if p > whole]:
-            del pending[percent]
-        trusted = segment == 0 or used > ceiling
-        for waiting in pending.values():
-            waiting.captures.append(reading.captured_at)
-        for percent in sorted(pending):
-            opening = pending[percent].opening
-            repeated = (reading.captured_at > opening.captured_at
-                        and used != opening.used_percent)
-            if not (trusted or repeated or _sustained(pending[percent].captures)):
-                break  # every higher percent waits with it
-            del pending[percent]
-            crossings.append(CycleCrossing(percent, opening, segment))
-            reached = percent
-            if eligible and _eligible(opening):
-                # Both readings support at least the lower of the two.
-                level = opening if opening.used_percent < used else reading
-                high = max(high, level.used_percent)
-        for percent in range(max([reached, *pending]) + 1, whole + 1):
-            if trusted:
-                crossings.append(CycleCrossing(percent, reading, segment))
-                reached = percent
-            else:
-                pending[percent] = _PendingPercent(reading, [reading.captured_at])
-        if eligible and whole <= reached:
-            level = reading
-            high = max(high, used)
-    return CycleProgress(tuple(crossings), tuple(credits))
+    then, _owner = upto(reading.captured_at)
+    if reading.receipt_id not in then.counted:
+        return None
+    if reading.receipt_id in window_view(conn, whole, as_of).walk.counted:
+        return FiveHourBeside(percent, False, None)
+    current = upto(as_of)[1].current
+    return FiveHourBeside(percent, True,
+                          None if current is None else current.used_percent)
 
 
 # ── per-consumer projections (amendment A1) ───────────────────────────────
@@ -2222,9 +2557,14 @@ def _current_state(conn, identity, cut: str) -> "tuple[str | None, str]":
     return plan, state
 
 
-def latest_reading(conn, identity, as_of: dt.datetime) -> "AntigravityReading | None":
-    """The identity's newest usable reading at the cut, by
-    `idx_antigravity_quota_readings_latest`."""
+def _reading(row) -> AntigravityReading:
+    return AntigravityReading(row[0], _parse_stored(row[1]), float(row[2]),
+                              _parse_stored(row[3]))
+
+
+def _newest_reading(conn, identity, as_of: dt.datetime) -> "AntigravityReading | None":
+    """The identity's newest usable reading at the cut, whether it counts or
+    not, by `idx_antigravity_quota_readings_latest`."""
     profile_key, account_key, bucket_id = identity
     row = conn.execute(
         "SELECT receipt_id, captured_at_utc, used_percent, resets_at_utc "
@@ -2233,10 +2573,29 @@ def latest_reading(conn, identity, as_of: dt.datetime) -> "AntigravityReading | 
         "AND captured_at_utc <= ? "
         "ORDER BY captured_at_utc DESC, receipt_id DESC LIMIT 1",
         (profile_key, account_key, bucket_id, _ms(as_of))).fetchone()
-    if row is None:
-        return None
-    return AntigravityReading(row[0], _parse_stored(row[1]), float(row[2]),
-                              _parse_stored(row[3]))
+    return None if row is None else _reading(row)
+
+
+def _current_readings(conn, identity, as_of: dt.datetime) -> tuple:
+    """The current value, the newest reading when it waits, and the current
+    window when a reset counts in it (#1260). In a window without one every
+    reading counts, so the newest one is the current value and nothing else
+    is read."""
+    newest = _newest_reading(conn, identity, as_of)
+    if newest is None or not counted_resets(conn, identity, as_of):
+        return newest, None, None
+    component = current_component(conn, identity, as_of)
+    if not (component.resets or component.opened_by or component.ended_by):
+        return newest, None, None
+    view = window_view(conn, component, as_of)
+    if view.walk.current is None:
+        return newest, None, view
+    return view.walk.current, view.walk.waiting, view
+
+
+def latest_reading(conn, identity, as_of: dt.datetime) -> "AntigravityReading | None":
+    """The identity's current value: its newest usable reading that counts."""
+    return _current_readings(conn, identity, as_of)[0]
 
 
 def _freshness(identity, latest: "AntigravityReading | None", as_of: dt.datetime):
@@ -2249,14 +2608,18 @@ def _freshness(identity, latest: "AntigravityReading | None", as_of: dt.datetime
 
 @dataclasses.dataclass(frozen=True)
 class IdentityStatus:
-    """The current state of one identity: its newest frame's bucket state
-    and its latest usable reading (§6.2)."""
+    """The current state of one identity: its newest frame's bucket state,
+    its latest usable reading that counts (§6.2), a newer one that waits
+    because it may show the value from before a reset, and the current window
+    when a reset counts in it."""
 
     ident: QuotaIdentity
     plan: "str | None"
     state: str                      # usable | not_applicable | disabled | absent | <reason>
     latest: "AntigravityReading | None"
     freshness: object               # _lib_quota.QuotaFreshness
+    waiting: "AntigravityReading | None" = None
+    window: "WindowView | None" = None
 
     def __getattr__(self, name):
         # The identity's fields (profile_key, bucket_id, …) read through.
@@ -2265,9 +2628,10 @@ class IdentityStatus:
 
 def identity_status(conn, ident: QuotaIdentity, as_of: dt.datetime) -> IdentityStatus:
     plan, state = _current_state(conn, ident.identity, _ms(as_of))
-    latest = latest_reading(conn, ident.identity, as_of)
+    latest, waiting, window = _current_readings(conn, ident.identity, as_of)
     return IdentityStatus(ident=ident, plan=plan, state=state, latest=latest,
-                          freshness=_freshness(ident.identity, latest, as_of))
+                          freshness=_freshness(ident.identity, latest, as_of),
+                          waiting=waiting, window=window)
 
 
 def any_fresh(conn, population: QuotaPopulation) -> bool:
@@ -2312,7 +2676,6 @@ def _history_rows(conn, identity, as_of: dt.datetime, since, until,
     # range. The kernel's order is (capture, component end, receipt), which
     # differs only inside a run of equal captures; such a run is re-sorted
     # (stably, so receipt order holds) and the pass repeated.
-    import bisect
     los = [c.lo_ms for c in components]
     ends = [c.hi_ms for c in components]
     anchors = [_ms_wire(c.summary.anchor_ms) for c in components]
@@ -2368,13 +2731,17 @@ def _history_rows(conn, identity, as_of: dt.datetime, since, until,
 class AntigravityBlock:
     """One credible cycle's block (§6.9 ``blocks``): its first physical
     reading and the first reading of its final logical run, the kernel's
-    ``build_blocks`` first and last points."""
+    ``build_blocks`` first and last points. In a window with a counted reset
+    both come from the readings that count, and ``view`` has its segments.
+    ``crossed_seven_day_reset`` is for a 5-hour block only."""
 
     component: AntigravityComponent
     first_at: str
     first_percent: float
     last_at: str
     current_percent: float
+    view: "WindowView | None" = None
+    crossed_seven_day_reset: bool = False
 
     @property
     def cycle(self) -> AntigravityComponent:
@@ -2388,17 +2755,36 @@ def identity_blocks(conn, identity, as_of: dt.datetime,
     and last keys)."""
     profile_key, account_key, bucket_id = identity
     blocks, withheld, seeks = [], [], []
+    restarts = _weekly_restarts(conn, identity, as_of)
     for component in antigravity_components(conn, identity, as_of):
         if not component.credible:
             withheld.append(component)
             continue
         summary = component.summary
+        if component.resets or component.opened_by or component.ended_by:
+            view = window_view(conn, component, as_of)
+            counted = view.counted
+            if counted:
+                last = len(counted) - 1
+                while last and counted[last - 1].used_percent == counted[-1].used_percent:
+                    last -= 1
+                blocks.append(AntigravityBlock(
+                    component, _ms(counted[0].captured_at), counted[0].used_percent,
+                    _ms(counted[last].captured_at), counted[-1].used_percent, view,
+                    bool(restarts) and _restarted(
+                        restarts, _floor_ms(view.segments[0].start),
+                        _floor_ms(counted[-1].captured_at))))
+                continue
         if summary.diff_at is not None:
             seeks.append([len(blocks), summary.lo_ms, summary.hi_ms, summary.diff_at,
                           summary.diff_id])
         blocks.append(AntigravityBlock(component, summary.first_at,
                                        summary.first_percent, summary.first_at,
-                                       summary.first_percent))
+                                       summary.first_percent,
+                                       crossed_seven_day_reset=bool(restarts) and _restarted(
+                                           restarts, summary.anchor_ms
+                                           - component.window_minutes * 60_000,
+                                           _floor_ms(_parse_stored(summary.last_at)))))
     if seeks:
         # One statement seeks every block's final logical run: the first
         # reading after its saved last-differing key (§6.9, amendment A1).
@@ -2428,8 +2814,10 @@ def identity_forecast(conn, status: IdentityStatus, as_of: dt.datetime,
                       ) -> "tuple[object, str | None]":
     """``(forecast, withheld reason)`` (§6.9 ``forecast``): ``forecast_quota``
     over the latest component's physical suffix after its last gap longer
-    than the freshness bound. After a credit the pace starts at its first
-    lower reading, and only valid readings from there on count (#1256)."""
+    than the freshness bound. After a reset the pace is what was used since
+    its segment started, and only valid readings from there on count
+    (#1256, #1260). A reading that made a percent count is a sample of use
+    even while its own percent waits."""
     import _lib_quota
     if status.state != Q.STATE_USABLE:
         return None, status.state
@@ -2437,32 +2825,40 @@ def identity_forecast(conn, status: IdentityStatus, as_of: dt.datetime,
     if latest is None:
         return None, "unavailable"
     identity = status.ident.identity
-    reset_ms = _floor_ms(latest.raw_reset)
-    (current,) = [c for c in antigravity_components(
-        conn, identity, as_of, lo_ms=reset_ms, hi_ms=reset_ms)
-        if c.lo_ms <= reset_ms <= c.hi_ms]
+    current = _component_at(conn, identity, as_of, latest.raw_reset)
     if not current.credible:
         return None, RESET_AMBIGUOUS
-    cycle = as_cycle(conn, current, as_of)
-    readings, pace_start = cycle.readings, None
-    credits = cycle_progress(cycle).credits
-    if credits:
-        # The cycle's end can be later than one reading's own reset.
+    if not (current.resets or current.opened_by or current.ended_by):
+        readings, pace = component_readings(conn, current, as_of), {}
+    else:
+        # The window's end can be later than one reading's own reset.
         if as_of >= latest.raw_reset:
             return None, CYCLE_ENDED
-        first = credits[-1].first
-        pace_start = first.captured_at
-        readings = [r for r in readings if _eligible(r)]
-        readings = readings[readings.index(first):]
-    bound = Q.stale_after_seconds(cycle.window_minutes)
+        view = window_view(conn, current, as_of)
+        segment = view.segments[-1]
+        since = (segment.start, segment.first.receipt_id)
+        support = {c.support.receipt_id for c in view.walk.crossings
+                   if c.segment == segment.index}
+        after = [r for r in view.readings if r.captured_at < r.raw_reset
+                 and (r.captured_at, r.receipt_id) >= since]
+        readings = [r for r in after if r.receipt_id in view.walk.counted]
+        pace = {"pace_start": segment.start, "pace_base": segment.base_percent,
+                "evidence": _observations(identity, current.end, _last_run(
+                    [r for r in after if r.receipt_id in view.walk.counted
+                     or r.receipt_id in support], current.window_minutes))}
+    return (_lib_quota.forecast_quota(
+        _observations(identity, current.end, _last_run(readings, current.window_minutes)),
+        as_of, **pace), None)
+
+
+def _last_run(readings, window_minutes: int) -> list:
+    """The readings after their last gap longer than the freshness bound."""
+    bound = Q.stale_after_seconds(window_minutes)
     for i in range(len(readings) - 1, 0, -1):
         gap = readings[i].captured_at - readings[i - 1].captured_at
         if gap.total_seconds() > bound:
-            readings = readings[i:]
-            break
-    return (_lib_quota.forecast_quota(
-        _observations(identity, cycle.end, readings), as_of,
-        pace_start=pace_start), None)
+            return readings[i:]
+    return readings
 
 
 def has_cycles(conn, identity, as_of: dt.datetime) -> bool:
@@ -2521,7 +2917,8 @@ def report_components(conn, identity, as_of: dt.datetime, weeks: int,
                       ) -> "list[tuple[AntigravityComponent, tuple | None]]":
     """The newest ``weeks`` components with, for each credible one, the
     ``(captured_at, used_percent)`` of its last reading captured strictly
-    before its end (else its last reading) (§6.10)."""
+    before its end (else its last reading) (§6.10), of those that count when
+    a reset counts in it."""
     profile_key, account_key, bucket_id = identity
     out = []
     for component in antigravity_components(conn, identity, as_of, newest=weeks):
@@ -2529,6 +2926,13 @@ def report_components(conn, identity, as_of: dt.datetime, weeks: int,
             out.append((component, None))
             continue
         summary = component.summary
+        if component.resets or component.opened_by or component.ended_by:
+            counted = window_view(conn, component, as_of).counted
+            before = [r for r in counted if r.captured_at < component.end] or counted
+            if before:
+                out.append((component, (_ms(before[-1].captured_at),
+                                        before[-1].used_percent)))
+                continue
         end_text = _ms(component.end)
         last = (summary.last_at, summary.last_percent)
         if summary.last_at >= end_text:
@@ -2550,8 +2954,8 @@ def report_components(conn, identity, as_of: dt.datetime, weeks: int,
 def live_cycles(conn, identity, *, horizon: dt.datetime, now: dt.datetime,
                 ) -> "list[AntigravityCycle]":
     """Settlement's cycles (§6.12): the credible components live at ``now``
-    (``now < end``) as of the evidence cut ``horizon``, with their members
-    and readings at that cut. Only potentially live components and their
+    (``now < end`` and no move ended it) as of the evidence cut ``horizon``,
+    with their members and readings at that cut. Only potentially live components and their
     credibility neighbours are read."""
     return [as_cycle(conn, c, horizon)
             for c in antigravity_components(conn, identity, horizon,
@@ -2577,6 +2981,11 @@ INSTALL_LINES = {
 }
 NOT_APPLICABLE_LINE = "n/a — this plan has no 5-hour window"
 AMBIGUOUS_LINE = "Reset times in this window could not be separated into cycles."
+#: While an earlier reset may still be found (#1260), nothing is shown.
+RESETS_PENDING = "quotaResetsPending"
+PENDING_LINE = ("Antigravity quota is being checked for earlier resets. "
+                "Try again in a moment.")
+EMPTY_SEGMENT_LINE = "(post-credit segment, no milestones crossed yet)"
 
 
 def installation_state(population: QuotaPopulation, data_dir, *, fresh: bool,
@@ -2681,10 +3090,11 @@ class _Render:
             body["accountLabel"] = self.registry.label(view.account_key)
         return body
 
-    def breakdown_command(self, view, cycle, *, anchor_text: "str | None" = None) -> str:
+    def breakdown_command(self, view, cycle, *, anchor_text: "str | None" = None,
+                          segment: "int | None" = None) -> str:
         """The next command for one cycle (§6.12): ``--profile`` when there
         is more than one profile, ``--account`` when the unqualified command
-        would select more than one row."""
+        would select more than one row, and ``--segment`` for one segment."""
         parts = ["cctally antigravity quota breakdown", "--bucket", view.bucket_id,
                  "--reset-at", anchor_text or _iso(cycle.anchor)]
         if self.multi_profile:
@@ -2695,6 +3105,8 @@ class _Render:
         rivals = {a for p, a in self.population.pairs if p == view.profile_key}
         if len(rivals) > 1:
             parts += ["--account", self.registry.selector(view.account_key)]
+        if segment is not None:
+            parts += ["--segment", str(segment)]
         return " ".join(parts)
 
 
@@ -2727,7 +3139,11 @@ def _age_text(seconds: int) -> str:
 
 
 class _LeafError(Exception):
-    pass
+    """A usage error or a refusal; ``code`` 3 when a later try can succeed."""
+
+    def __init__(self, message: str, code: int = 2):
+        super().__init__(message)
+        self.code = code
 
 
 def _leaf_context(args):
@@ -2756,8 +3172,10 @@ def _leaf_context(args):
     except CQ.QuotaCLIError as exc:
         raise _LeafError(str(exc)) from exc
     data_dir = core.APP_DIR
-    if not getattr(args, "no_sync", False):
+    no_sync = bool(getattr(args, "no_sync", False) or getattr(args, "yes", False))
+    if not no_sync:  # a correction folds under its own lease instead
         cli_drain(data_dir, wait_s=2.0)
+    AR.ensure_evaluated(data_dir, no_sync=no_sync)
     account_key, acct_exit = c.resolve_account_filter(args, "antigravity")
     if acct_exit is not None:
         return acct_exit
@@ -2799,10 +3217,11 @@ def _payload(as_of, registry, account_key, state, **body) -> dict:
     return payload
 
 
-def _emit(args, payload: dict, rows: "list[str]") -> int:
+def _emit(args, payload: dict, rows: "list[str]", *, version: int = 1) -> int:
     if getattr(args, "json", False):
         from _lib_json_envelope import stamp_schema_version
-        print(json.dumps(stamp_schema_version(payload), ensure_ascii=False))
+        print(json.dumps(stamp_schema_version(payload, version=version),
+                         ensure_ascii=False))
     else:
         print("\n".join(rows))
     return 0
@@ -2813,6 +3232,39 @@ def _empty_rows(state: str) -> "list[str]":
     if state in INSTALL_LINES:
         rows.append(INSTALL_LINES[state])
     return rows
+
+
+#: The first line of each list leaf (`statusline` has none) and the arrays of
+#: its JSON.
+_LIST_LEAVES = {
+    "history": ("Antigravity quota history · status-line", ("windows",)),
+    "statusline": (None, ("windows",)),
+    "forecast": ("Antigravity quota forecast · status-line", ("forecasts",)),
+    "blocks": ("Antigravity quota blocks · status-line", ("blocks", "withheld")),
+    "reset": ("Antigravity quota resets", ("resets",)),
+}
+
+
+def _leaf_pending(args, read: _Read, leaf: str) -> int:
+    """A list that may still change says so instead of its rows."""
+    title, arrays = _LIST_LEAVES[leaf]
+    payload = _payload(read.as_of, read.render.registry, read.render.account_key,
+                       read.state, **{name: [] for name in arrays},
+                       withheldReason=RESETS_PENDING)
+    return _emit(args, payload, ([title] if title else []) + [PENDING_LINE])
+
+
+def _reset_wire(reset: R.Reset) -> dict:
+    """What `history` and `reset` say of one stored reset."""
+    return {"id": reset.id, "kind": reset.kind, "effectiveAt": _iso(reset.effective_at),
+            "resetsAt": _iso(reset.resets_at),
+            **({"previousResetsAt": _iso(reset.previous_resets_at)}
+               if reset.previous_resets_at is not None else {}),
+            "priorPercent": reset.prior_percent, "firstPercent": reset.first_percent}
+
+
+def _fall_text(reset: R.Reset) -> str:
+    return f"{reset.kind} {reset.prior_percent:.1f}% → {reset.first_percent:.1f}%"
 
 
 #: One history point (``_history_rows``' 4-tuple) in each output form,
@@ -2830,6 +3282,20 @@ _HISTORY_TEXT_POINT = "  %s  %.1f%%  reset %s%.0s"
 _HISTORY_WINDOWS_SLOT = "\u0000agq-history-windows\u0000"
 
 
+def _uncounted_points(conn, identity, as_of: dt.datetime, template: str) -> "set[str]":
+    """The history points, as ``template`` prints them, that do not count
+    after a reset. Only the windows with one are read."""
+    out = set()
+    for component in antigravity_components(conn, identity, as_of):
+        if not (component.resets or component.opened_by or component.ended_by):
+            continue
+        view = window_view(conn, component, as_of)
+        anchor = _ms_wire(component.summary.anchor_ms)
+        out.update(template % (_ms(r.captured_at), r.used_percent, _ms(r.raw_reset), anchor)
+                   for r in view.readings if r.receipt_id not in view.walk.counted)
+    return out
+
+
 def _leaf_history(args, read: _Read, since, until) -> int:
     """A year of dense history is about 200,000 points: they are never
     built as dicts, and the JSON form is written in pieces around an
@@ -2837,7 +3303,7 @@ def _leaf_history(args, read: _Read, since, until) -> int:
     whole payload in one ``json.dumps`` gives)."""
     as_json = bool(getattr(args, "json", False))
     windows = []
-    rows = ["Antigravity quota history · status-line"]
+    rows = [_LIST_LEAVES["history"][0]]
     render, as_of = read.render, read.as_of
     template = _HISTORY_JSON_POINT if as_json else _HISTORY_TEXT_POINT
     for ident in read.identities:
@@ -2846,16 +3312,30 @@ def _leaf_history(args, read: _Read, since, until) -> int:
         if not shown:
             continue
         view = identity_status(read.conn, ident, as_of)
+        resets = counted_resets(read.conn, ident.identity, as_of)
+        if resets:
+            uncounted = _uncounted_points(read.conn, ident.identity, as_of, template)
+            shown = [(p[:-1] + ', "counted": false}' if as_json else p + " · not counted")
+                     if p in uncounted else p for p in shown]
+            resets = [r for r in resets
+                      if (since is None or r.effective_at >= since)
+                      and (until is None or r.effective_at < until)]
         if as_json:
             kind, reason = _state_wire(view)
             head = json.dumps({**render.identity_wire(view), "state": kind,
                                "reason": reason,
                                "freshness": _freshness_wire(view.freshness)},
                               ensure_ascii=False)
+            tail = "]}" if not resets else '], "resets": %s}' % json.dumps(
+                [_reset_wire(r) for r in resets], ensure_ascii=False)
             windows.append((head[:-1] + ', "observations": [',
-                            ", ".join(shown).replace(".000Z", "Z"), "]}"))
+                            ", ".join(shown).replace(".000Z", "Z"), tail))
         else:
             windows.append(True)
+            for reset in reversed(resets):
+                at = _ms(reset.effective_at)
+                shown.insert(bisect.bisect_left(shown, f"  {at}"),
+                             f"  ⚡ reset {_fall_text(reset)}  {at}")
             rows.append(render.label(view))
             rows.append("\n".join(shown).replace(".000Z", "Z"))
     if not as_json:
@@ -2897,6 +3377,12 @@ def _statusline_status(view: IdentityStatus) -> str:
     return "ok"
 
 
+def _current_segment(view: IdentityStatus) -> dict:
+    """The ``segment`` key of a window's row when a reset counts in it."""
+    window = view.window
+    return {} if window is None else {"segment": segment_wire(window, window.segments[-1])}
+
+
 def _leaf_statusline(args, read: _Read) -> int:
     windows = []
     rows = []
@@ -2912,6 +3398,11 @@ def _leaf_statusline(args, read: _Read) -> int:
                         "current": None if latest is None else {
                             "usedPercent": latest.used_percent,
                             "resetsAt": _iso(latest.raw_reset)}})
+        if view.waiting is not None:
+            windows[-1]["waitingReading"] = {
+                "usedPercent": view.waiting.used_percent,
+                "capturedAt": _iso(view.waiting.captured_at)}
+        windows[-1].update(_current_segment(view))
         if view.state == Q.NOT_APPLICABLE and latest is None:
             row = f"{render.label(view)} · {NOT_APPLICABLE_LINE}"
         elif latest is None:
@@ -2930,6 +3421,10 @@ def _leaf_statusline(args, read: _Read) -> int:
             if suffix:
                 row += f" · {suffix}"
         rows.append(row)
+        if view.waiting is not None:
+            rows.append(f"  newest reading {view.waiting.used_percent:.1f}% at "
+                        f"{_iso(view.waiting.captured_at)} is not counted yet: it may "
+                        "be from before the reset")
     if not rows:
         rows = _empty_rows(read.state)
     payload = _payload(read.as_of, render.registry, render.account_key, read.state,
@@ -2943,7 +3438,7 @@ _WITHHELD_TEXT = {RESET_AMBIGUOUS: AMBIGUOUS_LINE, Q.NOT_APPLICABLE: NOT_APPLICA
 
 def _leaf_forecast(args, read: _Read) -> int:
     forecasts = []
-    rows = ["Antigravity quota forecast · status-line"]
+    rows = [_LIST_LEAVES["forecast"][0]]
     render = read.render
     for ident in read.identities:
         view = identity_status(read.conn, ident, read.as_of)
@@ -2960,7 +3455,8 @@ def _leaf_forecast(args, read: _Read) -> int:
                 "remainingSeconds": None if f is None else f.remaining_seconds,
                 "sampleCount": 0 if f is None else f.sample_count,
                 "sampleSpanSeconds": 0 if f is None else f.sample_span_seconds,
-                "confidence": None if f is None else f.confidence}
+                "confidence": None if f is None else f.confidence,
+                **_current_segment(view)}
         forecasts.append(body)
         if f is None:
             text = _WITHHELD_TEXT.get(why) or _state_text(view) or str(why)
@@ -2982,7 +3478,7 @@ def _leaf_forecast(args, read: _Read) -> int:
 def _leaf_blocks(args, read: _Read, since, until) -> int:
     blocks = []
     withheld = []
-    rows = ["Antigravity quota blocks · status-line"]
+    rows = [_LIST_LEAVES["blocks"][0]]
     render = read.render
     text = not getattr(args, "json", False)
     since_text = None if since is None else _ceil_ms_text(since)
@@ -3011,11 +3507,29 @@ def _leaf_blocks(args, read: _Read, since, until) -> int:
                            "firstPercent": block.first_percent,
                            "currentPercent": block.current_percent,
                            "breakdownCommand": command})
+            segments, credits = [], []
+            if block.view is not None and ident.window_minutes == 300:
+                credits = _credits_wire(block.view)
+            elif block.view is not None:
+                segments = [{**wire, "breakdownCommand": render.breakdown_command(
+                    ident, cycle, anchor_text=anchor, segment=wire["index"])}
+                    for wire in segments_wire(block.view)]
+            if segments:
+                blocks[-1]["segments"] = segments
+            if credits:
+                blocks[-1]["credits"] = credits
+            if block.crossed_seven_day_reset:
+                blocks[-1]["crossedSevenDayReset"] = True
             shown = True
             if text:
-                rows.append(f"{label} · {block.first_percent:.1f}% → "
-                            f"{block.current_percent:.1f}% · reset {anchor}")
+                rows.append(("⚡ " if block.crossed_seven_day_reset else "")
+                            + f"{label} · {block.first_percent:.1f}% → "
+                            f"{block.current_percent:.1f}% · reset {anchor}"
+                            + "".join(f" · ⚡ credited {credit['deltaPp']:+.1f}pp"
+                                      for credit in credits))
                 rows.append(f"  {command}")
+                rows.extend(f"{segment_line(segment)} · {segment['breakdownCommand']}"
+                            for segment in segments)
         for cycle in ambiguous:
             if since_text is not None and cycle.summary.last_at < since_text:
                 continue
@@ -3039,20 +3553,67 @@ _SELECTOR_TEXT = {
 }
 
 
-def _credits_wire(progress: CycleProgress, digits: "int | None" = None) -> "list[dict]":
+def _credits_wire(view: WindowView, digits: "int | None" = None) -> "list[dict]":
     """The ``credits`` list of both breakdowns, its percents rounded as the
     surface rounds ``usedPercent``."""
     def percent(value: float) -> float:
         return value if digits is None else round(value, digits)
 
     out = []
-    for credit in progress.credits:
-        prior = percent(credit.before.used_percent)
-        post = percent(credit.first.used_percent)
-        out.append({"creditedAt": _iso(credit.first.captured_at),
+    for credit in view.credits:
+        prior = percent(credit.prior_percent)
+        post = percent(credit.first_percent)
+        out.append({"creditedAt": _iso(credit.effective_at),
                     "priorPercent": prior, "postPercent": post,
                     "deltaPp": percent(post - prior)})
     return out
+
+
+def _chosen_segments(view: WindowView, wanted: "int | str | None",
+                     ) -> "tuple[tuple[SegmentView, ...], int | None]":
+    """The segments that ``--segment`` asks for, and the one number of the
+    JSON's ``selectedSegment``. A weekly window opens on its last one, as
+    Claude's week does; a 5-hour block is shown whole, as Claude's is."""
+    if view.component.window_minutes == 300:
+        if wanted is not None:
+            raise _LeafError("--segment is for weekly buckets; a 5-hour block is "
+                             "shown whole")
+        return view.segments, None
+    if wanted == "all":
+        return view.segments, None
+    number = len(view.segments) - 1 if wanted is None else wanted
+    if number >= len(view.segments):
+        names = [str(s.index) for s in view.segments]
+        has = (f"segment {names[0]} only" if len(names) == 1 else
+               f"segments {', '.join(names[:-1])} and {names[-1]}")
+        raise _LeafError(f"--segment {number} does not exist; this window has {has}")
+    return (view.segments[number],), number
+
+
+def _ends_with_reset(view: WindowView, segment: SegmentView) -> bool:
+    return segment.index + 1 < segment.count or view.component.ended_by is not None
+
+
+def _segment_heading(view: WindowView, segment: SegmentView, at) -> "list[str]":
+    """The line above a weekly segment's milestones, its times written by
+    ``at``. None without a counted reset or for a 5-hour block."""
+    if not view.has_reset or view.component.window_minutes == 300:
+        return []
+    line = f"segment {segment.index}"
+    if segment.opened_by is not None:
+        line += f" · since {at(segment.start)}"
+    if _ends_with_reset(view, segment):
+        line += f" · until {at(segment.end)}"
+    return [line]
+
+
+def _other_segments(view: WindowView, number: "int | None") -> "list[str]":
+    """The line that names the segments not shown."""
+    others = [str(s.index) for s in view.segments if s.index != number]
+    if number is None or not others:
+        return []
+    return [f"Other segments: {', '.join(others)}. Show one with --segment "
+            f"{others[0]}, or all with --segment all."]
 
 
 def _leaf_breakdown(args, read: _Read, reset_at) -> int:
@@ -3068,40 +3629,363 @@ def _leaf_breakdown(args, read: _Read, reset_at) -> int:
     selected = select_reset_cycle(read.conn, view.identity, read.as_of, reset_at)
     if isinstance(selected, SelectorError):
         raise _LeafError(f"{selected.code}: {_SELECTOR_TEXT[selected.code]}")
-    progress = cycle_progress(selected)
+    window = window_view(read.conn, selected, read.as_of)
+    shown, number = _chosen_segments(window, getattr(args, "segment", None))
+    credits = _credits_wire(window)
+    crossings = [c for s in shown for c in window.walk.crossings if c.segment == s.index]
     milestones = [{"percent": c.percent, "capturedAt": _iso(c.reading.captured_at),
                    "usedPercent": c.reading.used_percent,
-                   **({"segment": c.segment} if progress.credits else {})}
-                  for c in progress.crossings]
-    credits = _credits_wire(progress)
+                   **({"segment": c.segment} if len(window.segments) > 1 else {})}
+                  for c in crossings]
     payload = _payload(read.as_of, render.registry, render.account_key, read.state,
                        identity=render.identity_wire(view),
                        cycle={"resetAt": _iso(selected.anchor),
                               "nominalStartAt": _iso(selected.start),
                               "endsAt": _iso(selected.end),
                               "members": [_iso(m) for m in selected.members]},
-                       milestones=milestones,
+                       segments=[segment_wire(window, s) for s in window.segments],
+                       selectedSegment=number, milestones=milestones,
                        **({"credits": credits} if credits else {}))
     rows = [f"Antigravity quota breakdown · {render.label(view)}",
             f"reset {_iso(selected.anchor)}"]
-    lines = [f"{m['percent']:>3}%  {m['capturedAt']}  {m['usedPercent']:.1f}%"
-             for m in milestones]
-    for credit, wire in reversed(list(zip(progress.credits, credits))):
-        lines.insert(progress.credit_position(credit),
-                     f"⚡ CREDIT  {wire['priorPercent']:.1f}% → "
-                     f"{wire['postPercent']:.1f}%  {wire['creditedAt']}")
-    rows.extend(lines)
-    if not milestones:
-        rows.append("No percent milestones.")
-    return _emit(args, payload, rows)
+    lines = [f"{c.percent:>3}%  {_iso(c.reading.captured_at)}  {c.reading.used_percent:.1f}%"
+             for c in crossings]
+    if window.component.window_minutes == 300:
+        for index, wire in reversed(list(enumerate(credits))):
+            lines.insert(window.credit_position(index),
+                         f"⚡ CREDIT  {wire['priorPercent']:.1f}% → "
+                         f"{wire['postPercent']:.1f}%  {wire['creditedAt']}")
+        rows.extend(lines)
+        if not milestones:
+            rows.append("No percent milestones.")
+        return _emit(args, payload, rows, version=2)
+    for segment in shown:
+        rows.extend(_segment_heading(window, segment, _iso))
+        own = [line for line, c in zip(lines, crossings) if c.segment == segment.index]
+        rows.extend(own or [_no_milestones(segment, "No percent milestones.")])
+    rows.extend(_other_segments(window, number))
+    return _emit(args, payload, rows, version=2)
+
+
+def _no_milestones(segment: SegmentView, plain: str) -> str:
+    return plain if segment.opened_by is None else EMPTY_SEGMENT_LINE
+
+
+# ── `cctally antigravity quota reset` (#1260) ─────────────────────────────
+
+#: How long a correction waits for the lease of a running worker.
+RESET_LEASE_WAIT_S = 2.0
+
+
+@dataclasses.dataclass(frozen=True)
+class _Correction:
+    """One decided change: ``reset`` as it will be, and its windows as they
+    are and as they will be."""
+
+    action: str
+    ident: QuotaIdentity
+    reset: R.Reset
+    revision: int
+    before: "list[dict]"
+    after: "list[dict]"
+
+
+def _reset_usage(args) -> "tuple[str, object] | None":
+    """The change that the options ask for, or None for the list."""
+    import _cctally_quota as CQ
+    forms = [name for name in ("at", "remove", "restore") if getattr(args, name) is not None]
+    if len(forms) > 1:
+        raise _LeafError("use only one of --at, --remove and --restore")
+    if not forms:
+        for flag in ("yes", "dry_run"):
+            if getattr(args, flag):
+                raise _LeafError(f"--{flag.replace('_', '-')} needs --at, --remove or "
+                                 "--restore")
+        return None
+    (form,) = forms
+    if form == "at":
+        if args.bucket is None:
+            raise _LeafError("--at needs --bucket")
+    elif args.bucket or args.profile or args.account:
+        raise _LeafError(f"--{form} takes the id of one reset, without --bucket, "
+                         "--profile or --account")
+    if args.yes and args.dry_run:
+        raise _LeafError("use --yes or --dry-run, not both")
+    if args.yes and args.no_sync:
+        raise _LeafError("--yes writes from what is stored at that moment, so it "
+                         "cannot be used with --no-sync")
+    if args.json and not (args.yes or args.dry_run):
+        raise _LeafError("a change with --json needs --yes or --dry-run")
+    if form != "at":
+        return form, getattr(args, form)
+    try:
+        return "add", CQ._parse_reset_at(args.at)
+    except CQ.QuotaCLIError as exc:
+        raise _LeafError(str(exc).replace("--reset-at", "--at")) from exc
+
+
+def _reset_row(render: _Render, ident: QuotaIdentity, reset: R.Reset,
+               as_of: dt.datetime) -> dict:
+    origin = ("both" if reset.added else "found") if reset.found else "added"
+    state = ("removed" if reset.removed else
+             "counted" if reset.counts(as_of) else "unconfirmed")
+    return {**render.identity_wire(ident), **_reset_wire(reset), "origin": origin,
+            "state": state}
+
+
+def _reset_text(row: dict, reset: R.Reset) -> str:
+    times = " → ".join(_iso(at) for at in (reset.previous_resets_at, reset.resets_at)
+                       if at is not None)
+    return f"{_fall_text(reset)} at {row['effectiveAt']} · reset {times}"
+
+
+def _leaf_resets(args, read: _Read) -> int:
+    """Every stored reset, the removed ones included."""
+    found = [(_reset_row(read.render, ident, reset, read.as_of), reset)
+             for ident in read.identities
+             for reset in AR.load_resets(read.conn, ident.identity)]
+    rows = [_LIST_LEAVES["reset"][0]]
+    for row, reset in found:
+        rows.append(f"{row['label']} · {_reset_text(row, reset)} · {row['origin']} · "
+                    f"{row['state']}")
+        rows.append(f"  {reset.id}")
+    if not found:
+        rows.append("No Antigravity quota resets.")
+    return _emit(args, _payload(read.as_of, read.render.registry, read.render.account_key,
+                                read.state, resets=[row for row, _reset in found]), rows)
+
+
+def _window_segments(conn, identity, as_of: dt.datetime, reset: R.Reset,
+                     resets: "tuple[R.Reset, ...]") -> "list[dict]":
+    """The segments of the one or two windows of ``reset``, as ``resets``
+    divide them."""
+    windows = {c.lo_ms: c for c in (
+        _component_at(conn, identity, as_of, at, resets)
+        for at in (reset.previous_resets_at, reset.resets_at) if at is not None)
+        if c is not None}
+    out = []
+    for _lo, component in sorted(windows.items()):
+        at = _iso(component.anchor)
+        if not component.credible:
+            out.append({"resetAt": at, "withheldReason": component.reason})
+            continue
+        view = window_view(conn, component, as_of)
+        out.extend({"resetAt": at, **segment_wire(view, s),
+                    "usedPercent": None if s.last is None else s.last.used_percent}
+                   for s in view.segments)
+    return out
+
+
+def _decide_reset(read: _Read, change: "tuple[str, object]") -> _Correction:
+    """What the change does to the stored resets as this read sees them.
+    Raises ``_LeafError`` when it cannot be done."""
+    conn, as_of = read.conn, read.as_of
+    action, wanted = change
+    if action == "add":
+        ident, reset = _added_reset(read, wanted)
+    else:
+        ident, reset = next(
+            ((i, r) for i in quota_identities(read.render.population)
+             for r in AR.load_resets(conn, i.identity) if r.id == wanted), (None, None))
+        if reset is None:
+            raise _LeafError(f"there is no reset {wanted}; `cctally antigravity quota "
+                             "reset` lists them")
+        if reset.removed == (action == "remove"):
+            raise _LeafError(f"reset {wanted} is already "
+                             + ("removed" if reset.removed else "in place"))
+    identity = ident.identity
+    resets = AR.load_resets(conn, identity)
+    stored = next((r for r in resets if r.id == reset.id), reset)
+    changed = dataclasses.replace(stored, removed=action == "remove",
+                                  added=stored.added or action == "add")
+    revision = 1 + max((c.revision for c in AR.stored(conn, identity)[1]
+                        if c.reset_id == reset.id), default=0)
+    after = sorted([r for r in resets if r.id != reset.id] + [changed],
+                   key=lambda r: (r.effective_at, r.id))
+    return _Correction(
+        action, ident, changed, revision,
+        *(_window_segments(conn, identity, as_of, changed,
+                           tuple(r for r in some if r.counts(as_of)))
+          for some in (resets, after)))
+
+
+def _added_reset(read: _Read, at: dt.datetime) -> "tuple[QuotaIdentity, R.Reset]":
+    """The reset whose first lower reading was captured at ``at``."""
+    conn, as_of = read.conn, read.as_of
+    when = _iso(at)
+    hits, near = [], {"<": [], ">": []}
+    for ident in read.identities:
+        for row in conn.execute(
+                "SELECT receipt_id, captured_at_utc, used_percent, resets_at_utc "
+                "FROM antigravity_quota_readings WHERE profile_key = ? "
+                "AND account_key = ? AND bucket_id = ? AND state = 'usable' "
+                "AND captured_at_utc = ? AND captured_at_utc <= ? ORDER BY receipt_id",
+                (*ident.identity, _ceil_ms_text(at), _ms(as_of))):
+            hits.append((ident, _reading(row)))
+        for sign, order in (("<", "DESC"), (">", "ASC")):
+            near[sign] += conn.execute(
+                "SELECT captured_at_utc FROM antigravity_quota_readings "
+                "WHERE profile_key = ? AND account_key = ? AND bucket_id = ? "
+                f"AND state = 'usable' AND captured_at_utc {sign} ? "
+                "AND captured_at_utc <= ? "
+                f"ORDER BY captured_at_utc {order} LIMIT 1",
+                (*ident.identity, _ceil_ms_text(at), _ms(as_of))).fetchall()
+    if not hits:
+        nearest = [_wire_text(pick(near[sign])[0])
+                   for sign, pick in (("<", max), (">", min)) if near[sign]]
+        raise _LeafError(f"no reading was captured at {when}" + (
+            f"; the nearest are from {' and '.join(nearest)}" if nearest else ""))
+    if len(hits) > 1:
+        found = "\n".join(f"  {read.render.label(i)}  {r.used_percent:.1f}%  profile "
+                          f"{i.profile_key}  account "
+                          f"{read.render.registry.selector(i.account_key)}" for i, r in hits)
+        raise _LeafError(f"more than one reading was captured at {when}; choose with "
+                         f"--profile or --account:\n{found}")
+    ((ident, first),) = hits
+    component = _component_at(conn, ident.identity, as_of, first.raw_reset)
+    resets = (*component.resets, *filter(None, (component.opened_by, component.ended_by)))
+    covering = next((r for r in resets if r.covers(at)), None)
+    if covering is not None:
+        raise _LeafError(f"{when} lies inside a reset that already counts: "
+                         f"{covering.id}, {_fall_text(covering)} at "
+                         f"{_iso(covering.effective_at)}")
+    if component.ended_by is not None and at >= component.ended_by.effective_at:
+        raise _LeafError(f"the reading at {when} is from the window that reset "
+                         f"{component.ended_by.id} ended")
+
+    def state_before(window) -> R.Walk:
+        order = (first.captured_at, first.receipt_id)
+        return R.walk(
+            [r for r in component_readings(conn, window, as_of)
+             if (r.captured_at, r.receipt_id) < order],
+            [r for r in window.resets if (r.effective_at, r.first_receipt_id) < order],
+            opened_by=window.opened_by, ended_by=window.ended_by)
+
+    walk, previous = state_before(component), None
+    if walk.current is None:
+        # The first reading of its window: the fall is from a neighbour that
+        # is too near for both to be whole.
+        windows = antigravity_components(conn, ident.identity, as_of)
+        index = next(i for i, c in enumerate(windows) if c.lo_ms == component.lo_ms)
+        walks = [state_before(windows[i]) for i in (index - 1, index + 1)
+                 if 0 <= i < len(windows) and R.too_near(
+                     *sorted((windows[i].anchor, component.anchor)),
+                     component.window_minutes)]
+        walk = max((w for w in walks if w.current is not None), default=None,
+                   key=lambda w: w.current.captured_at)
+        if walk is None:
+            raise _LeafError(f"the reading at {when} is the first reading of its window, "
+                             "and no other window is too near to it")
+        previous = walk.current.raw_reset
+    prior = walk.current
+    if previous is None and first.used_percent >= prior.used_percent:
+        raise _LeafError(f"{first.used_percent:.1f}% at {when} is not lower than the last "
+                         f"reading before it that counts, {prior.used_percent:.1f}% at "
+                         f"{_iso(prior.captured_at)}")
+    return ident, R.Reset(
+        id=AR.reset_id(ident.identity, first.receipt_id),
+        kind=(R.MOVED if previous is not None else
+              R.ZERO if R.whole_percent(first.used_percent) < 1 else R.PARTIAL),
+        effective_at=first.captured_at, resets_at=first.raw_reset,
+        previous_resets_at=previous, prior_receipt_id=prior.receipt_id,
+        prior_at=prior.captured_at, prior_percent=prior.used_percent,
+        high_percent=walk.segments[-1].peak_percent, first_receipt_id=first.receipt_id,
+        first_percent=first.used_percent, confirming_receipt_id=None, confirmed_at=None)
+
+
+def _correction_rows(read: _Read, change: _Correction) -> "list[str]":
+    row = _reset_row(read.render, change.ident, change.reset, read.as_of)
+    rows = [f"Antigravity quota reset · {read.render.label(change.ident)}",
+            f"{change.action} {_reset_text(row, change.reset)}", f"  {change.reset.id}"]
+    for title, segments in (("before:", change.before), ("after:", change.after)):
+        rows.append(title)
+        for wire in segments:
+            rows.append(f"  window with reset {wire['resetAt']} · " + (
+                AMBIGUOUS_LINE if "withheldReason" in wire else segment_line(wire).strip()))
+    return rows + ["No alert is sent for earlier readings."]
+
+
+def _correction_payload(read: _Read, change: _Correction, *, applied: bool) -> dict:
+    return _payload(read.as_of, read.render.registry, read.render.account_key, read.state,
+                    action=change.action,
+                    reset=_reset_row(read.render, change.ident, change.reset, read.as_of),
+                    applied=applied, segmentsBefore=change.before,
+                    segmentsAfter=change.after)
+
+
+def _correct_reset(args, change: "tuple[str, object]", as_of, account_key) -> int:
+    """Decide and append one correction under the worker's lease, from what
+    the whole journal says at that moment: a correction that an interrupted
+    run appended is seen here first."""
+    import _cctally_core as core
+    import _cctally_journal as jr
+    import _cctally_store_access as store_access
+    data_dir = core.APP_DIR
+    lease, held = P.open_lock(P.ensure_state_dir(data_dir) / P.QUOTA_LEASE), False
+    try:
+        held = P.flock_wait(lease, exclusive=True, timeout_s=RESET_LEASE_WAIT_S)
+        if not held:
+            raise _LeafError("the quota worker is busy; nothing was written. Try again "
+                             "in a moment.", 3)
+        deadline = time.monotonic() + CLI_DRAIN_BUDGET_S
+        applied, _why = _ingest_through(jr.journal_safe_high_water(), deadline)
+        if applied is None:
+            raise _LeafError("the stored readings are still being read; nothing was "
+                             "written. Try again in a moment.", 3)
+        with store_access.command_session("stats") as session:
+            if AR.resets_pending(session.conn):
+                raise _LeafError(PENDING_LINE, 3)
+            read = _leaf_read(session.conn, args, as_of, account_key)
+            decided = _decide_reset(read, change)
+            rows = _correction_rows(read, decided)
+            payload = _correction_payload(read, decided, applied=True)
+        if not args.json:
+            print("\n".join(rows))
+        end = jr.append_records([AR.correction_op(
+            decided.ident.identity, decided.reset, action=decided.action,
+            revision=decided.revision, at=as_of)])
+        applied, _why = _ingest_through(end, deadline)
+    finally:
+        os.close(lease)
+        if held:
+            _hand_owed_work(data_dir)
+    return _emit(args, payload, [
+        "Written." if applied is not None else
+        "Written. The views show it after the next reading is stored."])
+
+
+def _leaf_reset(args) -> int:
+    import _cctally_core as core
+    import _cctally_store_access as store_access
+    change = _reset_usage(args)
+    context = _leaf_context(args)
+    if isinstance(context, int):
+        return context
+    as_of, _since, _until, _reset_at, account_key = context
+    # Without a data folder nothing is stored, and the read below refuses.
+    if change is not None and args.yes and core.APP_DIR.is_dir():
+        return _correct_reset(args, change, as_of, account_key)
+    with store_access.command_session("stats") as session:
+        read = _leaf_read(session.conn, args, as_of, account_key)
+        pending = AR.resets_pending(session.conn)
+        if change is None:
+            return _leaf_pending(args, read, "reset") if pending else _leaf_resets(args, read)
+        if pending:
+            raise _LeafError(PENDING_LINE, 3)
+        decided = _decide_reset(read, change)
+        return _emit(args, _correction_payload(read, decided, applied=False),
+                     _correction_rows(read, decided)
+                     + ["Nothing was written. Add --yes to write it."])
 
 
 def cmd_antigravity_quota(args) -> int:
-    """The five `cctally antigravity quota` leaves (§6.9). Exit 0, 2 for a
-    usage error (``--account`` included), 3 and above staged."""
+    """The `cctally antigravity quota` leaves (§6.9). Exit 0, 2 for a usage
+    error (``--account`` included), 3 when a later try can succeed."""
     from _cctally_core import eprint
     leaf = getattr(args, "quota_command", None)
     try:
+        if leaf == "reset":
+            return _leaf_reset(args)
         context = _leaf_context(args)
         if isinstance(context, int):
             return context
@@ -3110,6 +3994,10 @@ def cmd_antigravity_quota(args) -> int:
             import _cctally_store_access as store_access
             with store_access.command_session("stats") as session:
                 read = _leaf_read(session.conn, args, as_of, account_key)
+                if AR.resets_pending(session.conn):
+                    if leaf == "breakdown":
+                        raise _LeafError(PENDING_LINE, 3)
+                    return _leaf_pending(args, read, leaf)
                 if leaf == "history":
                     return _leaf_history(args, read, since, until)
                 if leaf == "statusline":
@@ -3121,7 +4009,7 @@ def cmd_antigravity_quota(args) -> int:
                 return _leaf_breakdown(args, read, reset_at)
     except _LeafError as exc:
         eprint(f"cctally antigravity quota: {exc}")
-        return 2
+        return exc.code
     eprint("cctally antigravity quota: unknown leaf")
     return 2
 
@@ -3264,8 +4152,8 @@ def capture_antigravity_cli_usage(
                 if covered and (settled is None or applied > settled):
                     conn = core.open_db()
                     try:
-                        candidates = _settle_candidates(conn, settled, applied)
-                        settle_quota(conn, data_dir, candidates,
+                        records = _settle_records(conn, settled, applied)
+                        settle_quota(conn, data_dir, records,
                                      now=dt.datetime.now(dt.timezone.utc))
                     finally:
                         conn.close()
@@ -3317,7 +4205,7 @@ _COST_WITHHELD_MESSAGES = {
 
 
 def _classify_antigravity_observation_gaps(
-    crossings: "tuple[CycleCrossing, ...]", *, cost_available: bool,
+    crossings: "list[R.Crossing]", *, cost_available: bool,
 ):
     """Build an ``ObservationGapDisclosure`` for Antigravity milestones.
 
@@ -3360,25 +4248,17 @@ def _classify_antigravity_observation_gaps(
     return pb.ObservationGapDisclosure(runs=tuple(runs), withheld_indexes=frozenset(withheld))
 
 
-def _sibling_5h_map(conn, identity: "tuple[str, str, str]",
-                    receipt_ids: "list[str]") -> "dict[str, float]":
-    """Map ``receipt_id -> 5h used_percent`` for the sibling 5h bucket in the
-    same captured frame, or empty dict for non-weekly buckets."""
+def _five_hour_values(conn, identity: "tuple[str, str, str]", crossings,
+                      as_of: dt.datetime) -> "dict[str, FiveHourBeside | None]":
+    """What the pool's 5-hour window showed at each weekly crossing, by
+    receipt. Empty for a 5-hour bucket."""
     profile_key, account_key, bucket_id = identity
     sibling = Q.SIBLING_5H_BUCKET.get(bucket_id)
-    if sibling is None or not receipt_ids:
-        return {}
-    unique = sorted(set(receipt_ids))
-    out: "dict[str, float]" = {}
-    for start in range(0, len(unique), 400):
-        chunk = unique[start:start + 400]
-        marks = ",".join("?" * len(chunk))
-        for rid, used in conn.execute(
-                "SELECT receipt_id, used_percent FROM antigravity_quota_readings "
-                "WHERE profile_key = ? AND account_key = ? AND bucket_id = ? "
-                f"AND state = 'usable' AND receipt_id IN ({marks})",
-                (profile_key, account_key, sibling, *chunk)):
-            out[str(rid)] = float(used)
+    out: "dict[str, FiveHourBeside | None]" = {}
+    for crossing in crossings if sibling is not None else ():
+        if crossing.reading.receipt_id not in out:
+            out[crossing.reading.receipt_id] = five_hour_beside(
+                conn, crossing, (profile_key, account_key, sibling), as_of)
     return out
 
 
@@ -3445,6 +4325,7 @@ def cmd_antigravity_percent_breakdown(args) -> int:
             )
             return 3
     cli_drain(data_dir, wait_s=2.0)
+    AR.ensure_evaluated(data_dir, no_sync=False)
 
     account_key, acct_exit = c.resolve_account_filter(args, "antigravity")
     if acct_exit is not None:
@@ -3453,6 +4334,9 @@ def cmd_antigravity_percent_breakdown(args) -> int:
 
     with store_access.command_session("stats") as session:
         conn = session.conn
+        if AR.resets_pending(conn):
+            core.eprint(f"cctally antigravity percent-breakdown: {PENDING_LINE}")
+            return 3
         population = quota_population(conn, as_of)
         registry = _load_registry(conn)
         render = _Render(population, registry, account_key)
@@ -3480,7 +4364,7 @@ def cmd_antigravity_percent_breakdown(args) -> int:
         else:
             for ident in identities:
                 comps = antigravity_components(conn, ident.identity, as_of)
-                live = [comp for comp in comps if comp.credible and comp.end > as_of]
+                live = [comp for comp in comps if comp.credible and comp.live(as_of)]
                 if live:
                     matched.append((ident, as_cycle(conn, live[-1], as_of)))
                 else:
@@ -3520,10 +4404,16 @@ def cmd_antigravity_percent_breakdown(args) -> int:
             return 2
 
         selected_ident, selected_cycle = matched[0]
-        progress = cycle_progress(selected_cycle)
-        sibling_5h = _sibling_5h_map(
-            conn, selected_ident.identity,
-            [crossing.reading.receipt_id for crossing in progress.crossings])
+        window = window_view(conn, selected_cycle, as_of)
+        try:
+            shown, selected_segment = _chosen_segments(
+                window, getattr(args, "segment", None))
+        except _LeafError as exc:
+            core.eprint(f"cctally antigravity percent-breakdown: {exc}")
+            return exc.code
+        crossings = [crossing for segment in shown for crossing in window.walk.crossings
+                     if crossing.segment == segment.index]
+        sibling_5h = _five_hour_values(conn, selected_ident.identity, crossings, as_of)
         real_accounts = [a for a in population.accounts if a != Q.UNATTRIBUTED]
 
     # Cost correlation (outside stats session).
@@ -3535,30 +4425,42 @@ def cmd_antigravity_percent_breakdown(args) -> int:
     cycle_start = selected_cycle.start.astimezone(dt.timezone.utc)
     cycle_end = selected_cycle.anchor.astimezone(dt.timezone.utc)
     range_end = min(as_of, selected_cycle.end).astimezone(dt.timezone.utc)
+    if _ends_with_reset(window, shown[-1]):
+        # A call at the reset itself is the next segment's.
+        range_end = min(range_end, shown[-1].end - dt.timedelta(microseconds=1))
     if pool_id == "third-party":
         cost_withheld_reason = "third_party_pricing_unverified"
     elif len(real_accounts) > 1:
         cost_withheld_reason = "multiple_accounts_spend_unattributed"
     else:
         priced_events, coverage, totals, cost_withheld_reason = (
-            _antigravity_cycle_priced_attempts(cycle_start, range_end, do_sync=do_sync)
+            _antigravity_cycle_priced_attempts(
+                shown[0].start.astimezone(dt.timezone.utc), range_end, do_sync=do_sync)
         )
 
     cost_available = cost_withheld_reason is None
     gap_disclosure = _classify_antigravity_observation_gaps(
-        progress.crossings, cost_available=cost_available)
+        crossings, cost_available=cost_available)
+    credits = _credits_wire(window, digits=4)
 
+    whole_block = selected_ident.window_minutes == 300
     milestone_list: "list[dict[str, object]]" = []
     ev_idx = 0
     running_nano = 0
     prev_cum_usd: "float | None" = None
     prev_segment: "int | None" = None
-    for idx, crossing in enumerate(progress.crossings):
+    for idx, crossing in enumerate(crossings):
         reading = crossing.reading
         if crossing.segment != prev_segment:
             # Neither edge of a credit gives a true interval, so the first
-            # crossing after one has no marginal cost.
+            # crossing after one has no marginal cost. A weekly segment also
+            # counts its cost from its own start (#1260).
             prev_cum_usd, prev_segment = None, crossing.segment
+            if not whole_block:
+                start = window.segments[crossing.segment].start
+                while ev_idx < len(priced_events) and priced_events[ev_idx][0] < start:
+                    ev_idx += 1
+                running_nano = 0
         while ev_idx < len(priced_events) and priced_events[ev_idx][0] <= reading.captured_at:
             running_nano += priced_events[ev_idx][1]
             ev_idx += 1
@@ -3576,14 +4478,18 @@ def cmd_antigravity_percent_breakdown(args) -> int:
             "marginalCostUSD": marg_usd,
             "capturedAt": _iso(reading.captured_at),
             "usedPercent": round(float(reading.used_percent), 4),
-            "fiveHourPercentAtCrossing": round(five_h, 1) if five_h is not None else None,
+            "fiveHourPercentAtCrossing": (
+                None if five_h is None else round(five_h.percent, 1)),
         }
+        if five_h is not None and five_h.retired:
+            entry["fiveHourPercentRetired"] = True
+            entry["effectiveFiveHourPercentAtCrossing"] = (
+                None if five_h.effective is None else round(five_h.effective, 1))
         if idx in gap_disclosure.withheld_indexes:
             entry["marginalCostWithheldCause"] = pb.OBSERVATION_GAP_CAUSE
-        if progress.credits:
+        if len(window.segments) > 1:
             entry["segment"] = crossing.segment
         milestone_list.append(entry)
-    credits = _credits_wire(progress, digits=4)
 
     week_start_date = cycle_start.date().isoformat()
     week_end_date = (cycle_end - dt.timedelta(microseconds=1)).date().isoformat()
@@ -3596,6 +4502,8 @@ def cmd_antigravity_percent_breakdown(args) -> int:
         "weekEndAt": _iso(cycle_end),
         "costBasis": ag_report.PRICE_BASIS if cost_available else None,
         "costWithheldReason": cost_withheld_reason,
+        "segments": [segment_wire(window, segment) for segment in window.segments],
+        "selectedSegment": selected_segment,
         "milestones": milestone_list,
         **({"credits": credits} if credits else {}),
         "generatedAt": _iso(as_of),
@@ -3605,26 +4513,49 @@ def cmd_antigravity_percent_breakdown(args) -> int:
         output["accountLabel"] = registry.label(account_key)
 
     if getattr(args, "json", False):
-        print(json.dumps(stamp_schema_version(output), indent=2))
+        print(json.dumps(stamp_schema_version(output, version=2), indent=2))
         return 0
 
     config = c._load_claude_config_for_args(args)
     tz = c.resolve_display_tz(args, config)
     print(f"Antigravity · {render.label(selected_ident)}")
-    print(c._render_percent_breakdown_terminal(
-        week_start_date=week_start_date,
-        week_end_date=week_end_date,
-        display_start_iso=output["weekStartAt"],
-        display_end_iso=output["weekEndAt"],
-        milestone_list=milestone_list,
-        tz=tz,
-        empty_message="No percent milestones recorded for this cycle.",
-        gap_disclosure=gap_disclosure,
-        credits=[pb.CreditRow(progress.credit_position(credit), wire["deltaPp"],
-                              wire["creditedAt"])
-                 for credit, wire in zip(progress.credits, credits)],
-    ))
-    print()
+    if whole_block:
+        print(c._render_percent_breakdown_terminal(
+            week_start_date=week_start_date,
+            week_end_date=week_end_date,
+            display_start_iso=output["weekStartAt"],
+            display_end_iso=output["weekEndAt"],
+            milestone_list=milestone_list,
+            tz=tz,
+            empty_message="No percent milestones recorded for this cycle.",
+            gap_disclosure=gap_disclosure,
+            credits=[pb.CreditRow(window.credit_position(index), wire["deltaPp"],
+                                  wire["creditedAt"])
+                     for index, wire in enumerate(credits)],
+        ))
+        print()
+    for segment in () if whole_block else shown:
+        for line in _segment_heading(
+                window, segment, lambda at: c._format_ts_compact(_iso(at), tz=tz)):
+            print(line)
+        own = [i for i, crossing in enumerate(crossings)
+               if crossing.segment == segment.index]
+        print(c._render_percent_breakdown_terminal(
+            week_start_date=week_start_date,
+            week_end_date=week_end_date,
+            display_start_iso=_iso(segment.start),
+            display_end_iso=(_iso(segment.end) if _ends_with_reset(window, segment)
+                             else output["weekEndAt"]),
+            milestone_list=[milestone_list[i] for i in own],
+            tz=tz,
+            empty_message=_no_milestones(
+                segment, "No percent milestones recorded for this cycle."),
+            gap_disclosure=_classify_antigravity_observation_gaps(
+                [crossings[i] for i in own], cost_available=cost_available),
+        ))
+        print()
+    for line in _other_segments(window, selected_segment):
+        print(line)
     if cost_withheld_reason is not None:
         print(_COST_WITHHELD_MESSAGES.get(cost_withheld_reason, cost_withheld_reason))
     else:

@@ -117,3 +117,5 @@ In `--json`, `fiveHourPercentAtCrossing` is unchanged, and a retired row gains `
 - [`report`](report.md) — `--detail` includes this view inline
 - [`cctally codex percent-breakdown`](codex-percent-breakdown.md) — the Codex
   native seven-day equivalent with the same terminal design
+- [`cctally antigravity percent-breakdown`](antigravity-percent-breakdown.md) — the
+  Antigravity equivalent, which also shows the last segment after a mid-week reset

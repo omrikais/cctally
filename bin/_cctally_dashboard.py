@@ -16854,6 +16854,9 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
                 })
                 return
             self._send_milestones_json(200, {**result, "source": "codex", "key": key})
+        except _source_rebuilding_cls() as exc:
+            # #1260: Antigravity's quota while its resets were not looked for.
+            _send_source_rebuilding(self, exc)
         except _quota_projection_incomplete_cls():
             # #496 S5b. A refused projection read is a RETRY signal over a
             # valid index, not a server fault, and the generic 500 below both

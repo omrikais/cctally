@@ -30,7 +30,7 @@ import { PanelSkeleton } from './PanelSkeleton';
 import { failedSources, panelReadState } from '../lib/dashboardPresentation';
 import { ZoneTag } from './ZoneTag';
 import { allProviders } from '../lib/allComposition';
-import { budgetAlertsCopy, QUOTA_ALERTS_NOTE, unreadCopy } from '../lib/antigravity';
+import { alertsCopy, unreadCopy } from '../lib/antigravity';
 import { PROVIDER_LABEL } from '../lib/providers';
 
 // Recent alerts panel — compact, last-10, severity color, collapsible.
@@ -88,7 +88,9 @@ export function RecentAlertsPanel(): JSX.Element {
     claude: claudeWeek.focused ? claudeWeek.accountKey : null,
     codex: resolveViewAccountFocus(env, activeSource, 'codex', focusState),
   };
-  const rowsCarryAccounts = allRows.some((row) => alertAccount(row) != null);
+  // An Antigravity row names its account and no focus filters it.
+  const rowsCarryAccounts = allRows.some(
+    (row) => row.source !== 'antigravity' && alertAccount(row) != null);
   const focusedProviders = (['claude', 'codex'] as const)
     .filter((provider) => alertFocus[provider] != null);
   // The two badges answer one question between them: did focusing narrow this
@@ -164,7 +166,8 @@ export function RecentAlertsPanel(): JSX.Element {
         ? null
         : codexQuota?.latest_percent ?? null)
       : activeSource === 'antigravity'
-        // Its dashboard alerts are about its budget, so the gauge is too.
+        // Its quota has a percent per pool and window; the gauge shows one
+        // figure, its budget's.
         ? antigravity?.budget.status?.consumption_pct ?? null
         : null;
   const gaugeThresholds = activeSource === 'claude'
@@ -283,9 +286,6 @@ export function RecentAlertsPanel(): JSX.Element {
           {allProviders(env).length > 2 ? 'All providers' : 'Both providers'}, newest first
         </div>
       )}
-      {activeSource === 'antigravity' && (
-        <div className="panel-range-note">{QUOTA_ALERTS_NOTE}</div>
-      )}
       <div className="panel-body" id="panel-alerts-body">
         <PanelReadFailures reads={reads} noun="alerts" rows={allRows} />
         {activeSource === 'antigravity' && antigravity == null
@@ -299,7 +299,7 @@ export function RecentAlertsPanel(): JSX.Element {
             compact
             withAntigravity={allProviders(env).includes('antigravity')}
             claudeAlertsOn={alertsConfig.enabled}
-            antigravityCopy={budgetAlertsCopy(antigravity?.budget)}
+            antigravityCopy={alertsCopy(antigravity?.budget)}
           />
         ) : (
           <ul className="alerts-list">

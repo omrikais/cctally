@@ -327,6 +327,7 @@ from _lib_dashboard_sources import (
     reuse_coherent_source_state,
     settled_codex_cycle_unavailable,
     unavailable_source_state,
+    unreadable_alert_times,
 )
 from _lib_source_retry import (
     EMPTY_RETRY_STATE,
@@ -2312,6 +2313,10 @@ class DataSnapshot:
     # `current_week.five_hour_block` is precomputed via
     # `_select_current_block_for_envelope`).
     alerts: list[dict] = field(default_factory=list)
+    # #575: the stored alerts whose time cannot be read, collected on every
+    # build (`AlertTimeFinding`). No list shows them, and nothing failed, so
+    # they are neither an alert nor a sync failure.
+    alert_diagnostics: tuple = ()
     # #661 S2 §6.1: the non-threshold rate-change family's wire rows, built
     # beside `alerts` at sync time for the same reason — the envelope stays a
     # pure renderer.
@@ -8737,6 +8742,7 @@ def _tui_build_snapshot_once(
         blocks_panel_anchors: "tuple | None" = None
         daily_panel:  list[DailyPanelRow]  = []
         alerts: list[dict] = []
+        alert_diagnostics: tuple = ()
         meter_rate_changes: list[dict] = []
         quota_rate_change: "dict | None" = None
         # ── Sync-once (spec §4, #268) ──────────────────────────────────
@@ -9582,6 +9588,7 @@ def _tui_build_snapshot_once(
         with _perf.phase("build.alerts"):
             try:
                 alerts = _build_alerts_envelope_array(conn)
+                alert_diagnostics = unreadable_alert_times(conn)
             except Exception as exc:
                 capture_failure("alerts", "stats", exc)
         # Its OWN phase, not `build.alerts` (#661 S2 Stage C review, F13).
@@ -9947,6 +9954,7 @@ def _tui_build_snapshot_once(
             blocks_panel_anchors=blocks_panel_anchors,
             daily_panel=daily_panel,
             alerts=alerts,
+            alert_diagnostics=alert_diagnostics,
             meter_rate_changes=meter_rate_changes,
             quota_rate_change=quota_rate_change,
             five_hour_milestones=fh_milestones,
@@ -11470,10 +11478,22 @@ def _tui_build_idle_snapshot(prior, *, now_utc, precompute_envelope,
         carried_text, carried_failure = _tui_panel_retry_carried(prior_retry)
         errors.append(carried_text)
         idle_failures.append(carried_failure)
+    # #575: a repaired alert time changes nothing that ends an idle spell. A
+    # tick that failed names its failure instead, so it keeps the prior's.
+    alert_diagnostics = getattr(prior, "alert_diagnostics", ())
+    if source_stats_conn is not None and not idle_failures:
+        try:
+            alert_diagnostics = unreadable_alert_times(source_stats_conn)
+        except sqlite3.Error as exc:
+            _tui_capture_sync_failure(
+                source_stats_conn, errors, idle_failures, leg="alerts",
+                database="stats", exc=exc,
+                stats_heal_attempted=stats_heal_attempted)
     return dataclasses.replace(
         prior,
         current_week=current_week,
         claude_account_weeks=tuple(account_weeks),
+        alert_diagnostics=alert_diagnostics,
         generated_at=now_utc,
         # #583 S2 §6.1: `last_sync_at` means "last SUCCESSFUL validation". A
         # clean idle tick IS one — it re-verified through four independent

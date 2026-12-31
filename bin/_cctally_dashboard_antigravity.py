@@ -47,11 +47,14 @@ from _lib_dashboard_sources import (
     SourceDashboardState,
     SourceDashboardWarning,
     aggregate_range,
+    alerted_at_order_key,
     alerted_at_order_key_sql,
     antigravity_stats_digest,
     build_aggregate_scope,
     canonical_alerted_at,
     dashboard_resource_key,
+    exclude_unreadable,
+    unreadable_alert_times,
 )
 
 #: The sweep's interval, stretched until its own CPU is at most this share
@@ -107,6 +110,7 @@ class WorkerOps:
     probe: "Callable[[Sequence[str], Callable], Mapping[str, str]]"
     sync: "Callable[[Sweep, Callable[[], bool], Callable], ingest.AntigravitySyncResult]"
     prune: "Callable[[], str]"
+    find_resets: "Callable[[], bool]"           # one stats ingest; whether it ran
     writes: "Callable[[], int]"                 # Antigravity lock sets taken so far
 
 
@@ -165,6 +169,7 @@ class _StoreOps:
     def ops(self) -> WorkerOps:
         return WorkerOps(sweep=self.sweep, absent=self.absent, probe=self.probe,
                          sync=self.sync, prune=self.prune,
+                         find_resets=self.find_resets,
                          writes=ingest.lock_sets_taken)
 
     def _live_incarnation(self) -> str:
@@ -239,6 +244,10 @@ class _StoreOps:
         finally:
             conn.close()
 
+    def find_resets(self) -> bool:
+        import _cctally_journal as jr
+        return jr.run_stats_ingest(mode="authoritative", timeout_s=2).ran
+
 
 def _is_contention(exc: BaseException) -> bool:
     """Whether a sync did not run because another writer or a repair holds
@@ -288,6 +297,10 @@ class AntigravityIngestWorker:
         self._probe_at = 0.0
         self._probes_unchanged = 0
         self._prune_at: "float | None" = None
+        # Stored readings that nothing has looked through for resets (#1260).
+        self._resets_pending = False
+        self._resets_at: "float | None" = None
+        self._resets_tries = 0
         # Manual checks.
         self._requested_id = 0
         self._check_id = 0
@@ -362,6 +375,14 @@ class AntigravityIngestWorker:
             self._pending = True
         self._wake.set()
 
+    def note_resets_pending(self) -> None:
+        """A build withheld the quota because no stats ingest has looked for
+        resets in the stored readings. Without this, a page with no other
+        cctally process beside it would wait for one without end (#1260)."""
+        with self._lock:
+            self._resets_pending = True
+        self._wake.set()
+
     def view(self) -> WorkerView:
         with self._lock:
             return WorkerView(
@@ -424,6 +445,7 @@ class AntigravityIngestWorker:
     def _advance(self, now: float) -> None:
         if self._prune_at is None:
             self._prune_at = now + PRUNE_INTERVAL_S
+        self._find_resets(now)
         with self._lock:
             check = self._requested_id > self._check_id
             if check:
@@ -448,6 +470,24 @@ class AntigravityIngestWorker:
             if not swept:
                 self._sweep(now)    # what this walk will vouch for
             self._sync(now)
+
+    def _find_resets(self, now: float) -> None:
+        """Run the ingest a build asked for. While the readings stay
+        unchecked, each later build asks again, and the wait grows."""
+        with self._lock:
+            if not self._resets_pending or (
+                    self._resets_at is not None and now < self._resets_at):
+                return
+            self._resets_pending = False
+            self._resets_at = now + self._backoff(self._resets_tries)
+            self._resets_tries += 1
+        try:
+            ran = self._ops.find_resets()
+        except (Exception, _cctally_core.QueryAuthorityViolation) as exc:  # noqa: BLE001
+            self._log_once(exc)
+            return
+        if ran:
+            self._notify()
 
     def _new_evidence(self) -> None:
         self._repeats, self._retry_at = 0, None
@@ -728,6 +768,10 @@ _INSTALLATION_MESSAGES = {
         " status line, or `cctally setup --antigravity-hooks` for the App and IDE."),
     "awaiting_first_reading": "Waiting for the first quota reading.",
 }
+
+#: The installation state while no stats ingest has looked for resets in the
+#: stored readings yet (#1260): any percent shown now could still change.
+RESETS_PENDING = "resets_pending"
 
 _LANE_NAMES = ("input_tokens", "output_tokens", "cache_creation_tokens",
                "cache_read_tokens", "thinking_tokens", "visible_output_tokens")
@@ -1305,8 +1349,16 @@ class _QuotaView:
             if c.lo_ms <= reset_ms <= c.hi_ms]
         return found
 
-    def window(self, ident) -> "tuple[dict, dict, dict | None, list]":
-        """``(window, forecast, milestones, due)`` of one pool and window."""
+    def segment(self, view, segment) -> dict:
+        wire = self.quota.segment_wire(view, segment)
+        return {"index": wire["index"], "count": wire["count"],
+                "opened_by": wire["openedBy"], "start_at": wire["startAt"],
+                "end_at": wire["endAt"], "peak_percent": wire["peakPercent"]}
+
+    def window(self, ident) -> "tuple[dict, dict, dict | None, list, list]":
+        """``(window, forecast, milestones, index, due)`` of one pool and
+        window: ``milestones`` is its current part, ``index`` names every
+        retained one (#1260). Both are for a week only."""
         quota, Q, now = self.quota, self.Q, self.now
         view = quota.identity_status(self.conn, ident, now)
         latest, freshness = view.latest, view.freshness
@@ -1326,6 +1378,10 @@ class _QuotaView:
         ambiguous = component is not None and not component.credible
         shown = dict(self.identity(ident), key=dashboard_resource_key(
             "quota", SOURCE, *ident.identity))
+        # Which part of the window the figures count, when a reset does.
+        shows_cycle = bool(current) and not ambiguous
+        part = ({"segment": self.segment(view.window, view.window.segments[-1])}
+                if view.window is not None and shows_cycle else {})
         window = {
             **shown, "state": state, "reason": reason,
             "freshness": {"state": freshness.state,
@@ -1337,7 +1393,7 @@ class _QuotaView:
             "reading": None if latest is None else {
                 "used_percent": latest.used_percent,
                 "resets_at": None if ambiguous else _iso_z(latest.raw_reset),
-                "captured_at": _iso_z(latest.captured_at)}}
+                "captured_at": _iso_z(latest.captured_at)}, **part}
         forecast, why = quota.identity_forecast(self.conn, view, now)
         if forecast is not None and not current:
             forecast, why = None, "cycle_ended"
@@ -1352,36 +1408,91 @@ class _QuotaView:
                 {name: getattr(forecast, name) for name in (
                     "current_percent", "rate_percent_per_hour", "projected_percent",
                     "remaining_seconds", "sample_count", "sample_span_seconds",
-                    "confidence")}, resets_at=_iso_z(forecast.resets_at))
-        milestones = None
-        if current and not ambiguous and ident.window_minutes == 10080:
-            milestones = self.cycle("milestones", ident, component)
-        return window, forecast_row, milestones, due
+                    "confidence")}, resets_at=_iso_z(forecast.resets_at), **part)
+        milestones, index = None, []
+        if ident.window_minutes == 10080:
+            read = None
+            if shows_cycle:
+                read = view.window or quota.window_view(self.conn, component, now)
+                milestones = self.cycle("milestones", ident, read, read.segments[-1])
+            index = self.milestone_index(ident, read, milestones)
+        return window, forecast_row, milestones, index, due
 
-    def cycle_key(self, resource: str, ident, component) -> str:
+    def parts(self, ident, component, view=None) -> list:
+        """``(key, wire)`` of every part of a weekly window, oldest first. A
+        window without a reset is one part under the key it always had, and
+        its readings are not read for it."""
+        if not (component.resets or component.opened_by or component.ended_by):
+            return [(self.cycle_key("milestones", ident, component), {
+                "index": 0, "count": 1, "opened_by": None,
+                "start_at": _iso_z(component.start), "end_at": _iso_z(component.end),
+                "peak_percent": component.summary.max_percent})]
+        view = view or self.quota.window_view(self.conn, component, self.now)
+        return [(self.cycle_key("milestones", ident, component, one.key),
+                 self.segment(view, one)) for one in view.segments]
+
+    def milestone_index(self, ident, read, current) -> list:
+        """Every retained part of the identity's weeks, oldest first. ``read``
+        is the window that is already read, ``current`` the part shown."""
+        rows = []
+        for component in self.quota.antigravity_components(
+                self.conn, ident.identity, self.now):
+            if not component.credible:
+                continue
+            known = (read if read is not None
+                     and read.component.lo_ms == component.lo_ms else None)
+            for key, wire in self.parts(ident, component, known):
+                rows.append({
+                    **self.identity(ident), "key": key, "segment": wire,
+                    # Two accounts share every identity field while neither
+                    # is named, so the row says whose window it belongs to.
+                    "window_key": dashboard_resource_key("quota", SOURCE, *ident.identity),
+                    "start_at": wire["start_at"], "end_at": wire["end_at"],
+                    "reset_at": _iso_z(component.anchor),
+                    "current": current is not None and current["key"] == key})
+        return rows
+
+    def cycle_key(self, resource: str, ident, component, segment_key: str = "") -> str:
         return dashboard_resource_key(
-            resource, SOURCE, *ident.identity, component.summary.anchor_ms)
+            resource, SOURCE, *ident.identity, component.summary.anchor_ms,
+            *((segment_key,) if segment_key else ()))
 
-    def cycle(self, resource: str, ident, component) -> dict:
-        """One cycle's percent milestones (``quota breakdown``), and its
-        credits when it has any."""
-        cycle = self.quota.as_cycle(self.conn, component, self.now)
-        progress = self.quota.cycle_progress(cycle)
-        return {
-            **self.identity(ident), "key": self.cycle_key(resource, ident, component),
-            "cycle": {"reset_at": _iso_z(cycle.anchor), "nominal_start_at": _iso_z(cycle.start),
-                      "ends_at": _iso_z(cycle.end)},
-            "milestones": tuple(
-                {"percent": crossing.percent,
-                 "captured_at": _iso_z(crossing.reading.captured_at),
-                 "used_percent": crossing.reading.used_percent,
-                 **({"segment": crossing.segment} if progress.credits else {})}
-                for crossing in progress.crossings),
-            **({"credits": tuple(
-                {"credited_at": _iso_z(credit.first.captured_at),
-                 "prior_percent": credit.before.used_percent,
-                 "post_percent": credit.first.used_percent}
-                for credit in progress.credits)} if progress.credits else {})}
+    def cycle(self, resource: str, ident, view, segment=None) -> dict:
+        """The percent milestones of one part of a week, or with no
+        ``segment`` those of a whole 5-hour window, with its credits when it
+        has any (``quota breakdown``)."""
+        component = view.component
+        shown = {
+            **self.identity(ident),
+            "key": self.cycle_key(resource, ident, component,
+                                  "" if segment is None else segment.key),
+            "cycle": {"reset_at": _iso_z(component.anchor),
+                      "nominal_start_at": _iso_z(component.start),
+                      "ends_at": _iso_z(component.end)}}
+        numbered = segment is None and bool(view.credits)
+        shown["milestones"] = tuple(
+            {"percent": crossing.percent,
+             "captured_at": _iso_z(crossing.reading.captured_at),
+             "used_percent": crossing.reading.used_percent,
+             **({"segment": crossing.segment} if numbered else {})}
+            for crossing in view.walk.crossings
+            if segment is None or crossing.segment == segment.index)
+        if segment is not None:
+            return {**shown, "segment": self.segment(view, segment)} if view.has_reset else shown
+        return {**shown, **self.marks(view, self.quota.crossed_seven_day_reset(
+            self.conn, view, self.now))}
+
+    @staticmethod
+    def marks(view, crossed: bool) -> dict:
+        """What a 5-hour window carries only when it applies: its credits,
+        and that the pool's weekly quota started again during it."""
+        credits = () if view is None else view.credits
+        return {**({"credits": tuple(
+            {"credited_at": _iso_z(credit.effective_at),
+             "prior_percent": credit.prior_percent,
+             "post_percent": credit.first_percent}
+            for credit in credits)} if credits else {}),
+            **({"crossed_seven_day_reset": True} if crossed else {})}
 
     def blocks(self) -> dict:
         """The 5-hour cycles, newest first, and those whose resets could not
@@ -1410,24 +1521,35 @@ class _QuotaView:
                 "first_observed_at": quota._wire_text(block.first_at),
                 "last_observed_at": quota._wire_text(block.last_at),
                 "first_percent": block.first_percent,
-                "current_percent": block.current_percent}
+                "current_percent": block.current_percent,
+                **self.marks(block.view, block.crossed_seven_day_reset)}
                 for anchor_ms, ident, block in rows[:HISTORY_LIMIT]),
             "total": len(rows), "withheld": tuple(withheld[:HISTORY_LIMIT])}
+
+
+_NO_QUOTA = {"installation_state": "unreadable", "message": None,
+             "last_reading_at": None, "sets": (), "forecasts": (),
+             "blocks": {"rows": (), "total": 0, "withheld": ()}, "milestones": (),
+             "milestone_index": ()}
 
 
 def _read_quota(ctx: AntigravityReadContext) -> "tuple[dict, bool, bool, list]":
     """``(quota, recorded, applies_5h, due)``."""
     view = _QuotaView(ctx.stats_conn, ctx.now_utc)
     quota, Q = view.quota, view.Q
-    sets, forecasts, milestones, due, captured = [], [], [], [], []
+    if quota.AR.resets_pending(ctx.stats_conn):
+        return ({**_NO_QUOTA, "installation_state": RESETS_PENDING,
+                 "message": quota.PENDING_LINE}, True, False, [])
+    sets, forecasts, milestones, index, due, captured = [], [], [], [], [], []
     fresh = applies_5h = False
     for profile, account in view.population.pairs:
         windows = []
         for ident in quota.quota_identities(
                 view.population, profile=profile, account=account):
-            window, forecast, cycle, changes = view.window(ident)
+            window, forecast, cycle, parts, changes = view.window(ident)
             windows.append(window)
             forecasts.append(forecast)
+            index.extend(parts)
             due.extend(changes)
             if cycle is not None:
                 milestones.append(cycle)
@@ -1450,20 +1572,84 @@ def _read_quota(ctx: AntigravityReadContext) -> "tuple[dict, bool, bool, list]":
         "installation_state": state, "message": _INSTALLATION_MESSAGES.get(state),
         "last_reading_at": max(captured, default=None),
         "sets": tuple(sets), "forecasts": tuple(forecasts), "blocks": view.blocks(),
-        "milestones": tuple(milestones)}, bool(sets), applies_5h, due)
+        "milestones": tuple(milestones), "milestone_index": tuple(index)},
+        bool(sets), applies_5h, due)
 
 
-def antigravity_budget_alert_rows(stats_conn, *, limit: int) -> "tuple[dict, ...]":
+def antigravity_alert_rows(stats_conn, *, limit: int) -> "tuple[dict, ...]":
+    """The newest delivered Antigravity alerts, budget and quota ones joined
+    before the cut, so neither kind displaces a newer row of the other."""
+    import _cctally_antigravity_quota as quota
+    findings = unreadable_alert_times(stats_conn)
+    rows = [*antigravity_budget_alert_rows(stats_conn, limit=limit, findings=findings),
+            *antigravity_quota_alert_rows(
+                stats_conn, limit=limit, findings=findings,
+                accounts=quota._load_registry(stats_conn))]
+    rows.sort(key=lambda row: (alerted_at_order_key(row["alerted_at"]), row["threshold"]),
+              reverse=True)
+    return tuple(rows[:limit])
+
+
+def antigravity_quota_alert_rows(stats_conn, *, limit: int, findings=(),
+                                 accounts) -> "tuple[dict, ...]":
+    """The newest delivered quota alerts (#1260), one per account, pool,
+    window, part of the window and threshold. ``accounts`` is the registry: a
+    row names its account when more than one is recorded. A row states what it
+    counted from when a reset opened its part."""
+    import _cctally_antigravity_quota as quota
+    names = ("source", "source_root_key", "account_key", "logical_limit_key",
+             "observed_slot", "window_minutes", "resets_at_utc", "threshold",
+             "segment_key", "severity", "qualifying_percent", "alerted_at")
+    found = stats_conn.execute(
+        f"SELECT {', '.join(names)} FROM quota_threshold_events"
+        " WHERE source = 'antigravity' AND disposition = 'alerted'"
+        f" AND orphaned_at IS NULL{exclude_unreadable(findings, 'quota_threshold_events')}"
+        f" ORDER BY {alerted_at_order_key_sql()} DESC, threshold DESC LIMIT ?",
+        (limit,)).fetchall()
+    resets: dict = {}
+    rows = []
+    for values in found:
+        row = dict(zip(names, values))
+        ident = (row["source_root_key"], row["account_key"], row["observed_slot"])
+        opened = None
+        if row["segment_key"]:
+            if ident not in resets:
+                resets[ident] = {
+                    one.id: one for one in quota.AR.load_resets(stats_conn, ident)}
+            opened = resets[ident].get(row["segment_key"])
+        identity = quota.terminal_event_id(row)
+        alerted = canonical_alerted_at(row["alerted_at"])
+        key = row["account_key"]
+        rows.append({
+            "id": identity, "key": dashboard_resource_key("alert", SOURCE, identity),
+            "source": SOURCE, "axis": "quota", "pool_id": row["logical_limit_key"],
+            "bucket_id": row["observed_slot"], "window_minutes": row["window_minutes"],
+            "threshold": row["threshold"], "severity": row["severity"],
+            "percent": row["qualifying_percent"],
+            "resets_at": quota._wire_text(row["resets_at_utc"]),
+            "alerted_at": alerted, "created_at": alerted,
+            **({} if opened is None else {"segment": {
+                "opened_by": opened.kind, "start_at": _iso_z(opened.effective_at)}}),
+            # The internal and the public names, as a Codex row has them.
+            **({"account_key": key, "accountKey": key,
+                "accountLabel": accounts.label(key)} if accounts.decorated else {})})
+    return tuple(rows)
+
+
+def antigravity_budget_alert_rows(stats_conn, *, limit: int,
+                                  findings=()) -> "tuple[dict, ...]":
     """The newest delivered Antigravity budget alerts (§6.9): filtered
     before the limit, so no other vendor's row displaces one, and without a
-    threshold that S2 latched as suppressed."""
+    threshold that S2 latched as suppressed or a time that cannot be read
+    (#575)."""
     import _lib_journal
     order = alerted_at_order_key_sql()
+    readable = exclude_unreadable(findings, "budget_milestones")
     rows = []
     for start, period, threshold, budget, spent, percent, alerted in stats_conn.execute(
             "SELECT period_start_at, period, threshold, budget_usd, spent_usd,"
             " consumption_pct, alerted_at FROM budget_milestones"
-            " WHERE vendor = 'antigravity' AND alerted_at IS NOT NULL"
+            f" WHERE vendor = 'antigravity' AND alerted_at IS NOT NULL{readable}"
             f" ORDER BY {order} DESC, threshold DESC LIMIT ?", (limit,)):
         identity = _lib_journal.evt_id("bm", "*", SOURCE, start, period, threshold)
         alerted = canonical_alerted_at(alerted)
@@ -1479,16 +1665,14 @@ def antigravity_budget_alert_rows(stats_conn, *, limit: int) -> "tuple[dict, ...
 def _read_live(ctx: AntigravityReadContext) -> _Live:
     """Read stats.db. A refusal of the whole build (``StatsReadInterrupted``)
     passes through; an index without these tables has recorded nothing."""
-    quota: dict = {"installation_state": "unreadable", "message": None,
-                   "last_reading_at": None, "sets": (), "forecasts": (),
-                   "blocks": {"rows": (), "total": 0, "withheld": ()}, "milestones": ()}
+    quota: dict = dict(_NO_QUOTA)
     failed = False
     recorded = applies_5h = False
     due: list = []
     alerts: tuple = ()
     try:
         quota, recorded, applies_5h, due = _read_quota(ctx)
-        alerts = antigravity_budget_alert_rows(ctx.stats_conn, limit=HISTORY_LIMIT)
+        alerts = antigravity_alert_rows(ctx.stats_conn, limit=HISTORY_LIMIT)
     except sqlite3.Error as exc:
         failed = "no such table" not in str(exc)
         if not failed:
@@ -1616,7 +1800,7 @@ def _capabilities(live: _Live) -> dict:
     quota_state = str(live.quota["installation_state"])
 
     def quota(applies: bool, semantics: str) -> CapabilityRecord:
-        if not live.recorded:
+        if not live.recorded or quota_state == RESETS_PENDING:
             return record("unavailable", quota_state)
         return (record("derived", semantics) if applies
                 else record("not_applicable", "plan-has-no-window"))
@@ -1633,7 +1817,7 @@ def _capabilities(live: _Live) -> dict:
         "forecast": quota(True, "quota-pool-windows"),
         "trend": record("unavailable", "spend-not-attributed-to-quota"),
         "budget": record("supported", "calendar-period"),
-        "alerts": record("supported", "budget-only"),
+        "alerts": record("supported", "budget-and-quota"),
         "diagnosis": record("supported", "calendar-week"),
         "conversations": record("deferred", "not-supported-yet"),
     }
@@ -1869,7 +2053,7 @@ def next_antigravity_build(open_context: "Callable[[], contextlib.AbstractContex
             inputs = antigravity_inputs_key(ctx)
             build = None if last is None else _unchanged(ctx, last, inputs, outcome, worker)
             if build is not None and build is last.build:
-                return build
+                return _tell_worker(build)
             if build is None:
                 build = build_antigravity_state(
                     ctx, worker=worker, held=last.build.held if last else None,
@@ -1881,9 +2065,18 @@ def next_antigravity_build(open_context: "Callable[[], contextlib.AbstractContex
             _LOGGED_FAILURE = None
     except Exception as exc:  # noqa: BLE001 — this source's own failure
         build = _failed_build(ctx, last, exc)
-    active = active_worker()
-    if build.unsettled and active is not None:
+    return _tell_worker(build)
+
+
+def _tell_worker(build: AntigravityBuild) -> AntigravityBuild:
+    """``build`` itself, after the worker heard what it still lacks: also
+    when nothing changed, because the last attempt may have met a lock."""
+    active, data = active_worker(), build.state.data
+    if active is not None and build.unsettled:
         active.note_unsettled()
+    if (active is not None and isinstance(data, Mapping)
+            and data["quota"]["installation_state"] == RESETS_PENDING):
+        active.note_resets_pending()
     return build
 
 
@@ -1944,26 +2137,46 @@ def not_read_refusal():
     return serving.SourceRebuilding((SOURCE,), _warning("antigravity_not_read"))
 
 
+def resets_pending_refusal():
+    """What a request for quota raises while the stored readings were not
+    looked through for resets yet: a request never does that work itself."""
+    import _cctally_antigravity_quota as quota
+    import _cctally_read_model_serving as serving
+    return serving.SourceRebuilding((SOURCE,), SourceDashboardWarning(
+        "antigravity_resets_pending", quota.PENDING_LINE, "quota"))
+
+
 def antigravity_detail(ctx: AntigravityReadContext, resource: str, key: str) -> dict:
     """One row's detail: a ``session``, ``project``, ``block`` or
     ``milestones`` key this source published. Raises ``SourceRebuilding``
-    when no finished read vouches for the store, and ``KeyError`` for a key
-    it does not know."""
+    when no finished read vouches for the store, or its resets were not
+    looked for yet, and ``KeyError`` for a key it does not know."""
     if resource in ("block", "milestones"):
         view = _QuotaView(ctx.stats_conn, ctx.now_utc)
-        minutes = 300 if resource == "block" else 10080
-        for ident in view.quota.quota_identities(view.population):
-            if ident.window_minutes != minutes:
-                continue
-            for component in view.quota.antigravity_components(
-                    ctx.stats_conn, ident.identity, ctx.now_utc):
-                if (component.credible
-                        and view.cycle_key(resource, ident, component) == key):
-                    return {"source": SOURCE, **view.cycle(resource, ident, component)}
-        raise KeyError(key)
+        if view.quota.AR.resets_pending(ctx.stats_conn):
+            raise resets_pending_refusal()
+        return {"source": SOURCE, **_quota_detail(view, resource, key)}
     if resource not in ("session", "project"):
         raise KeyError(resource)
     return _accounting_detail(ctx, resource, key)
+
+
+def _quota_detail(view: _QuotaView, resource: str, key: str) -> dict:
+    quota = view.quota
+    weekly = resource == "milestones"
+    for ident in quota.quota_identities(view.population):
+        if (ident.window_minutes == 10080) != weekly:
+            continue
+        for component in quota.antigravity_components(view.conn, ident.identity, view.now):
+            if not component.credible:
+                continue
+            names = ([name for name, _wire in view.parts(ident, component)]
+                     if weekly else [view.cycle_key(resource, ident, component)])
+            if key in names:
+                read = quota.window_view(view.conn, component, view.now)
+                return view.cycle(resource, ident, read,
+                                  read.segments[names.index(key)] if weekly else None)
+    raise KeyError(key)
 
 
 def _accounting_detail(ctx: AntigravityReadContext, resource: str, key: str) -> dict:

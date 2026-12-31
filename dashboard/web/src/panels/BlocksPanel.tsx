@@ -57,6 +57,9 @@ function openBlockDetail(r: BlockPresentationRow): void {
   }
 }
 
+// #1260 — what `⚡` before an Antigravity window's time says.
+const WEEK_STARTED_AGAIN = 'weekly quota started again during this window';
+
 const PARTIAL_COST = 'cost counted only up to the last usage reading';
 
 // #876 — a retained cost that stops before its window's reset.
@@ -101,6 +104,8 @@ function Row({
   const pool = r.modelPool ?? null;
   const limitAccessibleHint = pooled
     ? `, ${pool} pool${used == null ? '' : `, ${used}`}, cost: ${NOT_ATTRIBUTED.toLowerCase()}`
+      + (r.credited == null ? '' : `, ${r.credited}`)
+      + (r.crossed ? `, ${WEEK_STARTED_AGAIN}` : '')
     : (pool == null
     ? '' : `, ${pool} limit only, not account usage`)
     + (used == null ? '' : `, ${used}`)
@@ -166,7 +171,11 @@ function Row({
           {r.anchor === 'heuristic' && (
             <span className="anchor-marker" aria-label="approximate start">~</span>
           )}
-          <span className="blocks-time">{r.label}{' '}<ZoneTag tz={zone} /></span>
+          <span className="blocks-time">
+            {r.crossed && <span title={`The ${WEEK_STARTED_AGAIN}`}>⚡ </span>}
+            {r.label}{' '}<ZoneTag tz={zone} />
+          </span>
+          {r.credited != null && <span className="credit-chip">⚡ {r.credited}</span>}
           {r.is_active && <span className="pill-active">Active</span>}
         </span>
         {used != null && <span className="blocks-used">{used}</span>}

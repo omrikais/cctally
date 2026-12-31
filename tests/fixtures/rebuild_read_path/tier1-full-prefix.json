@@ -3083,6 +3083,8 @@
     "antigravity_quota_intervals": 0,
     "antigravity_quota_pairs": 0,
     "antigravity_quota_readings": 0,
+    "antigravity_quota_reset_corrections": 0,
+    "antigravity_quota_resets": 0,
     "budget_milestones": 0,
     "five_hour_block_models": 13,
     "five_hour_block_projects": 13,
@@ -3132,6 +3134,8 @@
     "antigravity_quota_intervals": [],
     "antigravity_quota_pairs": [],
     "antigravity_quota_readings": [],
+    "antigravity_quota_reset_corrections": [],
+    "antigravity_quota_resets": [],
     "budget_milestones": [],
     "five_hour_block_models": [
       {

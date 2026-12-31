@@ -17,6 +17,7 @@ import ast
 import dataclasses
 import datetime as dt
 import hashlib
+import heapq
 import importlib
 import importlib.util
 import json
@@ -92,8 +93,10 @@ def make_store(path: Path, generations, steps=(), *, schema=None, user_version=1
         db.executescript(schema or B.CONVERSATION_SCHEMA)
         for idx, blob in generations:
             db.execute("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)", (idx, blob))
-        for idx, meta in steps:
+        for idx, meta, *kind in steps:      # ``kind``: an optional ``step_type``
             db.execute("INSERT INTO steps (idx, metadata) VALUES (?, ?)", (idx, meta))
+            if kind:
+                db.execute("UPDATE steps SET step_type = ? WHERE idx = ?", (*kind, idx))
         if trajectory and schema is None:
             db.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)",
                        (B.trajectory_metadata(B.WORKSPACE),))
@@ -2274,6 +2277,215 @@ def test_independent_root_reusing_both_ids_stays_separate(world):
     assert calls == ["same"] and len(selection.lineage_keys) == 1
 
 
+# ── #1261: the model of a call known only from step records ───────────────
+
+NEON, OTHER_MODEL = "gemini-4-neon", "gemini-4-helium"
+#: Invented counts in the shape of a compaction call: a large cached read
+#: beside the input, and the thinking inside the output.
+COMPACTION_TOKENS = (12_000, 6_000, None, 500_000, 100, 5_900)
+UPGRADE_065 = "065_antigravity_step_call_models"
+
+
+def _ordinary(rid, number, name, idx, retries=()):
+    """A generation of ``name`` with its own usage under ``number``."""
+    return idx, gen_blob(primary=B.usage(rid, model_id=number,
+                                         tokens=(1000, 10, None, 200, 4, 6)),
+                         retries=retries, model=name, model_id=number,
+                         stamp=ts(B.BASE_TIME + idx))
+
+
+def _compaction(rid="c", number=1532, idx=478, kind=23):
+    """A step that is the only record of its call: a number and no name."""
+    return idx, step_meta(ts(B.BASE_TIME + idx), B.usage(
+        rid, model_id=number, tokens=COMPACTION_TOKENS)), kind
+
+
+def _put(profile: Path, **stores) -> None:
+    """Write each ``<role>=(generations, steps)`` store of ``profile`` whole;
+    ``<role>__<n>`` names another conversation than 91."""
+    for key, (generations, steps) in stores.items():
+        role, _sep, n = key.partition("__")
+        path = (profile / {"app": "antigravity", "cli": "antigravity-cli"}[role]
+                / "conversations" / f"{B.native_id(int(n or 91))}.db")
+        path.unlink(missing_ok=True)
+        make_store(path, generations, steps)
+
+
+def _upgraded_rows_agree(world) -> None:
+    """The released version stored no name for a step call: from such rows the
+    upgrade alone, before any sync, gives the rows that the sync gave."""
+    db = sys.modules["_cctally_db"]
+    synced = world.attempts()
+    with closing(_cache(world)) as conn:
+        conn.execute("UPDATE antigravity_attempts SET model = NULL WHERE origin = 'step'")
+        conn.commit()
+        next(m.handler for m in db._CACHE_MIGRATIONS if m.name == UPGRADE_065)(conn)
+    assert world.attempts() == synced
+
+
+_G1 = _ordinary("g1", 1532, NEON, 472)
+_NAMED, _UNNAMED = {"c": (NEON, "step", 0)}, {"c": (None, "step", 0)}
+#: name -> the stores written before each sync, and ``{response ID: (model,
+#: origin, conflict)}`` after it.
+_STEP_CALL_CASES = {
+    "same-store": [(dict(app=([_G1], [_compaction()])), _NAMED)],
+    "call-before-evidence": [(dict(app=([], [_compaction()])), _UNNAMED),
+                             (dict(cli=([_G1], [])), _NAMED)],
+    "evidence-before-call": [(dict(app=([_G1], [])), {}),
+                             (dict(cli=([], [_compaction(kind=15)])), _NAMED)],
+    "each-number-its-own-name": [
+        (dict(app=([_G1, _ordinary("g2", 1533, OTHER_MODEL, 473)],
+                   [_compaction(), _compaction("d", 1533, 479)])),
+         {"c": (NEON, "step", 0), "d": (OTHER_MODEL, "step", 0)})],
+    "unseen-number": [(dict(app=([_G1], [_compaction(number=1777)])), _UNNAMED)],
+    "named-only-by-another-conversation": [
+        (dict(app=([], [_compaction()]), app__92=([_G1], [])), _UNNAMED)],
+    "named-only-by-a-retry": [
+        (dict(app=([_ordinary("g1", 940, NEON, 472, [B.usage("r", model_id=1532)])],
+                   [_compaction()])), _UNNAMED)],
+    "named-only-by-a-record-outside-any-call": [
+        (dict(app=([_ordinary(None, 1532, NEON, 472)], [_compaction()])), _UNNAMED)],
+    "another-call-contradicts": [
+        (dict(app=([_G1], [_compaction()])), _NAMED),
+        (dict(cli=([_ordinary("g2", 1532, OTHER_MODEL, 473)], [])), _UNNAMED)],
+    "a-retry-contradicts": [
+        (dict(app=([_G1], [_compaction()])), _NAMED),
+        (dict(app=([_G1, _ordinary("g2", 1533, OTHER_MODEL, 473,
+                                   [B.usage("r", model_id=1532)])],
+                   [_compaction()])), _UNNAMED)],
+    # Every call of the second image is settled, so none of them is reduced.
+    "a-record-outside-any-call-contradicts": [
+        (dict(app=([_G1], [_compaction()])), _NAMED),
+        (dict(app=([_G1, _ordinary(None, 1532, OTHER_MODEL, 473)],
+                   [_compaction()])), _UNNAMED)],
+    "two-numbers-in-the-call": [
+        (dict(app=([_G1, _ordinary("g2", 1533, NEON, 473)],
+                   [_compaction(), _compaction(number=1533, idx=479)])),
+         {"c": (None, "step", 1)})],
+    "own-generation-arrives": [
+        (dict(app=([_G1], [_compaction()])), _NAMED),
+        (dict(app=([_G1, (478, gen_blob(primary=B.usage(
+            "c", model_id=1532, tokens=COMPACTION_TOKENS), model=OTHER_MODEL,
+            model_id=1532))], [_compaction()])),
+         {"c": (OTHER_MODEL, "generation", 0)})],
+}
+
+
+@pytest.mark.parametrize("case", sorted(_STEP_CALL_CASES))
+def test_step_call_takes_the_name_of_its_number(world, case):
+    """Detects a compaction call left out of Cost and Total Tokens although
+    its conversation names its model, and a call priced as a model that the
+    evidence does not name or no longer names: checked after every sync, and
+    again for a call that an older version stored without a name (#1261)."""
+    profile = world.tmp / "p/.gemini"
+    for stores, expected in _STEP_CALL_CASES[case]:
+        _put(profile, **stores)
+        assert world.sync(world.discover(home=profile.parent)).state == "complete"
+        rows = {r[1]: (r[4], r[14], r[15]) for r in world.attempts()}
+        assert {rid: rows[rid] for rid in expected} == expected
+    _upgraded_rows_agree(world)
+
+
+@pytest.mark.parametrize("case", [
+    "independent-folders", "returned-old-source-first", "returned-new-source-first",
+    "returned-source-adds-a-second-name"])
+def test_step_call_name_stays_inside_its_lineage(world, case):
+    """Detects a wrong price taken from another history: two folders that
+    share the conversation and response IDs change each other's model, or a
+    profile that returned to its old path names a call from one of its two
+    numbers, because the record with the other number belongs to the earlier
+    history. Also detects a stale name in the earlier history after its own
+    source gained a second name, and a returned profile whose new
+    conversations never get a name (#1261)."""
+    def models():
+        return {r[-1]: r[4] for r in world.attempts() if r[1] == "c"}
+
+    if case == "independent-folders":
+        first, second = world.tmp / "i1/.gemini", world.tmp / "i2/.gemini"
+        _put(first, cli=([_G1], [_compaction()]))
+        _put(second, cli=([], [_compaction()]))
+        both = world.discover(first / "antigravity-cli", second / "antigravity-cli")
+        assert world.sync(both).state == "complete"
+        one, two = _active_lineage(world, first), _active_lineage(world, second)
+        assert models() == {one: NEON, two: None}
+        _put(second, cli=([_ordinary("g1", 1532, OTHER_MODEL, 472)], [_compaction()]))
+        assert world.sync(both).state == "complete"
+        assert models() == {one: NEON, two: OTHER_MODEL}
+        _upgraded_rows_agree(world)
+        return
+
+    home, moved = world.tmp / "p/.gemini", world.tmp / "q/.gemini"
+    reused = dict(app=([_G1], [_compaction()]))
+    fresh = dict(cli=([_ordinary("g2", 1533, OTHER_MODEL, 473)],
+                      [_compaction(number=1533)]))
+    _put(home, **reused)
+    world.sync(world.discover(home=home.parent))
+    earlier = _active_lineage(world, home)
+    moved.parent.mkdir()
+    os.rename(home, moved)
+    world.sync(world.discover(home=moved.parent))
+    assert _active_lineage(world, moved) == earlier, "validity: the move was bound"
+    stages = {
+        "returned-old-source-first": [(reused, NEON), (fresh, NEON)],
+        "returned-new-source-first": [(fresh, NEON), (reused, NEON)],
+        "returned-source-adds-a-second-name": [
+            (reused, NEON),
+            (dict(app=([_G1, _ordinary(None, 1532, OTHER_MODEL, 473)],
+                       [_compaction()])), None)],
+    }[case]
+    _put(home, app__92=([_G1], [_compaction("new")]))
+    for stores, kept in stages:
+        _put(home, **stores)
+        assert world.sync(world.discover(home=home.parent)).state == "complete"
+        returned = _active_lineage(world, home)
+        assert returned != earlier, "validity: the return starts a new history"
+        assert models() == {earlier: kept, returned: None}
+        assert [r[4] for r in world.attempts() if r[1] == "new"] == [NEON]
+        _upgraded_rows_agree(world)
+
+
+def test_another_copy_of_a_named_call_rewrites_nothing(world, monkeypatch):
+    """Detects a compaction call that is written and priced again for every
+    further copy of it, and a finished total that then counts as unfinished,
+    because the reduction dropped the name before the rule gave it back
+    (#1261)."""
+    import _cctally_antigravity_ingest as ingest
+    profile, copy = world.tmp / "p/.gemini", ([_G1], [_compaction()])
+    _put(profile, cli=copy)
+    assert world.sync(world.discover(home=profile.parent)).state == "complete"
+    before, effects, real = world.attempts(), {}, ingest._recompute_attempt
+
+    def spy(walk, txn, lineage, native, response_id, new_ids):
+        effects[response_id] = real(walk, txn, lineage, native, response_id, new_ids)
+        return effects[response_id]
+    monkeypatch.setattr(ingest, "_recompute_attempt", spy)
+    _put(profile, app=copy)
+    assert world.sync(world.discover(home=profile.parent)).state == "complete"
+    assert effects == {"c": None, "g1": None}
+    assert world.attempts() == before and before[0][4] == before[1][4] == NEON
+
+
+@pytest.mark.parametrize("number, named", [(1532, True), (1777, False)])
+def test_report_counts_a_named_compaction_call(world, monkeypatch, capsys, number, named):
+    """Detects a day that stays incomplete, or that misses the compaction
+    call's $0.20 and half a million tokens, although the conversation names
+    its model, and a day called complete while a call has no model (#1261).
+    The expected cost is the dated Neon card by hand, in nano-USD."""
+    root = world.tmp / "p/.gemini/antigravity"
+    _put(root.parent, app=([_G1], [_compaction(number=number)]))
+    monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", str(root))
+    assert world.ns["main"](["antigravity", "daily", "--json", "--tz", "utc"]) == 0
+    totals = json.loads(capsys.readouterr().out)["totals"]
+    ordinary = 1000 * 3_000 + 10 * 15_000 + 200 * 150
+    compaction = 12_000 * 3_000 + 6_000 * 15_000 + 500_000 * 150
+    assert compaction == 201_000_000
+    assert totals["calls"] == 2
+    assert round(totals["costUSD"] * 1e9) == ordinary + named * compaction
+    assert totals["totalTokens"] == 1_210 + named * 518_000
+    assert (totals["costComplete"], totals["totalTokensComplete"]) == (named, named)
+    assert totals["unpricedByReason"] == ({} if named else {"unresolved_model": 1})
+
+
 # ══ #1145 S2: the status-line receiver contract (T1 kernels, T3 receiver) ══
 #
 # One node, parametrized by case (spec §8 *F17 receiver* and its revision-3
@@ -4182,7 +4394,7 @@ def _agw_case_same_segment_batches_settle_first_receipt_of_second(world, monkeyp
     real = mod.settle_quota
 
     def recording(conn, data_dir, candidates, *, now):
-        calls.append(list(candidates))
+        calls.append([record.receipt_id for record in candidates])
         return real(conn, data_dir, candidates, now=now)
 
     monkeypatch.setattr(mod, "settle_quota", recording)
@@ -4568,6 +4780,13 @@ class _AgcStore:
         self.conn.commit()
         return obs["payload"]
 
+    def evaluate(self):
+        """Look for resets in everything folded, as one cycle would."""
+        import _cctally_antigravity_resets as AR
+        self.conn.execute("BEGIN IMMEDIATE")
+        AR.evaluate_all(self.jr.IngestContext(conn=self.conn, batch=[]))
+        self.conn.commit()
+
     def close(self):
         self.conn.close()
 
@@ -4578,135 +4797,1733 @@ def _agc_profile(n):
     return root, Q.profile_key(root)
 
 
-# ── #1253: credits inside a cycle ─────────────────────────────────────────
+# ── #1253, #1260: resets, and what the readings between them mean ─────────
 
-#: Name, readings ``(minute, used[, reset minute])``, crossings ``(percent,
-#: segment, minute)`` and credits ``(used before, first used, minute)``.
-_AGC_HIGH_35 = [(0, 3.5), (10, 0.0), (20, 0.1), (30, 0.2)]
+def agr_readings(rows, reset=10080):
+    """Readings of one window from ``(minute, used[, reset minute])``."""
+    from types import SimpleNamespace
+
+    def at(minute):
+        return AGC_T0 + dt.timedelta(minutes=minute)
+    return tuple(SimpleNamespace(
+        receipt_id=f"r{n:02d}", captured_at=at(row[0]), used_percent=row[1],
+        raw_reset=at(row[2] if len(row) > 2 else reset))
+        for n, row in enumerate(rows))
+
+
+def agr_minute(when):
+    return None if when is None else (when - AGC_T0) // dt.timedelta(minutes=1)
+
+
+def agr_reset(found, *, ident=None, **changes):
+    """The stored form of a detector's result."""
+    import _lib_antigravity_resets as R
+    confirming = found.confirming
+    return dataclasses.replace(R.Reset(
+        id=ident or "aqr:" + found.first.receipt_id, kind=found.kind,
+        effective_at=found.first.captured_at, resets_at=found.first.raw_reset,
+        previous_resets_at=found.previous_reset,
+        prior_receipt_id=found.prior.receipt_id, prior_at=found.prior.captured_at,
+        prior_percent=found.prior.used_percent, high_percent=found.high_percent,
+        first_receipt_id=found.first.receipt_id, first_percent=found.first.used_percent,
+        confirming_receipt_id=confirming.receipt_id, confirmed_at=confirming.captured_at,
+        found=("s", 0)), **changes)
+
+
+def agr_in_place(window_minutes: int, readings, resets, removed):
+    """The next reset inside one window, over its readings so far."""
+    import _lib_antigravity_resets as R
+    resets = tuple(resets)
+    start = 0
+    if resets:
+        boundary = R._boundary(resets[-1])
+        start = next((i for i, r in enumerate(readings) if R._key(r) >= boundary),
+                     len(readings))
+    detector = R.InPlaceDetector(window_minutes, readings[:start], resets, removed)
+    for reading in readings[start:]:
+        found = detector.feed(reading)
+        if found is not None:
+            return found
+    return None
+
+
+def agr_moved(earlier, later, window_minutes: int, *, resets=(), opened_by=None):
+    """The move from the window of ``earlier`` to that of ``later``, over
+    their readings so far."""
+    import _lib_antigravity_resets as R
+    if not earlier or not later or not R.too_near(
+            earlier[0].raw_reset, later[0].raw_reset, window_minutes):
+        return None
+    first = later[0]
+    before = [r for r in earlier if R._key(r) < R._key(first)]
+    detector = R.MovedDetector(before, first, resets, opened_by)
+    if not detector.possible:
+        return None
+    rest = ((R._key(r), False, r) for r in earlier[len(before):])
+    for _k, is_later, reading in heapq.merge(
+            rest, ((R._key(r), True, r) for r in later[1:]), key=lambda row: row[0]):
+        found = detector.feed(reading, is_later)
+        if found is not None:
+            return found
+    return None
+
+
+def agr_detected(minutes, readings, removed=()):
+    """Every reset the readings of one window prove, in order."""
+    import _lib_antigravity_resets as R
+    resets = []
+    while True:
+        found = agr_in_place(minutes, readings, resets, removed)
+        if found is None:
+            return resets
+        resets.append(agr_reset(found))
+
+
+def agr_reset_row(reset):
+    return (reset.kind, agr_minute(reset.effective_at), reset.prior_percent,
+            reset.high_percent, reset.first_percent, agr_minute(reset.confirmed_at))
+
+
+#: Name, readings ``(minute, used[, reset minute])``, resets ``(kind,
+#: effective, prior, high, first, confirmed)``, crossings ``(percent,
+#: segment, minute)`` and the current value ``(minute, used)``. A name that
+#: starts with "5-hour" is a 5-hour window.
+_AGC_HIGH_35 = [(0, 3.5), (5, 3.0), (10, 0.0), (20, 0.1), (30, 0.2)]
+_AGC_HIGH_35_RESET = ("zero", 10, 3.0, 3.5, 0.0, 30)
 _AGC_HIGH_35_CROSSED = [(1, 0, 0), (2, 0, 0), (3, 0, 0)]
-_AGC_HIGH_24 = [(0, 2.4), (10, 0.0), (20, 0.02), (30, 0.04)]
-_AGC_HIGH_15 = [(0, 1.5), (10, 0.0), (20, 0.1), (30, 0.2)]
+_AGC_HIGH_24 = [(0, 2.4), (5, 2.3), (10, 0.0), (20, 0.02), (30, 0.04)]
+_AGC_HIGH_24_RESET = ("zero", 10, 2.3, 2.4, 0.0, 30)
+_AGC_HIGH_15 = [(0, 1.5), (5, 1.4), (10, 0.0), (20, 0.1), (30, 0.2)]
+_AGC_HIGH_15_RESET = ("zero", 10, 1.4, 1.5, 0.0, 30)
+
+
+def _agr_climb(low, high, segment, minute):
+    return [(percent, segment, minute) for percent in range(low, high + 1)]
+
+
 _AGC_PROGRESS_CASES = [
     ("the incident as stored",
      [(0, 1.062), (37, .8287), (65, .0002), (70, .0016), (600, .3452), (610, .0145),
       (900, .8451), (1400, 1.1147)],
-     [(1, 0, 0), (1, 1, 1400)], [(.8287, .0002, 65)]),
+     [("zero", 65, .8287, 1.062, .0002, 600)], [(1, 0, 0), (1, 1, 1400)], (1400, 1.1147)),
     ("the incident with its full readings",
      [(0, 1.062), (37, .8287), (58, 0.0), (65, .0002), (66, 0.0), (70, .0016), (75, 0.0),
       (600, .3452), (610, .0145), (900, .8451), (1400, 1.1147)],
-     [(1, 0, 0), (1, 1, 1400)], [(.8287, 0.0, 58)]),
+     [("zero", 58, .8287, 1.062, 0.0, 75)], [(1, 0, 0), (1, 1, 1400)], (1400, 1.1147)),
     ("single lagging readings",
      [(0, 1.055), (1, .101), (2, 1.055), (3, .196), (4, .2), (5, 1.082)],
-     [(1, 0, 0)], []),
+     [], [(1, 0, 0)], (5, 1.082)),
     ("a lagging view for 55 minutes",
      [(0, 1.521)] + [(5 * k, 1.141) for k in range(1, 12)] + [(60, 1.53)],
-     [(1, 0, 0)], []),
+     [], [(1, 0, 0)], (60, 1.53)),
     ("a fall that recovers",
      [(0, 1.6), (1, .7), (2, .1), (12, .2), (13, .7), (18, .3)],
-     [(1, 0, 0)], []),
-    ("the 5-hour meter's usual first step beside an empty view",
-     [(0, 1.0003), (1, 0.0), (8, .05), (17, .12), (60, 1.01)], [(1, 0, 0)], []),
-    ("two low readings", [(0, 1.5), (10, 0.0), (40, 0.1)], [(1, 0, 0)], []),
+     [], [(1, 0, 0)], (18, .3)),
+    ("5-hour meter's usual first step beside an empty view",
+     [(0, 1.0003), (1, 0.0), (8, .05), (17, .12), (60, 1.01)], [], [(1, 0, 0)], (60, 1.01)),
+    ("two low readings", [(0, 1.5), (5, 1.4), (10, 0.0), (40, 0.1)],
+     [], [(1, 0, 0)], (40, .1)),
     ("low readings within 14 minutes",
-     [(0, 1.5), (10, 0.0), (17, 0.1), (24, 0.1)], [(1, 0, 0)], []),
+     [(0, 1.5), (5, 1.4), (10, 0.0), (17, 0.1), (24, 0.1)], [], [(1, 0, 0)], (24, .1)),
     ("low readings at one capture time",
-     [(0, 1.5), (10, 0.0), (10, 0.1), (30, 0.1)], [(1, 0, 0)], []),
+     [(0, 1.5), (5, 1.4), (10, 0.0), (10, 0.1), (30, 0.1)], [], [(1, 0, 0)], (30, .1)),
     ("low readings past their own reset",
-     [(0, 1.2, 30), (10, .1, 30), (20, .1, 30), (30, .1, 30), (31, 2.2, 35)],
-     [(1, 0, 0), (2, 0, 31)], []),
-    ("one stale replay after a credit",
+     [(0, 1.2, 30), (5, 1.15, 30), (10, .1, 30), (20, .1, 30), (30, .1, 30), (31, 2.2, 35)],
+     [], [(1, 0, 0), (2, 0, 31)], (31, 2.2)),
+    ("one stale replay after a reset",
      _AGC_HIGH_35 + [(40, 1.10), (50, 1.12), (60, .80), (61, 3.5), (62, .09), (70, .95),
                      (78, .96)],
-     _AGC_HIGH_35_CROSSED + [(1, 1, 40)], [(3.5, 0.0, 10)]),
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED + [(1, 1, 40)], (78, .96)),
     ("a reading above the old high keeps the earlier opening",
      _AGC_HIGH_24 + [(40, 1.2), (50, 3.1)],
-     [(1, 0, 0), (2, 0, 0), (1, 1, 40), (2, 1, 50), (3, 1, 50)], [(2.4, 0.0, 10)]),
+     [_AGC_HIGH_24_RESET],
+     [(1, 0, 0), (2, 0, 0), (1, 1, 40), (2, 1, 50), (3, 1, 50)], (50, 3.1)),
     ("a dropped opening crosses at a new reading",
      _AGC_HIGH_35 + [(40, 2.9), (50, 1.1), (60, 2.1), (70, 2.2)],
-     _AGC_HIGH_35_CROSSED + [(1, 1, 40), (2, 1, 60)], [(3.5, 0.0, 10)]),
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED + [(1, 1, 50), (2, 1, 60)], (70, 2.2)),
     ("one value repeated for 20 minutes",
      _AGC_HIGH_15 + [(40, 1.2), (50, 1.2), (60, 1.2)],
-     [(1, 0, 0), (1, 1, 40)], [(1.5, 0.0, 10)]),
+     [_AGC_HIGH_15_RESET], [(1, 0, 0), (1, 1, 40)], (60, 1.2)),
     ("one value repeated for 10 minutes",
-     _AGC_HIGH_15 + [(40, 1.2), (45, 1.2), (50, 1.2)], [(1, 0, 0)], [(1.5, 0.0, 10)]),
+     _AGC_HIGH_15 + [(40, 1.2), (45, 1.2), (50, 1.2)],
+     [_AGC_HIGH_15_RESET], [(1, 0, 0)], (30, .2)),
     ("a percent accepted while the next one opens",
      _AGC_HIGH_24 + [(40, 1.98), (50, 2.02), (60, 0.0), (70, .01), (80, .02), (90, 2.5)],
-     [(1, 0, 0), (2, 0, 0), (1, 1, 40), (1, 2, 90), (2, 2, 90)],
-     [(2.4, 0.0, 10), (1.98, 0.0, 60)]),
+     [_AGC_HIGH_24_RESET],
+     [(1, 0, 0), (2, 0, 0), (1, 1, 40), (2, 1, 90)], (90, 2.5)),
     ("several readings at one capture time",
      _AGC_HIGH_35 + [(40, 2.40), (40, 1.10), (40, 2.20), (41, 2.40), (42, .5),
                      (43, 1.3), (44, 1.4)],
-     _AGC_HIGH_35_CROSSED + [(1, 1, 43)], [(3.5, 0.0, 10)]),
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED + [(1, 1, 43)], (44, 1.4)),
     ("a high reading at its own reset",
-     [(60, 1.2, 60), (61, .1, 70), (69, .1, 80), (76, .1, 80)], [(1, 0, 60)], []),
-    ("two credits",
+     [(60, 1.2, 60), (61, .1, 70), (69, .1, 80), (76, .1, 80)], [], [(1, 0, 60)], (76, .1)),
+    ("two falls 40 minutes apart",
      _AGC_HIGH_35 + [(40, 4.0), (50, 0.0), (60, 0.0), (70, 0.0), (80, 4.5)],
-     _AGC_HIGH_35_CROSSED + [(1, 1, 40), (2, 1, 40), (3, 1, 40), (4, 1, 40), (1, 2, 80),
-                         (2, 2, 80), (3, 2, 80), (4, 2, 80)],
-     [(3.5, 0.0, 10), (4.0, 0.0, 50)]),
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED + _agr_climb(1, 4, 1, 40), (80, 4.5)),
+    ("two resets",
+     _AGC_HIGH_35 + [(135, 4.0), (140, 3.8), (150, 0.0), (160, 0.0), (170, 0.0), (180, 4.5)],
+     [_AGC_HIGH_35_RESET, ("zero", 150, 3.8, 4.0, 0.0, 170)],
+     _AGC_HIGH_35_CROSSED + _agr_climb(1, 4, 1, 135) + _agr_climb(1, 4, 2, 180), (180, 4.5)),
+    ("no second level before the fall",
+     [_AGC_HIGH_35[0], *_AGC_HIGH_35[2:]], [], _AGC_HIGH_35_CROSSED, (30, .2)),
+    ("a fall of 1.05 points", [(0, 1.50), (5, 1.45), (10, .45), (20, .46), (30, .47)],
+     [("zero", 10, 1.45, 1.50, .45, 30)], [(1, 0, 0)], (30, .47)),
+    ("a fall of 1.04 points", [(0, 1.50), (5, 1.45), (10, .46), (20, .47), (30, .48)],
+     [], [(1, 0, 0)], (30, .48)),
+    ("a weekly fall of 25 points", [(0, 60), (5, 59), (10, 34.0), (20, 34.1), (30, 34.2)],
+     [("partial", 10, 59, 60, 34.0, 30)], _agr_climb(1, 60, 0, 0), (30, 34.2)),
+    ("a weekly fall of 24.9 points", [(0, 60), (5, 59), (10, 34.1), (20, 34.2), (30, 34.3)],
+     [], _agr_climb(1, 60, 0, 0), (30, 34.3)),
+    ("5-hour fall of 5 points", [(0, 20), (5, 19), (10, 14.0), (20, 14.1), (30, 14.2)],
+     [("partial", 10, 19, 20, 14.0, 30)], _agr_climb(1, 20, 0, 0), (30, 14.2)),
+    ("5-hour fall of 4.9 points", [(0, 20), (5, 19), (10, 14.1), (20, 14.2), (30, 14.3)],
+     [], _agr_climb(1, 20, 0, 0), (30, 14.3)),
+    ("a climb to halfway", [(0, 60), (5, 59), (10, 20), (15, 39.5), (25, 39.4)],
+     [("partial", 10, 59, 60, 20, 25)],
+     _agr_climb(1, 60, 0, 0) + _agr_climb(21, 39, 1, 15), None),
+    ("a climb past halfway",
+     [(0, 60), (5, 59), (10, 20), (15, 40), (20, 20.5), (30, 20.6), (40, 20.7)],
+     [], _agr_climb(1, 60, 0, 0), (40, 20.7)),
+    ("three captures over 15 minutes",
+     [(0, 3.5), (5, 3.0), (10, 0.0), (17, .1), (25, .2)],
+     [("zero", 10, 3.0, 3.5, 0.0, 25)], _AGC_HIGH_35_CROSSED, (25, .2)),
+    ("new use after a reset", _AGC_HIGH_35 + [(40, 8.0), (50, 8.1), (60, 8.2)],
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED + _agr_climb(1, 8, 1, 60), (60, 8.2)),
+    ("an old value after a reset", _AGC_HIGH_35 + [(40, 3.4), (50, .3), (60, .4)],
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED, (60, .4)),
+    ("a later value supports the one before it",
+     [(0, 90), (1, 89), (2, 20), (9, 20), (17, 20), (18, 21), (19, 22), (20, 23)],
+     [("partial", 2, 89, 90, 20, 17)],
+     _agr_climb(1, 90, 0, 0) + [(21, 1, 18), (22, 1, 19)], (19, 22)),
+    ("5-hour small return",
+     [(0, 96), (5, 95), (10, 86), (20, 86.1), (30, 86.2), (40, 90), (50, 90.1)],
+     [("partial", 10, 95, 96, 86, 30)],
+     _agr_climb(1, 96, 0, 0) + _agr_climb(87, 90, 1, 40), (50, 90.1)),
+    ("a second fall 80 minutes after the first",
+     _AGC_HIGH_35 + [(60, 4.0), (70, 4.5), (80, 3.9), (90, 0), (100, .1), (110, .2)],
+     [_AGC_HIGH_35_RESET], _AGC_HIGH_35_CROSSED + _agr_climb(1, 4, 1, 60), (110, .2)),
+    ("a second fall 135 minutes after the first",
+     _AGC_HIGH_35 + [(60, 4.0), (70, 4.5), (135, 4.6), (140, 4.5), (145, 0), (155, .1),
+                     (165, .2)],
+     [_AGC_HIGH_35_RESET, ("zero", 145, 4.5, 4.6, 0, 165)],
+     _AGC_HIGH_35_CROSSED + _agr_climb(1, 4, 1, 60), (165, .2)),
 ]
 
 
-@pytest.mark.parametrize("readings, crossings, credits",
-                         [case[1:] for case in _AGC_PROGRESS_CASES],
+@pytest.mark.parametrize("name, rows, resets, crossings, current", _AGC_PROGRESS_CASES,
                          ids=[case[0] for case in _AGC_PROGRESS_CASES])
-def test_antigravity_cycle_progress(readings, crossings, credits):
-    """Detects a credit shown where the meter only lagged, one that is
-    missed, a percent shown twice or at the wrong reading after a credit, and
-    an earlier view that a later reading changes (#1253)."""
-    import _cctally_antigravity_quota as AQ
+def test_antigravity_resets_and_walk(name, rows, resets, crossings, current):
+    """Detects a reset shown where the meter only lagged, one that is missed,
+    a percent shown twice or at the wrong reading after a reset, an old value
+    shown as the current percent, and an earlier view that a later reading
+    changes (#1253, #1260)."""
+    import _lib_antigravity_resets as R
+    readings = agr_readings(rows)
+    minutes = 300 if name.startswith("5-hour") else 10080
 
-    def at(minute):
-        return AGC_T0 + dt.timedelta(minutes=minute)
+    def crossed(walk):
+        return [(c.percent, c.segment, agr_minute(c.reading.captured_at))
+                for c in walk.crossings]
 
-    def minute(reading):
-        return (reading.captured_at - AGC_T0) // dt.timedelta(minutes=1)
+    final = agr_detected(minutes, readings)
+    last = R.walk(readings, final)
+    assert [agr_reset_row(r) for r in final] == resets
+    assert crossed(last) == crossings
+    if current is not None:
+        assert (agr_minute(last.current.captured_at), last.current.used_percent) == current
+    assert (last.waiting is None) == (last.current is readings[-1])
+    detector = R.InPlaceDetector(minutes, (), (), ())
+    fed = None
+    for count, reading in enumerate(readings, 1):
+        prefix = readings[:count]
+        known = agr_detected(minutes, prefix)
+        assert known == final[:len(known)], count
+        if fed is None:  # one reading at a time finds the first one at the same place
+            fed = detector.feed(reading)
+            assert (fed is not None) == bool(known), count
+        walk = R.walk(prefix, known)
+        captured = {r.receipt_id for r in prefix}
+        assert [(c.percent, c.segment, c.support.receipt_id) for c in walk.crossings] == [
+            (c.percent, c.segment, c.support.receipt_id) for c in last.crossings
+            if c.support.receipt_id in captured and c.segment <= len(known)], count
 
-    rows = tuple(AQ.AntigravityReading(
-        f"r{n:02d}", at(row[0]), row[1], at(row[2] if len(row) > 2 else 10080))
-        for n, row in enumerate(readings))
 
-    def progress(count):
-        resets = sorted({row.raw_reset for row in rows[:count]})
-        found = AQ.cycle_progress(AQ.AntigravityCycle(
-            identity=("p", "a", "gemini-weekly"), window_minutes=10080,
-            anchor=rows[0].raw_reset, end=resets[-1], members=tuple(resets),
-            credible=True, reason=None, readings=rows[:count]))
-        assert [credit.segment for credit in found.credits] == list(
-            range(1, len(found.credits) + 1))
-        return ([(c.percent, c.segment, minute(c.reading)) for c in found.crossings],
-                [(c.before.used_percent, c.first.used_percent, minute(c.first))
-                 for c in found.credits])
+def test_antigravity_current_value_after_a_reset():
+    """Detects the value from before a reset shown as the current percent,
+    and new use hidden for longer than it takes to tell it from one (#1260)."""
+    import _lib_antigravity_resets as R
 
-    assert progress(len(rows)) == (crossings, credits)
-    for count in range(1, len(rows)):
-        earlier = progress(count)
-        assert earlier[0] == crossings[:len(earlier[0])], count
-        assert earlier[1] == credits[:len(earlier[1])], count
+    def current(rows, upto):
+        readings = agr_readings(rows)[:upto]
+        walk = R.walk(readings, agr_detected(10080, readings))
+        return walk.current.used_percent, (
+            None if walk.waiting is None else walk.waiting.used_percent)
+
+    new_use = _AGC_HIGH_35 + [(40, 8.0), (50, 8.1), (60, 8.2)]
+    assert [current(new_use, n) for n in (6, 7, 8)] == [(.2, 8.0), (.2, 8.1), (8.2, None)]
+    old_value = _AGC_HIGH_35 + [(40, 3.4), (50, .3)]
+    assert [current(old_value, n) for n in (6, 7)] == [(.2, 3.4), (.3, None)]
+    climb = [(0, 90), (1, 89), (2, 20), (9, 20), (17, 20), (18, 21), (19, 22), (20, 23)]
+    assert [current(climb, n) for n in (6, 7, 8)] == [(20, 21), (21, 22), (22, 23)]
+
+
+def test_antigravity_moved_and_removed_resets():
+    """Detects a changed reset time taken for a reset without a fall, one
+    missed while a late view still shows the old window, a removed reset
+    that comes back under another reading, and a second reset that stays
+    hidden after the first one is removed (#1260)."""
+    import _lib_antigravity_resets as R
+    earlier = agr_readings([(0, 50), (5, 48), (15, 50)])
+
+    def later(first=0.0, start=10, reset=14400):
+        rows = agr_readings([(start, first), (start + 10, first + .1),
+                             (start + 20, first + .2), (start + 26, first + .3)], reset)
+        for n, row in enumerate(rows):
+            row.receipt_id = f"s{n:02d}"
+        return rows
+
+    moved = agr_moved(earlier, later(), 10080)
+    assert (moved.previous_reset - AGC_T0, agr_reset_row(agr_reset(moved))) == (
+        dt.timedelta(minutes=10080), ("moved", 10, 48, 50, 0.0, 36))
+    assert agr_moved(earlier, later()[:3], 10080) is None
+    assert agr_moved(earlier, later(47.5), 10080) is None    # too small a fall
+    assert agr_moved(earlier, later(reset=9000), 10080) is None  # an earlier reset
+    assert agr_moved(earlier, later(start=10080), 10080) is None  # after it
+    assert agr_moved(earlier, later(reset=20160 - 10), 10080) is None  # a whole window
+    # ownership: nothing of the old window counts from the move on
+    move = agr_reset(moved)
+    lo = earlier[0].raw_reset
+    assert R.resets_of([move], lo, lo) == ((), None, move)
+    assert R.walk(earlier, [], ended_by=move).current is earlier[1]
+    after = later()
+    assert R.resets_of([move], after[0].raw_reset, after[0].raw_reset) == ((), move, None)
+    walk = R.walk(after, [], opened_by=move)
+    assert (walk.segments[0].reset, walk.current) == (move, after[-1])
+    # a bridge joins the two windows: the same move is a reset inside it
+    joined = tuple(sorted((*earlier, *after), key=lambda r: (r.captured_at, r.receipt_id)))
+    inside, opened, ended = R.resets_of([move], lo, after[0].raw_reset)
+    assert (inside, opened, ended) == ((move,), None, None)
+    walk = R.walk(joined, inside)
+    assert [s.start_percent for s in walk.segments] == [0, 0]
+    assert walk.current is after[-1]
+    assert agr_in_place(10080, joined, inside, ()) is None
+
+    # a removed reset covers its own fall, also with an earlier first reading
+    rows = agr_readings(_AGC_HIGH_35)
+    (reset,) = agr_detected(10080, rows)
+    late = agr_readings([(8, .05)])[0]
+    late.receipt_id = "late"
+    with_late = tuple(sorted((*rows, late), key=lambda r: r.captured_at))
+    removed = dataclasses.replace(reset, removed=True, revision=1)
+    assert agr_detected(10080, rows, [removed]) == []
+    assert agr_detected(10080, with_late, [removed]) == []
+    # one added by hand covers 15 minutes after its first lower reading
+    by_hand = dataclasses.replace(removed, confirmed_at=None, confirming_receipt_id=None,
+                                  found=None, added=True)
+    assert [by_hand.covers(AGC_T0 + dt.timedelta(minutes=n)) for n in (5, 6, 25, 26)] == [
+        False, True, True, False]
+    # and removing the first of two falls brings out the second
+    two = agr_readings([*_AGC_HIGH_35, (60, 2.0), (80, 1.9), (100, 0.0), (110, .05),
+                        (120, .1)])
+    (first,) = agr_detected(10080, two)
+    assert agr_minute(first.effective_at) == 10
+    (second,) = agr_detected(10080, two, [dataclasses.replace(first, removed=True)])
+    assert agr_reset_row(second) == ("zero", 100, 1.9, 2.0, 0.0, 120)
+
+    # when a reset counts, by its newest correction
+    confirmed, effective = first.confirmed_at, first.effective_at
+    minute = dt.timedelta(minutes=1)
+    assert (first.counts(confirmed), first.counts(confirmed - minute)) == (True, False)
+    added = dataclasses.replace(first, added=True)
+    assert (added.counts(effective), added.counts(effective - minute)) == (True, False)
+    assert not dataclasses.replace(added, removed=True).counts(confirmed)
+
+
+class _AgrStore:
+    """A redirected cctally namespace whose journal holds receipts, fed by
+    the real ingest."""
+
+    def __init__(self, base: Path, monkeypatch, *, ns=None):
+        monkeypatch.setenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", "1")
+        self.ns = ns or load_script()
+        redirect_paths(self.ns, monkeypatch, base)
+        self.monkeypatch = monkeypatch
+        import _cctally_antigravity_quota as AQ
+        import _cctally_core as core
+        import _cctally_journal as jr
+        self.AQ, self.core, self.jr = AQ, core, jr
+
+    def append(self, *records) -> None:
+        for record in records:
+            self.jr.append_record(record)
+
+    def ingest(self):
+        result = self.jr.run_stats_ingest(mode="authoritative")
+        assert result.error is None and result.ran, result
+        return result
+
+    def ingest_until(self, position: int):
+        """One cycle that the Codex cache leg stops before ``position``."""
+        with self.monkeypatch.context() as patch:
+            patch.setattr(self.jr, "QUOTA_APPLIER", lambda _records, **_kw: position)
+            return self.ingest()
+
+    def crash(self) -> None:
+        """One cycle that journals what it found and dies before its commit."""
+        def dies(*_args, **_kwargs):
+            raise RuntimeError("crash before the cycle commit")
+        with self.monkeypatch.context() as patch:
+            patch.setattr(self.jr, "_write_cursor", dies)
+            with pytest.raises(RuntimeError):
+                self.jr.run_stats_ingest(mode="authoritative")
+
+    def rebuild(self) -> None:
+        self.jr.rebuild_stats_index(
+            context=self.jr.RebuildContext(trigger="test-fixture"))
+
+    def query(self, sql, params=()):
+        with closing(self.ns["open_db"]()) as conn:
+            return [tuple(r) for r in conn.execute(sql, params)]
+
+    def marked(self) -> bool:
+        return bool(self.query("SELECT 1 FROM antigravity_quota_reset_state"))
+
+    def events(self, kind="antigravity_quota_reset") -> "list[dict]":
+        found = []
+        for seg in sorted(Path(self.core.JOURNAL_DIR).glob("*.jsonl")):
+            for raw in seg.read_bytes().split(b"\n"):
+                if kind.encode() in raw:
+                    record = json.loads(raw)
+                    if (record.get("payload") or {}).get("kind") == kind:
+                        found.append(record)
+        return found
+
+    def resets(self) -> "list[tuple]":
+        """Every reset with its corrections, its position as the receipt or
+        correction that lies there, so stores whose journals hold the same
+        records at other offsets are comparable."""
+        found = self.query(
+            "SELECT r.reset_id, r.bucket_id, r.reset_kind, r.effective_at_utc, "
+            "r.resets_at_utc, r.previous_resets_at_utc, r.prior_receipt_id, "
+            "r.prior_percent, r.high_percent, r.first_percent, r.confirming_receipt_id, "
+            "COALESCE(f.receipt_id, c.reset_id || '#' || c.revision) "
+            "FROM antigravity_quota_resets r "
+            "LEFT JOIN antigravity_quota_frames f ON f.journal_segment = r.found_segment "
+            "AND f.journal_offset = r.found_offset "
+            "LEFT JOIN antigravity_quota_reset_corrections c "
+            "ON c.journal_segment = r.found_segment AND c.journal_offset = r.found_offset "
+            "ORDER BY r.bucket_id, r.effective_at_utc")
+        return found + self.query(
+            "SELECT reset_id, revision, action, at_utc FROM "
+            "antigravity_quota_reset_corrections ORDER BY reset_id, revision")
+
+    def terminals(self) -> "list[tuple]":
+        return self.query(
+            "SELECT observed_slot, resets_at_utc, segment_key, threshold, disposition, "
+            "qualifying_percent FROM quota_threshold_events WHERE source = 'antigravity' "
+            "ORDER BY observed_slot, resets_at_utc, segment_key, threshold")
+
+    def identity(self, bucket: str) -> tuple:
+        ((profile, account),) = self.query(
+            "SELECT profile_key, account_key FROM antigravity_quota_pairs "
+            "ORDER BY first_captured_at_utc LIMIT 1")
+        return (profile, account, bucket)
+
+
+def agr_at(minute) -> dt.datetime:
+    return AGC_T0 + dt.timedelta(minutes=minute)
+
+
+def agr_receipts(rows, *, bucket="gemini-weekly", reset=10080, **kwargs) -> "list[dict]":
+    """One receipt per ``(minute, used[, reset minute])`` of one bucket."""
+    return [agc_obs(captured=agr_at(row[0]), nonce=2000 + n,
+                    resets={bucket: agr_at(row[2] if len(row) > 2 else reset)},
+                    used={bucket: row[1]}, **kwargs)
+            for n, row in enumerate(rows)]
+
+
+#: The reference table of the #1260 plan: minute, then ``(used, reset
+#: minute)`` of gemini-weekly, gemini-5h and 3p-weekly; 3p-5h is malformed.
+AGR_REFERENCE = [
+    (-600, (10.0, 680), (3.0, -400), (40.0, 1440)),
+    (-300, (20.0, 680), (4.0, -100), (50.0, 1440)),
+    (0, (30.0, 680), (6.0, 200), (48.0, 1440)),
+    (10, (29.0, 680), (5.0, 200), (48.0, 1440)),
+    (20, (3.8, 680), (0.0, 200), (0.0, 5760)),
+    (28, (4.0, 680), (2.0, 200), (0.1, 5760)),
+    (35, (5.4, 680), (0.2, 200), (0.2, 5760)),
+    (70, (5.4, 680), (1.2, 200), (0.3, 5760)),
+    (80, (5.8, 680), (2.3, 200), (1.1, 5760)),
+]
+AGR_REFERENCE_BUCKETS = ("gemini-weekly", "gemini-5h", "3p-weekly")
+#: The minutes of its Gemini calls, all of one cost.
+AGR_REFERENCE_CALLS = (-700, -300, 0, 10, 20, 28, 30, 75)
+
+
+def agr_reference_records(*, profile_root=AGF_PROFILE_ROOT, second_account=False):
+    records = []
+    for n, (minute, *cells) in enumerate(AGR_REFERENCE):
+        records.append(agc_obs(
+            captured=agr_at(minute), nonce=1000 + n, profile_root=profile_root,
+            resets={b: agr_at(reset) for b, (_used, reset) in
+                    zip(AGR_REFERENCE_BUCKETS, cells)},
+            used={b: used for b, (used, _reset) in zip(AGR_REFERENCE_BUCKETS, cells)},
+            extra={"3p-5h": {"remaining_fraction": .9, "reset_time": "no time"}}))
+    if second_account:
+        records.append(agc_obs(
+            captured=agr_at(75), nonce=1100, profile_root=profile_root,
+            email="beta@example.invalid", resets={"gemini-weekly": agr_at(680)},
+            used={"gemini-weekly": 2.0}))
+    return records
+
+
+def agr_reference_store(base: Path, monkeypatch, *, second_account=False,
+                        accounting=True) -> _AgrStore:
+    """The reference table in a real store: its receipts ingested and, with
+    ``accounting``, its calls synced from a CLI store under ``home``. As of
+    minute 80; ``HOME`` and ``CCTALLY_AS_OF`` are set for the commands."""
+    import _lib_antigravity_paths as P
+    home = base / "home"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    world = make_world(base / "data", monkeypatch)
+    store = _AgrStore(base / "data", monkeypatch, ns=world.ns)
+    store.world, store.home = world, home
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CCTALLY_AS_OF", agr_at(80).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if accounting:
+        conversations = home / ".gemini" / "antigravity" / "conversations"
+        conversations.mkdir(parents=True)
+        make_store(conversations / f"{B.native_id(1260)}.db", [
+            (n, gen_blob(primary=B.usage(
+                f"resp-reference-{n}", tokens=(100_000, 20_000, None, 0, 5_000, 15_000)),
+                model="gemini-4-hydrogen", stamp=ts(int(agr_at(minute).timestamp()))))
+            for n, minute in enumerate(AGR_REFERENCE_CALLS, start=1)])
+        world.sync(world.ingest.discover_antigravity_stores(
+            home=home, env={"HOME": str(home)}))
+    store.append(*agr_reference_records(profile_root=P.cli_root(home),
+                                        second_account=second_account))
+    store.ingest()
+    return store
+
+
+def _agr_stored(at) -> "str | None":
+    import _lib_antigravity_quota as Q
+    return None if at is None else Q.format_utc_ms(agr_at(at))
+
+
+def test_antigravity_resets_are_found_once_in_every_order(tmp_path, monkeypatch):
+    """Detects a reset that is lost, doubled or found elsewhere when receipts
+    arrive one at a time or together, when the program dies between writing a
+    reset and committing it, when a cycle stops early, or after stats.db is
+    rebuilt: two readers would show different percents, or an alert would be
+    sent twice (#1260)."""
+    import _lib_antigravity_quota as Q
+    records = agr_reference_records()
+    ns = load_script()
+
+    def store(name):
+        return _AgrStore(tmp_path / name, monkeypatch, ns=ns)
+
+    live = store("live")
+    seen = []
+    for record in records:
+        live.append(record)
+        live.ingest()
+        seen.append(len(live.query("SELECT 1 FROM antigravity_quota_resets")))
+    # each is found at the receipt that proves it, minute 35
+    assert seen == [0] * 6 + [3] * 3 and live.marked()
+    expected = live.resets()
+    receipt = [r["payload"]["receipt_id"] for r in records]
+    (profile, account, _bucket) = live.identity("gemini-weekly")
+    import _cctally_antigravity_resets as AR
+    assert expected == sorted([
+        (AR.reset_id((profile, account, bucket), receipt[4]), bucket, kind,
+         _agr_stored(20), _agr_stored(reset), _agr_stored(previous), receipt[3],
+         pytest.approx(prior), pytest.approx(high), pytest.approx(first), receipt[6],
+         receipt[6])
+        for bucket, kind, reset, previous, prior, high, first in (
+            ("3p-weekly", "moved", 5760, 1440, 48.0, 50.0, 0.0),
+            ("gemini-5h", "zero", 200, None, 5.0, 6.0, 0.0),
+            ("gemini-weekly", "partial", 680, None, 29.0, 30.0, 3.8))],
+        key=lambda row: row[1])
+    (event,) = [e for e in live.events() if e["payload"]["bucket_id"] == "gemini-5h"]
+    assert event["at"] == Q.format_utc_ms(agr_at(35))
+    assert (event["payload"]["source"], event["payload"]["account_key"]) == (
+        "antigravity", account)
+
+    def crash_then(world, stop=None):
+        world.crash()
+        assert not world.query("SELECT 1 FROM antigravity_quota_resets")
+        if stop is not None:
+            marked = world.marked()
+            world.ingest_until(stop)
+            assert world.marked() == marked, "an early stop must not claim to have checked"
+        world.ingest()
+
+    def one_cycle(world):
+        world.append(*records)
+        world.ingest()
+
+    def rebuilt(world):
+        world.append(*records)
+        world.rebuild()
+        assert not world.marked() and not world.events()
+        world.ingest()
+
+    def rebuilt_again(world):
+        one_cycle(world)
+        world.rebuild()
+        assert world.resets() == expected and not world.marked()
+        world.ingest()
+
+    def crashed(world):
+        world.append(*records)
+        crash_then(world)
+
+    def crashed_with_marker(world):
+        world.append(*records[:5])
+        world.ingest()
+        world.append(*records[5:])
+        crash_then(world)
+
+    def crashed_and_stopped(world):
+        world.append(*records[:5])
+        world.ingest()
+        world.append(*records[5:])
+        # the stop is before the first of the three events the crash left
+        crash_then(world, stop=4)
+
+    def rebuilt_crashed_and_stopped(world):
+        world.append(*records)
+        world.rebuild()
+        crash_then(world, stop=1)
+
+    for sequence in (one_cycle, rebuilt, rebuilt_again, crashed, crashed_with_marker,
+                     crashed_and_stopped, rebuilt_crashed_and_stopped):
+        world = store(sequence.__name__)
+        sequence(world)
+        assert world.resets() == expected, sequence.__name__
+        assert world.marked() and len(world.events()) == 3, sequence.__name__
+
+
+def test_antigravity_late_receipts_corrections_and_bridges(tmp_path, monkeypatch):
+    """Detects a reset dated to the wrong journal record, which would send or
+    withhold the wrong alert; a removed reset that keeps another one hidden;
+    and a reset that is doubled or lost when a reading joins its two windows
+    (#1260)."""
+    import _cctally_antigravity_resets as AR
+    ns = load_script()
+
+    def store(name):
+        return _AgrStore(tmp_path / name, monkeypatch, ns=ns)
+
+    def positions(world):
+        return [(r[2], r[-1]) for r in world.resets() if len(r) > 4]
+
+    # the third capture arrives after a later reading
+    late = store("late")
+    rows = agr_receipts([(0, 52.0), (5, 51.0), (10, 0.0), (20, .1), (200, 53.0), (30, .2)])
+    late.append(*rows)
+    late.ingest()
+    assert positions(late) == [("zero", rows[-1]["payload"]["receipt_id"])]
+
+    # removing the first of two falls brings out the second, at the removal
+    two = store("two")
+    two.append(*agr_receipts([*_AGC_HIGH_35, (60, 2.0), (80, 1.9), (100, 0.0), (110, .05),
+                              (120, .1)]))
+    two.ingest()
+    identity = two.identity("gemini-weekly")
+    with closing(ns["open_db"]()) as conn:
+        (first,) = AR.load_resets(conn, identity)
+    two.append(AR.correction_op(identity, first, action="remove", revision=1,
+                                at=agr_at(130)))
+    two.ingest()
+    with closing(ns["open_db"]()) as conn:
+        removed, second = AR.load_resets(conn, identity)
+        assert (removed.id, removed.removed, removed.revision) == (first.id, True, 1)
+        assert agr_reset_row(second)[:2] == ("zero", 100) and not second.removed
+        before = (second.found[0], second.found[1] - 1)
+        assert [r.removed for r in AR.load_resets(conn, identity, through=before)] == [False]
+    assert positions(two)[1] == ("zero", first.id + "#1")
+    # a restored reset is what it was; one that no receipt proves is a manual one
+    two.append(AR.correction_op(identity, removed, action="restore", revision=2,
+                                at=agr_at(131)))
+    manual = dataclasses.replace(
+        first, id=AR.reset_id(identity, "agq1-by-hand"), first_receipt_id="agq1-by-hand",
+        effective_at=agr_at(125), confirmed_at=None, confirming_receipt_id=None, found=None)
+    two.append(AR.correction_op(identity, manual, action="add", revision=1, at=agr_at(132)))
+    before_rebuild = None
+    for step in (two.ingest, two.rebuild, two.ingest):
+        step()
+        with closing(ns["open_db"]()) as conn:
+            loaded = AR.load_resets(conn, identity)
+        assert [(r.id, r.added, r.removed, r.revision, r.found is None) for r in loaded] == [
+            (first.id, False, False, 2, False), (second.id, False, False, 0, False),
+            (manual.id, True, False, 1, True)]
+        assert before_rebuild in (None, two.resets())
+        before_rebuild = two.resets()
+
+    # a reading between two windows joins them; the move stays one reset
+    bridge = store("bridge")
+    moved = [(0, 50.0, 200), (5, 48.0, 200), (10, 0.0, 215), (20, .1, 215), (30, .2, 215)]
+    bridge.append(*agr_receipts(moved, bucket="gemini-5h"))
+    bridge.ingest()
+    found = bridge.resets()
+    assert [r[2] for r in found] == ["moved"]
+    bridge.append(agc_obs(captured=agr_at(40), nonce=2100,
+                          resets={"gemini-5h": agr_at(207.5)}, used={"gemini-5h": .3}))
+    bridge.ingest()
+    assert bridge.resets() == found
+    AQ = bridge.AQ
+    with closing(ns["open_db"]()) as conn:
+        identity = bridge.identity("gemini-5h")
+        (component,) = AQ.antigravity_components(conn, identity, agr_at(40))
+        view = AQ.window_view(conn, component, agr_at(40))
+    assert [(s.key, s.opened_by) for s in view.segments] == [
+        ("", None), (found[0][0], "moved")]
+    assert view.walk.current.used_percent == pytest.approx(.3)
+
+
+def test_antigravity_reference_history(tmp_path, monkeypatch):
+    """Detects a view that shows the value from before a reset, a forecast
+    that measures from the wrong start, spend or percents given to the wrong
+    window after a changed reset time, a 5-hour percent that no longer holds
+    shown as current, and a missing mark on a 5-hour window in which the week
+    started again (#1260). The numbers are the plan's reference table."""
+    import _cctally_antigravity_resets as AR
+    store = agr_reference_store(tmp_path, monkeypatch)
+    AQ = store.AQ
+    as_of = agr_at(80)
+
+    def minute(when):
+        return agr_minute(when)
+
+    with closing(store.ns["open_db"]()) as conn:
+        def views(bucket, cut=as_of):
+            return [AQ.window_view(conn, c, cut) for c in
+                    AQ.antigravity_components(conn, store.identity(bucket), cut)]
+
+        def segments(view):
+            return [(s.index, s.count, s.opened_by, minute(s.start), minute(s.end),
+                     round(s.base_percent, 6), round(s.peak_percent, 6),
+                     round(s.last.used_percent, 6)) for s in view.segments]
+
+        def crossings(view):
+            return [(c.percent, c.segment, minute(c.reading.captured_at))
+                    for c in view.walk.crossings]
+
+        def uncounted(view):
+            return [minute(r.captured_at) for r in view.readings
+                    if r.receipt_id not in view.walk.counted]
+
+        (weekly,) = views("gemini-weekly")
+        assert segments(weekly) == [(0, 2, None, -9400, 20, 0, 30.0, 29.0),
+                                    (1, 2, "partial", 20, 680, 3.8, 5.8, 5.8)]
+        assert crossings(weekly) == (
+            _agr_climb(1, 10, 0, -600) + _agr_climb(11, 20, 0, -300)
+            + _agr_climb(21, 30, 0, 0) + [(4, 1, 28), (5, 1, 35)])
+        assert uncounted(weekly) == [] and weekly.has_reset
+        assert AQ.segment_wire(weekly, weekly.segments[1]) == {
+            "index": 1, "count": 2, "openedBy": "partial",
+            "startAt": AQ._iso(agr_at(20)), "endAt": AQ._iso(agr_at(680)),
+            "peakPercent": pytest.approx(5.8)}
+
+        *_older, five = views("gemini-5h")
+        assert not any(view.has_reset for view in _older)
+        assert segments(five) == [(0, 2, None, -100, 20, 0, 6.0, 5.0),
+                                  (1, 2, "zero", 20, 200, 0, 1.2, 1.2)]
+        assert crossings(five) == _agr_climb(1, 6, 0, 0) + [(1, 1, 70)]
+        assert uncounted(five) == [28, 80]
+        assert [AQ.crossed_seven_day_reset(conn, v, as_of) for v in (*_older, five)] == [
+            False, False, True]
+
+        old, new = views("3p-weekly")
+        assert (old.component.credible, new.component.credible) == (True, True)
+        assert segments(old) == [(0, 1, None, 1440 - 10080, 20, 0, 50.0, 48.0)]
+        assert segments(new) == [(0, 1, "moved", 20, 5760, 0, 1.1, 1.1)]
+        assert crossings(new) == [(1, 0, 80)] and new.has_reset and old.has_reset
+        assert not old.component.live(agr_at(30)) and new.component.live(as_of)
+
+        def status(bucket, cut=as_of):
+            return AQ.identity_status(
+                conn, AQ.QuotaIdentity(*store.identity(bucket)), cut)
+
+        current = {b: status(b) for b in AGR_REFERENCE_BUCKETS}
+        assert {b: (round(s.latest.used_percent, 6), minute(s.latest.captured_at),
+                    None if s.waiting is None else round(s.waiting.used_percent, 6))
+                for b, s in current.items()} == {
+            "gemini-weekly": (5.8, 80, None), "gemini-5h": (1.2, 70, 2.3),
+            "3p-weekly": (1.1, 80, None)}
+        # The 5-hour value at every capture. The 2.0 of minute 28 is current
+        # until minute 35 proves the reset, and the 1.2 of minute 70, which is
+        # under the high from before it, waits until minute 80 supports it.
+        assert [round(status("gemini-5h", agr_at(row[0])).latest.used_percent, 6)
+                for row in AGR_REFERENCE] == [3.0, 4.0, 6.0, 5.0, 0.0, 2.0, .2, .2, 1.2]
+        # before the third capture nothing says which window is the real one
+        assert [c.credible for c in AQ.antigravity_components(
+            conn, store.identity("3p-weekly"), agr_at(34))] == [False, False]
+
+        forecasts = {}
+        for bucket in AGR_REFERENCE_BUCKETS:
+            forecast, why = AQ.identity_forecast(conn, current[bucket], as_of)
+            assert why is None, bucket
+            forecasts[bucket] = (forecast.rate_percent_per_hour,
+                                 forecast.projected_percent)
+        assert forecasts == {
+            "gemini-weekly": pytest.approx((2.0, 25.8)),
+            "gemini-5h": pytest.approx((1.2, 3.6)),
+            "3p-weekly": pytest.approx((1.1, 100.0))}
+
+        blocks, withheld = AQ.identity_blocks(conn, store.identity("gemini-5h"), as_of)
+        assert not withheld
+        assert [(round(b.first_percent, 6), round(b.current_percent, 6))
+                for b in blocks] == [(3.0, 3.0), (4.0, 4.0), (6.0, 1.2)]
+        report = {b: [(minute(c.anchor), round(last[1], 6)) for c, last in
+                      AQ.report_components(conn, store.identity(b), as_of, 4)]
+                  for b in ("gemini-weekly", "3p-weekly")}
+        assert report == {"gemini-weekly": [(680, 5.8)],
+                          "3p-weekly": [(1440, 48.0), (5760, 1.1)]}
+
+        beside = {}
+        for crossing in weekly.walk.crossings:
+            found = AQ.five_hour_beside(conn, crossing, store.identity("gemini-5h"), as_of)
+            beside[(crossing.segment, crossing.percent)] = (
+                round(found.percent, 6), found.retired,
+                None if found.effective is None else round(found.effective, 6))
+        assert beside[(0, 30)] == (6.0, False, None)
+        assert beside[(1, 4)] == (2.0, True, 0.0)
+        assert beside[(1, 5)] == (.2, False, None)
+
+    # a read before the resets were looked for says so, and one that may
+    # ingest looks for them, also without the worker's state folder
+    store.rebuild()
+    data = Path(store.core.APP_DIR)
+    assert not (data / "antigravity-quota").exists()
+    with closing(store.ns["open_db"]()) as conn:
+        assert AR.resets_pending(conn)
+    AR.ensure_evaluated(data, no_sync=True)
+    assert not store.marked()
+    assert store.ns["main"](["antigravity", "quota", "statusline", "--json"]) == 0
+    assert store.marked() and len(store.events()) == 3
+    with closing(store.ns["open_db"]()) as conn:
+        assert not AR.resets_pending(conn)
+
+
+def _agr_wire(minute) -> str:
+    return agr_at(minute).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _agr_cli(store, capsys, *argv, code=0):
+    """One command in process: its output, or its error text when it fails."""
+    capsys.readouterr()
+    assert store.ns["main"](list(argv)) == code, argv
+    got = capsys.readouterr()
+    return got.err if code else got.out
+
+
+def _agr_json(store, capsys, *argv, code=0) -> dict:
+    return json.loads(_agr_cli(store, capsys, *argv, "--json", code=code))
+
+
+_AGR_QUOTA = ("antigravity", "quota")
+
+
+def _agr_breakdown(bucket, reset) -> tuple:
+    return (*_AGR_QUOTA, "breakdown", "--bucket", bucket, "--reset-at", _agr_wire(reset))
+
+
+def test_antigravity_quota_views_show_each_part_of_a_window(tmp_path, monkeypatch, capsys):
+    """Detects a list view that hides a reset, shows an old value without
+    saying so, gives no command for the part before a reset, or misses that
+    the week started again during a 5-hour window (#1260). The numbers are
+    the plan's reference table."""
+    store = agr_reference_store(tmp_path, monkeypatch, accounting=False)
+    T = _agr_wire
+    ids = {row[1]: row[0] for row in store.resets()}
+
+    def text(*argv):
+        return _agr_cli(store, capsys, *_AGR_QUOTA, *argv).splitlines()
+
+    def data(*argv):
+        return _agr_json(store, capsys, *_AGR_QUOTA, *argv)
+
+    def by_bucket(rows):
+        return {row["bucketId"]: row for row in rows}
+
+    # statusline: the current value, and a newer reading that may be old
+    windows = by_bucket(data("statusline")["windows"])
+    five = windows["gemini-5h"]
+    assert five["current"]["usedPercent"] == pytest.approx(1.2)
+    assert five["waitingReading"] == {"usedPercent": pytest.approx(2.3), "capturedAt": T(80)}
+    assert five["segment"] == {"index": 1, "count": 2, "openedBy": "zero", "startAt": T(20),
+                               "endAt": T(200), "peakPercent": pytest.approx(1.2)}
+    weekly = windows["gemini-weekly"]
+    assert weekly["current"]["usedPercent"] == pytest.approx(5.8)
+    assert "waitingReading" not in weekly and weekly["segment"]["openedBy"] == "partial"
+    lines = text("statusline")
+    at = next(i for i, line in enumerate(lines) if line.startswith("Gemini 5h"))
+    assert "1.2%" in lines[at] and lines[at + 1] == (
+        f"  newest reading 2.3% at {T(80)} is not counted yet: "
+        "it may be from before the reset")
+    assert sum("not counted" in line for line in lines) == 1
+
+    # forecast: the pace since the part's start
+    forecasts = by_bucket(data("forecast")["forecasts"])
+    assert {b: (f["currentPercent"], f["ratePercentPerHour"], f["projectedPercent"],
+                f["segment"]["startAt"]) for b, f in forecasts.items() if b != "3p-5h"} == {
+        "gemini-weekly": (*map(pytest.approx, (5.8, 2.0, 25.8)), T(20)),
+        "gemini-5h": (*map(pytest.approx, (1.2, 1.2, 3.6)), T(20)),
+        "3p-weekly": (*map(pytest.approx, (1.1, 1.1, 100.0)), T(20))}
+
+    # blocks: one row per window with its parts
+    blocks = data("blocks")["blocks"]
+    assert [(b["bucketId"], b["resetAt"], round(b["firstPercent"], 6),
+             round(b["currentPercent"], 6), b.get("crossedSevenDayReset"),
+             "segments" in b, "credits" in b) for b in blocks] == [
+        ("gemini-5h", T(-400), 3.0, 3.0, None, False, False),
+        ("gemini-5h", T(-100), 4.0, 4.0, None, False, False),
+        ("gemini-5h", T(200), 6.0, 1.2, True, False, True),
+        ("gemini-weekly", T(680), 10.0, 5.8, None, True, False),
+        ("3p-weekly", T(1440), 40.0, 48.0, None, True, False),
+        ("3p-weekly", T(5760), 0.0, 1.1, None, True, False)]
+    assert blocks[2]["credits"] == [{
+        "creditedAt": T(20), "priorPercent": pytest.approx(5.0), "postPercent": 0.0,
+        "deltaPp": pytest.approx(-5.0)}]
+    command = (f"cctally antigravity quota breakdown --bucket gemini-weekly "
+               f"--reset-at {T(680)}")
+    assert [(s["index"], s["count"], s["openedBy"], s["startAt"], s["endAt"],
+             round(s["peakPercent"], 6), round(s["usedPercent"], 6), s["breakdownCommand"])
+            for s in blocks[3]["segments"]] == [
+        (0, 2, None, T(-9400), T(20), 30.0, 29.0, command + " --segment 0"),
+        (1, 2, "partial", T(20), T(680), 5.8, 5.8, command + " --segment 1")]
+    assert [(s["openedBy"], s["startAt"], s["endAt"]) for b in blocks[4:]
+            for s in b["segments"]] == [
+        (None, T(1440 - 10080), T(20)), ("moved", T(20), T(5760))]
+    lines = text("blocks")
+    assert (f"⚡ Gemini 5h · 6.0% → 1.2% · reset {T(200)} · ⚡ credited -5.0pp") in lines
+    row = lines.index(f"Gemini weekly · 10.0% → 5.8% · reset {T(680)}")
+    assert lines[row + 1:row + 4] == [
+        f"  {command}",
+        f"  segment 0 · {T(-9400)} → {T(20)} · 29.0% · {command} --segment 0",
+        f"  segment 1 · {T(20)} → {T(680)} · 5.8% · {command} --segment 1"]
+
+    # history: the same readings, with what does not count and each reset
+    history = by_bucket(data("history")["windows"])
+    assert [(o["capturedAt"], round(o["usedPercent"], 6))
+            for o in history["gemini-5h"]["observations"] if o.get("counted") is False] == [
+        (T(28), 2.0), (T(80), 2.3)]
+    assert len(history["gemini-5h"]["observations"]) == len(AGR_REFERENCE)
+    assert not any("counted" in o for b in ("gemini-weekly", "3p-weekly")
+                   for o in history[b]["observations"])
+    assert {b: [(r["id"], r["kind"], r["effectiveAt"], r["resetsAt"],
+                 round(r["priorPercent"], 6), round(r["firstPercent"], 6))
+                for r in w["resets"]] for b, w in history.items()} == {
+        "gemini-5h": [(ids["gemini-5h"], "zero", T(20), T(200), 5.0, 0.0)],
+        "gemini-weekly": [(ids["gemini-weekly"], "partial", T(20), T(680), 29.0, 3.8)],
+        "3p-weekly": [(ids["3p-weekly"], "moved", T(20), T(5760), 48.0, 0.0)]}
+    lines = text("history")
+    start = lines.index("Gemini 5h") + 1
+    assert lines[start + 3:start + 7] == [
+        f"  {T(10)}  5.0%  reset {T(200)}",
+        f"  ⚡ reset zero 5.0% → 0.0%  {T(20)}",
+        f"  {T(20)}  0.0%  reset {T(200)}",
+        f"  {T(28)}  2.0%  reset {T(200)} · not counted"]
+    # a range that starts after the reset does not name it
+    later = by_bucket(data("history", "--since", T(30))["windows"])
+    assert "resets" not in later["gemini-5h"]
+    assert [o.get("counted") for o in later["gemini-5h"]["observations"]] == [None, None, False]
+
+    # before any reset counts, nothing of this shows
+    monkeypatch.setenv("CCTALLY_AS_OF", T(10))
+    new = ("segment", "counted", "credit", "waiting", "crossedSeven", "⚡")
+    for leaf in ("statusline", "forecast", "blocks", "history"):
+        for shown in (_agr_cli(store, capsys, *_AGR_QUOTA, leaf),
+                      _agr_cli(store, capsys, *_AGR_QUOTA, leaf, "--json")):
+            assert not any(word in shown for word in new), (leaf, shown)
+    assert '"resets"' not in _agr_cli(store, capsys, *_AGR_QUOTA, "history", "--json")
+
+
+def test_antigravity_breakdowns_open_one_part_of_a_window(tmp_path, monkeypatch, capsys):
+    """Detects a breakdown that adds spend from before a reset to the part
+    after it, puts a call at the reset into the wrong part, shows a 5-hour
+    percent that a later reading retired as current, or gives no way to the
+    earlier part (#1260). The numbers are the plan's reference table."""
+    store = agr_reference_store(tmp_path, monkeypatch)
+    import _cctally_antigravity_ingest as ingest
+    import _cctally_antigravity_resets as AR
+    T = _agr_wire
+    percent = ("antigravity", "percent-breakdown")
+    leaf = _agr_breakdown("gemini-weekly", 680)
+
+    def rows(payload):
+        return [(m.get("segment"), m["percentThreshold"], m["capturedAt"],
+                 m["cumulativeCostUSD"], m["marginalCostUSD"]) for m in payload["milestones"]]
+
+    last = _agr_json(store, capsys, *percent)
+    assert (last["schemaVersion"], last["selectedSegment"]) == (2, 1)
+    assert (last["weekStartAt"], last["weekEndAt"]) == (T(-9400), T(680))
+    assert [(s["index"], s["openedBy"], s["startAt"], s["endAt"]) for s in last["segments"]] == [
+        (0, None, T(-9400), T(20)), (1, "partial", T(20), T(680))]
+    first = _agr_json(store, capsys, *percent, "--segment", "0")
+    assert first["selectedSegment"] == 0 and first["segments"] == last["segments"]
+    cost = first["milestones"][0]["cumulativeCostUSD"]  # the call at -700 alone
+    assert cost > 0
+    near = pytest.approx
+    assert rows(last) == [(1, 4, T(28), near(2 * cost), None),
+                          (1, 5, T(35), near(3 * cost), near(cost))]
+    assert [(m["percentThreshold"], m["cumulativeCostUSD"], m["marginalCostUSD"])
+            for m in first["milestones"] if m["percentThreshold"] in (1, 10, 11, 21, 30)] == [
+        (1, near(cost), None), (10, near(cost), None), (11, near(2 * cost), near(cost)),
+        (21, near(3 * cost), near(cost)), (30, near(3 * cost), None)]
+    beside = [{k: m.get(k) for k in ("fiveHourPercentAtCrossing", "fiveHourPercentRetired",
+                                     "effectiveFiveHourPercentAtCrossing")}
+              for m in (first["milestones"][-1], *last["milestones"])]
+    assert [tuple(row.values()) for row in beside] == [
+        (6.0, None, None), (2.0, True, 0.0), (.2, None, None)]
+    every = _agr_json(store, capsys, *percent, "--segment", "all")
+    assert every["selectedSegment"] is None
+    assert rows(every) == rows(first) + rows(last)
+
+    shown = _agr_cli(store, capsys, *percent, "--tz", "Etc/UTC")
+    head = shown.splitlines()
+    assert head[1:3] == ["segment 1 · since 2026-12-12 10:20 UTC",
+                         "Week: 2026-12-12 10:20 UTC -> 2026-12-12 21:20 UTC"]
+    assert "2% · retired reading" in shown and "Effective 5h reading: 0% in row 1." in shown
+    assert "CREDIT" not in shown and "30%" not in shown
+    others = "Other segments: 0. Show one with --segment 0, or all with --segment all."
+    assert others in head
+    shown = _agr_cli(store, capsys, *percent, "--tz", "Etc/UTC", "--segment", "all")
+    assert shown.index("segment 0 · until 2026-12-12 10:20") < shown.index(
+        "segment 1 · since 2026-12-12 10:20")
+    assert shown.count("Percent breakdown:") == 2 and "Other segments" not in shown
+
+    lines = _agr_cli(store, capsys, *leaf).splitlines()
+    assert lines[1:] == [f"reset {T(680)}", f"segment 1 · since {T(20)}",
+                         f"  4%  {T(28)}  4.0%", f"  5%  {T(35)}  5.4%", others]
+    raw = _agr_json(store, capsys, *leaf, "--segment", "0")
+    assert (raw["schemaVersion"], raw["selectedSegment"]) == (2, 0)
+    assert [m["percent"] for m in raw["milestones"]] == list(range(1, 31))
+    lines = _agr_cli(store, capsys, *leaf, "--segment", "all").splitlines()
+    assert lines[2] == f"segment 0 · until {T(20)}" and lines[-1].startswith("  5%")
+
+    # a 5-hour block is shown whole
+    block = _agr_json(store, capsys, *percent, "--bucket", "gemini-5h")
+    assert (block["schemaVersion"], block["selectedSegment"], len(block["segments"])) == (
+        2, None, 2)
+    assert rows(block)[0][3:] == (near(cost), None) and rows(block)[-1] == (
+        1, 1, T(70), near(5 * cost), None)
+    assert [c["deltaPp"] for c in block["credits"]] == [-5.0]
+    assert "⚡ CREDIT" in _agr_cli(store, capsys, *percent, "--bucket", "gemini-5h")
+
+    # the two windows of a changed reset time
+    new = _agr_json(store, capsys, *percent, "--bucket", "3p-weekly")
+    assert [s["openedBy"] for s in new["segments"]] == ["moved"]
+    assert rows(new) == [(None, 1, T(80), None, None)]
+    assert new["costWithheldReason"] == "third_party_pricing_unverified"
+    old = _agr_cli(store, capsys, *_agr_breakdown("3p-weekly", 1440)).splitlines()
+    assert old[2] == f"segment 0 · until {T(20)}" and old[-1].startswith(" 50%")
+
+    for argv in ((*percent, "--segment", "2"), (*leaf, "--segment", "2")):
+        assert "0 and 1" in _agr_cli(store, capsys, *argv, code=2)
+    for argv in ((*percent, "--bucket", "gemini-5h", "--segment", "0"),
+                 (*_agr_breakdown("gemini-5h", 200), "--segment", "all")):
+        assert "shown whole" in _agr_cli(store, capsys, *argv, code=2)
+
+    # an empty part, and one without a reset
+    monkeypatch.setenv("CCTALLY_AS_OF", T(27))
+    assert "segment" not in _agr_cli(store, capsys, *leaf)
+    unreset = _agr_json(store, capsys, *leaf)
+    assert unreset["selectedSegment"] == 0 and [s["count"] for s in unreset["segments"]] == [1]
+    assert not any("segment" in m for m in unreset["milestones"])
+    monkeypatch.setenv("CCTALLY_AS_OF", T(80))
+
+    # withheld costs say why, as before
+    def unavailable(*_args, **_kwargs):
+        raise ingest.AntigravityUnavailable("no accounting")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest, "get_antigravity_entries", unavailable)
+        for payload in (_agr_json(store, capsys, *percent),
+                        _agr_json(store, capsys, *percent, "--segment", "all")):
+            assert payload["costWithheldReason"] == "accounting_unavailable"
+            assert {row[3:] for row in rows(payload)} == {(None, None)}
+
+    # nothing is shown of a history that may still change
+    message = ("Antigravity quota is being checked for earlier resets. "
+               "Try again in a moment.")
+    store.rebuild()
+    for name, key in (("history", "windows"), ("statusline", "windows"),
+                      ("forecast", "forecasts"), ("blocks", "blocks")):
+        payload = _agr_json(store, capsys, *_AGR_QUOTA, name, "--no-sync")
+        assert (payload[key], payload["withheldReason"]) == ([], "quotaResetsPending"), name
+        assert _agr_cli(store, capsys, *_AGR_QUOTA, name, "--no-sync").endswith(message + "\n")
+    assert message in _agr_cli(store, capsys, *leaf, "--no-sync", code=3)
+    with monkeypatch.context() as patch:
+        patch.setattr(AR, "ensure_evaluated", lambda *_a, **_kw: None)
+        assert message in _agr_cli(store, capsys, *percent, code=3)
+    assert not store.marked()
+    assert _agr_json(store, capsys, *percent)["selectedSegment"] == 1 and store.marked()
+
+
+def test_antigravity_breakdown_withholds_the_cost_of_two_accounts(
+        tmp_path, monkeypatch, capsys):
+    """Detects spend that two accounts share shown as one account's, in the
+    part after a reset too (#1260), and an empty part without its line."""
+    store = agr_reference_store(tmp_path, monkeypatch, second_account=True)
+    (_profile, account, _bucket) = store.identity("gemini-weekly")
+    payload = _agr_json(store, capsys, "antigravity", "percent-breakdown", "--account",
+                        account[:8])
+    assert payload["costWithheldReason"] == "multiple_accounts_spend_unattributed"
+    assert [(m["percentThreshold"], m["cumulativeCostUSD"], m["marginalCostUSD"])
+            for m in payload["milestones"]] == [(4, None, None), (5, None, None)]
+    empty = "(post-credit segment, no milestones crossed yet)"
+    store.append(*agr_receipts([(150, 6.2), (160, 6.1), (170, 6.0), (200, 0.0),
+                                (210, 0.1), (220, 0.2)], reset=680,
+                               profile_root=str(store.home / ".gemini/antigravity-cli")))
+    store.ingest()
+    monkeypatch.setenv("CCTALLY_AS_OF", _agr_wire(230))
+    for argv in (("antigravity", "percent-breakdown"), _agr_breakdown("gemini-weekly", 680)):
+        shown = _agr_cli(store, capsys, *argv, "--account", account[:8])
+        assert empty in shown, argv
+        assert "Other segments: 0, 1. Show one with --segment 0" in shown
+
+
+def test_antigravity_report_shows_each_part_of_a_window(tmp_path, monkeypatch, capsys):
+    """Detects a report that shows the percent from before a reset as the
+    window's, hides the part before it, or counts the window twice (#1260)."""
+    store = agr_reference_store(tmp_path, monkeypatch)
+    T = _agr_wire
+    report = ("report", "--source", "antigravity", "--weeks", "2")
+    data = _agr_json(store, capsys, *report)["data"]
+    rows = {(r["bucketId"], r["resetAt"]): r for r in data["rows"]}
+    assert {key: round(row["usedPercent"], 6) for key, row in rows.items()
+            if row["usedPercent"] is not None} == {
+        ("gemini-5h", T(-100)): 4.0, ("gemini-5h", T(200)): 1.2,
+        ("gemini-weekly", T(680)): 5.8, ("3p-weekly", T(1440)): 48.0,
+        ("3p-weekly", T(5760)): 1.1}
+    weekly = rows["gemini-weekly", T(680)]
+    assert [(s["index"], s["count"], s["openedBy"], s["startAt"], s["endAt"],
+             round(s["peakPercent"], 6), round(s["usedPercent"], 6))
+            for s in weekly["segments"]] == [
+        (0, 2, None, T(-9400), T(20), 30.0, 29.0),
+        (1, 2, "partial", T(20), T(680), 5.8, 5.8)]
+    assert weekly["dollarPerPercent"] is None
+    assert "segments" not in rows["gemini-5h", T(-100)]
+
+    parts = [f"  segment 0 · {T(-9400)} → {T(20)} · 29.0%",
+             f"  segment 1 · {T(20)} → {T(680)} · 5.8%"]
+    text = _agr_cli(store, capsys, *report).splitlines()
+    at = next(i for i, line in enumerate(text) if line.startswith("Gemini weekly"))
+    assert "5.8%" in text[at] and text[at + 1:at + 3] == parts
+    both = _agr_cli(store, capsys, "report", "--source", "all", "--weeks", "2").splitlines()
+    assert text[at:at + 3] == both[both.index(text[at]):][:3]
+    shared = tmp_path / "report.md"
+    _agr_cli(store, capsys, *report, "--format", "md", "--output", str(shared))
+    table = [line for line in shared.read_text().splitlines() if line.startswith("|")]
+    at = next(i for i, line in enumerate(table) if "Gemini weekly" in line)
+    for part, line in zip(((T(-9400), T(20), "29.0%"), (T(20), T(680), "5.8%")),
+                          table[at + 1:at + 3]):
+        assert "segment" in line and all(word in line for word in part)
+
+    # one row while an earlier reset may still be found
+    import _cctally_antigravity_resets as AR
+    store.rebuild()
+    with monkeypatch.context() as patch:
+        patch.setattr(AR, "ensure_evaluated", lambda *_a, **_kw: None)
+        (row,) = _agr_json(store, capsys, *report)["data"]["rows"]
+        assert (row["state"], row["reason"], row["usedPercent"]) == (
+            "resets_pending", "resets_pending", None)
+        assert "being checked for earlier resets" in _agr_cli(store, capsys, *report)
+    assert len(_agr_json(store, capsys, *report)["data"]["rows"]) == len(data["rows"])
+
+
+# ── `cctally antigravity quota reset` (#1260) ─────────────────────────────
+
+def _agr_every_view(store, capsys) -> dict:
+    """What a user sees of the reference store at its fixed instant."""
+    views = {leaf: _agr_json(store, capsys, *_AGR_QUOTA, leaf)
+             for leaf in ("history", "statusline", "forecast", "blocks")}
+    for bucket, reset in (("gemini-weekly", 680), ("gemini-5h", 200)):
+        views["leaf", bucket] = _agr_json(store, capsys, *_agr_breakdown(bucket, reset))
+        views["table", bucket] = _agr_json(
+            store, capsys, "antigravity", "percent-breakdown", "--bucket", bucket)
+    views["report"] = _agr_json(store, capsys, "report", "--source", "antigravity",
+                                "--weeks", "4")
+    views["report"]["data"].pop("spendContext")  # it says when it last read
+    return views
+
+
+_AGR_CORRECTION = "antigravity_quota_reset_correction"
+
+
+def test_antigravity_quota_reset_corrects_and_takes_back(tmp_path, monkeypatch, capsys):
+    """Detects a correction that a preview already wrote, that some view does
+    not show, or that cannot be taken back: percent history that stays wrong
+    after a rebuild (#1260)."""
+    store = agr_reference_store(tmp_path, monkeypatch, accounting=False)
+    T = _agr_wire
+    reset = (*_AGR_QUOTA, "reset")
+    before = _agr_every_view(store, capsys)
+    listed = _agr_json(store, capsys, *reset)
+    assert listed["schemaVersion"] == 1
+    assert sorted((r["bucketId"], r["kind"], r["effectiveAt"], r["origin"], r["state"])
+                  for r in listed["resets"]) == [
+        ("3p-weekly", "moved", T(20), "found", "counted"),
+        ("gemini-5h", "zero", T(20), "found", "counted"),
+        ("gemini-weekly", "partial", T(20), "found", "counted")]
+    ids = {r["bucketId"]: r["id"] for r in listed["resets"]}
+    assert ids["gemini-weekly"] in _agr_cli(store, capsys, *reset)
+
+    def state(rid):
+        (row,) = [r for r in _agr_json(store, capsys, *reset)["resets"] if r["id"] == rid]
+        return row["origin"], row["state"]
+
+    def segments(change, key):
+        return [(s["resetAt"], s.get("index"), s.get("openedBy")) for s in change[key]]
+
+    remove = (*reset, "--remove", ids["gemini-weekly"])
+    for argv in (remove, (*remove, "--dry-run")):
+        assert "No alert is sent" in _agr_cli(store, capsys, *argv)
+    preview = _agr_json(store, capsys, *remove, "--dry-run")
+    assert (preview["action"], preview["applied"], preview["reset"]["id"]) == (
+        "remove", False, ids["gemini-weekly"])
+    assert segments(preview, "segmentsBefore") == [(T(680), 0, None), (T(680), 1, "partial")]
+    assert segments(preview, "segmentsAfter") == [(T(680), 0, None)]
+    assert store.events(_AGR_CORRECTION) == []
+    assert _agr_every_view(store, capsys) == before
+
+    done = _agr_json(store, capsys, *remove, "--yes")
+    assert done["applied"] is True and done["segmentsAfter"] == preview["segmentsAfter"]
+    assert state(ids["gemini-weekly"]) == ("found", "removed")
+    assert _agr_json(store, capsys, "antigravity", "percent-breakdown")["segments"][0][
+        "count"] == 1
+    assert "already removed" in _agr_cli(store, capsys, *remove, "--yes", code=2)
+    restore = (*reset, "--restore", ids["gemini-weekly"], "--yes")
+    _agr_cli(store, capsys, *restore)
+    assert _agr_every_view(store, capsys) == before
+    assert "already" in _agr_cli(store, capsys, *restore, code=2)
+
+    # by hand: a fall that nothing proves, at a time as `history` prints it
+    add = (*reset, "--bucket", "gemini-weekly", "--at", T(10))
+    added = _agr_json(store, capsys, *add, "--yes")
+    assert (added["reset"]["kind"], round(added["reset"]["priorPercent"], 6),
+            round(added["reset"]["firstPercent"], 6)) == ("partial", 30.0, 29.0)
+    assert segments(added, "segmentsAfter") == [
+        (T(680), 0, None), (T(680), 1, "partial"), (T(680), 2, "partial")]
+    assert state(added["reset"]["id"]) == ("added", "counted")
+    after = _agr_every_view(store, capsys)
+    assert after["table", "gemini-weekly"]["selectedSegment"] == 2
+    assert [r["effectiveAt"] for w in after["history"]["windows"]
+            if w["bucketId"] == "gemini-weekly" for r in w["resets"]] == [T(10), T(20)]
+    assert len(after["report"]["data"]["rows"]) == len(before["report"]["data"]["rows"])
+    remove = (*reset, "--remove", added["reset"]["id"], "--yes")
+    _agr_cli(store, capsys, *remove)
+    assert _agr_every_view(store, capsys) == before
+    _agr_cli(store, capsys, *reset, "--restore", added["reset"]["id"], "--yes")
+    assert state(added["reset"]["id"]) == ("added", "counted")
+    _agr_cli(store, capsys, *remove)
+    store.rebuild()
+    store.ingest()
+    assert _agr_every_view(store, capsys) == before
+    assert state(added["reset"]["id"]) == ("added", "removed")
+
+    # the two windows of a removed move are in doubt again
+    moved = _agr_json(store, capsys, *reset, "--remove", ids["3p-weekly"], "--dry-run")
+    assert [s.get("withheldReason") for s in moved["segmentsAfter"]] == [
+        "reset_ambiguous", "reset_ambiguous"]
+    assert [s["openedBy"] for s in moved["segmentsBefore"]] == [None, "moved"]
+
+
+def test_antigravity_quota_reset_records_an_earlier_reset_time(tmp_path, monkeypatch, capsys):
+    """Detects a changed reset time that nothing can prove and that a user
+    cannot record either: the quota of that week stays withheld (#1260)."""
+    store = _AgrStore(tmp_path / "data", monkeypatch)
+    monkeypatch.setenv("CCTALLY_AS_OF", _agr_wire(60))
+    store.append(*agr_receipts([(0, 5.0, 5760), (10, 6.0, 5760), (20, 6.5, 1440),
+                                (30, 7.0, 1440)]))
+    store.ingest()
+    assert _agr_json(store, capsys, *_AGR_QUOTA, "blocks")["blocks"] == []
+    done = _agr_json(store, capsys, *_AGR_QUOTA, "reset", "--bucket", "gemini-weekly",
+                     "--at", _agr_wire(20), "--yes")
+    assert (done["reset"]["kind"], done["reset"]["resetsAt"]) == ("moved", _agr_wire(1440))
+    blocks = _agr_json(store, capsys, *_AGR_QUOTA, "blocks")
+    assert blocks["withheld"] == []
+    assert [(b["resetAt"], b["segments"][0]["startAt"], b["segments"][0]["endAt"])
+            for b in blocks["blocks"]] == [
+        (_agr_wire(1440), _agr_wire(20), _agr_wire(1440)),
+        (_agr_wire(5760), _agr_wire(5760 - 10080), _agr_wire(20))]
+    (window,) = _agr_json(store, capsys, *_AGR_QUOTA, "statusline", "--bucket",
+                          "gemini-weekly")["windows"]
+    assert window["current"]["usedPercent"] == pytest.approx(7.0)
+
+
+def test_antigravity_quota_reset_refuses(tmp_path, monkeypatch, capsys):
+    """Detects a correction written for a time or an id that names no reset,
+    or without the user's yes (#1260). Each refusal says why."""
+    store = agr_reference_store(tmp_path, monkeypatch, accounting=False)
+    T = _agr_wire
+    (counted,) = [row[0] for row in store.resets() if row[1] == "gemini-weekly"]
+    weekly = ("--bucket", "gemini-weekly", "--at")
+    journal = sorted(Path(store.core.JOURNAL_DIR).glob("*.jsonl"))
+    size = [p.stat().st_size for p in journal]
+    for argv, why in (
+            (("--remove", "aqr:unknown", "--yes"), "no reset"),
+            (("--restore", counted, "--yes"), "already"),
+            ((*weekly, T(15), "--yes"), T(10)),      # names the nearest reading
+            ((*weekly, T(28), "--yes"), counted),    # inside a reset that counts
+            ((*weekly, T(-300), "--yes"), "not lower"),
+            ((*weekly, T(-600), "--yes"), "first reading"),
+            ((*weekly, "2026-12-12", "--yes"), "--at"),
+            (("--at", T(10), "--yes"), "--bucket"),
+            (("--bucket", "gemini-weekly", "--yes"), "--at"),
+            ((*weekly, T(10), "--yes", "--dry-run"), "--dry-run"),
+            ((*weekly, T(10), "--yes", "--no-sync"), "--no-sync"),
+            (("--remove", counted, "--bucket", "gemini-weekly", "--yes"), "--bucket"),
+            ((*weekly, T(10), "--json"), "--yes")):
+        assert why in _agr_cli(store, capsys, *_AGR_QUOTA, "reset", *argv, code=2), argv
+    assert [p.stat().st_size for p in journal] == size
+
+
+def test_antigravity_quota_reset_waits_for_the_worker_and_leaves_it_nothing(
+        tmp_path, monkeypatch, capsys):
+    """Detects a correction written beside a running worker or twice after an
+    interruption, and a reading that arrived while the command held the
+    worker's lock and that nothing settles afterwards (#1260)."""
+    import _cctally_antigravity_resets as AR
+    import _lib_antigravity_paths as P
+    store = agr_reference_store(tmp_path, monkeypatch, accounting=False)
+    data = Path(store.core.APP_DIR)
+    base = P.ensure_state_dir(data)
+    P.manifest_path(data).parent.mkdir(parents=True, exist_ok=True)
+    P.atomic_write_json(P.manifest_path(data), {"state": "committed",
+                                                "registration_id": "reg-hand"})
+    woken = []
+    monkeypatch.setattr(P, "request_worker", lambda *_a, **_kw: woken.append(
+        P.lock_held(base / P.QUOTA_LEASE)))
+    identity = store.identity("gemini-weekly")
+    with closing(store.ns["open_db"]()) as conn:
+        (reset,) = [r for r in AR.load_resets(conn, identity)]
+    remove = (*_AGR_QUOTA, "reset", "--remove", reset.id, "--yes")
+
+    lease = P.open_lock(base / P.QUOTA_LEASE)
+    monkeypatch.setattr(store.AQ, "RESET_LEASE_WAIT_S", .01)
+    monkeypatch.setattr(store.AQ, "cli_drain", lambda *_a, **_kw: None)
+    try:
+        assert P.flock_wait(lease, exclusive=True, timeout_s=0)
+        assert "busy" in _agr_cli(store, capsys, *remove, code=3)
+    finally:
+        os.close(lease)
+    assert store.events(_AGR_CORRECTION) == []
+
+    # a run that stopped between writing its correction and applying it
+    store.append(AR.correction_op(identity, reset, action="remove", revision=1,
+                                  at=agr_at(80)))
+    woken.clear()
+    late = base / P.SPOOL / "late.json"
+    late.write_text("{}")
+    assert "already removed" in _agr_cli(store, capsys, *remove, code=2)
+    assert len(store.events(_AGR_CORRECTION)) == 1 and woken == [False]
+    late.unlink()
+
+    append = store.jr.append_records
+
+    def arrives(records, **kwargs):
+        late.write_text("{}")
+        return append(records, **kwargs)
+
+    woken.clear()
+    monkeypatch.setattr(store.jr, "append_records", arrives)
+    _agr_cli(store, capsys, *_AGR_QUOTA, "reset", "--restore", reset.id, "--yes")
+    assert [e["payload"]["revision"] for e in store.events(_AGR_CORRECTION)] == [1, 2]
+    assert woken == [False]
+
+
+def test_antigravity_old_resets_are_found_without_a_second_rebuild(tmp_path, monkeypatch):
+    """After an upgrade the first cycle finds the resets of the older history.
+    The user would get a second full rebuild, and no views until it ends, if
+    the next cycle took what that one wrote for a lost journal tail."""
+    import _cctally_store as store_state
+    store = _AgrStore(tmp_path / "data", monkeypatch)
+    # the tail witness exists only behind the account cutover
+    monkeypatch.delenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER")
+    store.append(*agr_reference_records())
+    with monkeypatch.context() as older:  # a release that knew no resets
+        older.setattr(store.jr, "_detect_antigravity_resets", lambda *_a, **_k: False)
+        store.ingest()
+    assert store.ns["main"](["db", "rebuild", "--db", "stats"]) == 0
+    assert not store.marked() and not store.events()
+
+    assert store.ingest().consumed == 0
+    assert store.marked() and len(store.events()) == 3
+    assert store.ingest().consumed == 3
+    assert not store_state.journal_tail_recovery_pending()
+
+
+def test_antigravity_reset_records_are_checked_and_recovered(tmp_path, monkeypatch):
+    """Detects a reset filed under another provider or account, and a
+    stats.db with a wrong or missing reset that is taken for a good one after
+    an interrupted rebuild (#1260)."""
+    import copy
+    import _cctally_antigravity_resets as AR
+    store = _AgrStore(tmp_path / "data", monkeypatch)
+    jr = store.jr
+    store.append(*agr_receipts(_AGC_HIGH_35))
+    store.ingest()
+    identity = store.identity("gemini-weekly")
+    with closing(store.ns["open_db"]()) as conn:
+        (reset,) = AR.load_resets(conn, identity)
+    removal = AR.correction_op(identity, reset, action="remove", revision=1, at=agr_at(40))
+    (event,) = store.events()
+    assert jr.antigravity_semantic_ok(event) and jr.antigravity_semantic_ok(removal)
+    for record in (event, removal):
+        for key, value in (("source", "codex"), ("provider", "claude"), ("source", None),
+                           ("account_key", None), ("account_key", "")):
+            wrong = copy.deepcopy(record)
+            wrong["payload"][key] = value
+            assert not jr.antigravity_semantic_ok(wrong), (record["t"], key, value)
+    store.append(removal)
+    store.ingest()
+    store.rebuild()
+    db, hw = Path(store.core.DB_PATH), jr.journal_safe_high_water()
+    assert jr.stats_index_matches_journal_prefix(db, hw)
+    for table, change in (
+            ("antigravity_quota_resets", "prior_percent = 9.0"),
+            ("antigravity_quota_reset_corrections", "action = 'restore'")):
+        with closing(sqlite3.connect(db)) as raw:
+            row = raw.execute(f"SELECT * FROM {table}").fetchone()
+            for wrong in (f"UPDATE {table} SET {change}", f"DELETE FROM {table}",
+                          f"UPDATE {table} SET reset_id = 'aqr:other'"):
+                raw.execute(wrong)
+                raw.commit()
+                assert not jr.stats_index_matches_journal_prefix(db, hw), wrong
+                raw.execute(f"DELETE FROM {table}")
+                raw.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+                raw.commit()
+                assert jr.stats_index_matches_journal_prefix(db, hw), wrong
+
+
+#: Rule thresholds 50 and 80. Name, steps, and the expected ``{(segment,
+#: threshold): disposition}``: segment 0 is ``""``, the others are named by
+#: the minute their reset took effect. A step is a reading ``(minute,
+#: used[, reset minute[, gate]])`` or a correction ``(action, minute)``.
+_AGR_ALERT_BASE = [(-10, 1.0), (0, 52.0), (5, 51.0), (10, 0.0), (20, .1), (30, .2)]
+_AGR_ALERTED = {("", 50): "alerted"}
+_AGR_ALERT_CASES = [
+    ("a threshold again after a reset", [*_AGR_ALERT_BASE, (200, 53.0), (210, 54.0)],
+     {**_AGR_ALERTED, (10, 50): "alerted"}),
+    ("the capture that proves the reset arrives last",
+     [*_AGR_ALERT_BASE[:-1], (200, 53.0), (210, 54.0), _AGR_ALERT_BASE[-1]],
+     {**_AGR_ALERTED, (10, 50): "alerted"}),
+    ("the capture that supports the percent arrives last",
+     [*_AGR_ALERT_BASE, (200, 51.5), (210, 51.8)],
+     {**_AGR_ALERTED, (10, 50): "alerted"}),
+    ("alerts off while the threshold was crossed",
+     [*_AGR_ALERT_BASE, (200, 53.0, 10080, "off"), (210, 54.0, 10080, "off"), (220, 55.0),
+      (230, 81.0)],
+     {**_AGR_ALERTED, (10, 50): "suppressed_backfill", (10, 80): "alerted"}),
+    ("the reset is removed before the threshold",
+     [*_AGR_ALERT_BASE, ("remove", 10), (200, 53.0), (210, 54.0)], _AGR_ALERTED),
+    ("a reset added by hand after the threshold",
+     [_AGR_ALERT_BASE[0], (0, 52.0), *_AGR_ALERT_BASE[3:], (200, 53.0), (210, 54.0),
+      ("add", 10), (220, 55.0)],
+     {**_AGR_ALERTED, (10, 50): "suppressed_backfill"}),
+    ("a correction just after the threshold",
+     [*_AGR_ALERT_BASE, (200, 53.0), ("remove", 10), ("restore", 10), (210, 54.0)],
+     {**_AGR_ALERTED, (10, 50): "alerted"}),
+    ("a removal brings out a second reset",
+     [*_AGR_ALERT_BASE, (60, 53.0), (80, 51.0), (100, 0.0), (110, .1), (120, .2),
+      (240, 54.0), (250, 55.0), ("remove", 10), (260, 56.0)],
+     {**_AGR_ALERTED, (10, 50): "alerted", (100, 50): "suppressed_backfill"}),
+    ("a changed reset time",
+     [*_AGR_ALERT_BASE[:3], (10, 0.0, 14400), (20, .1, 14400), (30, .2, 14400),
+      (200, 53.0, 14400), (210, 54.0, 14400)],
+     {**_AGR_ALERTED, (10, 50): "alerted"}),
+]
+
+
+class _AgrAlerts(_AgrStore):
+    """A store whose receipts carry alert gates, settled as the worker does."""
+
+    NOW = agr_at(400)
+
+    def __init__(self, base, monkeypatch, *, ns=None):
+        super().__init__(base, monkeypatch, ns=ns)
+        import _cctally_alerts
+        import _cctally_antigravity_resets as AR
+        import _lib_antigravity_paths as P
+        import _lib_antigravity_quota as Q
+        self.AR, self.P = AR, P
+        self.data = Path(self.core.APP_DIR)
+        config = {"alerts": {"enabled": True, "quota": {
+            "enabled": True, "actual_thresholds": [50, 80]}}}
+        (self.data / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        P.ensure_state_dir(self.data)
+        self.rules = Q.extract_alert_rules(config)
+        self.sent: list = []
+        monkeypatch.setattr(_cctally_alerts, "_dispatch_alert_notification",
+                            self.sent.append)
+        self.nonce = 0
+        self.known: "dict[int, object]" = {}
+
+    def record(self, step) -> dict:
+        self.nonce += 1
+        if isinstance(step[0], str):
+            return self.correction(*step)
+        minute, used = step[:2]
+        reset = step[2] if len(step) > 2 else 10080
+        gate = step[3] if len(step) > 3 else "on"
+        return agc_obs(captured=agr_at(minute), nonce=3000 + self.nonce,
+                       resets={"gemini-weekly": agr_at(reset)},
+                       used={"gemini-weekly": used}, alert_gates=gate,
+                       alert_rules=self.rules if gate == "on" else None)
+
+    def correction(self, action, minute) -> dict:
+        identity = self.identity("gemini-weekly")
+        with closing(self.ns["open_db"]()) as conn:
+            at = [r for r in self.AR.load_resets(conn, identity)
+                  if r.effective_at == agr_at(minute)]
+            if at:
+                (reset,) = at
+            else:  # as the command builds one, from two stored readings
+                (component,) = self.AQ.antigravity_components(conn, identity, self.NOW)
+                readings = self.AQ.component_readings(conn, component, self.NOW)
+                index = next(i for i, r in enumerate(readings)
+                             if r.captured_at == agr_at(minute))
+                prior, first = readings[index - 1], readings[index]
+                import _lib_antigravity_resets as R
+                reset = R.Reset(
+                    self.AR.reset_id(identity, first.receipt_id), R.ZERO, first.captured_at,
+                    first.raw_reset, None, prior.receipt_id, prior.captured_at,
+                    prior.used_percent, prior.used_percent, first.receipt_id,
+                    first.used_percent, None, None)
+        return self.AR.correction_op(identity, reset, action=action,
+                                     revision=reset.revision + 1, at=agr_at(300))
+
+    def settle(self, *, now=None):
+        """One pass over everything that is folded and not yet settled."""
+        with closing(self.ns["open_db"]()) as conn:
+            settled = self.P.coordinate(self.P.read_state(self.data).get("settled_through"))
+            applied = self.jr._read_cursor(conn)
+            records = self.AQ._settle_records(conn, settled, applied)
+            return self.AQ.settle_quota(conn, self.data, records, now=now or self.NOW)
+
+    def rows(self) -> dict:
+        names = {"": ""}
+        for bucket in {row[0] for row in self.terminals()}:
+            with closing(self.ns["open_db"]()) as conn:
+                names.update({r.id: agr_minute(r.effective_at) for r in
+                              self.AR.load_resets(conn, self.identity(bucket))})
+        return {(names[key], threshold): disposition
+                for _slot, _reset, key, threshold, disposition, _used in self.terminals()}
+
+
+@pytest.mark.parametrize("name, steps, expected", _AGR_ALERT_CASES,
+                         ids=[case[0] for case in _AGR_ALERT_CASES])
+def test_antigravity_alerts_once_per_segment(tmp_path, monkeypatch, name, steps, expected):
+    """Detects a threshold alert that is missing after a reset, sent twice,
+    or sent for something old, and one that depends on how many receipts the
+    worker settled at once (#1260)."""
+    ns = load_script()
+    settled = {}
+    for size in (1, 2, len(steps)):
+        world = _AgrAlerts(tmp_path / f"by-{size}", monkeypatch, ns=ns)
+        for start in range(0, len(steps), size):
+            for step in steps[start:start + size]:
+                # a correction names a reset that must be stored by then
+                world.append(world.record(step))
+                world.ingest()
+            assert world.settle().blocked_by is None
+        settled[size] = world.terminals()
+        assert world.rows() == expected, size
+        delivered = [p["id"] for p in world.sent]
+        assert len(delivered) == len(set(delivered)) == sum(
+            1 for disposition in expected.values() if disposition == "alerted"), size
+        assert world.settle().claimed == 0 and len(world.sent) == len(delivered)
+    assert settled[1] == settled[2] == settled[len(steps)]
+
+
+def test_antigravity_alerts_after_upgrade_and_rebuild(tmp_path, monkeypatch):
+    """Detects a burst of old alerts after an upgrade or a rebuild of
+    stats.db, a reset that hides a new one, an alert decided before the
+    resets were looked for, and an alert whose identifiers changed for a user
+    without any reset (#1260)."""
+    world = _AgrAlerts(tmp_path / "data", monkeypatch)
+    AQ, AR = world.AQ, world.AR
+    # what the previous version left: receipts, one row, everything settled
+    steps = [*_AGR_ALERT_BASE, (200, 53.0), (210, 54.0)]
+    receipts = [world.record(step) for step in steps]
+    world.append(*receipts)
+    with monkeypatch.context() as patch:
+        patch.setattr(AR, "evaluate_all", lambda ctx: 0)
+        world.ingest()
+        identity = world.identity("gemini-weekly")
+        with closing(world.ns["open_db"]()) as conn:
+            (component,) = AQ.antigravity_components(conn, identity, world.NOW)
+            reading = AQ.component_readings(conn, component, world.NOW)[1]
+        import _lib_antigravity_quota as Q
+        fingerprint, _thresholds = AQ._resolved_rules(
+            {}, identity, json.dumps(world.rules, sort_keys=True, separators=(",", ":")))
+        world.append(AQ._arming_record(identity, fingerprint, agr_at(-10)),
+                     AQ._terminal_record(identity, component, 50, "alerted", reading,
+                                         agr_at(1)))
+        world.ingest()
+        with closing(world.ns["open_db"]()) as conn:
+            cursor = world.jr._read_cursor(conn)
+        AQ._update_state(world.data,
+                         lambda state: {**state, "settled_through": list(cursor)})
+        assert not world.marked()
+        world.append(world.record((220, 55.0)))
+        world.ingest()
+        # nothing is decided before the resets were looked for
+        with closing(world.ns["open_db"]()) as conn:
+            assert AR.resets_pending(conn)
+        outcome = world.settle()
+        assert (outcome.settled_through, outcome.claimed) == (None, 0)
+        state = world.P.read_state(world.data)
+        assert world.P.coordinate(state["settled_through"]) == tuple(cursor)
+    world.ingest()
+    assert world.settle().blocked_by is None
+    assert world.rows() == {("", 50): "alerted", (10, 50): "suppressed_backfill"}
+    world.append(world.record((230, 81.0)))
+    world.ingest()
+    world.settle()
+    rows = {("", 50): "alerted", (10, 50): "suppressed_backfill", (10, 80): "alerted"}
+    assert world.rows() == rows
+    (sent,) = world.sent
+    ((key, *_rest),) = [r for r in world.resets() if len(r) > 4]
+    assert sent["segment_key"] == key and sent["id"].endswith(":80:" + key)
+    assert sent["alert_window_key"].endswith("#" + key)
+    assert sent["next_command"].endswith("--segment 1")
+    import _lib_alert_scope
+    scope = _lib_alert_scope.derive_alert_scope(
+        sent["axis"], sent["context"], sent["account_key"])
+    assert (scope.window_start, scope.window_end) == (agr_at(10), agr_at(10080))
+    # a rebuild between two passes decides nothing again
+    world.rebuild()
+    world.append(world.record((240, 82.0)))
+    world.ingest()
+    world.settle()
+    assert world.rows() == rows and len(world.sent) == 1
+
+    # identifiers without a segment are the ones already sent (689b17c34)
+    plain = ("profile-literal", "acct-literal", "gemini-weekly")
+    anchor = dt.datetime(2026, 12, 19, 10, tzinfo=AGQ_UTC)
+    now = dt.datetime(2026, 12, 12, 14, tzinfo=AGQ_UTC)
+    cycle = AQ.AntigravityCycle(plain, 10080, anchor, anchor, (anchor,), True, None, ())
+    record = AQ._terminal_record(plain, cycle, 50, "alerted", AQ.AntigravityReading(
+        "agq1-x", now, 52.0, anchor), now)
+    assert record["id"] == ("qte:antigravity:profile-literal:acct-literal:gemini:"
+                            "gemini-weekly:10080:2026-12-19T10:00:00.000Z:50")
+    assert "segment_key" not in record["payload"]
+    payload = AQ.antigravity_quota_alert_payload(
+        profile_key=plain[0], account_key=plain[1], bucket_id=plain[2], anchor=anchor,
+        threshold=50, used_percent=52.0, next_command="next", now=now)
+    assert payload["id"] == ("quota:antigravity:profile-literal:acct-literal:gemini:"
+                             "gemini-weekly:10080:2026-12-19T10:00:00Z:50")
+    assert payload["alert_window_key"] == (
+        "antigravity:gemini-weekly@2026-12-19T10:00:00Z")
+    assert not any(k.startswith("segment") for k in (*payload, *payload["context"]))
+
+
+def test_antigravity_threshold_rows_survive_the_old_store_upgrade(tmp_path, monkeypatch):
+    """Detects an old stats.db whose upgrade in place loses the record of an
+    alert, so that it is sent again, or that cannot store a second alert of
+    the same threshold after a reset (#1260)."""
+    from conftest import load_script, redirect_paths
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "old")
+    import _cctally_core as core
+    import _cctally_journal as jr
+    with closing(ns["open_db"]()) as conn:
+        fresh = dict(conn.execute(
+            "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 'quota_threshold_events' "
+            "AND sql IS NOT NULL"))
+    assert "segment_key" in fresh["quota_threshold_events"].split("UNIQUE")[1]
+    with closing(sqlite3.connect(core.DB_PATH)) as raw:
+        raw.row_factory = sqlite3.Row
+        columns = [r["name"] for r in raw.execute(
+            "PRAGMA table_info(quota_threshold_events)") if r["name"] != "segment_key"]
+        old = re.sub(r"\n\s*segment_key\s+TEXT\s+NOT NULL DEFAULT '',", "",
+                     fresh["quota_threshold_events"])
+        old = re.sub(r",\s*segment_key\)", ")", old)
+        assert "segment_key" not in old
+        raw.execute("DROP TABLE quota_threshold_events")
+        raw.execute(old)
+        for source in ("codex", "antigravity"):
+            row = {"source": source, "source_root_key": "root", "logical_limit_key": "lim",
+                   "observed_slot": "slot", "window_minutes": 10080,
+                   "resets_at_utc": "2026-12-14T00:00:00Z", "threshold": 90,
+                   "qualifying_kind": "actual", "qualifying_percent": 91.0,
+                   "severity": "warn", "created_at_utc": "2026-12-12T09:00:00Z",
+                   "disposition": "alerted", "alerted_at": "2026-12-12T09:00:00Z",
+                   "account_key": "acct"}
+            raw.execute("INSERT INTO quota_threshold_events (%s) VALUES (%s)" % (
+                ", ".join(row), ", ".join("?" * len(row))), tuple(row.values()))
+        raw.execute("PRAGMA user_version = 13")
+        # The last release's own first-open work is done and marked so.
+        raw.execute("UPDATE stats_open_fixups SET version = 4")
+        raw.commit()
+        before = [tuple(r) for r in raw.execute(
+            "SELECT %s FROM quota_threshold_events ORDER BY id" % ", ".join(columns))]
+    for _open in range(2):
+        with closing(ns["open_db"]()) as conn:
+            after = [tuple(r) for r in conn.execute(
+                "SELECT %s FROM quota_threshold_events ORDER BY id" % ", ".join(columns))]
+            assert after == before
+            assert dict(conn.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE tbl_name = "
+                "'quota_threshold_events' AND sql IS NOT NULL")) == fresh
+    # the upgraded table takes one row per segment, and Codex's upsert its key
+    with closing(ns["open_db"]()) as conn:
+        columns_of = ("source", "source_root_key", "logical_limit_key", "observed_slot",
+                      "window_minutes", "resets_at_utc", "threshold", "qualifying_kind",
+                      "qualifying_percent", "severity", "created_at_utc", "disposition",
+                      "alerted_at", "account_key")
+        for source, key, disposition in (("antigravity", "aqr:x", "alerted"),
+                                         ("codex", None, "suppressed_backfill")):
+            payload = dict(zip(columns_of, conn.execute(
+                "SELECT %s FROM quota_threshold_events WHERE source = ? LIMIT 1"
+                % ", ".join(columns_of), (source,)).fetchone()))
+            payload["disposition"] = disposition
+            if key:
+                payload["segment_key"] = key
+            jr._apply_quota_threshold_event(conn, {"payload": payload})
+        assert [tuple(r) for r in conn.execute(
+            "SELECT source, segment_key, disposition FROM quota_threshold_events "
+            "ORDER BY source, segment_key")] == [
+            ("antigravity", "", "alerted"), ("antigravity", "aqr:x", "alerted"),
+            ("codex", "", "suppressed_backfill")]
 
 
 #: Name, readings ``(minute, used[, reset minute])``, as-of minute and the
 #: forecast: status, current, rate, projection, span, samples and confidence,
 #: or the reason it is withheld. Minutes count from the window's start.
-_AGC_FORECAST_CREDIT = [(60, 3.0), (70, 0.0), (80, .1), (90, .2)]
-_AGC_FORECAST_LATE_END = [(60, 3.0, 310), (70, 0.0, 310), (80, .1, 310), (90, .2, 310)]
+_AGC_FORECAST_CREDIT = [(60, 3.0), (65, 2.9), (70, 0.0), (80, .1), (90, .2)]
+_AGC_FORECAST_LATE_END = [(*row, 310) for row in _AGC_FORECAST_CREDIT]
 _AGC_FORECAST_CASES = [
-    ("a credit inside the last run", _AGC_FORECAST_CREDIT + [(100, 1.0), (110, 2.0)], 110,
-     ("ok", 2.0, 3.0, 11.5, 2400, 4, "medium")),
-    ("a credit before a long gap", _AGC_FORECAST_CREDIT + [(130, 1.0), (140, 2.0)], 140,
-     ("ok", 2.0, 12 / 7, 46 / 7, 4200, 1, "low")),
+    ("a credit inside the last run", _AGC_FORECAST_CREDIT + [(100, 3.4), (110, 4.0)], 110,
+     ("ok", 4.0, 6.0, 23.0, 2400, 4, "medium")),
+    ("a credit before a long gap", _AGC_FORECAST_CREDIT + [(130, 3.4), (140, 4.0)], 140,
+     ("ok", 4.0, 24 / 7, 92 / 7, 4200, 1, "low")),
     ("two credits",
-     [(10, 3.0), (20, 0.0), (30, .1), (40, .2), (50, 4.0), (60, 0.0), (70, .1), (80, .2),
-      (90, 1.0), (100, 2.0)], 100,
-     ("ok", 2.0, 3.0, 12.0, 2400, 4, "medium")),
-    ("a credit just before the reset", [(270, 3.0), (280, 0.0), (288, .1), (297, .2)], 298,
+     [(10, 3.0), (15, 2.9), (20, 0.0), (30, .1), (40, .2), (145, 4.0), (150, 3.9),
+      (160, 0.0), (170, .1), (180, .2), (190, 4.4), (200, 5.0)], 200,
+     ("ok", 5.0, 7.5, 17.5, 2400, 4, "medium")),
+    ("a reset to a value above 1%",
+     [(60, 90.0), (65, 89.0), (70, 20.8), (80, 20.9), (90, 21.0), (110, 22.0), (129, 22.7),
+      (130, 22.8)], 130,
+     ("ok", 22.8, 2.0, 22.8 + 2 * 170 / 60, 3600, 5, "medium")),
+    ("a credit just before the reset",
+     [(270, 3.0), (275, 2.9), (280, 0.0), (288, .1), (297, .2)], 298,
      ("ok", .2, 2 / 3, 2 / 9, 1080, 2, "low")),
     ("a rollover",
      _AGC_FORECAST_CREDIT + [(100, 1.0), (110, 2.0), (310, 1.0, 600), (320, 2.0, 600)], 320,
      ("ok", 2.0, 6.0, 30.0, 1200, 1, "low")),
-    ("too few readings", [(50, 2.0), (60, 3.0), (70, 0.0), (80, 0.0), (90, 0.0)], 95,
+    ("too few readings",
+     [(50, 2.0), (60, 3.0), (65, 2.9), (70, 0.0), (80, 0.0), (90, 0.0)], 95,
      ("insufficient-history", 0.0, None, None, 0, 0, None)),
-    ("a credit not yet recognised", [(50, 2.0), (60, 3.0), (70, 0.0), (80, .1)], 80,
+    ("a credit not yet recognised",
+     [(50, 2.0), (60, 3.0), (65, 2.9), (70, 0.0), (80, .1)], 80,
      ("ok", .1, .075, .375, 4800, 2, "medium")),
     ("before the latest reading's own reset",
      _AGC_FORECAST_LATE_END + [(290, 50.0, 310), (299, 60.0, 300)], 299,
@@ -4723,8 +6540,9 @@ _AGC_FORECAST_CASES = [
 
 def test_antigravity_forecast_after_credit(tmp_path, monkeypatch):
     """Detects a forecast that is too low after a credit, one that a credit
-    in another window changes, and one shown for a window that has ended
-    (#1256)."""
+    in another window changes, one shown for a window that has ended (#1256),
+    and one that counts the percent a segment opened with as new use
+    (#1260)."""
     import _cctally_antigravity_quota as AQ
 
     def at(minute):
@@ -4740,6 +6558,7 @@ def test_antigravity_forecast_after_credit(tmp_path, monkeypatch):
                 store.add(root, at(row[0]), {"gemini-5h": (at(reset), row[1])})
             (account,) = store.conn.execute(
                 "SELECT DISTINCT account_key FROM antigravity_quota_readings").fetchone()
+            store.evaluate()
             ident = AQ.QuotaIdentity(profile_key, account, "gemini-5h")
             as_of = at(as_of_minute)
             found, got = AQ.identity_forecast(
@@ -4898,8 +6717,8 @@ def test_antigravity_reset_cycles_on_read(tmp_path, monkeypatch):
         assert cyc.anchor == AGC_R and cyc.end == AGC_R + 600 * s
         assert cyc.credible
         assert [r.receipt_id for r in cyc.readings][-1] == late["receipt_id"]
-        crossing = {c.percent: c.reading.receipt_id
-                    for c in AQ.cycle_progress(cyc).crossings}
+        crossing = {c.percent: c.reading.receipt_id for c in
+                    AQ.window_view(conn, cyc, AGC_R + 6 * m).walk.crossings}
         assert crossing[50] == late["receipt_id"]
         assert crossing[10] != late["receipt_id"]
 
@@ -4910,8 +6729,8 @@ def test_antigravity_reset_cycles_on_read(tmp_path, monkeypatch):
         after = week + 168 * hour
         alpha, beta = "alpha@example.invalid", "beta@example.invalid"
         rows = [(root11, "gemini-weekly", alpha, offset, week, used)
-                for offset, used in ((0, 1.2), (10, 0.0), (20, 0.01), (30, 0.02),
-                                     (40, 1.1), (41, 1.15))]
+                for offset, used in ((0, 1.2), (5, 1.15), (10, 0.0), (20, 0.01),
+                                     (30, 0.02), (40, 1.1), (41, 1.15))]
         rows += [(root12, "gemini-weekly", alpha, 5, week, 2.3),
                  (root12, "gemini-weekly", alpha, 25, week, 0.0),
                  (root11, "gemini-weekly", beta, 6, week, 1.5),
@@ -4925,20 +6744,22 @@ def test_antigravity_reset_cycles_on_read(tmp_path, monkeypatch):
             account_of[email] = store.add(
                 root, AGC_T0 + offset * m, {bucket: (reset, used)},
                 email=email)["account_key"]
+        store.evaluate()
 
         def progress(identity, cut):
             return [([(c.percent, c.segment, (c.reading.captured_at - AGC_T0) // m)
                       for c in found.crossings],
-                     [(round(c.before.used_percent, 6), round(c.first.used_percent, 6),
-                       (c.first.captured_at - AGC_T0) // m) for c in found.credits])
-                    for found in (AQ.cycle_progress(cycle) for cycle in
+                     [(round(r.prior_percent, 6), round(r.first_percent, 6),
+                       (r.effective_at - AGC_T0) // m)
+                      for r in (segment.reset for segment in found.segments[1:])])
+                    for found in (AQ.window_view(conn, cycle, cut).walk for cycle in
                                   AQ.antigravity_cycles(conn, identity, cut))]
 
         credited = ident(p11, "gemini-weekly")
         early, late_cut = AGC_T0 + 27 * m, week + 30 * m
         assert progress(credited, early) == [([(1, 0, 0)], [])]
         assert progress(credited, late_cut) == [
-            ([(1, 0, 0), (1, 1, 40)], [(1.2, 0.0, 10)]), ([], [])]
+            ([(1, 0, 0), (1, 1, 40)], [(1.15, 0.0, 10)]), ([], [])]
         for identity, crossed in (
                 (ident(p12, "gemini-weekly"), [(1, 0, 5), (2, 0, 5)]),
                 ((p11, account_of[beta], "gemini-weekly"), [(1, 0, 6)]),
@@ -5677,11 +7498,12 @@ def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monke
     ])
     jr.run_stats_ingest(mode="authoritative", timeout_s=5.0)
 
-    # 1. JSON output: schemaVersion 1, 3 milestones (1%, 2%, 3%), exact cost + 5h + observation_gap.
+    # 1. JSON output: schemaVersion 2, 3 milestones (1%, 2%, 3%), exact cost + 5h + observation_gap.
     rc = w.ns["main"](["antigravity", "percent-breakdown", "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["schemaVersion"] == 1
+    assert (payload["schemaVersion"], payload["selectedSegment"]) == (2, 0)
+    assert [s["openedBy"] for s in payload["segments"]] == [None]
     assert payload["source"] == "antigravity"
     assert payload["identity"]["bucketId"] == "gemini-weekly"
     assert payload["costWithheldReason"] is None
@@ -5765,6 +7587,7 @@ def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monke
         (when(21, "10:20"), None, "usage"),
         (when(22, "07:00"), .3452, "status-line"),
         (when(22, "09:00"), 1.1147, "usage"),
+        (when(22, "09:05"), 1.1, "usage"),
         (when(23, "09:00"), 0.0, "status-line"),
         (when(23, "09:10"), .01, "status-line"),
         (when(23, "09:20"), .02, "status-line"),
@@ -5793,22 +7616,15 @@ def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monke
         (forecast,) = json.loads(run(as_of, "quota", "forecast", "--json"))["forecasts"]
         assert forecast["status"] != "withheld" and forecast["reason"] is None
 
-    # A credit that no crossing follows yet still has its row.
+    # A part that nothing has crossed yet is shown as such (#1260).
     first_credit = "2026-12-21T10:05:00Z"
     as_of = "2026-12-21T10:30:00Z"
     breakdown = ("quota", "breakdown", "--reset-at", week_reset)
+    empty = "(post-credit segment, no milestones crossed yet)"
     assert run(as_of, *breakdown).splitlines()[2:] == [
-        "  1%  2026-12-21T09:00:00Z  1.1%",
-        f"⚡ CREDIT  0.8% → 0.0%  {first_credit}"]
-    shown = run(as_of, "percent-breakdown", "--tz", "Etc/UTC")
-
-    def shown_at(instant):
-        from zoneinfo import ZoneInfo
-        return w.ns["_format_ts_compact"](instant, tz=ZoneInfo("Etc/UTC"))
-
-    assert [row[:2] for row in table(shown)] == [["1", "1%"], ["", "⚡ CREDIT"]]
-    assert table(shown)[1] == ["", "⚡ CREDIT", "-0.8pp", "", shown_at(first_credit)]
-    assert "Google does not report when the credit was given" in shown
+        f"segment 1 · since {first_credit}", empty,
+        "Other segments: 0. Show one with --segment 0, or all with --segment all."]
+    assert empty in run(as_of, "percent-breakdown", "--tz", "Etc/UTC")
 
     # The whole week: one crossing repeats, then one jump opens a segment.
     as_of = "2026-12-24T11:00:00Z"
@@ -5822,18 +7638,20 @@ def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monke
     finally:
         entries.close()
     assert [at for at, _nano in prices] == [at for _size, at in calls]
+    second_credit = "2026-12-23T09:00:00Z"
+    starts = [when(21, "06:57"), when(21, "10:05"), when(23, "09:00")]
     crossed = [(0, 1, when(21, "09:00")), (1, 1, when(22, "09:00")),
                (2, 1, when(24, "09:00")), (2, 2, when(24, "09:00")),
                (2, 3, when(24, "10:00"))]
-    payload = json.loads(run(as_of, "percent-breakdown", "--json"))
+    payload = json.loads(run(as_of, "percent-breakdown", "--segment", "all", "--json"))
     ms = payload["milestones"]
-    assert payload["schemaVersion"] == 1
+    assert [s["startAt"] for s in payload["segments"][1:]] == [first_credit, second_credit]
     assert [(m["segment"], m["percentThreshold"], m["capturedAt"]) for m in ms] == [
         (segment, percent, at.astimezone(utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
         for segment, percent, at in crossed]
     assert [m["cumulativeCostUSD"] for m in ms] == pytest.approx(
-        [sum(nano for at, nano in prices if at <= reached) / 1e9
-         for _segment, _percent, reached in crossed], abs=1e-9)
+        [sum(nano for at, nano in prices if starts[segment] <= at <= reached) / 1e9
+         for segment, _percent, reached in crossed], abs=1e-9)
     assert [m["marginalCostUSD"] for m in ms[:4]] == [None] * 4
     assert ms[4]["marginalCostUSD"] == pytest.approx(prices[-1][1] / 1e9, abs=1e-9)
     assert ["marginalCostWithheldCause" in m for m in ms] == [
@@ -5841,32 +7659,32 @@ def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monke
     assert payload["credits"] == [
         {"creditedAt": first_credit, "priorPercent": .8287, "postPercent": 0.0,
          "deltaPp": -.8287},
-        {"creditedAt": "2026-12-23T09:00:00Z", "priorPercent": 1.1147,
-         "postPercent": 0.0, "deltaPp": -1.1147}]
+        {"creditedAt": second_credit, "priorPercent": 1.1,
+         "postPercent": 0.0, "deltaPp": -1.1}]
 
     shown = run(as_of, "percent-breakdown", "--tz", "Etc/UTC")
     assert [row[:2] + row[3:4] for row in table(shown)] == [
-        ["1", "1%", "n/a"], ["", "⚡ CREDIT", ""], ["2", "1%", "n/a"],
-        ["", "⚡ CREDIT", ""], ["3", "1%", "n/a"], ["4", "2%", "observation_gap"],
-        ["5", "3%", w.ns["_fmt_usd_accounting"](prices[-1][1] / 1e9, 6)]]
+        ["1", "1%", "n/a"], ["2", "2%", "observation_gap"],
+        ["3", "3%", w.ns["_fmt_usd_accounting"](prices[-1][1] / 1e9, 6)]]
     (note,) = [line for line in shown.splitlines() if "Observation gap" in line]
     assert "1%-2%" in note and "after the previous crossing" not in note
 
-    assert run(as_of, *breakdown).splitlines()[2:] == [
+    assert run(as_of, *breakdown, "--segment", "all").splitlines()[2:] == [
+        f"segment 0 · until {first_credit}",
         "  1%  2026-12-21T09:00:00Z  1.1%",
-        f"⚡ CREDIT  0.8% → 0.0%  {first_credit}",
+        f"segment 1 · since {first_credit} · until {second_credit}",
         "  1%  2026-12-22T09:00:00Z  1.1%",
-        "⚡ CREDIT  1.1% → 0.0%  2026-12-23T09:00:00Z",
+        f"segment 2 · since {second_credit}",
         "  1%  2026-12-24T09:00:00Z  2.5%",
         "  2%  2026-12-24T09:00:00Z  2.5%",
         "  3%  2026-12-24T10:00:00Z  3.2%"]
-    leaf = json.loads(run(as_of, *breakdown, "--json"))
+    leaf = json.loads(run(as_of, *breakdown, "--segment", "all", "--json"))
     assert [(m["segment"], m["percent"]) for m in leaf["milestones"]] == [
         (segment, percent) for segment, percent, _at in crossed]
     assert [(c["creditedAt"], round(c["priorPercent"], 6), c["postPercent"],
              round(c["deltaPp"], 6)) for c in leaf["credits"]] == [
         (first_credit, .8287, 0.0, -.8287),
-        ("2026-12-23T09:00:00Z", 1.1147, 0.0, -1.1147)]
+        (second_credit, 1.1, 0.0, -1.1)]
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-28T10:00:00Z")
 
     # 6. Adding a second real account withholds cost for multi-account ambiguity.
@@ -6020,6 +7838,28 @@ def _case_superseded_install_changes_a_counted_call(world, monkeypatch):
     assert world.sync(world.discover()).state == "superseded"
     (row,) = world.attempts()
     assert row[5] is None and row[15] == 1, "validity: the counted call changed"
+    assert _settled(world).state == "unsettled"
+    _resettles(world)
+
+
+def _case_superseded_install_takes_a_name_away(world, monkeypatch):
+    """The older walk installs a record outside any call that contradicts the
+    name of a compaction call (#1261). No call is reduced, so only the name
+    shows that a counted cost changed after the newer walk finished."""
+    profile = (world.tmp / AGY_APP).parent
+    _put(profile, app=([_G1, _ordinary(None, 1532, OTHER_MODEL, 473)], [_compaction()]))
+
+    def models():
+        return {r[1]: r[4] for r in world.attempts()}
+
+    def newer():
+        _put(profile, app=([_G1], [_compaction()]))
+        assert world.sync(world.discover()).state == "complete"
+        assert models() == {"c": NEON, "g1": NEON}
+        assert _settled(world).ok
+    _at_phase(world, monkeypatch, "bind", newer)
+    assert world.sync(world.discover()).state == "superseded"
+    assert models() == {"c": None, "g1": NEON}
     assert _settled(world).state == "unsettled"
     _resettles(world)
 

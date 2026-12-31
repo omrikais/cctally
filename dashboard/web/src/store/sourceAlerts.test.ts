@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { _resetForTests, dispatch, getState, isMeterRateChangePayload } from './store';
 import type { AlertsConfig } from './store';
+import { makeAntigravityQuotaAlert } from '../test-utils/sourceEnvelope';
 import type { MeterRateChangeEntry, SourceAlertRow } from '../types/envelope';
 
 const CONFIG: AlertsConfig = {
@@ -69,6 +70,24 @@ describe('INGEST_SOURCE_ALERTS toast pipeline', () => {
     expect(toast?.kind === 'alert' && 'source' in toast.payload && toast.payload.source).toBe('codex');
     // Exactly one — no shadow copy from a legacy feed.
     expect(getState().alertToastQueue).toEqual([]);
+  });
+
+  // #1260 — an old alert that pops up on load, or one that pops up again when a
+  // second account appears and the row starts to name its own.
+  it('an Antigravity quota alert is one toast when it is new, and none on load', () => {
+    const before = makeAntigravityQuotaAlert();
+    const fresh = makeAntigravityQuotaAlert({ key: 'alert:ag-quota-95', threshold: 95 });
+    ingest([before], true);
+    expect(getState().toast).toBeNull();
+    ingest([fresh, before], false);
+    const toast = getState().toast;
+    expect(toast?.kind === 'alert' && toast.payload).toEqual(fresh);
+    expect(getState().alertToastQueue).toEqual([]);
+    dispatch({ type: 'HIDE_TOAST' });
+    ingest([fresh, before].map((row) => ({
+      ...row, account_key: 'a'.repeat(32), accountKey: 'a'.repeat(32), accountLabel: 'work',
+    })), false);
+    expect(getState().toast).toBeNull();
   });
 
   it('fires toasts regardless of the active source', () => {

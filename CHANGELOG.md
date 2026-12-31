@@ -5,6 +5,23 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.130.0] - 2026-12-31
+
+### Added
+- `cctally antigravity quota reset` lists the times cctally found that Google gave Antigravity quota back before a window ended. It can add one that cctally missed and take back a wrong one.
+- In `cctally dashboard`, the Antigravity Current Week details step through earlier weeks, and Recent Alerts lists Antigravity quota alerts beside the budget ones.
+
+### Changed
+- When Google gives Antigravity quota back inside a window, or moves its reset time, the quota views, the forecast and the alerts now count the time after it on its own. Each alert threshold can then fire once more.
+- After such a reset, `cctally antigravity percent-breakdown` and `cctally antigravity quota breakdown` show the latest part of the week, and `--segment` shows the others. Their `--json` output now has `schemaVersion` 2.
+
+### Fixed
+- After Google gives Antigravity quota back, `cctally antigravity quota`, `cctally report --source antigravity` and `cctally dashboard` no longer return to an old, clearly higher percentage that `agy` repeats for a while.
+- `cctally dashboard` now says when an alert is left out because its stored time cannot be read, instead of dropping it from Recent Alerts without a word.
+- When cctally restores a large Codex history, for example in `cctally cache-sync --rebuild` or `cctally db rebuild --db stats`, its temporary `cache.db-wal` file no longer grows by hundreds of megabytes after one failed cleanup.
+- When Antigravity compacts a long conversation, that call now shows its model instead of `(unresolved)` if the conversation's other calls name it. It then counts in Cost and Total Tokens like other calls, also if it was stored earlier.
+- Codex hooks finish sooner when cctally's cache is not in memory, for example after a break. The first `cctally` command after this update can take a few seconds longer on a large history.
+
 ## [1.129.1] - 2026-12-30
 
 ### Maintenance

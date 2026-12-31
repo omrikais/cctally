@@ -1223,6 +1223,7 @@ def _deep_scan_index_descriptors() -> dict:
             "administrative_record_types": sorted(ap._ADMIN_RECORD_TYPES),
             "claude_op_kinds": sorted(ap._CLAUDE_OP_KINDS),
             "codex_op_kinds": sorted(ap._CODEX_OP_KINDS),
+            "antigravity_op_kinds": sorted(ap._ANTIGRAVITY_OP_KINDS),
             "administrative_op_kinds": sorted(ap._ADMIN_OP_KINDS),
             "protocol_op_kinds": sorted(ap._PROTOCOL_OP_KINDS),
             "claude_evt_kinds": sorted(ap._CLAUDE_EVT_KINDS),

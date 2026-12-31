@@ -13,7 +13,8 @@ import { ModalRoot } from '../modals/ModalRoot';
 import { SourceDetailModal } from '../modals/SourceDetailModal';
 import { _resetForTests, dispatch, getState, updateSnapshot } from '../store/store';
 import {
-  makeAntigravityEntry, makeAntigravityEnvelope, makeAntigravityWindow, makeParticipatingAllEntry,
+  makeAntigravityEntry, makeAntigravityEnvelope, makeAntigravityQuotaAlert, makeAntigravityWindow,
+  makeParticipatingAllEntry,
   makeRecordedAntigravityData, makeSourceEnvelope, makeSourcesMap, readerText,
   type AntigravityFixtureState,
 } from '../test-utils/sourceEnvelope';
@@ -132,7 +133,7 @@ describe('the Antigravity tab', () => {
 
   // A promise of alerts that cannot come is worse than none.
   it.each([
-    [{}, /fire when its spend crosses 50% \/ 90%/],
+    [{}, /fire when Antigravity's spend crosses 50% \/ 90%/],
     [{ alerts_enabled: false }, /alerts are off.*Settings/],
     [{ alert_thresholds: [] }, /no alert thresholds/],
     [null, /Set an Antigravity budget/],
@@ -150,6 +151,8 @@ describe('the Antigravity tab', () => {
     const { container } = board();
     const panel = readerText(container.querySelector('[data-panel-kind="alerts"]')!);
     expect(panel).toMatch(expected);
+    // #1260: an alert of its quota needs no budget.
+    expect(panel).toMatch(/No Antigravity alerts yet.*Quota alerts, when turned on, appear here/s);
     expect(readerText(modal('alerts'))).toMatch(expected);
   });
 
@@ -210,8 +213,7 @@ describe('the Antigravity tab', () => {
     }).toEqual({ panel: ['12.4%', '92.0%'], hero: ['12%', '92%'] });
   });
 
-  // #1253 — a percent reached again after a credit, and a credit that no
-  // crossing follows yet: a dropped or misplaced row hides either one.
+  // The percents a milestone table lists, and the text of its credit rows.
   const milestoneRows = (scope: ParentNode) =>
     [...scope.querySelectorAll('table[aria-label$="percent milestones"] tbody tr')]
       .map((row) => (row.querySelector('.mcw-5h-credit-cell') ?? row.querySelector('td'))!.textContent);
@@ -219,28 +221,136 @@ describe('the Antigravity tab', () => {
     percent, captured_at, used_percent: percent + 0.1, segment,
   });
 
-  it('puts a credit between the two times one percent was reached', () => {
-    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  // #1260 — a week that shows only what came after a reset hides what was used
+  // before it, unless the earlier part can be opened.
+  it('steps from the current part of a week to the parts before it, and back', async () => {
     const data = makeRecordedAntigravityData();
-    data.quota.milestones[0] = {
-      ...data.quota.milestones[0]!,
-      milestones: [
-        milestone(1, '2026-04-21T09:00:00Z', 0), milestone(1, '2026-04-23T09:00:00Z', 1),
-        milestone(2, '2026-04-23T10:00:00Z', 1),
-      ],
-      credits: [
-        { credited_at: '2026-04-22T09:00:00Z', prior_percent: 0.8287, post_percent: 0.0002 },
-        { credited_at: '2026-04-24T09:00:00Z', prior_percent: 2.4, post_percent: 0 },
-      ],
-    };
+    const [current] = data.quota.milestones;
+    const { profile_key, pool_id, bucket_id, window_minutes, label } = current!;
+    const identity = { profile_key, pool_id, bucket_id, window_minutes, label };
+    const part = (
+      key: string, index: number, opened_by: 'zero' | null, start_at: string, end_at: string,
+      reset_at: string, count = 2,
+    ) => ({
+      ...identity, key, window_key: 'quota:gemini-weekly', start_at, end_at, reset_at,
+      current: opened_by != null,
+      segment: { index, count, opened_by, start_at, end_at, peak_percent: 30 },
+    });
+    const index = [
+      part('milestones:before', 0, null, '2026-04-13T16:00:00Z', '2026-04-20T16:00:00Z', '2026-04-20T16:00:00Z', 1),
+      part('milestones:first', 0, null, '2026-04-20T16:00:00Z', '2026-04-22T09:00:00Z', '2026-04-27T16:00:00Z'),
+      part('milestones:second', 1, 'zero', '2026-04-22T09:00:00Z', '2026-04-27T16:00:00Z', '2026-04-27T16:00:00Z'),
+    ];
+    data.quota.milestones = [{ ...current!, key: 'milestones:second', segment: index[2]!.segment }];
+    data.quota.milestone_index = index;
+    const reached: Record<string, number[]> = { 'milestones:before': [71], 'milestones:first': [1, 2] };
+    let fail = true;
+    requests.mockImplementation((url: string) => {
+      const key = decodeURIComponent(url.split('/').pop()!);
+      expect(url).toBe(`/api/milestones/antigravity/week/${encodeURIComponent(key)}`);
+      if (fail) return Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({}) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({
+        ...current, key, source: 'antigravity',
+        milestones: reached[key]!.map((percent) => ({
+          percent, captured_at: '2026-04-21T09:00:00Z', used_percent: percent })),
+      }) });
+    });
     updateSnapshot({ ...fixture, ...makeAntigravityEnvelope('partial', { data }) } as unknown as Envelope);
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
-    expect(milestoneRows(modal('current-week'))).toEqual([
-      expect.stringMatching(/^⚡ CREDIT −2\.4pp @ Apr 24 /), '2%', '1%',
-      expect.stringMatching(/^⚡ CREDIT −0\.8pp @ Apr 22 /), '1%',
-    ]);
-    expect(errors.mock.calls.filter(([text]) => /same key|unique "key"/.test(String(text)))).toEqual([]);
-    errors.mockRestore();
+    const card = modal('current-week');
+    const older = () => screen.getByRole('button', { name: 'Older Gemini cycle' });
+    const newer = () => screen.getByRole('button', { name: 'Newer Gemini cycle' });
+    expect(milestoneRows(card)).toEqual(['30%']);
+    expect(card).toHaveTextContent(/segment 1 · since Apr 22 /);
+    expect(newer()).toBeDisabled();
+    expect(requests).not.toHaveBeenCalled();
+
+    fireEvent.click(older());
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expect(milestoneRows(card)).toEqual([]);
+    fail = false;
+    fireEvent.click(retry);
+    await waitFor(() => expect(milestoneRows(card)).toEqual(['2%', '1%']));
+    expect(card).toHaveTextContent(/segment 0 · until Apr 22 /);
+    fireEvent.click(older());
+    await waitFor(() => expect(milestoneRows(card)).toEqual(['71%']));
+    expect(card).not.toHaveTextContent(/segment \d/);
+    expect(older()).toBeDisabled();
+    fireEvent.click(newer());
+    fireEvent.click(newer());
+    expect(milestoneRows(card)).toEqual(['30%']);
+  });
+
+  // #1260 — a pool between two weeks still opens what it recorded before.
+  it('opens the last week of a pool that has no current one', async () => {
+    const data = makeRecordedAntigravityData();
+    const [last] = data.quota.milestones;
+    const { cycle: _cycle, milestones: _milestones, ...identity } = last!;
+    data.quota.milestones = [];
+    data.quota.milestone_index = [{
+      ...identity, window_key: 'quota:gemini-weekly',
+      start_at: '2026-04-13T16:00:00Z', end_at: '2026-04-20T16:00:00Z',
+      reset_at: '2026-04-20T16:00:00Z', current: false,
+      segment: {
+        index: 0, count: 1, opened_by: null, start_at: '2026-04-13T16:00:00Z',
+        end_at: '2026-04-20T16:00:00Z', peak_percent: 30,
+      },
+    }];
+    requests.mockResolvedValue({ ok: true, status: 200, json: () => Promise.resolve(last) });
+    updateSnapshot({ ...fixture, ...makeAntigravityEnvelope('partial', { data }) } as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    const card = modal('current-week');
+    expect(milestoneRows(card)).toEqual([]);
+    expect(card).toHaveTextContent('no current reading');
+    fireEvent.click(screen.getByRole('button', { name: 'Older Gemini cycle' }));
+    await waitFor(() => expect(milestoneRows(card)).toEqual(['30%']));
+  });
+
+  // #1260 — without the marks a 5-hour row shows 1% where 21% was used, or
+  // hides that the week started again during it.
+  it('marks a 5-hour window with its credit and with the week that started again', () => {
+    const data = makeRecordedAntigravityData();
+    const [row] = data.quota.blocks.rows;
+    data.quota.blocks.rows = [
+      {
+        ...row!, key: 'block:credited', crossed_seven_day_reset: true,
+        credits: [{ credited_at: '2026-04-24T12:10:00Z', prior_percent: 21.4, post_percent: 0 }],
+      },
+      { ...row!, nominal_start_at: '2026-04-24T06:30:00Z', ends_at: '2026-04-24T11:30:00Z' },
+    ];
+    data.quota.blocks.total = 2;
+    updateSnapshot({ ...fixture, ...makeAntigravityEnvelope('partial', { data }) } as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    const { container } = board();
+    const [credited, plain] = container.querySelectorAll<HTMLElement>(
+      '[data-panel-kind="blocks"] .blocks-row');
+    expect(credited!.querySelector('.credit-chip')).toHaveTextContent('⚡ credited −21.4pp');
+    expect(credited!.querySelector('.blocks-time')!.textContent).toMatch(/^⚡ /);
+    expect(credited!.getAttribute('aria-label')).toMatch(/credited −21\.4pp/);
+    expect(credited!.getAttribute('aria-label')).toMatch(/weekly quota started again/);
+    expect(plain!.textContent).not.toContain('⚡');
+  });
+
+  // #1260 — a delivered quota alert that is missing here, or that reads as a
+  // budget alert with a cost, sends the user to look for the wrong limit.
+  it('lists a quota alert with its pool, its window and no cost', () => {
+    const data = makeRecordedAntigravityData();
+    data.alerts.rows = [makeAntigravityQuotaAlert(), ...data.alerts.rows];
+    updateSnapshot({ ...fixture, ...makeAntigravityEnvelope('partial', { data }) } as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'antigravity' });
+    const { container } = board();
+    const panel = container.querySelector('[data-panel-kind="alerts"]')!;
+    const chips = (scope: ParentNode) =>
+      [...scope.querySelectorAll('.chip')].map((chip) => chip.textContent);
+    expect(chips(panel)).toEqual(['QUOTA', 'BUDGET']);
+    expect(panel).not.toHaveTextContent('Only its budget alerts appear here');
+    const card = modal('alerts');
+    const [quota, budget] = card.querySelectorAll('.alert-modal-row');
+    expect(chips(card)).toEqual(['QUOTA', 'BUDGET']);
+    expect(quota).toHaveTextContent(/Gemini · week · 91\.5% used · since Apr 22 /);
+    expect(quota!.querySelector('.alert-cell-cost')).toHaveTextContent('—');
+    expect(budget!.querySelector('.alert-cell-cost')).toHaveTextContent('$2.50');
+    expect(card).not.toHaveTextContent('Only its budget alerts appear here');
   });
 
   it('shows the credit of a 5-hour window in its detail', async () => {

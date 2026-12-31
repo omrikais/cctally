@@ -944,7 +944,7 @@
       "availability": "empty",
       "capabilities": {
         "alerts": {
-          "semantics": "budget-only",
+          "semantics": "budget-and-quota",
           "status": "supported"
         },
         "blocks": {
@@ -1228,6 +1228,7 @@
           "installation_state": "integration_not_installed",
           "last_reading_at": null,
           "message": "Quota isn't recorded yet. Run `cctally setup --antigravity` for the agy status line, or `cctally setup --antigravity-hooks` for the App and IDE.",
+          "milestone_index": [],
           "milestones": [],
           "sets": []
         },

@@ -207,22 +207,22 @@
                     "details": {
                         "path": "$HOME/.local/share/cctally/stats.db",
                         "registry_size": 13,
-                        "user_version": 1026
+                        "user_version": 1027
                     },
                     "id": "db.stats.file",
                     "severity": "ok",
-                    "summary": "version 1026 / 13 known",
+                    "summary": "version 1027 / 13 known",
                     "title": "stats.db"
                 },
                 {
                     "details": {
                         "path": "$HOME/.local/share/cctally/cache.db",
-                        "registry_size": 63,
-                        "user_version": 63
+                        "registry_size": 65,
+                        "user_version": 65
                     },
                     "id": "db.cache.file",
                     "severity": "ok",
-                    "summary": "version 63 / 63 known",
+                    "summary": "version 65 / 65 known",
                     "title": "cache.db"
                 },
                 {
@@ -240,14 +240,14 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 63,
-                            "user_version": 63
+                            "registry_size": 65,
+                            "user_version": 65
                         },
                         "stats.db": {
-                            "epoch": 1026,
+                            "epoch": 1027,
                             "legacy_head": 13,
                             "mismatch": false,
-                            "user_version": 1026
+                            "user_version": 1027
                         }
                     },
                     "id": "db.version_ahead",
@@ -368,7 +368,9 @@
                                     "060_codex_service_tier",
                                     "061_claude_deferred_incarnation",
                                     "062_codex_quota_occurrences",
-                                    "063_codex_capture_exceptions"
+                                    "063_codex_capture_exceptions",
+                                    "064_codex_hook_probe_indexes",
+                                    "065_antigravity_step_call_models"
                                 ],
                                 "failed": [],
                                 "pending": [],
@@ -398,7 +400,7 @@
                     },
                     "id": "db.migrations.applied",
                     "severity": "ok",
-                    "summary": "76/76 applied",
+                    "summary": "78/78 applied",
                     "title": "Migrations"
                 },
                 {
@@ -445,7 +447,7 @@
                     "details": {
                         "cache_db_free_ratio": 0.0,
                         "cache_db_freelist_count": 0,
-                        "cache_db_page_count": 324,
+                        "cache_db_page_count": 326,
                         "warn_ratio": 0.25
                     },
                     "id": "db.reclaimable",

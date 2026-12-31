@@ -60,6 +60,8 @@ from _lib_dashboard_sources import (
     SOURCE_SCHEMA_VERSION,
     alerted_at_order_key as _alerted_at_order_key,
     alerted_at_order_key_sql as _alerted_at_order_key_sql,
+    exclude_unreadable as _exclude_unreadable,
+    unreadable_alert_times as _unreadable_alert_times,
     dashboard_resource_key as _dashboard_resource_key,
 )
 from _lib_display_tz import _compute_display_block, format_display_dt
@@ -582,7 +584,7 @@ _CANON_ALERTED_AT_M = _alerted_at_order_key_sql("m.alerted_at")
 
 
 def _envelope_rows_weekly(
-    conn, descriptor, limit, severity_for, account_fields,
+    conn, descriptor, limit, severity_for, account_fields, unreadable=(),
 ) -> list[dict]:
     # ``reset_event_id`` (v1.7.2) segments the same (week, threshold)
     # across pre-credit (0) and post-credit (event.id) cohorts, both
@@ -598,6 +600,7 @@ def _envelope_rows_weekly(
     # the id alone: the id IS the identity the milestone recorded, and adding
     # an account predicate could only turn a legitimately-stamped row into a
     # silent NULL.
+    readable = _exclude_unreadable(unreadable, descriptor.milestone_table, "m")
     rows = conn.execute(
         f"""
         SELECT m.week_start_date, m.week_start_at, m.percent_threshold,
@@ -606,7 +609,7 @@ def _envelope_rows_weekly(
                e.effective_reset_at_utc
         FROM {descriptor.milestone_table} m
         LEFT JOIN week_reset_events e ON e.id = m.reset_event_id
-        WHERE m.alerted_at IS NOT NULL
+        WHERE m.alerted_at IS NOT NULL{readable}
         ORDER BY {_CANON_ALERTED_AT_M} DESC
         LIMIT ?
         """,
@@ -667,7 +670,7 @@ def _envelope_rows_weekly(
 
 
 def _envelope_rows_five_hour(
-    conn, descriptor, limit, severity_for, account_fields,
+    conn, descriptor, limit, severity_for, account_fields, unreadable=(),
 ) -> list[dict]:
     # Site F (spec §3.2 bucket C / §3.3): widen the row identity to
     # include ``reset_event_id`` so post-credit (seg=event.id) crossings
@@ -675,6 +678,7 @@ def _envelope_rows_five_hour(
     # (seg=0) crossings on the React row key. Older clients tolerate
     # longer ids — the id is opaque to them; only the React key
     # uniqueness invariant matters. Mirrors the weekly precedent.
+    readable = _exclude_unreadable(unreadable, descriptor.milestone_table, "m")
     rows = conn.execute(
         f"""
         SELECT m.five_hour_window_key, m.percent_threshold, m.captured_at_utc,
@@ -684,7 +688,7 @@ def _envelope_rows_five_hour(
         LEFT JOIN five_hour_blocks b
           ON b.five_hour_window_key = m.five_hour_window_key
          AND b.account_key = m.account_key
-        WHERE m.alerted_at IS NOT NULL
+        WHERE m.alerted_at IS NOT NULL{readable}
         ORDER BY {_CANON_ALERTED_AT_M} DESC
         LIMIT ?
         """,
@@ -715,7 +719,7 @@ def _envelope_rows_five_hour(
 
 
 def _envelope_rows_budget_family(
-    conn, descriptor, limit, severity_for, account_fields,
+    conn, descriptor, limit, severity_for, account_fields, unreadable=(),
 ) -> list[dict]:
     # Unified vendor-tagged budget axis (#143). ONE mapper backs BOTH the
     # ``budget`` (``vendor='claude'``, issue #19) and ``codex_budget``
@@ -752,6 +756,7 @@ def _envelope_rows_budget_family(
     # codex/``codex_budget`` axis emits ``period_start_at`` only.
     vendor = descriptor.vendor
     default_noun = "subscription-week" if vendor == "claude" else "calendar-month"
+    readable = _exclude_unreadable(unreadable, descriptor.milestone_table)
     rows = conn.execute(
         f"""
         SELECT period_start_at,
@@ -759,7 +764,7 @@ def _envelope_rows_budget_family(
                threshold, crossed_at_utc, alerted_at,
                budget_usd, spent_usd, consumption_pct, account_key
         FROM {descriptor.milestone_table}
-        WHERE vendor = ? AND alerted_at IS NOT NULL
+        WHERE vendor = ? AND alerted_at IS NOT NULL{readable}
         ORDER BY {_CANON_ALERTED_AT} DESC
         LIMIT ?
         """,
@@ -801,7 +806,7 @@ def _envelope_rows_budget_family(
 
 
 def _envelope_rows_projected(
-    conn, descriptor, limit, severity_for, account_fields,
+    conn, descriptor, limit, severity_for, account_fields, unreadable=(),
 ) -> list[dict]:
     # Fourth axis (issue #121): projected-pace threshold crossings. Like
     # budget, projected alerts re-anchor ``week_start_at`` on a mid-week
@@ -818,6 +823,7 @@ def _envelope_rows_projected(
     # noun — so ``COALESCE(period, 'subscription-week')`` is purely for a stable
     # non-``None`` id segment on a pre-011 NULL-sentinel row (the calendar-week ↔
     # calendar-month within-metric collision otherwise shares a React key).
+    readable = _exclude_unreadable(unreadable, descriptor.milestone_table)
     rows = conn.execute(
         f"""
         SELECT week_start_at,
@@ -825,7 +831,7 @@ def _envelope_rows_projected(
                metric, threshold, projected_value,
                denominator, crossed_at_utc, alerted_at, account_key
         FROM {descriptor.milestone_table}
-        WHERE alerted_at IS NOT NULL
+        WHERE alerted_at IS NOT NULL{readable}
         ORDER BY {_CANON_ALERTED_AT} DESC
         LIMIT ?
         """,
@@ -861,7 +867,7 @@ def _envelope_rows_projected(
 
 
 def _envelope_rows_project_budget(
-    conn, descriptor, limit, severity_for, account_fields,
+    conn, descriptor, limit, severity_for, account_fields, unreadable=(),
 ) -> list[dict]:
     # Fifth axis (issue #19 / #121): PER-PROJECT equiv-$ budget threshold
     # crossings. Like the global budget axis, project-budget alerts re-anchor
@@ -877,12 +883,13 @@ def _envelope_rows_project_budget(
     # may have changed since (Codex P0-4). The envelope id mirrors the dispatch
     # payload's ``project_budget:<week_start_at>:<project_key>:<threshold>``
     # shape (``_build_alert_payload_project_budget``).
+    readable = _exclude_unreadable(unreadable, descriptor.milestone_table)
     rows = conn.execute(
         f"""
         SELECT week_start_at, project_key, threshold, budget_usd, spent_usd,
                consumption_pct, crossed_at_utc, alerted_at, account_key
         FROM {descriptor.milestone_table}
-        WHERE alerted_at IS NOT NULL
+        WHERE alerted_at IS NOT NULL{readable}
         ORDER BY {_CANON_ALERTED_AT} DESC
         LIMIT ?
         """,
@@ -1314,13 +1321,14 @@ def _build_alerts_envelope_array(
     registry = c.AXIS_REGISTRY
     severity_for = c.severity_for
     account_fields = _alert_account_resolver(conn)
+    unreadable = _unreadable_alert_times(conn)
     out: list[dict] = []
     for descriptor in registry:
         mapper = _ENVELOPE_AXIS_MAPPERS.get(descriptor.id)
         if mapper is None:  # pragma: no cover - registry/mapper drift guard
             continue
         out.extend(mapper(
-            conn, descriptor, limit, severity_for, account_fields,
+            conn, descriptor, limit, severity_for, account_fields, unreadable,
         ))
 
     # Python's list.sort is stable. When two alerts share the same
@@ -1353,10 +1361,26 @@ def _build_alerts_envelope_array(
 def _sync_failure_envelope(
     error: str | None,
     attributions=(),
+    alert_diagnostics=(),
 ) -> dict | None:
-    """Classify a raw server sync failure into a privacy-safe UI contract."""
+    """Classify a raw server sync failure into a privacy-safe UI contract.
+
+    ``alert_diagnostics`` are the alerts whose stored time cannot be read
+    (#575). The sync itself worked, so they are named only when nothing
+    failed."""
     if not error:
-        return None
+        if not alert_diagnostics:
+            return None
+        first, more = alert_diagnostics[0], len(alert_diagnostics) - 1
+        return {
+            "kind": "alert_time_unreadable",
+            "label": "⚠ alert time unreadable",
+            "detail": (
+                f"{first.label} alert, row {first.row_id}: {first.column} cannot "
+                "be read. The alert is not listed."
+                + (f" {more} more." if more else "")),
+            "action": None,
+        }
 
     def attributed(
         database: str, *, corruption: bool = False, leg: str | None = None,
@@ -2756,6 +2780,7 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
         "sync_failure":    _sync_failure_envelope(
             sync_error,
             getattr(snap, "sync_failures", ()),
+            getattr(snap, "alert_diagnostics", ()),
         ),
 
         # F1 (server-resolves "local" → IANA): the browser never has to

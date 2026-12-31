@@ -2365,6 +2365,133 @@ def test_g_a_failed_attempt_keeps_the_flag_and_retries_60_seconds_later(
         writer.close()
 
 
+def test_g_a_failed_attempt_is_retried_after_the_retry_volume(w9, tmp_path):
+    """#1258. Detects (runaway disk use): one failed attempt stops every
+    checkpoint for 60 s, whatever is written meanwhile. After a Codex quota
+    replay that was 802 MiB of WAL. A refused attempt is due again once
+    `RETRY_BYTES` more were appended, and not before."""
+    wal, clock = w9
+    db = tmp_path / "volume.db"
+    writer = _wal_db(db)
+    real = wal.run_passive_checkpoint
+    try:
+        assert wal.arm(writer)
+        policy = wal.policy_for(writer)
+        frames = wal.RETRY_BYTES // policy.frame_bytes + 1
+        assert wal.RETRY_BYTES > wal.SIZE_TRIGGER_BYTES
+        wal.run_passive_checkpoint = lambda conn: (1, -1, -1)
+        policy.record_frames(frames)
+        wal.after_commit(writer)  # nothing new of its own: still the count
+        assert policy.attempt(writer, kind="size") is False
+        assert policy.attempts == 1 and policy.last_attempt_unsuccessful
+        wal.run_passive_checkpoint = real
+        clock.advance(1)
+        policy.record_frames(frames - 2)
+        assert not policy.size_due(), "below the retry volume, and too soon"
+        assert policy.begin_attempt("size") is None
+        assert policy.begin_attempt("shrink") is None
+        policy.record_frames(2)
+        assert policy.size_due(), "the retry volume was appended"
+        assert policy.attempt(writer, kind="size")
+        assert policy.attempts == 2 and not policy.pending
+        # A complete attempt puts the ordinary trigger back.
+        policy.record_frames(wal.SIZE_TRIGGER_BYTES // policy.frame_bytes + 1)
+        assert policy.size_due()
+    finally:
+        wal.run_passive_checkpoint = real
+        writer.close()
+
+
+def test_g_a_large_wal_is_emptied_and_a_pinned_one_is_left_for_later(
+    w9, tmp_path, monkeypatch,
+):
+    """#1258. Detects (a lock that shuts a user out): a writer of many
+    committed units that waits for a reader after every one of them, or that
+    checkpoints a store some maintenance asked to be left alone. A WAL under
+    the bound is not touched, a large one is emptied, and beside a reader
+    that keeps its snapshot the next try waits until it grew by the bound."""
+    wal, _clock = w9
+    db = tmp_path / "bound.db"
+    writer, left = _wal_db(db), pathlib.Path(f"{db}-wal")
+    reader = sqlite3.connect(db)
+    monkeypatch.setattr(wal, "WAL_BOUND_BYTES", 256 * 1024)
+    monkeypatch.setattr(wal, "BATCH_RETRY_SECONDS", 0.0)
+    monkeypatch.setattr(wal, "BATCH_RESTART_BUSY_MS", 0)
+    try:
+        assert wal.arm(writer)
+        limit = wal.WAL_BOUND_BYTES
+        assert wal.bound_wal(writer, limit) == limit
+        assert left.stat().st_size > 0, "a small WAL was checkpointed"
+        _write_pages(writer, 512 * 1024)
+        with monkeypatch.context() as patch:
+            patch.setattr(wal, "live_fence", lambda _path: "request")
+            assert wal.bound_wal(writer, limit) == limit
+            assert left.stat().st_size > limit, "a fenced store was touched"
+        assert wal.bound_wal(writer, limit) == limit
+        assert left.stat().st_size == 0
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM blobs").fetchone()
+        _write_pages(writer, 512 * 1024)
+        size = left.stat().st_size
+        assert wal.bound_wal(writer, limit) == size + limit
+        reader.rollback()
+        assert wal.bound_wal(writer, size + limit) == size + limit
+        assert left.stat().st_size == size, "tried again before it grew"
+        assert wal.bound_wal(writer, size) == limit
+        assert left.stat().st_size == 0
+    finally:
+        reader.close()
+        writer.close()
+
+
+@pytest.mark.parametrize("caller", ("batch", "shrink"))
+def test_g_a_truncate_finds_the_copied_frames_already_synced(
+    w9, tmp_path, monkeypatch, caller,
+):
+    """#1258. Detects (a lock that shuts a user out): SQLite syncs the
+    database file at the end of a PASSIVE only when no frame came while it
+    copied. Beside a busy writer it does not, and the TRUNCATE after it then
+    synced everything that was copied while it held the write lock (2.6 s on
+    a full-size copy). A second PASSIVE, with next to nothing left to copy,
+    must come between them."""
+    wal, _clock = w9
+    import _cctally_cache as cache
+    db = tmp_path / "sync.db"
+    writer, rival = _wal_db(db), sqlite3.connect(db)
+    order = []
+    real = wal.run_passive_checkpoint
+
+    def passive(conn):
+        order.append("passive")
+        row = real(conn)
+        if order.count("passive") == 1:
+            _write_pages(rival, 4096)
+            order.append("commit")
+        return row
+
+    owner, name = ((wal, "_truncate_wal") if caller == "batch"
+                   else (cache, "_run_wal_truncate"))
+    truncate = getattr(owner, name)
+    monkeypatch.setattr(wal, "run_passive_checkpoint", passive)
+    monkeypatch.setattr(owner, name, lambda *args, **kwargs: (
+        order.append("truncate"), truncate(*args, **kwargs))[1])
+    monkeypatch.setenv("CCTALLY_TEST_CACHE_WAL_TRIGGER_BYTES", "1")
+    try:
+        assert wal.arm(writer)
+        _write_pages(writer, 256 * 1024)
+        if caller == "batch":
+            assert wal.checkpoint_batch(writer)
+        else:
+            assert cache._auto_wal_shrink(
+                writer, db, db_label="cache").outcome == "truncated"
+        assert order == ["passive", "commit", "passive", "truncate"]
+        assert pathlib.Path(f"{db}-wal").stat().st_size == 0
+        assert wal.policy_for(writer).attempts == 1, "one attempt, not two"
+    finally:
+        rival.close()
+        writer.close()
+
+
 def test_g_two_writer_processes_do_not_both_checkpoint_at_every_boundary(
     w9, tmp_path,
 ):

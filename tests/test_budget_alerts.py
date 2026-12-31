@@ -1084,16 +1084,16 @@ def test_antigravity_dashboard_alerts_filter_before_limit(ns):
         for threshold in range(1, 9):
             plant("claude", threshold, f"2026-12-20T00:00:0{threshold}Z")
             plant("codex", threshold, f"2026-12-21T00:00:0{threshold}Z")
-        rows = board.antigravity_budget_alert_rows(conn, limit=2)
+        rows = board.antigravity_alert_rows(conn, limit=2)
         assert [row["threshold"] for row in rows] == [90, 95]
-        assert [row["threshold"] for row in board.antigravity_budget_alert_rows(
+        assert [row["threshold"] for row in board.antigravity_alert_rows(
             conn, limit=9)] == [90, 95, 50]
         first = rows[0]
         assert (first["source"], first["axis"], first["period"], first["value"],
                 first["alerted_at"], first["created_at"]) == (
             "antigravity", "antigravity_budget", "calendar-month", 95.0,
             "2026-12-10T10:00:00.200000Z", "2026-12-10T10:00:00.200000Z")
-        again = board.antigravity_budget_alert_rows(conn, limit=2)
+        again = board.antigravity_alert_rows(conn, limit=2)
         assert [row["id"] for row in again] == [row["id"] for row in rows]
         assert first["id"] == ("bm:*:antigravity:2026-12-01T00:00:00+00:00:calendar-month:90")
         # Another vendor's row never moves the Antigravity source.

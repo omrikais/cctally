@@ -2778,6 +2778,7 @@ def _build_antigravity_percent_breakdown_parser(subparsers, name, *, help_text):
               cctally antigravity percent-breakdown --sync
               cctally antigravity percent-breakdown --bucket 3p-weekly
               cctally antigravity percent-breakdown --reset-at 2027-01-04T06:57:20Z
+              cctally antigravity percent-breakdown --segment 0
               cctally antigravity percent-breakdown --json
             """
         ),
@@ -2790,6 +2791,7 @@ def _build_antigravity_percent_breakdown_parser(subparsers, name, *, help_text):
         "--reset-at", default=None, metavar="ISO-8601",
         help="Select a retained cycle by reset timestamp (date-only is "
              "rejected; naive means UTC). Defaults to the active cycle.")
+    _add_antigravity_segment_arg(p)
     p.add_argument(
         "--profile", default=None, metavar="KEY_PREFIX",
         help="Select one agy profile by its profileKey prefix.")
@@ -2809,11 +2811,27 @@ def _build_antigravity_percent_breakdown_parser(subparsers, name, *, help_text):
         help="Display timezone for this call (local, utc, or an IANA zone).")
     p.add_argument(
         "--json", action="store_true",
-        help="Emit stamped schemaVersion:1 JSON.")
+        help="Emit stamped schemaVersion:2 JSON.")
     p.set_defaults(func=c.cmd_antigravity_percent_breakdown,
                    antigravity_leaf=True,
                    antigravity_command="antigravity percent-breakdown")
     return p
+
+
+def _antigravity_segment(value: str) -> "int | str":
+    if value == "all":
+        return value
+    if value.isascii() and value.isdigit():
+        return int(value)
+    raise argparse.ArgumentTypeError(
+        f"invalid value {value!r}: use a segment number, from 0, or all")
+
+
+def _add_antigravity_segment_arg(parser) -> None:
+    parser.add_argument(
+        "--segment", default=None, type=_antigravity_segment, metavar="N|all",
+        help="Show one part of a week in which the quota was reset, counted "
+             "from 0, or every part. Defaults to the last one.")
 
 
 def _add_antigravity_quota_common_args(parser) -> None:
@@ -2877,11 +2895,44 @@ def _build_antigravity_quota_parser(subparsers, name, *, help_text):
                 "--reset-at", required=True, metavar="ISO-8601",
                 help="A reset of the cycle; date-only is rejected and naive "
                      "means UTC.")
+            _add_antigravity_segment_arg(p)
             for action in p._actions:
                 if action.dest == "bucket":
                     action.required = True
+                elif action.dest == "json":
+                    action.help = "Emit stamped schemaVersion:2 JSON."
         p.set_defaults(func=c.cmd_antigravity_quota, antigravity_leaf=True,
                        antigravity_command=f"antigravity quota {leaf}")
+    p = leaves.add_parser(
+        "reset", help="List, add or remove resets inside a quota window",
+        formatter_class=CLIHelpFormatter,
+        description=(
+            "List the resets that cctally found inside quota windows, add one "
+            "that it could not prove, or take one back. A change is only shown "
+            "until you add --yes. It corrects every quota view; no alert is "
+            "sent for earlier readings."),
+        epilog=textwrap.dedent("""\
+            Examples:
+              cctally antigravity quota reset
+              cctally antigravity quota reset --bucket gemini-weekly --at 2027-01-04T06:57:20Z
+              cctally antigravity quota reset --remove ID --yes
+              cctally antigravity quota reset --restore ID --yes
+        """))
+    change = p.add_argument_group("changes")
+    change.add_argument(
+        "--at", default=None, metavar="ISO-8601",
+        help="Add the reset whose first lower reading was captured at this time, "
+             "as `history` prints it. Needs --bucket.")
+    change.add_argument("--remove", default=None, metavar="ID",
+                        help="Take a reset back.")
+    change.add_argument("--restore", default=None, metavar="ID",
+                        help="Put a removed reset back.")
+    change.add_argument("--yes", action="store_true", help="Write the change.")
+    change.add_argument("--dry-run", action="store_true",
+                        help="Show the change without writing it (the default).")
+    _add_antigravity_quota_common_args(p)
+    p.set_defaults(func=c.cmd_antigravity_quota, antigravity_leaf=True,
+                   antigravity_command="antigravity quota reset")
     return quota
 
 

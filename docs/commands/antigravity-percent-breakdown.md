@@ -17,6 +17,7 @@ columns, alignment, observation-gap disclosure, and number formatting as
 cctally antigravity percent-breakdown
     [--bucket {gemini-weekly,3p-weekly,gemini-5h,3p-5h}]
     [--reset-at ISO-8601]
+    [--segment N|all]
     [--profile KEY_PREFIX]
     [--account REF]
     [--sync]
@@ -50,6 +51,10 @@ a member reset timestamp (or one within the 600 s anchor tolerance); date-only
 input is rejected and naive timestamps are UTC. Zero or ambiguous matches exit
 `2` with candidate selectors.
 
+When Google gave quota back inside a weekly window, the command shows the last
+segment. `--segment` selects another one; see
+[Resets inside a window](#resets-inside-a-window).
+
 ## Cost and five-hour correlation
 
 - **`5h at crossing`:** For weekly buckets (`gemini-weekly` / `3p-weekly`), the
@@ -67,20 +72,34 @@ input is rejected and naive timestamps are UTC. Zero or ambiguous matches exit
   migration `059_antigravity_accounting` is not applied
   (`accounting_unavailable`).
 
-## Credits inside a window
+## Resets inside a window
 
-When Google gives quota back inside the window, the same percent can be reached again. The table then has a `⚡ CREDIT` row between the two climbs, with the change in percentage points and the time of the first lower reading. The row has no `#`, and a line above the table says that Google does not report when the credit was given. [Credits inside a window](antigravity-quota.md#credits-inside-a-window) has the rule and its limits.
+When Google gives quota back before a window ends, the window is divided there into segments, numbered from 0. [Resets inside a window](antigravity-quota.md#resets-inside-a-window) says when cctally finds a reset and which limits apply. `cctally antigravity quota reset` adds one that was missed or takes back a wrong one.
 
-- **Cumulative Cost** keeps one total from the start of the window, across every credit.
-- **Marginal Cost** is `n/a` for the first percent after a credit, because the time of the credit is unknown. Later ones are measured from the previous percent after the same credit.
+**Weekly buckets.** The table shows the last segment, as Claude's does after a credit. Its header gives the segment's own times, and a line below the table names the other segments. `--segment N` shows one of them and `--segment all` shows each in its own table, oldest first. A segment without a crossing says `(post-credit segment, no milestones crossed yet)`.
+
+**5-hour buckets.** The table shows the whole window, with a `⚡ CREDIT` row at each reset that gives the change in percentage points and the time of the first lower reading. A line above the table says that Google does not report when the quota was given back. `--segment` does not apply and exits `2`.
+
+- **Cumulative Cost** of a weekly segment counts from its start. A 5-hour window keeps one total across its resets.
+- **Marginal Cost** is `n/a` for the first percent after a reset, because the exact time of the reset is unknown.
+- **`5h at crossing`** says `70% · retired reading` when a later 5-hour reset showed that this reading was an old value, as in [`percent-breakdown`](percent-breakdown.md). A line above the table gives the effective percentage.
 
 ## JSON contract
 
-`--json` emits a `schemaVersion: 1` envelope with `source: "antigravity"`,
+`--json` emits a `schemaVersion: 2` envelope with `source: "antigravity"`,
 `identity`, `weekStartDate`, `weekEndDate`, `weekStartAt`, `weekEndAt`,
 `costBasis`, `costWithheldReason`, `generatedAt`, and:
 
 ```text
+segments: [{
+  index,
+  count,
+  openedBy,
+  startAt,
+  endAt,
+  peakPercent
+}]
+selectedSegment
 milestones: [{
   percentThreshold,
   cumulativeCostUSD,
@@ -88,6 +107,8 @@ milestones: [{
   capturedAt,
   usedPercent,
   fiveHourPercentAtCrossing,
+  fiveHourPercentRetired?,
+  effectiveFiveHourPercentAtCrossing?,
   marginalCostWithheldCause?,
   segment?
 }]
@@ -99,15 +120,19 @@ credits?: [{
 }]
 ```
 
-`credits`, and `segment` on every milestone, are present only when the cycle has a credit. `segment` is 0 before the first credit, 1 after it, and so on. A `percentThreshold` can appear once in each segment, so a milestone is identified by `(segment, percentThreshold)`. `creditedAt` is the time of the first lower reading.
+`openedBy` is `zero`, `partial`, `moved` or `null`. `selectedSegment` is the number of the segment shown, or `null` for `--segment all` and for a 5-hour bucket. `weekStartAt` and `weekEndAt` stay the bounds of the whole window.
+
+`credits`, and `segment` on every milestone, are present only when a reset counts in the window. A milestone is identified by `(segment, percentThreshold)`. `creditedAt` is the time of the first lower reading. `fiveHourPercentRetired` (`true`) and `effectiveFiveHourPercentAtCrossing` (a number or `null`) are present only on a retired row.
+
+Version 1 had no `segments` and no `selectedSegment`, listed the milestones of the whole window and counted their cost from the window's start.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Breakdown printed. |
-| 2 | Usage error, bad `--reset-at` / `--account`, or zero/ambiguous cycle match. |
-| 3 | `--sync` could not capture live quota via `agy usage --json`. |
+| 2 | Usage error, bad `--reset-at` / `--account` / `--segment`, or zero/ambiguous cycle match. |
+| 3 | `--sync` could not capture live quota via `agy usage --json`, or stored readings are still being checked for earlier resets. |
 
 ## See also
 

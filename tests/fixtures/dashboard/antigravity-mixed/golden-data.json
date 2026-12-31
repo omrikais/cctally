@@ -1674,7 +1674,7 @@
       "availability": "partial",
       "capabilities": {
         "alerts": {
-          "semantics": "budget-only",
+          "semantics": "budget-and-quota",
           "status": "supported"
         },
         "blocks": {
@@ -2671,6 +2671,29 @@
           "installation_state": "current",
           "last_reading_at": "2026-12-17T13:55:00Z",
           "message": null,
+          "milestone_index": [
+            {
+              "bucket_id": "gemini-weekly",
+              "current": true,
+              "end_at": "2026-12-19T16:00:00Z",
+              "key": "milestones:UdPSAN8Kgj-lkWa_rAeVjMyFU7CcOWM3AGpYVjuzxhQ",
+              "label": "Gemini weekly",
+              "pool_id": "gemini",
+              "profile_key": "97b65239402595c5545d3b6dde879083",
+              "reset_at": "2026-12-19T16:00:00Z",
+              "segment": {
+                "count": 1,
+                "end_at": "2026-12-19T16:00:00Z",
+                "index": 0,
+                "opened_by": null,
+                "peak_percent": 6.000000000000005,
+                "start_at": "2026-12-12T16:00:00Z"
+              },
+              "start_at": "2026-12-12T16:00:00Z",
+              "window_key": "quota:4EdSQvauxAzIDc94ss6tlSS1vo5Cj69dB-rsy44LHiI",
+              "window_minutes": 10080
+            }
+          ],
           "milestones": [
             {
               "bucket_id": "gemini-weekly",

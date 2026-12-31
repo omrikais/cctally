@@ -459,6 +459,7 @@ ALLOWLIST: "tuple[TempStructureRule, ...]" = (
         )
         for call_site in (
             "_cctally_dashboard_antigravity.antigravity_budget_alert_rows",
+            "_cctally_dashboard_antigravity.antigravity_quota_alert_rows",
             "_cctally_dashboard_envelope._build_meter_rate_change_array",
             "_cctally_dashboard_envelope._envelope_rows_budget_family",
             "_cctally_dashboard_envelope._envelope_rows_five_hour",

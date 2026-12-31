@@ -544,3 +544,170 @@ def test_the_committed_golden_lists_both_providers_alerts_in_firing_order():
         "2026-04-16T13:59:00Z", "2026-04-16T13:58:00Z",
         "2026-04-16T13:57:00Z", "2026-04-16T13:56:00Z",
     ]
+
+
+# ── #575: an alert time that cannot be read ───────────────────────────────
+
+#: Every stored alert: table, provider, the words of its diagnostic, and the
+#: columns that say whose it is.
+_ALERT_KINDS = [
+    ("percent_milestones", "claude", "Claude weekly", {}),
+    ("five_hour_milestones", "claude", "Claude 5-hour", {}),
+    ("budget_milestones", "claude", "Claude budget", {"vendor": "claude"}),
+    ("budget_milestones", "codex", "Codex budget", {"vendor": "codex"}),
+    ("budget_milestones", "antigravity", "Antigravity budget", {"vendor": "antigravity"}),
+    ("projected_milestones", "claude", "Claude projected", {"metric": "weekly_pct"}),
+    ("projected_milestones", "codex", "Codex projected", {"metric": "codex_budget_usd"}),
+    ("project_budget_milestones", "claude", "Claude project budget", {}),
+    ("quota_threshold_events", "codex", "Codex quota", {"source": "codex"}),
+    ("quota_threshold_events", "antigravity", "Antigravity quota",
+     {"source": "antigravity"}),
+]
+_CROSSED = "2026-12-30T00:00:00Z"
+_ALERT_COLUMNS = {
+    "percent_milestones": {
+        "captured_at_utc": _CROSSED, "week_end_date": "2027-01-03",
+        "percent_threshold": 50, "cumulative_cost_usd": 1.0, "usage_snapshot_id": 1,
+        "cost_snapshot_id": 1},
+    "five_hour_milestones": {
+        "block_id": 1, "percent_threshold": 50, "captured_at_utc": _CROSSED,
+        "usage_snapshot_id": 1},
+    "budget_milestones": {
+        "period": "calendar-month", "threshold": 50, "budget_usd": 100.0,
+        "spent_usd": 50.0, "consumption_pct": 50.0, "crossed_at_utc": _CROSSED},
+    "projected_milestones": {
+        "period": "calendar-month", "threshold": 50, "projected_value": 104.0,
+        "denominator": 100.0, "crossed_at_utc": _CROSSED},
+    "project_budget_milestones": {
+        "project_key": "/p", "threshold": 50, "budget_usd": 100.0, "spent_usd": 50.0,
+        "consumption_pct": 50.0, "crossed_at_utc": _CROSSED},
+    "quota_threshold_events": {
+        "source_root_key": "root", "logical_limit_key": "limit", "observed_slot": "slot",
+        "window_minutes": 300, "threshold": 50, "qualifying_kind": "actual",
+        "severity": "warn", "created_at_utc": _CROSSED, "disposition": "alerted"},
+}
+_ALERT_PERIOD = {  # the column that keeps two rows of one kind apart
+    "percent_milestones": "week_start_date", "five_hour_milestones": "five_hour_window_key",
+    "budget_milestones": "period_start_at", "projected_milestones": "week_start_at",
+    "project_budget_milestones": "week_start_at",
+    "quota_threshold_events": "resets_at_utc"}
+
+
+def _plant_alert(conn, table, owner, number, alerted_at) -> int:
+    period = number if table == "five_hour_milestones" else (
+        f"2026-{number // 28 + 1:02d}-{number % 28 + 1:02d}")
+    values = {**_ALERT_COLUMNS[table], **owner, _ALERT_PERIOD[table]: period,
+              "alerted_at": alerted_at}
+    return conn.execute(
+        f"INSERT INTO {table} ({', '.join(values)}) VALUES "
+        f"({', '.join('?' * len(values))})", tuple(values.values())).lastrowid
+
+
+def _every_alert_list(ns, monkeypatch, conn, limit):
+    import _cctally_dashboard_antigravity as antigravity
+    import _cctally_dashboard_sources as ds
+    with monkeypatch.context() as patch:
+        patch.setattr(ds, "SOURCE_HISTORY_LIMIT", limit)
+        return (ns["_cctally_dashboard"]._build_alerts_envelope_array(conn, limit=limit),
+                ds._alerts_wire(conn),
+                antigravity.antigravity_alert_rows(conn, limit=limit))
+
+
+@pytest.mark.parametrize("bad", [
+    "not-a-time", "2026-12-31T10:00:00", "2026-02-30T00:00:00Z",
+    "2026-12-31T10:00:00+05"])
+def test_an_unreadable_alert_time_is_named_and_never_ranked(ns, monkeypatch, bad):
+    """#575. Detects an alert that vanishes without a word because its stored
+    time cannot be read, one that takes the place of a readable alert in a
+    full list, and a list that is empty because of one such row."""
+    conn = ns["open_db"]()
+    try:
+        number = 0
+        for table, _provider, _label, owner in _ALERT_KINDS:
+            for alerted in ("2026-12-29T10:00:00Z", "2026-12-29T12:00:00+02:00",
+                            "2026-12-29T10:00:00.250000+00:00", "2026-12-29T09:00:00Z"):
+                number += 1
+                _plant_alert(conn, table, owner, number, alerted)
+        assert sources.unreadable_alert_times(conn) == ()
+        lists = {limit: _every_alert_list(ns, monkeypatch, conn, limit)
+                 for limit in (2, 500)}
+        assert [len(rows) for rows in lists[2]] == [2, 2, 2]
+        assert [len(rows) for rows in lists[500]] == [28, 12, 8]
+
+        expected = set()
+        planted = []
+        for table, provider, label, owner in _ALERT_KINDS:
+            number += 1
+            row_id = _plant_alert(conn, table, owner, number, bad)
+            planted.append((table, row_id))
+            expected.add((provider, table, row_id, "alerted_at", label))
+        found = sources.unreadable_alert_times(conn)
+        # one each, a Codex row that two lists read included
+        assert len(found) == len(_ALERT_KINDS)
+        assert {(f.provider, f.table, f.row_id, f.column, f.label) for f in found} == expected
+        for limit, before in lists.items():
+            assert _every_alert_list(ns, monkeypatch, conn, limit) == before, limit
+
+        for table, row_id in planted:
+            conn.execute(f"UPDATE {table} SET alerted_at = '2026-12-31T10:00:00Z' "
+                         "WHERE id = ?", (row_id,))
+        assert sources.unreadable_alert_times(conn) == ()
+        after = _every_alert_list(ns, monkeypatch, conn, 500)
+        assert [len(rows) for rows in after] == [35, 15, 10]
+    finally:
+        conn.close()
+
+
+def test_the_page_names_an_unreadable_alert_until_it_is_repaired(ns, monkeypatch):
+    """#575. Detects a diagnostic that never reaches the page, that hides a
+    real sync failure or is taken for one, and one that stays after the row
+    was repaired although nothing else changed."""
+    import dataclasses
+    import datetime as dt
+
+    import _lib_snapshot_cache as sc
+
+    for name in ("dispatch", "group_a", "session_cache"):
+        getattr(sc, f"reset_{name}_state")()
+    sc.reset_doctor_memo()
+    now = dt.datetime(2026, 12, 31, 12, 0, tzinfo=dt.timezone.utc)
+
+    def build(seconds):
+        return ns["_tui_build_snapshot"](
+            now_utc=now + dt.timedelta(seconds=seconds), skip_sync=True,
+            precompute_envelope=True, runtime_bind="127.0.0.1")
+
+    def failure(snap):
+        return ns["snapshot_to_envelope"](snap, now_utc=now)["sync_failure"]
+
+    conn = ns["open_db"]()
+    try:
+        # no list and no change signal of the page reads an orphaned row
+        first = _plant_alert(conn, "quota_threshold_events", {
+            "source": "antigravity", "orphaned_at": _CROSSED}, 1, "not-a-time")
+        conn.commit()
+        snap = build(0)
+        assert snap.last_sync_error is None and snap.sync_failures == ()
+        assert failure(snap) == {
+            "kind": "alert_time_unreadable",
+            "label": "⚠ alert time unreadable",
+            "detail": (f"Antigravity quota alert, row {first}: alerted_at cannot be "
+                       "read. The alert is not listed."),
+            "action": None}
+        second = _plant_alert(conn, "budget_milestones", {"vendor": "claude"}, 2,
+                              "2026-12-31T10:00:00")
+        conn.commit()
+        snap = build(5)
+        assert failure(snap)["detail"] == (
+            f"Claude budget alert, row {second}: alerted_at cannot be read. "
+            "The alert is not listed. 1 more.")
+        assert failure(dataclasses.replace(
+            snap, last_sync_error="disk I/O error"))["kind"] != "alert_time_unreadable"
+        conn.execute("UPDATE budget_milestones SET alerted_at = '2026-12-31T10:00:00Z'")
+        conn.commit()
+        assert failure(build(10))["detail"].startswith("Antigravity quota alert")
+        conn.execute("UPDATE quota_threshold_events SET alerted_at = '2026-12-31T10:00:00Z'")
+        conn.commit()
+        assert failure(build(15)) is None
+    finally:
+        conn.close()

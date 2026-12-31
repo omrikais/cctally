@@ -671,9 +671,15 @@ def _published_index_digest(dump) -> str:
 #: journals no marked observation). With both left out of the dump, each pass
 #: still published the previous pin, so no other table changed. (The previous
 #: pin was `sha256:6183710d5f0637b868c730803225a6072ce0975bad9a363aac47e4275d66f27b`.)
+#: Re-pinned for #1260 (epoch 1027): the index gains the empty
+#: `antigravity_quota_resets`, `antigravity_quota_reset_corrections` and
+#: `antigravity_quota_reset_state` tables, and `stats_open_fixups` holds
+#: version 5. With those left out and the version set back, each pass still
+#: published the previous pin, so nothing else changed. (The previous pin was
+#: `sha256:000c86d19e48c450565a20865409b96842bd7c6a323dffa23fc06b4c4bed9d67`.)
 RELEASE_FIXTURE_INDEX_DIGESTS = (
-    "sha256:000c86d19e48c450565a20865409b96842bd7c6a323dffa23fc06b4c4bed9d67",
-    "sha256:000c86d19e48c450565a20865409b96842bd7c6a323dffa23fc06b4c4bed9d67",
+    "sha256:9ca7f29bff917962dad51dd4e562ac53d1d2e5a10838f084fd24748fd02ca880",
+    "sha256:9ca7f29bff917962dad51dd4e562ac53d1d2e5a10838f084fd24748fd02ca880",
 )
 
 #: The pricing snapshot date the digests above were recorded under (#1065).

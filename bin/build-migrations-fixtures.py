@@ -9967,6 +9967,179 @@ def build_per_migration_063_codex_capture_exceptions(
         conn.close()
 
 
+def build_per_migration_064_codex_hook_probe_indexes(
+        scenario_dir: Path) -> None:
+    """A 063 cache with entries inside and outside both partial indexes: one
+    of every spelling without an owner, one owned, and a ready and an open
+    barrier target."""
+    import shutil
+
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre, post = scenario_dir / "pre.sqlite", scenario_dir / "post.sqlite"
+    migration = "064_codex_hook_probe_indexes"
+    db = _load_cctally_for_fixture()
+    pre.unlink(missing_ok=True)
+    register_fixture_db(pre)
+    conn = sqlite3.connect(pre)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE schema_migrations "
+                     "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
+        db._apply_cache_schema(conn)
+        for item in db._CACHE_MIGRATIONS:
+            if item.name == migration:
+                break
+            conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                         (item.name, _TS_PUBLIC_5))
+        for name in (db.CODEX_UNOWNED_ENTRIES_INDEX,
+                     db.CODEX_BARRIER_OPEN_INDEX):
+            conn.execute(f"DROP INDEX {name}")
+        conn.executemany(
+            "INSERT INTO codex_session_entries (source_path, line_offset, "
+            "timestamp_utc, session_id, model, input_tokens, "
+            "cached_input_tokens, output_tokens, reasoning_output_tokens, "
+            "total_tokens, source_root_key, account_key) "
+            "VALUES ('/roots/rk/sessions/a.jsonl',?,?,'s','gpt-5',10,0,5,0,15,"
+            "?,?)",
+            [(offset, f"2026-07-31T1{offset}:00:00Z", "r" * 32, owner)
+             for offset, owner in enumerate(
+                 (None, "", "unattributed", "a" * 32))])
+        conn.executemany(
+            "INSERT INTO codex_barrier_targets (file_identity, source_path, "
+            "generation_token, scan_target, state, reason) "
+            "VALUES (?,?,'g',10,?,?)",
+            [("f1", "/roots/rk/sessions/a.jsonl", "ready", None),
+             ("f2", "/roots/rk/sessions/b.jsonl", "required",
+              "accounting-incomplete")])
+        conn.execute("PRAGMA user_version=63")
+        conn.commit()
+    finally:
+        conn.close()
+    post.unlink(missing_ok=True)
+    shutil.copyfile(pre, post)
+    register_fixture_db(post)
+    conn = sqlite3.connect(post)
+    try:
+        _cache_handler(db, migration)(conn)
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                     (migration, _TS_PUBLIC_5))
+        conn.execute("PRAGMA user_version=64")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def build_per_migration_065_antigravity_step_call_models(
+        scenario_dir: Path) -> None:
+    """A 064 cache with one Antigravity lineage and four conversations. Each
+    has an ordinary call ``g<n>`` that pairs 1532 with gemini-4-neon, and one
+    call without a name: ``c1``, known only from a step record; ``c2``, the
+    same with a second name for 1532 in a record outside any call; ``c3``,
+    whose number 1777 no call carries; and ``u4``, a generation. The feed is
+    not armed, because a feed row carries the time it was written."""
+    import shutil
+
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre, post = scenario_dir / "pre.sqlite", scenario_dir / "post.sqlite"
+    migration = "065_antigravity_step_call_models"
+    lineage, profile = "a" * 32, "/fixtures/home/.gemini"
+    neon, helium = "gemini-4-neon", "gemini-4-helium"
+    db = _load_cctally_for_fixture()
+    pre.unlink(missing_ok=True)
+    register_fixture_db(pre)
+    conn = sqlite3.connect(pre)
+
+    def observe(source, kind, slot, rank, number, name, attempt, lanes):
+        position = 478 if kind == "step" else 470
+        stamp = "2026-12-13T12:00:00.000000Z" if attempt else None
+        code = "replica" if attempt else "missing_response_id"
+        cursor = conn.execute(
+            "INSERT INTO antigravity_observations (source_id, record_kind,"
+            " record_position, usage_slot, evidence, code, attempt_id,"
+            " kind_rank, timestamp_utc, timestamp_provenance, model,"
+            " model_enum, input_tokens, output_tokens, cache_read_tokens,"
+            " thinking_tokens, visible_output_tokens, lane_presence,"
+            " vector_state, first_walk_seq)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,59,?,1)",
+            (source, kind, position, slot, f"{source}-{kind}-{number}-{name}",
+             code, attempt, rank, stamp, "own_step" if attempt else "missing",
+             name, number, *lanes, "supported" if attempt else None))
+        return cursor.lastrowid
+
+    def count(native, response, origin, number, name, lanes, source):
+        conversation = f"fixture-{native}"
+        attempt = conn.execute(
+            "INSERT INTO antigravity_attempts (lineage_root_key,"
+            " native_conversation_id, response_id, conversation_key,"
+            " timestamp_utc, time_state, timestamp_provenance, model,"
+            " model_enum, input_tokens, output_tokens, cache_read_tokens,"
+            " thinking_tokens, visible_output_tokens, lane_presence,"
+            " lane_conflict, vector_state, origin, first_seen_utc)"
+            " VALUES (?,?,?,?,'2026-12-13T12:00:00.000000Z','resolved',"
+            " 'own_step',?,?,?,?,?,?,?,59,0,'supported',?,?)",
+            (lineage, native, response, conversation, name, number, *lanes,
+             origin, _TS_PUBLIC_5)).lastrowid
+        step = origin == "step"
+        observed = observe(source, origin, "step:0" if step else "primary",
+                           1 if step else 3, number, name, attempt, lanes)
+        conn.execute("UPDATE antigravity_attempts SET"
+                     " selected_observation_id = ? WHERE id = ?",
+                     (observed, attempt))
+
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE schema_migrations "
+                     "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
+        db._apply_cache_schema(conn)
+        for item in db._CACHE_MIGRATIONS:
+            if item.name == migration:
+                break
+            conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                         (item.name, _TS_PUBLIC_5))
+        db._apply_accounting_read_models(
+            conn, recreate=True, providers=db.ACCOUNTING_ALL_PROVIDERS)
+        db._write_accounting_shape(conn, db.ACCOUNTING_ALL_PROVIDERS)
+        conn.execute("INSERT INTO antigravity_lineages VALUES (?,?,0,?)",
+                     (lineage, profile, _TS_PUBLIC_5))
+        conn.execute(
+            "INSERT INTO antigravity_profiles (profile_id, canonical_path,"
+            " state, lineage_root_key, present, last_walk_seq, pop)"
+            " VALUES (1,?,'active',?,1,1,1)", (profile, lineage))
+        ordinary = (2000, 10000, 490000, 1000, 9000)
+        compaction = (12000, 6000, 500000, 100, 5900)
+        for n, (response, origin, number) in enumerate((
+                ("c1", "step", "1532"), ("c2", "step", "1532"),
+                ("c3", "step", "1777"), ("u4", "generation", "1532")), 1):
+            native = f"00000000-0000-4000-8000-{n:012d}"
+            root = f"{profile}/antigravity"
+            conn.execute(
+                "INSERT INTO antigravity_sources (source_id, profile_id,"
+                " root_path, kind, canonical_path, native_conversation_id,"
+                " last_walk_seq) VALUES (?,1,?,'conversation_db',?,?,1)",
+                (n, root, f"{root}/conversations/{native}.db", native))
+            count(native, f"g{n}", "generation", "1532", neon, ordinary, n)
+            count(native, response, origin, number, None, compaction, n)
+            if response == "c2":
+                observe(n, "generation", "primary", 3, "1532", helium, None,
+                        ordinary)
+        conn.execute("PRAGMA user_version=64")
+        conn.commit()
+    finally:
+        conn.close()
+    post.unlink(missing_ok=True)
+    shutil.copyfile(pre, post)
+    register_fixture_db(post)
+    conn = sqlite3.connect(post)
+    try:
+        _cache_handler(db, migration)(conn)
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                     (migration, _TS_PUBLIC_5))
+        conn.execute("PRAGMA user_version=65")
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def build_per_migration_conversations_014_discovery_source_evidence(
     scenario_dir: Path,
 ) -> None:
@@ -10870,6 +11043,12 @@ def main() -> int:
     )
     build_per_migration_063_codex_capture_exceptions(
         FIXTURES_ROOT / "per-migration" / "063_codex_capture_exceptions"
+    )
+    build_per_migration_064_codex_hook_probe_indexes(
+        FIXTURES_ROOT / "per-migration" / "064_codex_hook_probe_indexes"
+    )
+    build_per_migration_065_antigravity_step_call_models(
+        FIXTURES_ROOT / "per-migration" / "065_antigravity_step_call_models"
     )
     print(f"Wrote fixtures to {FIXTURES_ROOT}")
     return 0

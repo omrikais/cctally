@@ -7,6 +7,8 @@
 //     (the projection's opaque `key` embeds the row ordinal and must NEVER be
 //     used for dedup).
 //   - Codex and Antigravity: `${source}:${row.key}` — the stable native key.
+//     An Antigravity key names its account already, so an alert keeps its
+//     identity when a second account appears and rows start to name theirs.
 // The seen-set also carries the bare legacy form (`row.id` / `row.key`) for one
 // release of continuity so an in-flight cold-start seeded under the old bare-id
 // scheme doesn't re-toast after upgrade.
@@ -58,7 +60,7 @@ function ownId(row: SourceAlertRow): string {
 }
 
 export function toastAlertId(row: SourceAlertRow): string {
-  const account = alertAccount(row);
+  const account = row.source === 'antigravity' ? null : alertAccount(row);
   return account == null
     ? `${row.source}:${ownId(row)}`
     : `${row.source}:${account.key}:${ownId(row)}`;
@@ -95,7 +97,7 @@ export interface AlertAccountFocus {
   codex: string | null;
 }
 
-// An Antigravity budget covers every account, so no focus hides its rows.
+// No account of Antigravity can be focused, so no focus hides its rows.
 export function filterAlertRowsForFocus(
   rows: SourceAlertRow[],
   focus: AlertAccountFocus,
@@ -207,7 +209,7 @@ export function alertDisplay(row: SourceAlertRow): SourceAlertDisplay {
       whenIso: alertWhenIso(row),
     };
   }
-  if (row.source === 'antigravity') {
+  if (row.axis === 'antigravity_budget') {
     return {
       source: 'antigravity',
       sourceLabel: SOURCE_LABEL.antigravity,
@@ -218,11 +220,11 @@ export function alertDisplay(row: SourceAlertRow): SourceAlertDisplay {
       whenIso: alertWhenIso(row),
     };
   }
-  // Codex source rows (lean _alerts_wire shapes).
+  // Codex source rows (lean _alerts_wire shapes) and Antigravity quota rows.
   if (row.axis === 'quota') {
     return {
-      source: 'codex',
-      sourceLabel: SOURCE_LABEL.codex,
+      source: row.source,
+      sourceLabel: SOURCE_LABEL[row.source],
       threshold: row.threshold,
       severity: normalizeSeverity(row.severity, row.threshold),
       chipClass: 'chip--quota',

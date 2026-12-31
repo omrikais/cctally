@@ -1076,11 +1076,13 @@ def _auto_wal_shrink(conn, db_path, *, db_label: str) -> AutoShrinkResult:
     (#297, #1176 S2 spec §5.1).
 
     On its own short-lived, fenced, close-controlled connection it runs one
-    ``PRAGMA main.wal_checkpoint(PASSIVE)``, admitted by W9 as ``"shrink"``,
-    then, only after a complete PASSIVE, one
-    ``PRAGMA main.wal_checkpoint(TRUNCATE)``; both run with busy_timeout=0,
-    so the TRUNCATE takes the writer lock only to probe readers, reset the
-    header and truncate the file, and a reader makes it return busy at once.
+    ``PRAGMA main.wal_checkpoint(PASSIVE)``, admitted by W9 as ``"shrink"``
+    and repeated at once when it is complete (#1258: the repeat syncs what
+    the first copied, `run_passive_before_truncate`), then, only after a
+    complete PASSIVE, one ``PRAGMA main.wal_checkpoint(TRUNCATE)``; all run
+    with busy_timeout=0, so the TRUNCATE takes the writer lock only to probe
+    readers, reset the header and truncate the file, and a reader makes it
+    return busy at once.
     Fail-soft: a database or OS error is the ``error`` outcome, never raised
     into the sync; any other exception propagates after the checkpoint
     connection's quiet close and the W9 token's release.
@@ -1132,7 +1134,8 @@ def _auto_wal_shrink(conn, db_path, *, db_label: str) -> AutoShrinkResult:
                     if not deferred:
                         try:
                             passive_row = (
-                                _wal_checkpoint.run_passive_checkpoint(ckpt))
+                                _wal_checkpoint.run_passive_before_truncate(
+                                    ckpt))
                         except sqlite3.DatabaseError:
                             passive_row = None
                         if token is not None:
@@ -7264,8 +7267,11 @@ def _codex_barrier_status(conn) -> dict:
         "AND t.state <> 'ready' AND t.accepted_generation_token IS NULL)"
     ).fetchone()[0]
     return {
+        # The last rowid is the row count, because keys are only ever added
+        # (see the table's DDL); COUNT(*) walks every key (#1245).
         "population": int(conn.execute(
-            "SELECT COUNT(*) FROM codex_barrier_population").fetchone()[0]),
+            "SELECT COALESCE(MAX(rowid), 0) FROM codex_barrier_population"
+        ).fetchone()[0]),
         "repairsPending": int(first) + int(repair),
         "certificationPending": int(first),
         "repairPending": int(repair),
@@ -29424,7 +29430,7 @@ def _codex_adoption_candidate_where(
     _lib_accounts = _load_lib("_lib_accounts")
     low, high = candidate_range
     params: list = [
-        str(root_key), _lib_accounts.UNATTRIBUTED,
+        str(root_key),
         # Coarse, sargable date bounds; the exact range is the unixepoch pair.
         (low - dt.timedelta(days=1)).strftime("%Y-%m-%d"),
         (high + dt.timedelta(days=2)).strftime("%Y-%m-%d"),
@@ -29437,14 +29443,17 @@ def _codex_adoption_candidate_where(
                       "   AND (timestamp_utc > ? "
                       "        OR (timestamp_utc = ? AND id > ?)) ")
         params += [cursor[0], cursor[0], cursor[0], int(cursor[1])]
-    # ``+source_root_key`` keeps the planner on the timestamp index, which
+    # ``+source_root_key`` keeps the planner on a timestamp index, which
     # (with its implicit rowid) yields ``(timestamp_utc, id)`` order, so
     # the LIMIT stops the scan; the root index would sort the root's whole
-    # candidate history in a temp B-tree first (#901 plan guard).
+    # candidate history in a temp B-tree first (#901 plan guard). The account
+    # terms are those of the partial index ``idx_codex_entries_unowned``, the
+    # sentinel as a literal, so SQLite can match them before it knows a bound
+    # value (#1245).
     return (
         " WHERE +source_root_key = ? "
         "   AND (account_key IS NULL OR account_key = '' "
-        "        OR account_key = ?) "
+        f"        OR account_key = '{_lib_accounts.UNATTRIBUTED}') "
         "   AND timestamp_utc >= ? AND timestamp_utc < ? "
         "   AND unixepoch(timestamp_utc) >= unixepoch(?) "
         "   AND unixepoch(timestamp_utc) <= unixepoch(?) "

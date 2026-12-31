@@ -2566,6 +2566,7 @@ _ANTIGRAVITY_SHARE_TITLES = {
 }
 _ANTIGRAVITY_QUOTA_PANELS = ("forecast", "blocks")
 _ANTIGRAVITY_NOT_READ = "Antigravity data has not been read yet"
+_ANTIGRAVITY_RESETS_PENDING = "Antigravity quota is being checked for earlier resets"
 
 
 def _share_antigravity_state_for_period(data_snap, *, panel: str, options: dict):
@@ -2597,12 +2598,16 @@ def _share_antigravity_state_for_period(data_snap, *, panel: str, options: dict)
         stats_conn.close()
 
 
-def _antigravity_share_ready(state, panel: str) -> bool:
-    """Whether ``state`` holds what ``panel`` shows."""
+def _antigravity_share_missing(state, panel: str) -> "str | None":
+    """Why ``state`` does not hold what ``panel`` shows, or None."""
     data = state.data
     if not isinstance(data, Mapping):
-        return False
-    return panel in _ANTIGRAVITY_QUOTA_PANELS or data.get("coverage") is not None
+        return _ANTIGRAVITY_NOT_READ
+    if panel not in _ANTIGRAVITY_QUOTA_PANELS:
+        return None if data.get("coverage") is not None else _ANTIGRAVITY_NOT_READ
+    from _cctally_dashboard_antigravity import RESETS_PENDING
+    return (_ANTIGRAVITY_RESETS_PENDING
+            if data["quota"]["installation_state"] == RESETS_PENDING else None)
 
 
 def _antigravity_share_figures(figures) -> "tuple[str, str]":
@@ -2720,10 +2725,17 @@ def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
 
             if panel == "forecast":
                 projections = {row["key"]: row for row in quota["forecasts"]}
+                counted: "tuple[str, ...]" = ()
                 for window in (w for one in quota["sets"] for w in one["windows"]):
                     projection = projections.get(window["key"]) or {}
                     current = window["used_percent"] if window["state"] == "usable" else None
-                    if window["resets_at"] is not None:
+                    part = window.get("segment")
+                    if part is not None:
+                        starts.append(instant(part["start_at"]))
+                        if part["opened_by"] is not None:
+                            counted += (f"{limit(window)} is counted from its reset at"
+                                        f" {stamp(part['start_at'])}.",)
+                    elif window["resets_at"] is not None:
                         starts.append(instant(window["resets_at"]) - dt.timedelta(
                             minutes=window["window_minutes"]))
                     rows.append({
@@ -2733,7 +2745,7 @@ def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
                             projection.get("projected_percent")
                             if projection.get("status") == "ok" else None)),
                         "resets": text(stamp(window["resets_at"]))})
-                notes = _antigravity_budget_notes(data)
+                notes = counted + _antigravity_budget_notes(data)
             else:
                 now_override, start_override, _err = _share_resolve_period(panel, options)
                 since = (None if now_override is None else _share_codex_range_start(
@@ -2840,16 +2852,16 @@ def _share_build_antigravity_section(ls, *, data_snap, panel: str, template_id: 
     try:
         state = _share_antigravity_state_for_period(
             data_snap, panel=panel, options=options)
-        if not _antigravity_share_ready(state, panel):
-            reason = _ANTIGRAVITY_NOT_READ
+        reason = _antigravity_share_missing(state, panel)
     except (sqlite3.Error, OSError) as exc:
         if alone:
             raise _share_read_refusal(exc)
         state = _source_state_for_share(data_snap, "antigravity")
         reason = "Antigravity data could not be read"
     if alone and reason is not None:
-        import _cctally_dashboard_antigravity
-        raise _cctally_dashboard_antigravity.not_read_refusal()
+        import _cctally_dashboard_antigravity as antigravity
+        raise (antigravity.resets_pending_refusal()
+               if reason == _ANTIGRAVITY_RESETS_PENDING else antigravity.not_read_refusal())
     return _build_antigravity_source_share_snapshot(
         ls, state=state, panel=panel, template_id=template_id, options=options,
         as_of=data_snap.generated_at, unavailable=reason), state

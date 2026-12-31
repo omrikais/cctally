@@ -717,8 +717,15 @@ _init_paths_from_env()
 # close counted), so an index built without them would close by the old rule
 # or count a request twice. No numbered migration;
 # `DERIVATION_FRONTIER_EPOCH` is unchanged.
+# 1026 -> 1027 (#1260 spec 1): resets of an Antigravity quota window. New
+# journal-truth projections `antigravity_quota_resets` and
+# `antigravity_quota_reset_corrections` with their identity indexes, the
+# marker `antigravity_quota_reset_state` (every receipt of this index was
+# evaluated; never journaled, absent after a rebuild), and `segment_key` last
+# in the unique key of `quota_threshold_events`, so a threshold can alert once
+# per segment. No numbered migration; `DERIVATION_FRONTIER_EPOCH` is unchanged.
 # Bump checklist (partners, regenerate commands, tripwires): tests/test_stats_index_epoch_pin.py.
-STATS_INDEX_EPOCH = 1026
+STATS_INDEX_EPOCH = 1027
 LEGACY_STATS_HEAD = 13
 
 
@@ -3119,6 +3126,69 @@ def _budget_alerts_active(budget_cfg: dict) -> bool:
 # === DB primitive ===================================================
 
 
+#: The table and its active index, for a new index and for the in-place
+#: cutover alike: `sqlite_schema` keeps this text and
+#: `_REBUILD_SCHEMA_FINGERPRINT` hashes it.
+_QUOTA_THRESHOLD_EVENTS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS quota_threshold_events (
+            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+            source                TEXT    NOT NULL,
+            source_root_key       TEXT    NOT NULL,
+            logical_limit_key     TEXT    NOT NULL,
+            observed_slot         TEXT    NOT NULL,
+            window_minutes        INTEGER NOT NULL CHECK(window_minutes > 0),
+            resets_at_utc         TEXT    NOT NULL,
+            threshold             INTEGER NOT NULL CHECK(threshold BETWEEN 1 AND 100),
+            qualifying_kind       TEXT    NOT NULL CHECK(qualifying_kind IN ('actual','projected')),
+            qualifying_percent    REAL,
+            projected_percent     REAL,
+            severity              TEXT    NOT NULL,
+            created_at_utc        TEXT    NOT NULL,
+            disposition           TEXT    NOT NULL CHECK(disposition IN ('alerted','suppressed_backfill')),
+            alerted_at             TEXT,
+            suppressed_at          TEXT,
+            orphaned_at            TEXT,
+            account_key           TEXT    NOT NULL DEFAULT 'unattributed',
+            segment_key           TEXT    NOT NULL DEFAULT '',
+            CHECK((disposition = 'alerted' AND alerted_at IS NOT NULL AND suppressed_at IS NULL)
+               OR (disposition = 'suppressed_backfill' AND suppressed_at IS NOT NULL AND alerted_at IS NULL)),
+            UNIQUE(source, source_root_key, account_key, logical_limit_key,
+                   observed_slot, window_minutes, resets_at_utc, threshold,
+                   segment_key)
+        )"""
+_QUOTA_THRESHOLD_EVENTS_INDEX_SQL = """CREATE INDEX IF NOT EXISTS idx_quota_threshold_events_active
+            ON quota_threshold_events(source, source_root_key, account_key, orphaned_at,
+                                      logical_limit_key, observed_slot,
+                                      window_minutes, resets_at_utc, threshold)"""
+_QUOTA_THRESHOLD_EVENTS_SQL = (
+    f"{_QUOTA_THRESHOLD_EVENTS_TABLE_SQL};\n{_QUOTA_THRESHOLD_EVENTS_INDEX_SQL};\n")
+
+
+def _rekey_quota_threshold_events(conn) -> None:
+    """Recreate a `quota_threshold_events` from before `segment_key` (#1260)
+    with its rows: a unique key cannot be changed in place. One savepoint, so
+    a crash leaves the old table with every settled threshold in it."""
+    columns = [str(row[1]) for row in conn.execute(
+        "PRAGMA table_info(quota_threshold_events)")]
+    if "segment_key" in columns:
+        return
+    names = ", ".join(columns)
+    conn.execute("SAVEPOINT quota_threshold_events_rekey")
+    try:
+        rows = [tuple(row) for row in conn.execute(
+            f"SELECT {names} FROM quota_threshold_events")]
+        conn.execute("DROP TABLE quota_threshold_events")
+        conn.execute(_QUOTA_THRESHOLD_EVENTS_TABLE_SQL)
+        conn.executemany(
+            f"INSERT INTO quota_threshold_events ({names}) "
+            f"VALUES ({', '.join('?' * len(columns))})", rows)
+        conn.execute(_QUOTA_THRESHOLD_EVENTS_INDEX_SQL)
+    except BaseException:
+        conn.execute("ROLLBACK TO quota_threshold_events_rekey")
+        conn.execute("RELEASE quota_threshold_events_rekey")
+        raise
+    conn.execute("RELEASE quota_threshold_events_rekey")
+
+
 def _apply_quota_projection_schema(conn: sqlite3.Connection) -> None:
     """Create the current durable provider-neutral quota projection schema.
 
@@ -3202,35 +3272,7 @@ def _apply_quota_projection_schema(conn: sqlite3.Connection) -> None:
                                         window_minutes, resets_at_utc,
                                         percent_threshold);
 
-        CREATE TABLE IF NOT EXISTS quota_threshold_events (
-            id                    INTEGER PRIMARY KEY AUTOINCREMENT,
-            source                TEXT    NOT NULL,
-            source_root_key       TEXT    NOT NULL,
-            logical_limit_key     TEXT    NOT NULL,
-            observed_slot         TEXT    NOT NULL,
-            window_minutes        INTEGER NOT NULL CHECK(window_minutes > 0),
-            resets_at_utc         TEXT    NOT NULL,
-            threshold             INTEGER NOT NULL CHECK(threshold BETWEEN 1 AND 100),
-            qualifying_kind       TEXT    NOT NULL CHECK(qualifying_kind IN ('actual','projected')),
-            qualifying_percent    REAL,
-            projected_percent     REAL,
-            severity              TEXT    NOT NULL,
-            created_at_utc        TEXT    NOT NULL,
-            disposition           TEXT    NOT NULL CHECK(disposition IN ('alerted','suppressed_backfill')),
-            alerted_at             TEXT,
-            suppressed_at          TEXT,
-            orphaned_at            TEXT,
-            account_key           TEXT    NOT NULL DEFAULT 'unattributed',
-            CHECK((disposition = 'alerted' AND alerted_at IS NOT NULL AND suppressed_at IS NULL)
-               OR (disposition = 'suppressed_backfill' AND suppressed_at IS NOT NULL AND alerted_at IS NULL)),
-            UNIQUE(source, source_root_key, account_key, logical_limit_key,
-                   observed_slot, window_minutes, resets_at_utc, threshold)
-        );
-        CREATE INDEX IF NOT EXISTS idx_quota_threshold_events_active
-            ON quota_threshold_events(source, source_root_key, account_key, orphaned_at,
-                                      logical_limit_key, observed_slot,
-                                      window_minutes, resets_at_utc, threshold);
-
+""" + _QUOTA_THRESHOLD_EVENTS_SQL + """
         CREATE TABLE IF NOT EXISTS quota_projection_state (
             source_root_key    TEXT NOT NULL,
             account_key        TEXT NOT NULL DEFAULT 'unattributed',
@@ -3433,6 +3475,7 @@ def _apply_quota_projection_schema(conn: sqlite3.Connection) -> None:
         add_column_if_missing(
             conn, "quota_projection_ledger_state",
             "next_evaluation_by_root_json", "TEXT NOT NULL DEFAULT '{}'")
+        _rekey_quota_threshold_events(conn)
 
 
 #: #901 §5.3 (T3), epoch 1017: (table, columns the index reads, DDL). Each
@@ -3575,7 +3618,8 @@ _STATS_READ_INDEX_DDL: "tuple[tuple[str, tuple[str, ...], str], ...]" = (
     ("percent_milestones", ("week_start_date",),
      "CREATE INDEX IF NOT EXISTS idx_percent_milestones_week_date "
      "ON percent_milestones(week_start_date ASC)"),
-    # Item 4: `_historic_root_keys` reads the complete relations.
+    # Item 4: built when `_historic_root_keys` read the complete relations;
+    # since #1245 it seeks one root at a time.
     ("quota_percent_milestones", ("source_root_key",),
      "CREATE INDEX IF NOT EXISTS idx_quota_milestones_root "
      "ON quota_percent_milestones(source_root_key ASC)"),
@@ -5419,6 +5463,74 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
             "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_intervals_end "
             "ON antigravity_quota_intervals "
             "(profile_key, account_key, bucket_id, hi_reset_ms)"
+        )
+        # #1260 epoch 1027: where a window's percent started again. A reset is
+        # the journaled `antigravity_quota_reset` event, written once by the
+        # live ingest; `found_*` is the receipt or correction after which it
+        # was first found. A correction is the journaled
+        # `antigravity_quota_reset_correction` op; its fact columns are filled
+        # for `add`, whose reset no event has to describe. The state row says
+        # that every receipt of this index was evaluated: it is not journaled,
+        # and a rebuild leaves it out.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_resets ("
+            "reset_id TEXT PRIMARY KEY, "
+            "profile_key TEXT NOT NULL, "
+            "account_key TEXT NOT NULL, "
+            "bucket_id TEXT NOT NULL, "
+            "reset_kind TEXT NOT NULL, "
+            "effective_at_utc TEXT NOT NULL, "
+            "resets_at_utc TEXT NOT NULL, "
+            "previous_resets_at_utc TEXT, "
+            "prior_receipt_id TEXT NOT NULL, "
+            "prior_captured_at_utc TEXT NOT NULL, "
+            "first_receipt_id TEXT NOT NULL, "
+            "confirming_receipt_id TEXT NOT NULL, "
+            "confirming_captured_at_utc TEXT NOT NULL, "
+            "prior_percent REAL NOT NULL, "
+            "high_percent REAL NOT NULL, "
+            "first_percent REAL NOT NULL, "
+            "found_segment TEXT NOT NULL, "
+            "found_offset INTEGER NOT NULL, "
+            "rules_version INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_resets_identity "
+            "ON antigravity_quota_resets "
+            "(profile_key, account_key, bucket_id, effective_at_utc)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_reset_corrections ("
+            "reset_id TEXT NOT NULL, "
+            "revision INTEGER NOT NULL, "
+            "action TEXT NOT NULL, "
+            "at_utc TEXT NOT NULL, "
+            "journal_segment TEXT NOT NULL, "
+            "journal_offset INTEGER NOT NULL, "
+            "profile_key TEXT NOT NULL, "
+            "account_key TEXT NOT NULL, "
+            "bucket_id TEXT NOT NULL, "
+            "reset_kind TEXT, "
+            "effective_at_utc TEXT, "
+            "resets_at_utc TEXT, "
+            "previous_resets_at_utc TEXT, "
+            "prior_receipt_id TEXT, "
+            "prior_captured_at_utc TEXT, "
+            "first_receipt_id TEXT, "
+            "prior_percent REAL, "
+            "high_percent REAL, "
+            "first_percent REAL, "
+            "PRIMARY KEY (reset_id, revision))"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_antigravity_quota_reset_corrections_identity "
+            "ON antigravity_quota_reset_corrections "
+            "(profile_key, account_key, bucket_id, effective_at_utc)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS antigravity_quota_reset_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "evaluated_at_utc TEXT NOT NULL)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS antigravity_quota_fold_diagnostics ("

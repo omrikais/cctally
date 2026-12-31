@@ -28,7 +28,8 @@ import { PanelSkeleton } from './PanelSkeleton';
 import { failedSources, panelReadState, type ProviderReadState } from '../lib/dashboardPresentation';
 import { ZoneTag } from './ZoneTag';
 import { allProviders } from '../lib/allComposition';
-import { budgetAlertsCopy, QUOTA_ALERTS_NOTE, unreadCopy } from '../lib/antigravity';
+import { alertsCopy, POOL_LABEL, unreadCopy } from '../lib/antigravity';
+import { windowName } from './AntigravityQuota';
 import { rateChangeSummary } from '../lib/quotaCopy';
 import { rateChangeWithheldCopy } from '../lib/withheldCopy';
 import type {
@@ -190,6 +191,16 @@ function AntigravityContextCell({ row, ctx }: {
   row: AntigravityAlertRow;
   ctx: { tz: string; offsetLabel: string };
 }): JSX.Element {
+  if (row.axis === 'quota') {
+    return (
+      <span className="alert-context alert-context--quota">
+        {POOL_LABEL[row.pool_id]} · {windowName(row.window_minutes)}
+        {' · '}
+        <span className="num">{fmt.pct1(row.percent)}</span> used
+        {row.segment != null && ` · since ${fmt.datetimeShort(row.segment.start_at, ctx)}`}
+      </span>
+    );
+  }
   return (
     <span className="alert-context alert-context--budget">
       {budgetPeriodNoun(row.period)} of {fmt.dateShort(row.period_start_at, ctx)}
@@ -199,8 +210,9 @@ function AntigravityContextCell({ row, ctx }: {
   );
 }
 
-function CodexCostCell(): JSX.Element {
-  // The lean Codex projections don't carry a realized-spend figure.
+function NoCostCell(): JSX.Element {
+  // A lean Codex row carries no realized spend, and an Antigravity quota pool
+  // has none.
   return <span className="num">—</span>;
 }
 
@@ -473,9 +485,6 @@ export function RecentAlertsModal(): JSX.Element {
     />
   ) : null;
 
-  const note = activeSource === 'antigravity' || (activeSource === 'all' && allProviders(env).includes('antigravity'))
-    ? <p className="ag-note">{QUOTA_ALERTS_NOTE}</p> : null;
-
   if (rows.length === 0) {
     const empty = activeSource === 'antigravity' && antigravity == null
       ? <div className="panel-empty">{unreadCopy(env?.sources?.antigravity)}</div>
@@ -488,7 +497,7 @@ export function RecentAlertsModal(): JSX.Element {
             source={activeSource} usedPct={usedPct} thresholds={weeklyThresholds}
             withAntigravity={allProviders(env).includes('antigravity')}
             claudeAlertsOn={alertsConfig.enabled}
-            antigravityCopy={budgetAlertsCopy(antigravity?.budget)}
+            antigravityCopy={alertsCopy(antigravity?.budget)}
           />
         );
     // A store with a recorded rate transition and no threshold crossing is a
@@ -497,7 +506,6 @@ export function RecentAlertsModal(): JSX.Element {
     // also true and is what it says.
     return (
       <Modal title="Recent alerts" accentClass="accent-amber">
-        {note}
         {rateSection ? <div className="alerts-modal-body">{empty}{rateSection}</div> : empty}
       </Modal>
     );
@@ -506,7 +514,6 @@ export function RecentAlertsModal(): JSX.Element {
   return (
     <Modal title="Recent alerts" accentClass="accent-amber">
       <div className="alerts-modal-body">
-        {note}
         {failures}
         <table className="alerts-table">
           <thead>
@@ -560,7 +567,7 @@ export function RecentAlertsModal(): JSX.Element {
                   )}
                   <td className="alert-cell-cost num">
                     {isClaude ? <CostCell alert={row} />
-                      : row.source === 'antigravity' ? fmt.usd2(row.spent_usd) : <CodexCostCell />}
+                      : row.axis === 'antigravity_budget' ? fmt.usd2(row.spent_usd) : <NoCostCell />}
                   </td>
                   <td className="alert-cell-context">
                     {isClaude ? <ContextCell alert={row} ctx={ctx} />

@@ -217,7 +217,10 @@ FROZEN_WRITE_SITES = {
         # `stats_write_scope("open-time")`), the sanctioned first-open scope.
         "quota_projection_ledger_state": 1,
         "quota_projection_state": 3,
-        "quota_threshold_events": 1,
+        # #1260: the CREATE TABLE, and the DROP TABLE and INSERT of
+        # `_rekey_quota_threshold_events`, which gives a table from before
+        # `segment_key` its new unique key under the same open-time scope.
+        "quota_threshold_events": 3,
         "quota_window_blocks": 1,
         # #750 S3 epoch 1013: two. The `CREATE TABLE IF NOT EXISTS`, plus the
         # `DROP TABLE` inside `_rebuild_retired_week_reset_uniqueness`, which

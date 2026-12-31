@@ -593,7 +593,9 @@ def test_antigravity_account_switch_and_r8(tmp_path, monkeypatch, capsys):
     jr.run_stats_ingest(mode="authoritative")
     conn = ns["open_db"]()
     try:
-        settled = AQ.settle_quota(conn, data_dir, ids, now=t0 + 4 * minute)
+        candidates = AQ._settle_records(conn, None, jr._read_cursor(conn))
+        assert [record.receipt_id for record in candidates] == ids
+        settled = AQ.settle_quota(conn, data_dir, candidates, now=t0 + 4 * minute)
         assert settled.blocked_by is None, settled
         terminals = sorted((r[0], r[1], r[2]) for r in conn.execute(
             "SELECT account_key, threshold, disposition FROM quota_threshold_events "

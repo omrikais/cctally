@@ -21,7 +21,7 @@ interface Props {
   withAntigravity?: boolean;
   // Whether Claude's threshold alerts are on.
   claudeAlertsOn?: boolean;
-  // What the Antigravity tab is waiting for (`budgetAlertsCopy`).
+  // What the Antigravity tab is waiting for (`alertsCopy`).
   antigravityCopy?: string;
 }
 
@@ -41,7 +41,7 @@ export function AlertsEmptyGauge({
   const headline = source === 'codex'
     ? 'No Codex alerts yet'
     : source === 'antigravity'
-      ? 'No Antigravity budget alerts yet'
+      ? 'No Antigravity alerts yet'
     : source === 'all'
       ? `No alerts yet across ${withAntigravity ? 'Claude, Codex and Antigravity' : 'Claude and Codex'}`
       : usedPct != null && usedPct < lowest

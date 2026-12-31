@@ -7680,6 +7680,73 @@ def _apply_antigravity_accounting_schema(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+#: #1261: a source of the conversation belongs to an earlier profile of
+#: another lineage at the path of one of this lineage's profiles.
+_ANTIGRAVITY_TAKEN_OVER_SQL = (
+    "SELECT 1 FROM antigravity_sources s JOIN antigravity_profiles earlier"
+    " ON earlier.profile_id = s.profile_id JOIN antigravity_profiles mine"
+    " ON mine.canonical_path = earlier.canonical_path"
+    " AND mine.profile_id > earlier.profile_id"
+    " WHERE s.native_conversation_id = ? AND mine.lineage_root_key = ?"
+    " AND earlier.lineage_root_key <> mine.lineage_root_key LIMIT 1")
+
+#: #1261: every (number, name) pair of the conversation in the lineage's own
+#: sources, and whether a counted call's own primary usage carries it. The
+#: join order is fixed: the sources are few, and each one's observations are
+#: a prefix of their unique index.
+_ANTIGRAVITY_NAME_EVIDENCE_SQL = (
+    "SELECT o.model_enum, o.model,"
+    " MAX(o.kind_rank = 3 AND o.attempt_id IS NOT NULL)"
+    " FROM antigravity_sources s CROSS JOIN antigravity_profiles p"
+    " ON p.profile_id = s.profile_id CROSS JOIN antigravity_observations o"
+    " ON o.source_id = s.source_id"
+    " WHERE s.native_conversation_id = ? AND p.lineage_root_key = ?"
+    " AND o.model_enum IS NOT NULL AND o.model IS NOT NULL"
+    " GROUP BY o.model_enum, o.model")
+
+
+def name_antigravity_step_calls(
+    conn: sqlite3.Connection, lineage_root_key: str,
+    native_conversation_id: str,
+) -> int:
+    """Name the calls of one conversation that only step records show, and
+    return how many rows changed (#1261 spec D2, D3). Never commits.
+
+    A step record has the model's number and no name. The conversation's own
+    records name the number when all of them that carry it agree on the exact
+    text and one is a counted call's own primary usage. Records are found
+    through their source, never through their call: one outside every call
+    can still contradict a name. Another lineage's records never count, and a
+    lineage that took over the folder of an earlier one names nothing in a
+    conversation the earlier one had there, because its calls may miss
+    records that stay attached to the earlier lineage's.
+
+    The evidence is read once per call of this function, not once per step
+    call, so a store with many of them keeps the caller's lock hold linear.
+    """
+    calls = conn.execute(
+        "SELECT id, model, model_enum FROM antigravity_attempts"
+        " WHERE lineage_root_key = ? AND native_conversation_id = ?"
+        " AND origin = 'step'",
+        (lineage_root_key, native_conversation_id)).fetchall()
+    if not calls:
+        return 0
+    scope = (native_conversation_id, lineage_root_key)
+    names: "dict[str, str | None]" = {}
+    if conn.execute(_ANTIGRAVITY_TAKEN_OVER_SQL, scope).fetchone() is None:
+        found: "dict[str, list[tuple[str, int]]]" = {}
+        for number, name, primary in conn.execute(
+                _ANTIGRAVITY_NAME_EVIDENCE_SQL, scope):
+            found.setdefault(number, []).append((name, primary))
+        names = {number: pairs[0][0] for number, pairs in found.items()
+                 if len(pairs) == 1 and pairs[0][1]}
+    changes = [(names.get(number), call_id) for call_id, model, number in calls
+               if names.get(number) != model]
+    conn.executemany(
+        "UPDATE antigravity_attempts SET model = ? WHERE id = ?", changes)
+    return len(changes)
+
+
 # ── #862 T4: the writer side of the 054 protocol (spec §5.1) ──
 #
 # Primitives the cache writers (``_cctally_cache``) call inside their OWN
@@ -7957,6 +8024,32 @@ def _apply_codex_capture_exceptions(conn: sqlite3.Connection) -> None:
         "                                   length(captured_at_utc) - 26),"
         "                            '0123456789') = '')))))"
     )
+
+
+CODEX_UNOWNED_ENTRIES_INDEX = "idx_codex_entries_unowned"
+CODEX_BARRIER_OPEN_INDEX = "idx_codex_barrier_targets_open"
+
+
+def _apply_codex_hook_probe_indexes(conn: sqlite3.Connection) -> None:
+    """The two rare-row probes that end every Codex ingest (#1245).
+
+    Window-spend adoption asks for the entries no account owns yet, the
+    barrier status for the targets that are not ready. Without an index over
+    just those rows, each tick fetched every entry in the window and every
+    target. Keep both predicates the readers' own terms, literals included:
+    SQLite uses a partial index only for a query it can match to them.
+    """
+    if any(row[1] == "account_key" for row in conn.execute(
+            "PRAGMA table_info(codex_session_entries)")):
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_codex_entries_unowned "
+            "ON codex_session_entries(timestamp_utc) "
+            "WHERE account_key IS NULL OR account_key = '' "
+            "OR account_key = 'unattributed'")
+    if _table_exists(conn, "codex_barrier_targets"):
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_codex_barrier_targets_open "
+            "ON codex_barrier_targets(source_path) WHERE state <> 'ready'")
 
 
 def _apply_codex_metadata_lookup_indexes(conn: sqlite3.Connection) -> None:
@@ -8325,6 +8418,9 @@ _CODEX_968_CACHE_DDL = (
     " reason TEXT,"
     " accepted_generation_token TEXT,"
     " accepted_complete_line_end INTEGER)",
+    # Keys are only added, or the whole table is dropped and created again, so
+    # the rowids stay dense: `_codex_barrier_status` reads the last one as the
+    # row count (#1245). A DELETE of single keys would break that.
     "CREATE TABLE IF NOT EXISTS codex_barrier_population ("
     " conversation_key TEXT PRIMARY KEY,"
     " required_revision INTEGER NOT NULL DEFAULT 1,"
@@ -8687,6 +8783,10 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     SchemaDeliveryObject(
         "index", CODEX_CAPTURE_EXCEPTIONS_INDEX,
         "_apply_codex_capture_exceptions", "063_codex_capture_exceptions"),
+    *(SchemaDeliveryObject(
+        "index", name, "_apply_codex_hook_probe_indexes",
+        "064_codex_hook_probe_indexes")
+      for name in (CODEX_UNOWNED_ENTRIES_INDEX, CODEX_BARRIER_OPEN_INDEX)),
     *(SchemaDeliveryObject(
         "column", name, "_apply_discovery_source_evidence",
         "058_discovery_source_evidence")
@@ -9983,6 +10083,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     # #862 I8t: the adoption read's canonical-reset range capture span.
     _apply_codex_quota_anchor_capture_index(conn)
     _apply_codex_capture_exceptions(conn)
+    _apply_codex_hook_probe_indexes(conn)
     # #1207: each build above committed on its own; the rest of the schema
     # stays one transaction, ended by the commit on either exit below.
     if not conn.in_transaction:
@@ -10119,9 +10220,9 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
 
 
 def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
-    """Read the large b-trees that cache.db's pending quota index builds and
-    read-model resets will scan or drop, before the opener takes its exclusive
-    flocks (#1207, #1203).
+    """Read the large b-trees that cache.db's pending quota and unowned-entry
+    index builds and read-model resets will scan or drop, before the opener
+    takes its exclusive flocks (#1207, #1203, #1245).
 
     On a large store those steps spend seconds reading cold pages, and inside
     a write transaction every other process waits for the disk. Reading the
@@ -10154,6 +10255,9 @@ def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
         CODEX_QUOTA_ANCHOR_CAPTURE_INDEX, CODEX_CAPTURE_EXCEPTIONS_INDEX}
     if "quota_window_snapshots" in objects and quota_indexes - set(objects):
         plan.append("SELECT COUNT(*) FROM quota_window_snapshots NOT INDEXED")
+    if ("codex_session_entries" in objects
+            and CODEX_UNOWNED_ENTRIES_INDEX not in objects):
+        plan.append("SELECT COUNT(*) FROM codex_session_entries NOT INDEXED")
     # The three migrations that drop every read model.
     if {ACCOUNTING_READ_MODELS_MIGRATION, ANTIGRAVITY_ACCOUNTING_MIGRATION,
             "060_codex_service_tier"} - settled:
@@ -15071,6 +15175,44 @@ def _062_codex_quota_occurrences(conn: sqlite3.Connection) -> None:
 def _063_codex_capture_exceptions(conn: sqlite3.Connection) -> None:
     """Deliver the interleave probe without changing quota rows or the ledger."""
     _apply_codex_capture_exceptions(conn)
+
+
+@cache_migration("064_codex_hook_probe_indexes")
+def _064_codex_hook_probe_indexes(conn: sqlite3.Connection) -> None:
+    """#1245: deliver both probe indexes without changing a row."""
+    _apply_codex_hook_probe_indexes(conn)
+
+
+@cache_migration("065_antigravity_step_call_models")
+def _065_antigravity_step_call_models(conn: sqlite3.Connection) -> None:
+    """#1261 spec D5: name the stored calls that only step records show.
+
+    Runs the installer's own rule over every conversation that has such a
+    call. The stored observations already hold the numbers and the names, so
+    no conversation file is opened, and a call whose file is gone is named
+    too. It writes only ``antigravity_attempts.model`` (the feed trigger adds
+    its row), and a second run finds nothing to change.
+
+    Where 059 was skipped the tables can be missing (nothing to do) or still
+    hold rows (they are named); 059's admission is not asked, because it is
+    false during a dispatch. The dispatcher holds ``cache.db.lock``, which
+    every Antigravity writer takes first, so no further lock is needed. NO
+    self-stamp -- the dispatcher central-stamps on a clean return (#140).
+    """
+    if not all(_table_exists(conn, table) for table in (
+            "antigravity_attempts", "antigravity_observations",
+            "antigravity_sources", "antigravity_profiles")):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for lineage, native in conn.execute(
+                "SELECT DISTINCT lineage_root_key, native_conversation_id"
+                " FROM antigravity_attempts WHERE origin = 'step'").fetchall():
+            name_antigravity_step_calls(conn, lineage, native)
+    except BaseException:
+        conn.rollback()
+        raise
+    conn.commit()
 
 
 def _journal_holds_codex_quota() -> bool:

@@ -5104,10 +5104,10 @@
      ]
     }
    ],
-   "new_bytes": 173553,
-   "new_sha256": "2e3e0f05602457de294ff79c096e17e2c9d8211ace56400ee65271edf98847c8",
-   "old_bytes": 173493,
-   "old_sha256": "35dbf144ee3a76d3eee44087796fba134c9743dfed793d7f5a7d5e37161b5a72"
+   "new_bytes": 173591,
+   "new_sha256": "6e7612e018762286c836040ec710710239f9df886c4520d9777271b95f064196",
+   "old_bytes": 173531,
+   "old_sha256": "5e933e183064c49b837c0a55732c56648339701ee109cc6e069df36e2305fc28"
   },
   "tests/fixtures/dashboard/all-combined-account-unresolved/golden-data.json": {
    "moves": [
@@ -5196,10 +5196,10 @@
      ]
     }
    ],
-   "new_bytes": 151911,
-   "new_sha256": "fd8ae9f223bb5d89760d3b6d6992347a938f588bce1fb1d0e545792eaffc699b",
-   "old_bytes": 151931,
-   "old_sha256": "56473c94363da1e08664daa7ddf922478da0fc8c4725e3aaf3afc8bab2774848"
+   "new_bytes": 151949,
+   "new_sha256": "4b2e93aca3e0e9aa3a279d5190997131e8a61fb7252cebf6a9a47901f52e5441",
+   "old_bytes": 151969,
+   "old_sha256": "d180a0ae5a876ec02411139ec0b01cd96df2e2e2807346293138df61f279138e"
   },
   "tests/fixtures/dashboard/all-combined-decorated/golden-data.json": {
    "moves": [
@@ -5288,10 +5288,10 @@
      ]
     }
    ],
-   "new_bytes": 153575,
-   "new_sha256": "764bf2c628064d678526db27a092d6d76e5a49cb1a0b0a4a17029989d9acaaab",
-   "old_bytes": 153595,
-   "old_sha256": "c3266e10736a327f55ca1b3896d655bc8e63a1ea2fe17bfa36098458a51244ee"
+   "new_bytes": 153613,
+   "new_sha256": "ce48ade13df9b23ed4f226d2f1c6ef543f25bf6f4b654af00c24875f014c7aa8",
+   "old_bytes": 153633,
+   "old_sha256": "f1259cea4b7562748eafab5c74aab11d8da272ade4df75d0eee9afaa22d58340"
   },
   "tests/fixtures/dashboard/all-combined/golden-data.json": {
    "moves": [
@@ -5380,10 +5380,10 @@
      ]
     }
    ],
-   "new_bytes": 148381,
-   "new_sha256": "9b3b0f44a293350dde7893add54bd50b20d4657cb362ba42ca24358f07ce6311",
-   "old_bytes": 148401,
-   "old_sha256": "bb0cdc8fbb84ee892ac345aaef693330c4ec8e5833da972ce183ee0c87cb3b94"
+   "new_bytes": 148419,
+   "new_sha256": "fd973bdfca2e13797abfa875f407a1a86713e34dffb762142b2bb90d9107815f",
+   "old_bytes": 148439,
+   "old_sha256": "a885f7e40d58ea0ce0793c251bbf839a537fb967194c15f114f4d7e86c89bd20"
   },
   "tests/fixtures/dashboard/all-decorated-both/golden-data.json": {
    "moves": [
@@ -5558,10 +5558,10 @@
      ]
     }
    ],
-   "new_bytes": 184275,
-   "new_sha256": "cc5814bc9647dd2058e30c20fda6cdb66b406a509356bfbfe9b3023c33a04621",
-   "old_bytes": 184215,
-   "old_sha256": "b88581fbb2d59b6e44fed122b440450e93c16686d793bbbdf730c41d9d890c3e"
+   "new_bytes": 184313,
+   "new_sha256": "60f5ff7e6b51da45e15673f30a73ad582c2f1f021f5a3bf4306dd2f3e412f749",
+   "old_bytes": 184253,
+   "old_sha256": "3468e8450a0887fc332e353a592a5010b7ec0633afba002e4e8e1ace3f0242a3"
   },
   "tests/fixtures/dashboard/all-decorated-live/golden-data.json": {
    "moves": [
@@ -5872,10 +5872,10 @@
      ]
     }
    ],
-   "new_bytes": 265867,
-   "new_sha256": "0e8f74d7c93f82b950ab87a20ddce13a38ad1baa49ad993bc0fa29a9df5ffe89",
-   "old_bytes": 265791,
-   "old_sha256": "a9701081849b7b9820d24a7473cdd1180114448bb424f12c85d57f4c154e54a4"
+   "new_bytes": 265905,
+   "new_sha256": "4ba11449cadb04655d910aa797b633479c846bf7bafef0b47eba116b6f7bc7db",
+   "old_bytes": 265829,
+   "old_sha256": "e9de9c5969008c97adb059b96c66cf2089f11fc4290265412b2145adb7a60beb"
   },
   "tests/fixtures/dashboard/block-week-straddle/golden-data.json": {
    "moves": [
@@ -6112,10 +6112,10 @@
      ]
     }
    ],
-   "new_bytes": 99222,
-   "new_sha256": "c82c02c2e8fe15db74c7db8246db3b10cd9e5501609140e0748c45de807f22b0",
-   "old_bytes": 99378,
-   "old_sha256": "eabcaf8fa3f077fb7d53c894fe97d14c296122b5699773d6b12dedc94ec14a1e"
+   "new_bytes": 99260,
+   "new_sha256": "1cd8cd518b8992b5e5cbd036e1d11a055ef294ca0d2181b4d8d5838bd5a70bc8",
+   "old_bytes": 99416,
+   "old_sha256": "3088fc358e8b6c2a6a3f2d65566c1ac1e018761e5e909781ccd7757a22d2edd0"
   },
   "tests/fixtures/dashboard/codex-account-fallback/golden-data.json": {
    "moves": [
@@ -6206,10 +6206,10 @@
      ]
     }
    ],
-   "new_bytes": 92248,
-   "new_sha256": "ddd819d5cc3ef1704266a1a4520e5d59f5e6fadf4b0068b26682506376b07173",
-   "old_bytes": 92296,
-   "old_sha256": "1312a07c0afc99f0364a2ca076c1d0749a4da72d02a3c9bbff196f7e22fba94e"
+   "new_bytes": 92286,
+   "new_sha256": "a4016249e622bf19b6f89704283bc1d1fc9a39890468a6f3900d5c4c1277b27c",
+   "old_bytes": 92334,
+   "old_sha256": "b77cb17b9e4f62db1328c518ad5f8629dcbc3ca4d16f4a59c9033b26ca1b323f"
   },
   "tests/fixtures/dashboard/codex-cache-idle/golden-data.json": {
    "moves": [
@@ -6426,10 +6426,10 @@
      ]
     }
    ],
-   "new_bytes": 60944,
-   "new_sha256": "18af0cd0298c4392723630ef1d605b24fd430b26d9bd4ab09c85fe742c1e2080",
-   "old_bytes": 60853,
-   "old_sha256": "dc3ce4173bf28d995560e7d7bb3aeb39b879fb10172f079a4e1b7287c448371b"
+   "new_bytes": 60982,
+   "new_sha256": "bc10a72520630de5a338fece263ae8cb9dbfcca280ced49caa525b364701d4a4",
+   "old_bytes": 60891,
+   "old_sha256": "bc836e8cf008fa470d1970cc49cfc9004f67865250dd3761337672798e4c3d16"
   },
   "tests/fixtures/dashboard/codex-partial-metadata/golden-data.json": {
    "moves": [
@@ -6670,10 +6670,10 @@
      ]
     }
    ],
-   "new_bytes": 116240,
-   "new_sha256": "a65ff6dfdb1bf5098c46c9aa5947c10d7faa296e51eafc7bba57603c808a99e3",
-   "old_bytes": 116357,
-   "old_sha256": "775547f2e37483970dd5fb6f24cb848a15bdc144de1fa6a0e9362cf49b0b9e4e"
+   "new_bytes": 116278,
+   "new_sha256": "ba782029a37c3ee65fe98ae67c3ee07241114fb4f4ac34f7a7a4fd73a3522188",
+   "old_bytes": 116395,
+   "old_sha256": "2140d527c364a97bac7c40e7b4f75e8ed12bfb9a2e8302bc1b656b5da81d50f0"
   },
   "tests/fixtures/dashboard/credited-week-same-day/golden-data.json": {
    "moves": [
@@ -6962,10 +6962,10 @@
      ]
     }
    ],
-   "new_bytes": 124579,
-   "new_sha256": "be52bda0b7b35d57886661058b3b240bac81b941853f55c18953e620c6a1158b",
-   "old_bytes": 124769,
-   "old_sha256": "31a0eb2de39a95f35de266636b49f7668393066086a7ff3867fde79cd8f91d79"
+   "new_bytes": 124617,
+   "new_sha256": "b7b1ff2e3ec595c43ffba619e28b42922592c75fab1b2057b9cbcd646ccf52a9",
+   "old_bytes": 124807,
+   "old_sha256": "f5a68d87037a3fad702f6cb046078eda43b997a1d243fb59e266abdc8effebfe"
   },
   "tests/fixtures/dashboard/credited-week/golden-data.json": {
    "moves": [
@@ -7147,10 +7147,10 @@
      ]
     }
    ],
-   "new_bytes": 118735,
-   "new_sha256": "91c215fb60ee0eee14e2f7c4ab909953101eaafc537285dcbad8bf485201991d",
-   "old_bytes": 118773,
-   "old_sha256": "f0a7a2d0f8f05e3044bd1db77e315de47205dce127e2b4ef25736cfda304882e"
+   "new_bytes": 118773,
+   "new_sha256": "acae722006f97933b1a1410139d4db52847c224d7487bb3189c47a10e251e754",
+   "old_bytes": 118811,
+   "old_sha256": "8cde2c10695b61b75d7b9b3b94399ae2cd45913bcc3d253a70223fa21b1b98eb"
   },
   "tests/fixtures/dashboard/non-monday-anchor/golden-data.json": {
    "moves": [
@@ -9662,10 +9662,10 @@
      ]
     }
    ],
-   "new_bytes": 137990,
-   "new_sha256": "f5bc274276714405d0a88dd03147bd6790d2fe985f3a350e88ca8bfad081893c",
-   "old_bytes": 138453,
-   "old_sha256": "601a62563f887bb603699e84c42678856e24ac150f46e7b4de17817181087ae5"
+   "new_bytes": 138028,
+   "new_sha256": "43e5e701f0bbcde48fa95862d16be982c4fd750c756f3cf38e1f660f3a7365d6",
+   "old_bytes": 138491,
+   "old_sha256": "0d1d5068ffa2895b1fff189fefb92da4bb499a8beecc8d7c58dd3371b6eb3c31"
   },
   "tests/fixtures/dashboard/ok/golden-data.json": {
    "moves": [
@@ -14405,10 +14405,10 @@
      ]
     }
    ],
-   "new_bytes": 245994,
-   "new_sha256": "72eed2291ba67d7674eb6ecb7d97edd05efcad7491b1b4db50b8d8031d4d6cee",
-   "old_bytes": 246221,
-   "old_sha256": "638c574e5ff9801242f54a4501638131f3311e0f468892911d95fcf89f2ede0b"
+   "new_bytes": 246032,
+   "new_sha256": "37c0b2a2d02ec5899cb39fb53d36e3f8da05712575c360527bab475de452c700",
+   "old_bytes": 246259,
+   "old_sha256": "22984ce68acf7d62f4735336b25a422272c8a341d9c5ec1c40542d2e73ce83f4"
   },
   "tests/fixtures/dashboard/over/golden-data.json": {
    "moves": [
@@ -16045,10 +16045,10 @@
      ]
     }
    ],
-   "new_bytes": 243292,
-   "new_sha256": "c34742ba5a090a7a39fae1ad94a3d89f80593c13bb329929acd84bac8422675c",
-   "old_bytes": 243398,
-   "old_sha256": "eb7e609bec3fc5178cb99ce45a9cdde0847a8c0d76666b19a8caaa76b0febb12"
+   "new_bytes": 243330,
+   "new_sha256": "b806396b54a24d22b22fcaa3301ee88bffe024c5958e105dbde0642732a73886",
+   "old_bytes": 243436,
+   "old_sha256": "fdc934f0c5d316df1f59f3703160ffde1bf83df3da6ab0c626de8da8c69ba704"
   },
   "tests/fixtures/dashboard/reset-week/golden-data.json": {
    "moves": [
@@ -17046,10 +17046,10 @@
      ]
     }
    ],
-   "new_bytes": 132604,
-   "new_sha256": "d486e09e793185b24836dd773cdc747cfa7b29f6d50b70181419272bd5444b0f",
-   "old_bytes": 132806,
-   "old_sha256": "79818ad3b9494f82ac4683ee85c359f55792164a590af8b82818bfdefbdc9419"
+   "new_bytes": 132642,
+   "new_sha256": "420976bcfc26923e9710d30eea6d7bf982227f57947981f95b0abd245d6928e7",
+   "old_bytes": 132844,
+   "old_sha256": "aaeb667b5bf5ff32b8e598714cd963f509ddee1ba1cb44f90b0dd02e7f97af84"
   },
   "tests/fixtures/dashboard/warn/golden-data.json": {
    "moves": [
@@ -19805,10 +19805,10 @@
      ]
     }
    ],
-   "new_bytes": 224539,
-   "new_sha256": "600b1b9a003732e1debcdbf8894750ae0b22d7a6f283d1cc53064aafd3f5ca98",
-   "old_bytes": 224915,
-   "old_sha256": "73feade7b6726ef94d087034d0c248c98dc2a512a6ce27908dca0118a73b30b4"
+   "new_bytes": 224577,
+   "new_sha256": "e84a26a65b7a1779ed76d71e0a4f3982222df2a5a1c72189843894c1e5f5d9cf",
+   "old_bytes": 224953,
+   "old_sha256": "f421d120931c862627a1469915a44edd1faa875cb0f349cc3df9fc331de45f09"
   }
  }
 }

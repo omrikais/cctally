@@ -18,9 +18,10 @@ import type {
   AllCombinedLeg,
   AllCombinedPeriod,
   AllSourceData,
-  AntigravityAlertRow,
+  AntigravityBudgetAlertRow,
   AntigravityFigures,
   AntigravityModelRow,
+  AntigravityQuotaAlertRow,
   AntigravityQuotaWindow,
   AntigravitySourceData,
   AntigravitySourceEntry,
@@ -1405,7 +1406,7 @@ export function makeAntigravityWindow(
 const AG_SUPPORTED = {
   hero: 'calendar-week', daily: 'calendar-day', weekly: 'calendar-week',
   monthly: 'calendar-month', sessions: 'conversations', projects: 'git-root',
-  forensics: 'cache-read-share', budget: 'calendar-period', alerts: 'budget-only',
+  forensics: 'cache-read-share', budget: 'calendar-period', alerts: 'budget-and-quota',
   diagnosis: 'calendar-week',
 };
 
@@ -1461,7 +1462,7 @@ function agData(kind: 'empty' | 'priced' | 'mixed'): AntigravitySourceData {
       last_reading_at: none ? null : '2026-04-24T12:55:00Z',
       message: none ? 'Run cctally setup --antigravity to record its quota.' : null,
       sets: none ? [] : [{ key: 'quota_set:a', label: null, profile_key: 'profile-a', windows }],
-      forecasts: [], blocks: { rows: [], total: 0, withheld: [] }, milestones: [],
+      forecasts: [], blocks: { rows: [], total: 0, withheld: [] }, milestones: [], milestone_index: [],
     },
     budget: { status: null, not_configured: true, status_unavailable: false },
     alerts: { rows: [], projected_thresholds: [], actual_thresholds: [] },
@@ -1510,6 +1511,15 @@ export function makeRecordedAntigravityData(
         },
         milestones: [{ percent: 30, captured_at: '2026-04-23T09:00:00Z', used_percent: 30.4 }],
       }],
+      milestone_index: [{
+        ...identity('gemini-weekly'), key: 'milestones:ag-1', window_key: 'quota:gemini-weekly',
+        start_at: '2026-04-20T16:00:00Z', end_at: '2026-04-27T16:00:00Z',
+        reset_at: '2026-04-27T16:00:00Z', current: true,
+        segment: {
+          index: 0, count: 1, opened_by: null, start_at: '2026-04-20T16:00:00Z',
+          end_at: '2026-04-27T16:00:00Z', peak_percent: 34,
+        },
+      }],
     },
     budget: {
       not_configured: false, status_unavailable: false,
@@ -1528,12 +1538,27 @@ export function makeRecordedAntigravityData(
   };
 }
 
-export function makeAntigravityAlert(over: Partial<AntigravityAlertRow> = {}): AntigravityAlertRow {
+export function makeAntigravityAlert(
+  over: Partial<AntigravityBudgetAlertRow> = {},
+): AntigravityBudgetAlertRow {
   return {
     key: 'alert:ag-50', id: 'antigravity_budget:2026-04-20:50', source: 'antigravity',
     axis: 'antigravity_budget', period: 'calendar-week', period_start_at: '2026-04-20T00:00:00Z',
     threshold: 50, value: 50, budget_usd: 5, spent_usd: 2.5,
     created_at: '2026-04-24T12:30:00Z', alerted_at: '2026-04-24T12:30:00Z',
+    ...over,
+  };
+}
+
+export function makeAntigravityQuotaAlert(
+  over: Partial<AntigravityQuotaAlertRow> = {},
+): AntigravityQuotaAlertRow {
+  return {
+    key: 'alert:ag-quota-90', id: 'qte:antigravity:gemini-weekly:90', source: 'antigravity',
+    axis: 'quota', pool_id: 'gemini', bucket_id: 'gemini-weekly', window_minutes: 10080,
+    threshold: 90, severity: 'warn', percent: 91.5, resets_at: '2026-04-27T16:00:00Z',
+    segment: { opened_by: 'zero', start_at: '2026-04-22T09:00:00Z' },
+    created_at: '2026-04-24T12:40:00Z', alerted_at: '2026-04-24T12:40:00Z',
     ...over,
   };
 }

@@ -1,6 +1,6 @@
 {
   "name": "cctally",
-  "version": "1.129.1",
+  "version": "1.130.0",
   "description": "Claude Code usage tracker and local dashboard for Pro/Max subscription limits - weekly cost-per-percent trend, quota forecasts, threshold alerts. ccusage-compatible.",
   "homepage": "https://github.com/omrikais/cctally",
   "repository": {
@@ -22,6 +22,7 @@
     "bin/_cctally_antigravity.py",
     "bin/_cctally_antigravity_ingest.py",
     "bin/_cctally_antigravity_quota.py",
+    "bin/_cctally_antigravity_resets.py",
     "bin/_cctally_cache.py",
     "bin/_cctally_cache_report.py",
     "bin/_cctally_claude_attribution.py",
@@ -91,6 +92,7 @@
     "bin/_lib_alerts_payload.py",
     "bin/_lib_antigravity_paths.py",
     "bin/_lib_antigravity_quota.py",
+    "bin/_lib_antigravity_resets.py",
     "bin/_lib_antigravity_report.py",
     "bin/_lib_antigravity_setup.py",
     "bin/_lib_antigravity_snapshot.py",

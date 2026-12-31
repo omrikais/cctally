@@ -1087,6 +1087,187 @@ def test_a_milestone_threshold_disappearing_inside_a_live_window_is_swept(primed
     assert orphaned, "a milestone whose evidence vanished was not swept"
 
 
+_SWEEP_RESET = "2026-07-08T00:00:00+00:00"
+
+
+def _sweep_block(conn, unit, *, source="codex", root="r1", account="a",
+                 reset=_SWEEP_RESET):
+    conn.execute(
+        "INSERT INTO quota_window_blocks (source, source_root_key, "
+        "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
+        "nominal_start_at_utc, first_observed_at_utc, last_observed_at_utc, "
+        "first_percent, current_percent, last_source_path, last_line_offset, "
+        "generation, account_key, physical_group_key) "
+        "VALUES (?,?,'limit','primary',300,?,'t','t','t',1,2,'p',1,'old',?,?)",
+        (source, root, reset, account, unit))
+
+
+def _sweep_milestones(conn, *, source="codex", root="r1", account="a",
+                      reset=_SWEEP_RESET):
+    """One rung per state a sweep can meet: left behind, orphaned by an
+    earlier pass, and stamped by this one."""
+    conn.executemany(
+        "INSERT INTO quota_percent_milestones (source, source_root_key, "
+        "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
+        "percent_threshold, captured_at_utc, source_path, line_offset, "
+        "high_water_percent, generation, orphaned_at, account_key) "
+        "VALUES (?,?,'limit','primary',300,?,?,'t','p',1,?,?,?,?)",
+        [(source, root, reset, rung, rung, generation, orphaned, account)
+         for rung, generation, orphaned in (
+             (1, "old", None), (2, "old", "earlier"), (3, "new", None))])
+
+
+def _sweep_store(ns):
+    """Windows inside and outside the dirty units: two accounts and two roots
+    on one window, an Antigravity twin, and milestones without a block."""
+    conn = ns["open_db"]()
+    for unit, scope in (
+            ("dirty-1", {}), ("clean", {"account": "b"}),
+            ("dirty-2", {"root": "r2"}),
+            ("dirty-1", {"source": "antigravity"}),
+            ("clean", {"reset": "2026-07-09T00:00:00+00:00"})):
+        _sweep_block(conn, unit, **scope)
+        _sweep_milestones(conn, **scope)
+    _sweep_milestones(conn, root="r3")
+    conn.commit()
+    return conn
+
+
+def _milestone_rows(conn):
+    cursor = conn.execute("SELECT * FROM quota_percent_milestones ORDER BY id")
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row)) for row in cursor]
+
+
+def test_the_scoped_sweep_marks_exactly_the_dirty_units_milestones(
+        tmp_path, monkeypatch):
+    """User failure: a percent crossing that disappears from the ladder of a
+    window nothing changed, or of another account, root or provider, or one
+    that stays although its evidence is gone. The reference is the statement
+    the sweep used before it started from the blocks."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    conn = _sweep_store(ns)
+    units = frozenset({"dirty-1", "dirty-2", "absent"})
+    reference = sqlite3.connect(":memory:")
+    try:
+        conn.backup(reference)
+        before = _milestone_rows(conn)
+        changed = reference.execute(
+            "UPDATE quota_percent_milestones AS m "
+            "SET orphaned_at=COALESCE(orphaned_at, 'now') "
+            "WHERE m.source='codex' AND m.generation<>'new' AND EXISTS ("
+            " SELECT 1 FROM quota_window_blocks AS b"
+            "  WHERE b.source=m.source AND b.source_root_key=m.source_root_key"
+            "    AND b.account_key=m.account_key"
+            "    AND b.logical_limit_key=m.logical_limit_key"
+            "    AND b.observed_slot=m.observed_slot"
+            "    AND b.window_minutes=m.window_minutes"
+            "    AND b.resets_at_utc=m.resets_at_utc"
+            "    AND b.physical_group_key IN ('dirty-1', 'dirty-2'))").rowcount
+        swept = quota._orphan_unseen_scoped(conn, units, "new", "now")
+        after = _milestone_rows(conn)
+        assert after == _milestone_rows(reference)
+        assert swept[1] == changed
+        # Non-vacuity: one rung of each dirty Codex window was marked.
+        assert [(row["source_root_key"], row["account_key"],
+                 row["percent_threshold"])
+                for old, row in zip(before, after) if old != row] == [
+            ("r1", "a", 1), ("r2", "a", 1)]
+    finally:
+        reference.close()
+        conn.close()
+
+
+def _quota_plans(ns, run):
+    """The statements ``run`` executes on a new stats connection, planned."""
+    import _sql_plan_guard as guard
+    with guard.capture_sql_plans() as recorder:
+        conn = ns["open_db"]()
+        try:
+            recorder.statements.clear()
+            run(conn)
+        finally:
+            conn.close()
+    return list(recorder.statements)
+
+
+def test_the_scoped_sweep_seeks_its_milestones(tmp_path, monkeypatch):
+    """User failure: a slow hook return. The sweep of one changed window
+    walked every Codex milestone, and its plan said SEARCH while it did."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    _sweep_store(ns).close()
+    (sweep,) = [s for s in _quota_plans(
+        ns, lambda conn: quota._orphan_unseen_scoped(
+            conn, frozenset({"dirty-1"}), "new", "now"))
+        if s.sql.startswith("UPDATE quota_percent_milestones")]
+    assert ("SEARCH milestones USING INTEGER PRIMARY KEY (rowid=?)"
+            in sweep.plan), sweep.plan
+    (inner,) = [step for step in sweep.plan if step.startswith("SEARCH owned")]
+    for column in ("source", "source_root_key", "account_key",
+                   "logical_limit_key", "observed_slot", "window_minutes",
+                   "resets_at_utc"):
+        assert f"{column}=?" in inner, inner
+
+
+_ROOT_TABLES = ("quota_window_blocks", "quota_percent_milestones",
+                "quota_threshold_events", "quota_projection_state")
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [("codex", "m")],
+    [("codex", root) for root in ("m", "", "b", "z", "b", None)]
+    + [("antigravity", root) for root in ("a", "n", "zz")],
+], ids=["none", "one", "several"])
+def test_the_root_listing_equals_distinct(tmp_path, monkeypatch, rows):
+    """User failure: the windows of a root that is no longer configured are
+    never retired, because the listing steps past it."""
+    _ns, quota = _load(tmp_path, monkeypatch)
+    for table in _ROOT_TABLES:
+        conn = sqlite3.connect(":memory:")
+        try:
+            state = table == "quota_projection_state"
+            conn.execute(f"CREATE TABLE {table} (source TEXT, "
+                         "source_root_key TEXT)")
+            conn.executemany(f"INSERT INTO {table} VALUES (?, ?)",
+                             [row for row in rows
+                              if row[0] == "codex" or not state])
+            expected = {row[0] for row in conn.execute(
+                f"SELECT DISTINCT source_root_key FROM {table} "
+                "WHERE source='codex' AND source_root_key IS NOT NULL")}
+            assert expected == {root for source, root in rows
+                                if source == "codex" and root is not None}
+            assert quota._historic_root_keys(conn) == expected, table
+        finally:
+            conn.close()
+
+
+def test_the_root_listing_seeks_from_root_to_root(tmp_path, monkeypatch):
+    """User failure: a slow hook return. Listing one or two roots read every
+    stored milestone and block."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    conn = _sweep_store(ns)
+    conn.execute(
+        "INSERT INTO quota_threshold_events (source, source_root_key, "
+        "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
+        "threshold, qualifying_kind, severity, created_at_utc, disposition, "
+        "alerted_at) VALUES ('codex','r1','limit','primary',300,'t',50,"
+        "'actual','warn','t','alerted','t')")
+    conn.execute(
+        "INSERT INTO quota_projection_state (source_root_key, generation, "
+        "physical_signature, completed_at_utc) VALUES ('r1','g','s','t')")
+    conn.commit()
+    conn.close()
+    statements = _quota_plans(ns, quota._historic_root_keys)
+    for table in _ROOT_TABLES:
+        reads = [s for s in statements if f"FROM {table} " in s.sql]
+        assert len(reads) > 1, (table, reads)
+        first, *steps = reads
+        assert first.plan[-1].startswith(f"SEARCH {table} "), first.plan
+        for step in steps:
+            assert "source_root_key>?" in step.plan[-1], (step.sql, step.plan)
+
+
 def test_a_departed_roots_blocks_are_still_swept(tmp_path, monkeypatch):
     """Liveness narrows the LOADER, never the sweep (spec §2).
 

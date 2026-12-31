@@ -8,6 +8,7 @@ import type { Envelope, PanelReadFailures, SourceAlertRow } from '../types/envel
 import { closeSSE, startSSE, _resetForTests as _resetSSE } from '../store/sse';
 import fixture from '../../__tests__/fixtures/envelope.json';
 import { AXIS_CHIP_LABEL } from '../lib/alertAxis';
+import { makeAntigravityQuotaAlert } from '../test-utils/sourceEnvelope';
 
 const CONFIG: AlertsConfig = {
   enabled: true,
@@ -79,6 +80,17 @@ describe('<Toast /> source-aware alert rendering', () => {
     // budget axis, and the source chip is what says which provider it is.
     expect(container.querySelector('.chip--codex_budget')?.textContent).toBe('BUDGET');
     expect(container.textContent).toContain('100%');
+  });
+
+  // #1260 — a toast that calls a quota alert a budget alert names a limit the
+  // user did not reach, and one without the pool leaves four to choose from.
+  it('names the pool and the window of an Antigravity quota alert', () => {
+    surface(makeAntigravityQuotaAlert());
+    const { container } = render(<Toast />);
+    expect(container.querySelector('.chip--quota')).toHaveTextContent('QUOTA');
+    expect(container.querySelector('.toast--alert-title'))
+      .toHaveTextContent('Antigravity Gemini weekly quota 90% reached');
+    expect(container.querySelector('.toast--alert-body')).toHaveTextContent('91.5% used');
   });
 
   // #556 S3 §4.1 — the ONE live path that already rendered through

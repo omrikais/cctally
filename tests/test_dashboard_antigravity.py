@@ -64,6 +64,8 @@ class Rig:
         self.probes: list = []
         self.syncs: list = []
         self.prunes: list = []
+        self.checks: list = []          # looks for resets
+        self.check_runs: list = []      # scripted: ran, or an error; then True
         self.notified = 0
         self.module = _worker_module()
         self.worker = self.module.AntigravityIngestWorker(
@@ -71,7 +73,7 @@ class Rig:
             ops=self.module.WorkerOps(
                 sweep=self._sweep, absent=lambda _sweep: self.absent,
                 probe=self._probe, sync=self._sync, prune=self._prune,
-                writes=lambda: 3 * len(self.syncs)))
+                find_resets=self._find_resets, writes=lambda: 3 * len(self.syncs)))
 
     def _notify(self):
         self.notified += 1
@@ -99,6 +101,13 @@ class Rig:
     def _prune(self):
         self.prunes.append(self.now)
         return "not_due"
+
+    def _find_resets(self):
+        self.checks.append(self.now)
+        outcome = self.check_runs.pop(0) if self.check_runs else True
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
     def step(self, *, grant=True):
         if grant:
@@ -627,8 +636,8 @@ class Board:
     """One redirected cctally with synthetic Antigravity stores under the
     home directory, and the builder over it at one instant."""
 
-    def __init__(self, base, monkeypatch, config=None):
-        self.world = accounting.make_world(base, monkeypatch)
+    def __init__(self, base, monkeypatch, config=None, world=None):
+        self.world = world or accounting.make_world(base, monkeypatch)
         self.monkeypatch = monkeypatch
         self.root = self.world.tmp / accounting.AGY_APP
         self.module = _worker_module()
@@ -772,7 +781,9 @@ def parity(tmp_path_factory):
         monkeypatch.setenv("TZ", "Etc/UTC")
         board = _mixed_board(tmp_path_factory.mktemp("parity"), monkeypatch)
         # Both third-party windows get a credit (#1253); one percent is
-        # reached again in the weekly one and none in the 5-hour one.
+        # reached again in the weekly one and none in the 5-hour one. A reset
+        # is proven by two falling levels before it (#1260).
+        board.quota("2026-12-16T10:05", {"3p-5h": 2.9, "3p-weekly": 1.9})
         for when, used in (("2026-12-16T10:10", 0.0), ("2026-12-16T10:20", 0.0),
                            ("2026-12-16T10:30", 0.02)):
             board.quota(when, {"3p-5h": used, "3p-weekly": used})
@@ -793,8 +804,8 @@ def parity(tmp_path_factory):
                                          "2026-12-19T00:00:00Z", "--no-sync"),
             "credited": {bucket: board.cli(
                 "antigravity", "quota", "breakdown", "--bucket", bucket,
-                "--reset-at", reset, "--no-sync") for bucket, reset in (
-                    ("3p-weekly", "2026-12-19T00:00:00Z"),
+                "--reset-at", reset, "--no-sync", *whole) for bucket, reset, *whole in (
+                    ("3p-weekly", "2026-12-19T00:00:00Z", "--segment", "all"),
                     ("3p-5h", "2026-12-16T14:00:00Z"))},
             "budget": board.cli("budget", "--vendor", "antigravity"),
         }
@@ -809,7 +820,10 @@ def parity(tmp_path_factory):
                 row["key"] for row in data["quota"]["blocks"]["rows"]
                 if row["bucket_id"] == "3p-5h")),
             "milestones": board.detail(
-                "milestones", data["quota"]["milestones"][0]["key"])}
+                "milestones", data["quota"]["milestones"][0]["key"]),
+            "credited-weekly": [board.detail("milestones", row["key"])
+                                for row in data["quota"]["milestone_index"]
+                                if row["bucket_id"] == "3p-weekly"]}
         text = json.dumps([data, _plain(details)])
         for private in ("/fixtures", accounting.B.native_id(1)[:13], "example.invalid",
                         str(board.world.tmp), PROFILE):
@@ -901,13 +915,13 @@ def test_panels_equal_cli_values(parity, panel):
                   "sampleCount", "sampleSpanSeconds", "confidence")
         assert [[row[_snake(f)] for f in fields] for row in data["quota"]["forecasts"]] == [
             [row[f] for f in fields] for row in report["forecasts"]]
-        # Both third-party windows hold a credit at 10:10; the 5-hour one has
-        # one reading since its last long gap (#1256).
+        # Both third-party windows hold a credit at 10:10. The newest reading
+        # of the 5-hour one waits, so its current value is old (#1260).
         pace = {row["bucket_id"]: (row["status"], row["sample_span_seconds"],
                                    row["sample_count"], row["confidence"])
                 for row in data["quota"]["forecasts"]}
         assert pace["3p-weekly"] == ("ok", 6600, 1, "low")
-        assert pace["3p-5h"] == ("insufficient-history", 0, 0, None)
+        assert pace["3p-5h"] == ("stale", 6600, 1, "low")
         (one,) = data["quota"]["sets"]
         assert [(w["label"], w["state"], w["used_percent"], w["resets_at"],
                  w["freshness"]["state"], w["freshness"]["captured_at"])
@@ -924,20 +938,26 @@ def test_panels_equal_cli_values(parity, panel):
         assert cycle["cycle"]["reset_at"] == report["cycle"]["resetAt"]
         assert details["milestones"]["milestones"] == cycle["milestones"]
         assert "credits" not in cycle and not any("segment" in m for m in cycle["milestones"])
-        # A credited cycle: a percent reached again, and none reached again.
+        # A week with a reset is shown in its parts, the current one first; a
+        # 5-hour block is shown whole.
         (weekly,) = [c for c in data["quota"]["milestones"] if c["bucket_id"] == "3p-weekly"]
-        for bucket, shown, crossed in (
-                ("3p-weekly", weekly, [(0, 1), (0, 2), (1, 1)]),
-                ("3p-5h", _plain(details["credited-block"]), [(0, 1), (0, 2), (0, 3)])):
-            report = reports["credited"][bucket]
-            assert [(m["segment"], m["percent"]) for m in shown["milestones"]] == crossed
-            assert [(m["segment"], m["percent"], m["captured_at"])
-                    for m in shown["milestones"]] == [
-                (m["segment"], m["percent"], m["capturedAt"]) for m in report["milestones"]]
-            assert shown["credits"] == [
-                {"credited_at": c["creditedAt"], "prior_percent": c["priorPercent"],
-                 "post_percent": c["postPercent"]} for c in report["credits"]]
-            assert [c["credited_at"] for c in shown["credits"]] == ["2026-12-16T10:10:00Z"]
+        parts = details["credited-weekly"]
+        assert weekly == {name: parts[-1][name] for name in weekly}
+        assert [[m["percent"] for m in part["milestones"]] for part in parts] == [[1, 2], [1]]
+        report = reports["credited"]["3p-weekly"]
+        assert [part["segment"] for part in parts] == [
+            {_snake(name): value for name, value in one.items()} for one in report["segments"]]
+        assert [(part["segment"]["index"], m["percent"], m["captured_at"])
+                for part in parts for m in part["milestones"]] == [
+            (m["segment"], m["percent"], m["capturedAt"]) for m in report["milestones"]]
+        shown, report = details["credited-block"], reports["credited"]["3p-5h"]
+        assert [(m["segment"], m["percent"], m["captured_at"]) for m in shown["milestones"]] == [
+            (m["segment"], m["percent"], m["capturedAt"]) for m in report["milestones"]]
+        assert [m["percent"] for m in shown["milestones"]] == [1, 2, 3]
+        assert shown["credits"] == [
+            {"credited_at": c["creditedAt"], "prior_percent": c["priorPercent"],
+             "post_percent": c["postPercent"]} for c in report["credits"]]
+        assert [c["credited_at"] for c in shown["credits"]] == ["2026-12-16T10:10:00Z"]
     else:
         status = data["budget"]["status"]
         for name in ("amountUsd", "period", "periodStartAt", "periodEndAt",
@@ -1310,6 +1330,254 @@ def test_expired_reading_is_not_current(board):
     assert not [row for row in quota["blocks"]["rows"]] and len(quota["blocks"]["withheld"]) == 2
     assert [row["reason"] for row in quota["forecasts"]
             if row["bucket_id"] == "gemini-5h"] == ["reset_ambiguous"]
+
+
+# ── mid-window resets (#1260) ─────────────────────────────────────────────
+
+def _reference_board(base, monkeypatch, **kwargs):
+    """The board over the plan's reference table, as of its last reading."""
+    store = accounting.agr_reference_store(base, monkeypatch, accounting=False, **kwargs)
+    board = Board(base, monkeypatch, world=store.world)
+    board.now = accounting.agr_at(80)
+    return board, store
+
+
+def test_a_window_with_resets_is_shown_in_its_parts(tmp_path, monkeypatch):
+    """Detects a page that shows the percent from before a reset as current,
+    hides what was used before it, offers an earlier part that does not open,
+    or shows a 5-hour window without the credit and the week that started
+    again during it (#1260). The numbers are the plan's reference table."""
+    board, store = _reference_board(tmp_path, monkeypatch)
+    lds = importlib.import_module("_lib_dashboard_sources")
+    T = accounting._agr_wire
+    quota = _plain(board.build().state.data["quota"])
+
+    def part(index, count, opened, start, end, peak):
+        return {"index": index, "count": count, "opened_by": opened, "start_at": T(start),
+                "end_at": T(end), "peak_percent": pytest.approx(peak)}
+    current = {"gemini-weekly": part(1, 2, "partial", 20, 680, 5.8),
+               "gemini-5h": part(1, 2, "zero", 20, 200, 1.2),
+               "3p-weekly": part(0, 1, "moved", 20, 5760, 1.1)}
+    (one,) = quota["sets"]
+    windows = {w["bucket_id"]: w for w in one["windows"]}
+    assert {bucket: w["used_percent"] for bucket, w in windows.items()} == {
+        "gemini-weekly": pytest.approx(5.8), "gemini-5h": pytest.approx(1.2),
+        "3p-weekly": pytest.approx(1.1), "3p-5h": None}
+    assert {b: w["segment"] for b, w in windows.items() if "segment" in w} == current
+    forecasts = {row["bucket_id"]: row for row in quota["forecasts"]}
+    assert {b: (row["rate_percent_per_hour"], row["projected_percent"], row["segment"])
+            for b, row in forecasts.items() if b in current} == {
+        "gemini-weekly": (pytest.approx(2.0), pytest.approx(25.8), current["gemini-weekly"]),
+        "gemini-5h": (pytest.approx(1.2), pytest.approx(3.6), current["gemini-5h"]),
+        "3p-weekly": (pytest.approx(1.1), pytest.approx(100.0), current["3p-weekly"])}
+
+    index = quota["milestone_index"]
+    assert [(row["bucket_id"], row["segment"], row["start_at"], row["end_at"],
+             row["reset_at"], row["current"]) for row in index] == [
+        ("gemini-weekly", part(0, 2, None, -9400, 20, 30.0), T(-9400), T(20), T(680), False),
+        ("gemini-weekly", current["gemini-weekly"], T(20), T(680), T(680), True),
+        ("3p-weekly", part(0, 1, None, 1440 - 10080, 20, 50.0), T(1440 - 10080), T(20),
+         T(1440), False),
+        ("3p-weekly", current["3p-weekly"], T(20), T(5760), T(5760), True)]
+    # A part that no reset opened keeps the address its window always had.
+    assert index[0]["key"] == lds.dashboard_resource_key(
+        "milestones", "antigravity", *store.identity("gemini-weekly"),
+        store.AQ._floor_ms(accounting.agr_at(680)))
+    assert len({row["key"] for row in index}) == 4
+    assert [row["window_key"] for row in index] == [
+        windows[row["bucket_id"]]["key"] for row in index]
+    details = [_plain(board.detail("milestones", row["key"])) for row in index]
+    assert [[m["percent"] for m in one["milestones"]] for one in details] == [
+        list(range(1, 31)), [4, 5], list(range(1, 51)), [1]]
+    assert [one["segment"] for one in details] == [row["segment"] for row in index]
+    assert quota["milestones"] == [
+        {name: value for name, value in details[n].items() if name != "source"}
+        for n in (1, 3)]
+
+    rows = quota["blocks"]["rows"]
+    assert [(row["reset_at"], row.get("credits"), row.get("crossed_seven_day_reset"))
+            for row in rows] == [
+        (T(200), [{"credited_at": T(20), "prior_percent": pytest.approx(5.0),
+                   "post_percent": 0.0}], True),
+        (T(-100), None, None), (T(-400), None, None)]
+    block = _plain(board.detail("block", rows[0]["key"]))
+    assert (block["credits"], block["crossed_seven_day_reset"]) == (rows[0]["credits"], True)
+    assert [(m["segment"], m["percent"]) for m in block["milestones"]] == [
+        *((0, percent) for percent in range(1, 7)), (1, 1)]
+
+
+def test_a_correction_reaches_the_page(tmp_path, monkeypatch):
+    """Detects a page that goes on showing a reset the user removed, because
+    no new reading came (#1260)."""
+    import _cctally_antigravity_resets as AR
+    board, store = _reference_board(tmp_path, monkeypatch)
+    lds = importlib.import_module("_lib_dashboard_sources")
+
+    def seen():
+        with board.context() as ctx:
+            digest = lds.antigravity_stats_digest(ctx.stats_conn)
+        state = board.build().state
+        return digest, state.data_version, [
+            (row["bucket_id"], row["segment"]["index"])
+            for row in state.data["quota"]["milestone_index"]
+            if row["bucket_id"] == "gemini-weekly"]
+    before = seen()
+    assert before[2] == [("gemini-weekly", 0), ("gemini-weekly", 1)] and seen() == before
+    identity = store.identity("gemini-weekly")
+    with board.context() as ctx:
+        (reset,) = AR.load_resets(ctx.stats_conn, identity)
+    for revision, action, parts in ((1, "remove", before[2][:1]), (2, "restore", before[2])):
+        store.append(AR.correction_op(identity, reset, action=action, revision=revision,
+                                      at=accounting.agr_at(79)))
+        store.ingest()
+        after = seen()
+        assert after[2] == parts
+        assert after[0] != before[0] and (after[1] == before[1]) == (action == "restore")
+
+
+def test_quota_waits_until_resets_were_looked_for(tmp_path, monkeypatch, serve):
+    """Detects a page that shows a percent as current before cctally looked
+    for resets in the history it holds, or that says there is no quota or an
+    error at that moment (#1260)."""
+    monkeypatch.setenv("TZ", "Etc/UTC")
+    board, store = _reference_board(tmp_path, monkeypatch)
+    served = serve(board)
+    quota = _plain(served.data)["quota"]
+    paths = [DETAIL["milestones"] + quota["milestone_index"][0]["key"],
+             DETAIL["block"] + quota["blocks"]["rows"][0]["key"]]
+    assert [served.get(path)[0] for path in paths] == [200, 200]
+    store.rebuild()
+    served.refresh()
+    state = served.frame.source_bundle.sources["antigravity"]
+    quota = _plain(state.data)["quota"]
+    assert (quota["installation_state"], quota["message"]) == (
+        "resets_pending", store.AQ.PENDING_LINE)
+    assert not (quota["sets"] or quota["forecasts"] or quota["milestones"]
+                or quota["milestone_index"] or quota["blocks"]["rows"])
+    assert state.participation == "participating", "it has quota, only not yet read"
+    assert (state.capabilities["quota"].status, state.capabilities["quota"].semantics) == (
+        "unavailable", "resets_pending")
+    for path in paths:
+        status, headers, body = served.raw(path)
+        assert (status, headers.get("Retry-After")) == (503, "1")
+        assert store.AQ.PENDING_LINE in body.decode("utf-8")
+    status, body = served.share("antigravity", "forecast")
+    assert status == 503, body
+    status, body = served.share("all", "blocks")
+    assert status == 200 and "being checked for earlier resets" in body
+    store.ingest()
+    served.refresh()
+    assert _plain(served.data)["quota"]["sets"]
+    assert [served.get(path)[0] for path in paths] == [200, 200]
+
+
+def test_a_page_alone_looks_for_resets_itself(tmp_path, monkeypatch, serve):
+    """Detects a page that says "Try again in a moment" without end after an
+    update, because no other cctally process runs beside it, and one that
+    keeps writing or rebuilding while the check cannot finish (#1260)."""
+    monkeypatch.setenv("TZ", "Etc/UTC")
+    board, store = _reference_board(tmp_path, monkeypatch)
+    served = serve(board)
+    module = _worker_module()
+    rig = Rig()
+    monkeypatch.setattr(module, "_WORKER", rig.worker)
+    rig.step(grant=False)
+    served.refresh()
+    rig.step(grant=False)
+    assert rig.checks == [], "a page whose resets are known asks for nothing"
+
+    def state():
+        served.refresh()
+        return _plain(served.data)["quota"]["installation_state"]
+    store.rebuild()
+    assert state() == "resets_pending"
+    rig.check_runs = [False, sqlite3.OperationalError("disk I/O error"), True]
+    before, started = rig.notified, rig.now
+    for _second in range(20):
+        rig.step(grant=False)
+        served.refresh()            # every build asks again
+        rig.now += 1
+    assert [at - started for at in rig.checks] == [0, 2, 6, 14]
+    assert rig.notified - before == 2, "only a check that ran asks for a build"
+
+    worker = module.AntigravityIngestWorker(
+        notify=rig._notify, clock=lambda: rig.now, ops=dataclasses.replace(
+            rig.worker._ops, find_resets=module._StoreOps().find_resets))
+    monkeypatch.setattr(module, "_WORKER", worker)
+    assert state() == "resets_pending"
+    worker.step(rig.now)
+    assert state() == "current"
+    assert _plain(served.data)["quota"]["sets"]
+
+
+def test_a_shared_forecast_names_the_part_it_counts(tmp_path, monkeypatch, serve):
+    """Detects a shared forecast that states the whole week as its period
+    although the percent counts only since a reset (#1260)."""
+    monkeypatch.setenv("TZ", "Etc/UTC")
+    board, _store = _reference_board(tmp_path, monkeypatch)
+    served = serve(board)
+    status, body = served.share("antigravity", "forecast")
+    body = body.replace("\\", "")
+    assert status == 200 and "25.8%" in body
+    assert "2026-12-05" not in body, "the week began then, the count did not"
+    assert "Gemini weekly is counted from its reset at 2026-12-12T10:20:00Z." in body
+    assert body.count("is counted from its reset at") == 3
+
+
+@pytest.mark.parametrize("second_account", [False, True], ids=["one-account", "two-accounts"])
+def test_quota_alerts_are_listed_once_with_the_budget_alerts(
+        tmp_path, monkeypatch, second_account):
+    """Detects a delivered quota alert that the page never shows, one that a
+    list of budget alerts pushes out although it is newer, one shown for a
+    threshold that was only suppressed, a second alert after a reset taken for
+    the first, and one that does not say whose it is (#1260)."""
+    board, store = _reference_board(tmp_path, monkeypatch, second_account=second_account)
+    AQ, at = store.AQ, accounting.agr_at
+    weekly = store.identity("gemini-weekly")
+    with board.context() as ctx:
+        (component,) = AQ.antigravity_components(ctx.stats_conn, weekly, board.now)
+        view = AQ.window_view(ctx.stats_conn, component, board.now)
+    first, second = view.segments
+    store.append(
+        AQ._terminal_record(weekly, component, 5, "alerted", first.last, at(40)),
+        AQ._terminal_record(weekly, component, 5, "alerted", second.last, at(60),
+                            segment_key=second.key),
+        AQ._terminal_record(weekly, component, 3, "suppressed_backfill", second.last, at(61),
+                            segment_key=second.key))
+    store.ingest()
+    with board.context() as ctx:
+        for threshold, minute in ((50, 50), (90, 70)):
+            ctx.stats_conn.execute(
+                "INSERT INTO budget_milestones (vendor, period_start_at, period, threshold,"
+                " budget_usd, spent_usd, consumption_pct, crossed_at_utc, alerted_at) VALUES"
+                " ('antigravity', '2026-12-01T00:00:00+00:00', 'calendar-month', ?, 20.0,"
+                " 19.0, 95.0, ?, ?)", (threshold, accounting._agr_wire(minute),
+                                       accounting._agr_wire(minute)))
+        ctx.stats_conn.commit()
+    state = board.build().state
+    assert state.capabilities["alerts"].semantics == "budget-and-quota"
+    rows = _plain(state.data["alerts"]["rows"])
+    assert [(row["axis"], row["threshold"], row["alerted_at"]) for row in rows] == [
+        ("antigravity_budget", 90, accounting._agr_wire(70)),
+        ("quota", 5, accounting._agr_wire(60)), ("antigravity_budget", 50, accounting._agr_wire(50)),
+        ("quota", 5, accounting._agr_wire(40))]
+    assert len({row["id"] for row in rows}) == len({row["key"] for row in rows}) == 4
+    ids = {row["id"] for row in rows if row["axis"] == "quota"}
+    assert ids == {event["id"] for event in store.events("quota_threshold_event")
+                   if event["payload"]["disposition"] == "alerted"}
+    after, before = (row for row in rows if row["axis"] == "quota")
+    assert (after["source"], after["pool_id"], after["bucket_id"], after["window_minutes"],
+            after["percent"], after["resets_at"]) == (
+        "antigravity", "gemini", "gemini-weekly", 10080, pytest.approx(5.8),
+        accounting._agr_wire(680))
+    assert after["segment"] == {"opened_by": "partial", "start_at": accounting._agr_wire(20)}
+    assert "segment" not in before
+    named = [name for name in after if name.lower().startswith("account")]
+    assert sorted(named) == (["accountKey", "accountLabel", "account_key"]
+                             if second_account else [])
+    with board.context() as ctx:
+        cut = board.module.antigravity_alert_rows(ctx.stats_conn, limit=2)
+    assert [row["key"] for row in cut] == [row["key"] for row in rows[:2]]
 
 
 def test_live_read_refusal_ends_the_build(board):

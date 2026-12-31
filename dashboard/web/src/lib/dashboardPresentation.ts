@@ -1,6 +1,6 @@
 import { allComposition, allProviders, unreadProviders } from './allComposition';
 import {
-  POOL_LABEL, addDays, cacheReadPercent, isLowerBound, localDate, NOT_ATTRIBUTED, zonedMidnight,
+  POOL_LABEL, addDays, cacheReadPercent, isLowerBound, localDate, creditText, NOT_ATTRIBUTED, zonedMidnight,
 } from './antigravity';
 import { fmt } from './fmt';
 import { PROVIDER_LABEL } from './providers';
@@ -1603,6 +1603,10 @@ export interface BlockPresentationRow extends Omit<BlocksPanelRow, 'cost_usd'> {
   modelPool?: string | null;
   // Which account an Antigravity row belongs to, only when more than one is known.
   accountLabel?: string | null;
+  // #1260 — an Antigravity row's credits, as text, and whether the pool's
+  // weekly quota started again during the window.
+  credited?: string | null;
+  crossed?: boolean;
 }
 
 function codexBlock(row: CodexQuotaBlockRow): BlockPresentationRow {
@@ -1651,6 +1655,8 @@ function antigravityBlock(
     usedPct: row.current_percent,
     modelPool: POOL_LABEL[row.pool_id],
     accountLabel: row.account_label ?? null,
+    credited: row.credits == null ? null : `credited ${row.credits.map(creditText).join(', ')}`,
+    crossed: row.crossed_seven_day_reset === true,
   };
 }
 

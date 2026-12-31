@@ -32,8 +32,10 @@ open-time work is done and owns the checkpoint itself (Q13), and revision 13
   valid, non-negative counts with ``log = checkpointed``. Anything else (an
   error, ``SQLITE_BUSY`` from a competing checkpoint, a busy result, ``-1``
   counts, an incomplete copy while a reader still needs frames) keeps the flag
-  set, so a later due attempt retries it, never sooner than ``TIMER_SECONDS``
-  after the attempt; nothing loops between attempts.
+  set, so a later due attempt retries it: ``TIMER_SECONDS`` after the attempt,
+  or once ``RETRY_BYTES`` more frames were appended, whichever is first
+  (#1258: by time alone, a heavy writer left 802 MiB of WAL behind one lost
+  attempt). Nothing loops between attempts.
 * The keeper (Q14). The first arm of a store in a process also opens one idle
   keeper connection to it, kept until a maintenance yield (below), a store
   replacement or the process's exit. It reads
@@ -93,12 +95,13 @@ open-time work is done and owns the checkpoint itself (Q13), and revision 13
   retried for ``SHRINK_RETRY_SECONDS``. Since #1176 S2 it checkpoints on its
   own short-lived connection (``connect_for_checkpoint``): a PASSIVE admitted
   as ``"shrink"``, then one TRUNCATE only after a complete PASSIVE, both with
-  no busy wait, so the backfill happens outside the writer lock.
+  no busy wait, so the backfill and its sync happen outside the writer lock
+  (``run_passive_before_truncate``).
 
 * The checkpoint between two batches (#1257). A caller that rewrites a large
   derived table in committed batches empties the WAL after each one
-  (``checkpoint_batch``), because the 60 s cooldown after a failed attempt is
-  longer than the whole refill and its batches would pile up in the WAL. Its
+  (``checkpoint_batch``), because the cooldown after a failed attempt can
+  outlast the whole refill and its batches would pile up in the WAL. Its
   PASSIVE (kind ``"batch"``) ignores the cooldown and, unless it is complete,
   publishes nothing: the ordinary policy answers as if it had not been made.
   A complete PASSIVE is not enough there. It covers the frames it saw when it
@@ -106,7 +109,9 @@ open-time work is done and owns the checkpoint itself (Q13), and revision 13
   keeps the next writer from starting the WAL over: beside one busy writer
   and one reader every attempt was complete and the WAL still grew by every
   batch. One TRUNCATE follows it, which holds the writer lock only for what
-  is left to copy and for the readers of that moment.
+  is left to copy and for the readers of that moment. A writer of many small
+  units, the bounded quota replay, does this only once the WAL is large
+  (``bound_wal``, #1258).
 
 Reclaim's and the deletion connection's settings are not touched here (§5.4).
 ``CCTALLY_TEST_W9_DISABLE=1`` is a test-only seam that leaves every connection
@@ -129,6 +134,16 @@ from typing import Callable, NamedTuple
 #: Frames appended since the last attempt that trigger a checkpoint after a
 #: commit, in bytes of WAL frames (page plus the 24-byte frame header).
 SIZE_TRIGGER_BYTES = 16 * 1024 * 1024
+#: Frames appended since an unsuccessful attempt, in the same bytes, that make
+#: the size trigger due again before ``TIMER_SECONDS`` have passed (#1258).
+#: Without it one lost attempt left a heavy writer 60 s with no checkpoint, and
+#: the WAL grew to 802 MiB. Behind a pinned reader it is one attempt for every
+#: ``RETRY_BYTES`` written, not one after every commit.
+RETRY_BYTES = 4 * SIZE_TRIGGER_BYTES
+#: The size of the ``-wal`` file at which a writer of many committed units
+#: empties it (``bound_wal``, #1258), and by how much it must have grown before
+#: the next try when a reader kept it from being emptied.
+WAL_BOUND_BYTES = 64 * 1024 * 1024
 #: Seconds since the process's last attempt on a store (or since it armed the
 #: store) after which a boundary or the timer thread attempts a checkpoint.
 TIMER_SECONDS = 60.0
@@ -494,8 +509,8 @@ class WalCheckpointPolicy:
         self.last_attempt: "float | None" = None
         #: Whether the last attempt was incomplete or failed: until a
         #: complete checkpoint clears it, the size trigger waits
-        #: ``TIMER_SECONDS`` from that attempt (W9: nothing retries sooner
-        #: than 60 s; 901-RW-002).
+        #: ``TIMER_SECONDS`` from that attempt (W9; 901-RW-002) or
+        #: ``RETRY_BYTES`` of frames since it (#1258).
         self.last_attempt_unsuccessful = False
         #: When this process first armed the store; the timer counts from it
         #: until the first attempt.
@@ -543,11 +558,12 @@ class WalCheckpointPolicy:
             self.frames_gen += 1
 
     def _size_due_locked(self) -> bool:
-        if not (self.pending and self.frames_since_attempt
-                * self.frame_bytes >= SIZE_TRIGGER_BYTES):
+        appended = self.frames_since_attempt * self.frame_bytes
+        if not (self.pending and appended >= SIZE_TRIGGER_BYTES):
             return False
         return (not self.last_attempt_unsuccessful
                 or self.last_attempt is None
+                or appended >= RETRY_BYTES
                 or self.now() - self.last_attempt >= TIMER_SECONDS)
 
     def _timer_due_locked(self) -> bool:
@@ -560,8 +576,9 @@ class WalCheckpointPolicy:
 
     def size_due(self) -> bool:
         """16 MiB of this process's frames since its last attempt; after an
-        unsuccessful attempt, also ``TIMER_SECONDS`` since that attempt, so a
-        pinned reader or a competing checkpoint is not retried sooner."""
+        unsuccessful attempt, also ``TIMER_SECONDS`` or ``RETRY_BYTES`` of
+        frames since that attempt, so a pinned reader or a competing
+        checkpoint is not retried after every commit (#1258)."""
         with self._lock:
             return self._size_due_locked()
 
@@ -656,7 +673,8 @@ class WalCheckpointPolicy:
 
     def attempt(self, conn: sqlite3.Connection, *,
                 kind: str = "terminal") -> bool:
-        """One ``PRAGMA main.wal_checkpoint(PASSIVE)``; True when complete.
+        """One ``PRAGMA main.wal_checkpoint(PASSIVE)``, two for a
+        ``"batch"`` (``run_passive_before_truncate``); True when complete.
 
         Nothing is recorded for a connection in a transaction or a refused
         admission. A ``DatabaseError`` settles as an incomplete row; any
@@ -672,7 +690,8 @@ class WalCheckpointPolicy:
             if token is None:
                 return False
             try:
-                row = run_passive_checkpoint(conn)
+                row = (run_passive_before_truncate(conn) if kind == "batch"
+                       else run_passive_checkpoint(conn))
             except sqlite3.DatabaseError:
                 row = None
             complete = self.finish_attempt(token, row)
@@ -704,6 +723,19 @@ def run_passive_checkpoint(conn: sqlite3.Connection) -> "tuple | None":
     database, and the conversations writer attaches cache.db read-only."""
     row = conn.execute("PRAGMA main.wal_checkpoint(PASSIVE)").fetchone()
     return tuple(row) if row is not None else None
+
+
+def run_passive_before_truncate(conn: sqlite3.Connection) -> "tuple | None":
+    """The PASSIVE of an attempt that a TRUNCATE follows (#1258); its row.
+
+    SQLite syncs the database file at the end of a checkpoint only when no
+    frame came while it copied. Beside a busy writer one did, so the TRUNCATE
+    synced everything the PASSIVE had copied, while it held the writer lock
+    (2.6 s on a full-size copy). A second PASSIVE has next to nothing to copy,
+    so it almost always finds no newer frame and does that sync outside the
+    lock."""
+    row = run_passive_checkpoint(conn)
+    return run_passive_checkpoint(conn) if checkpoint_complete(row) else row
 
 
 def checkpoint_complete(row) -> bool:
@@ -1559,8 +1591,8 @@ def checkpoint_batch(conn: sqlite3.Connection) -> bool:
     """Empty the WAL after a committed batch of a larger rewrite (#1257);
     True when it is empty, so the next batch writes from its start.
 
-    A PASSIVE copies the batch without the writer lock, and once it is
-    complete one TRUNCATE copies the few frames that came meanwhile and
+    A PASSIVE copies and syncs the batch without the writer lock, and once it
+    is complete one TRUNCATE copies the few frames that came meanwhile and
     resets the WAL. While a reader still needs older frames, or another
     attempt is running, both are repeated every ``BATCH_RETRY_SECONDS``,
     ``BATCH_RETRIES`` times. After that the WAL is left to the ordinary
@@ -1568,7 +1600,8 @@ def checkpoint_batch(conn: sqlite3.Connection) -> bool:
     is not armed gets the same without the policy: SQLite's automatic
     checkpoint is a PASSIVE too. Nothing inside a transaction, or for a
     database that has no WAL. No maintenance fence is read, because the
-    caller holds the writer flock that every maintenance needs."""
+    caller holds the writer flock that every maintenance needs; one that
+    does not hold it reads the fence itself (``bound_wal``)."""
     try:
         if conn.in_transaction or disabled() or str(conn.execute(
                 "PRAGMA main.journal_mode").fetchone()[0]).lower() != "wal":
@@ -1580,13 +1613,36 @@ def checkpoint_batch(conn: sqlite3.Connection) -> bool:
             if attempt:
                 time.sleep(BATCH_RETRY_SECONDS)
             complete = (
-                checkpoint_complete(run_passive_checkpoint(conn))
+                checkpoint_complete(run_passive_before_truncate(conn))
                 if policy is None else policy.attempt(conn, kind="batch"))
             if complete and _truncate_wal(conn):
                 return True
         return False
     except sqlite3.Error:
         return False  # checkpoint policy must never fail a sync
+
+
+def bound_wal(conn: sqlite3.Connection, limit: int) -> int:
+    """Empty the WAL between two committed units once its file has reached
+    ``limit`` bytes (#1258); returns the limit for the next call.
+
+    For a writer whose units are too small and too many to empty the WAL
+    after each one, called with no writer flock held. Its size-triggered
+    PASSIVEs suffice while it is alone; beside another writer they are all
+    complete and the WAL still never starts over. The next limit is
+    ``WAL_BOUND_BYTES`` again, or that much more than now when a reader kept
+    the WAL from being emptied, so such a reader costs one bounded wait
+    (``checkpoint_batch``) for every ``WAL_BOUND_BYTES`` and not one for
+    every unit. A store under a maintenance fence is left alone."""
+    try:
+        path = _main_path(conn)
+        size = os.stat(f"{path}-wal").st_size if path else 0
+    except (sqlite3.Error, OSError):
+        return limit
+    if size < limit or live_fence(path) is not None:
+        return limit
+    return WAL_BOUND_BYTES if checkpoint_batch(conn) else (
+        size + WAL_BOUND_BYTES)
 
 
 def _truncate_wal(conn: sqlite3.Connection) -> bool:

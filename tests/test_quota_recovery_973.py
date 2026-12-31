@@ -2897,6 +2897,171 @@ def test_973_a3_debt_drain_checkpoints_and_keeps_the_wal_bounded(
         assert _a3b_state(ns, rollout)["rows"] == _a3b_oracle(60)
 
 
+def _replay_checkpoint_probe(monkeypatch, wal, *, fail=()):
+    """Record every checkpoint the policy runs: whether both cache writer
+    flocks were free, and the row (attempt numbers in ``fail`` lose, as one
+    does against another connection's checkpoint). Another process commits
+    during each of them, so a complete one never lets the WAL start over."""
+    import fcntl
+    core = importlib.import_module("_cctally_core")
+    real, seen = wal.run_passive_checkpoint, []
+
+    def free(path):
+        with open(path, "a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def probe(conn):
+        row = (1, -1, -1) if len(seen) + 1 in fail else real(conn)
+        rival = sqlite3.connect(core.CACHE_DB_PATH, timeout=5)
+        try:
+            rival.execute("PRAGMA wal_autocheckpoint=0")
+            rival.execute("INSERT OR REPLACE INTO cache_meta (key, value) "
+                          "VALUES ('t1258_rival', ?)", (str(len(seen)),))
+            rival.commit()
+        finally:
+            rival.close()
+        seen.append((free(core.CACHE_LOCK_PATH)
+                     and free(core.CACHE_LOCK_CODEX_PATH), row))
+        return row
+
+    monkeypatch.setattr(wal, "run_passive_checkpoint", probe)
+    return seen
+
+
+def test_1258_replay_chunks_checkpoint_outside_the_writer_locks(
+    tmp_path, monkeypatch,
+):
+    """Detects (runaway disk use, a lock that shuts a user out): the bounded
+    quota replay left its checkpoints to SQLite, which ran them inside each
+    commit, under both writer locks, where the process's own timed attempt
+    collides with them. The one it lost stopped every checkpoint for 60 s
+    and the WAL grew to 802 MiB (#1258). Expected: each chunk reaches the
+    process's checkpoint policy with both locks free, a lost attempt leaves
+    no frames behind, and the restored rows are the same. Beside a
+    process that keeps committing, every checkpoint is complete and the WAL
+    still grew by every chunk (3.5 GiB on a full-size copy), so the WAL is
+    also emptied once it is large."""
+    ns, jr, jl = _load(tmp_path, monkeypatch)
+    wal = importlib.import_module("_lib_wal_checkpoint")
+    core = importlib.import_module("_cctally_core")
+    ns["open_db"]().close()
+    ns["open_cache_db"]().close()
+    _a2_boundary_journal(jr, jl)
+    _clear_codex_derived_rows(ns)
+    assert jr.recover_quota_cache_from_journal(quiet=True)["complete"]
+    expected = _a2_quota_state(ns)
+    _clear_codex_derived_rows(ns)
+
+    wal.reset_policies()
+    monkeypatch.setattr(jr, "_RECOVERY_CHUNK_RECORDS", 2)
+    monkeypatch.setattr(wal, "SIZE_TRIGGER_BYTES", 1)
+    monkeypatch.setattr(wal, "WAL_BOUND_BYTES", 1)
+    monkeypatch.setattr(wal, "BATCH_RETRY_SECONDS", 0.0)
+    left = pathlib.Path(f"{core.CACHE_DB_PATH}-wal")
+    chunks = []
+    monkeypatch.setattr(jr, "_RECOVERY_BETWEEN_CHUNKS",
+                        lambda _n: chunks.append(left.stat().st_size))
+    seen = _replay_checkpoint_probe(monkeypatch, wal, fail={2})
+    try:
+        assert jr.recover_quota_cache_from_journal(quiet=True)["complete"]
+        assert len(chunks) > 3 and len(seen) >= len(chunks), (chunks, seen)
+        assert all(unlocked for unlocked, _row in seen), seen
+        assert seen[1][1] == (1, -1, -1)
+        assert wal.checkpoint_complete(seen[2][1]), seen
+        assert set(chunks) == {0}, f"the WAL kept the chunks' frames: {chunks}"
+        assert _a2_quota_state(ns) == expected
+    finally:
+        wal.reset_policies()
+
+
+def test_1258_a_stats_rebuild_drains_the_replay_wal_at_exit(
+    tmp_path, monkeypatch, capsys,
+):
+    """Detects (runaway disk use): `db rebuild --db stats` replays the quota
+    leg on connections whose automatic checkpoints are off, loses its last
+    attempt and exits with the replay's frames left in the WAL. The finalizer
+    of an ordinary exit must know the store and empty it."""
+    ns, jr, jl = _load(tmp_path, monkeypatch)
+    wal = importlib.import_module("_lib_wal_checkpoint")
+    core = importlib.import_module("_cctally_core")
+    ns["open_db"]().close()
+    ns["open_cache_db"]().close()
+    _a2_boundary_journal(jr, jl)
+    _clear_codex_derived_rows(ns)
+    wal.reset_policies()
+    monkeypatch.setattr(jr, "_RECOVERY_CHUNK_RECORDS", 2)
+    monkeypatch.setattr(wal, "SIZE_TRIGGER_BYTES", 1)
+    real = wal.run_passive_checkpoint
+    lost = []
+    monkeypatch.setattr(wal, "run_passive_checkpoint",
+                        lambda conn: lost.append(1) or (1, -1, -1))
+    left = pathlib.Path(f"{core.CACHE_DB_PATH}-wal")
+    try:
+        assert ns["main"](["db", "rebuild", "--db", "stats", "--json"]) == 0
+        assert _coverage_state(ns, jr)[0], "the rebuild ran no quota replay"
+        assert lost and left.stat().st_size > 0
+        monkeypatch.setattr(wal, "run_passive_checkpoint", real)
+        wal.finalize()
+        assert not left.exists() or left.stat().st_size == 0
+        assert len(_a2_quota_state(ns)) == 5
+    finally:
+        wal.reset_policies()
+
+
+def test_1258_an_interrupted_chunk_ends_its_transaction_before_the_locks(
+    tmp_path, monkeypatch,
+):
+    """Detects (a lock that shuts a user out): a chunk that an unexpected
+    exception ends gives the writer locks back while its transaction is still
+    open, so the next writer passes the locks and meets `database is
+    locked`. The chunk's connection now outlives the locks (#1258)."""
+    ns, jr, jl = _load(tmp_path, monkeypatch)
+    locks = importlib.import_module("_lib_cache_writer_lock")
+    ns["open_db"]().close()
+    ns["open_cache_db"]().close()
+    _a2_boundary_journal(jr, jl)
+    _clear_codex_derived_rows(ns)
+
+    class Unexpected(Exception):
+        pass
+
+    def broken(cache, *_args, **_kwargs):
+        cache.execute("INSERT OR REPLACE INTO cache_meta (key, value) "
+                      "VALUES ('t1258', 'half')")
+        raise Unexpected
+
+    real_release, begun = locks.release_cache_writer_flocks, []
+
+    def release(held):
+        rival = sqlite3.connect(
+            importlib.import_module("_cctally_core").CACHE_DB_PATH, timeout=0)
+        try:
+            rival.execute("BEGIN IMMEDIATE")
+            begun.append(True)
+        except sqlite3.OperationalError:
+            begun.append(False)
+        finally:
+            rival.close()
+        real_release(held)
+
+    monkeypatch.setattr(jr, "_apply_quota_records", broken)
+    monkeypatch.setattr(jr, "_apply_deferred_quota_bounded", broken)
+    monkeypatch.setattr(locks, "release_cache_writer_flocks", release)
+    with pytest.raises(Unexpected):
+        jr.recover_quota_cache_from_journal(quiet=True)
+    assert begun and all(begun), begun
+    conn = _raw_cache()
+    try:
+        assert conn.execute("SELECT 1 FROM cache_meta WHERE key = 't1258'"
+                            ).fetchone() is None
+    finally:
+        conn.close()
+
+
 def test_1228_drain_keeps_debt_if_the_key_write_fails(tmp_path, monkeypatch):
     """Failing the second durable leg must leave the whole reread unit owed."""
     ns, jr, jl, (rollout,) = _a3b_obligation_debt(

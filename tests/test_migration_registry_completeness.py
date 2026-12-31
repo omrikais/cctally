@@ -44,7 +44,7 @@ PER_MIGRATION_ROOT = (
 # Pinned registry sizes. Bump the matching one when a migration ships (see
 # module docstring).
 EXPECTED_STATS_COUNT = 13
-EXPECTED_CACHE_COUNT = 63
+EXPECTED_CACHE_COUNT = 65
 EXPECTED_CONVERSATIONS_COUNT = 14
 
 # migration name -> its per-migration golden TEST MODULE (stem). The module must
@@ -132,6 +132,8 @@ MANIFEST = {
     "061_claude_deferred_incarnation": "test_cache_migration_061_per_migration_goldens",
     "062_codex_quota_occurrences": "test_cache_migration_062_per_migration_goldens",
     "063_codex_capture_exceptions": "test_cache_migration_063_per_migration_goldens",
+    "064_codex_hook_probe_indexes": "test_cache_migration_064_per_migration_goldens",
+    "065_antigravity_step_call_models": "test_cache_migration_065_per_migration_goldens",
     # ── conversations registry (DB journal redesign spec §7.2) ──
     "001_adopt_schema_version_marker": "test_conversations_migration_001_per_migration_goldens",
     "002_codex_thread_source_inference_replay": "test_conversations_migration_002_per_migration_goldens",

@@ -1,9 +1,11 @@
-import { fmt } from './fmt';
+import { fmt, type FmtCtx } from './fmt';
 import { isHydratingEntry } from '../store/sourceView';
 import { isOrdinaryWarning } from './sourceGating';
 import type {
+  AntigravityCredit,
   AntigravityFigures,
   AntigravityHero,
+  AntigravityMilestoneEntry,
   AntigravityModelRow,
   AntigravityPool,
   AntigravityQuotaDomain,
@@ -32,8 +34,6 @@ export const TREND_UNAVAILABLE =
   "Not available for Antigravity: local spend can't be matched to one account and quota pool.";
 export const NOT_ATTRIBUTED = 'Not attributed to a quota pool';
 export const NOT_AVAILABLE = 'Not available for Antigravity';
-export const QUOTA_ALERTS_NOTE =
-  'Antigravity quota alerts go to notifications and the CLI. Only its budget alerts appear here.';
 export const LOCAL_HISTORY = 'Local history on this Mac only.';
 
 type Costed = Pick<AntigravityFigures, 'calls' | 'cost_usd' | 'priced_calls' | 'unpriced_calls'>
@@ -119,6 +119,27 @@ export function unreadCopy(entry: AntigravitySourceEntry | null | undefined): st
   return warning == null ? 'Reading Antigravity data…' : prose(warning.message);
 }
 
+/** The change of a credit, in percentage points. */
+export function creditText(credit: AntigravityCredit): string {
+  const change = credit.post_percent - credit.prior_percent;
+  return `${change > 0 ? '+' : '−'}${Math.abs(change).toFixed(1)}pp`;
+}
+
+/** Which part of its window a row is about, as the command line writes it, or
+ *  null for a window that no reset split. */
+export function partText(
+  row: Pick<AntigravityMilestoneEntry, 'segment' | 'end_at' | 'reset_at'>, ctx: FmtCtx,
+): string | null {
+  const { index, count, opened_by, start_at } = row.segment;
+  const cut = Date.parse(row.end_at) < Date.parse(row.reset_at);
+  if (opened_by == null && count === 1 && !cut) return null;
+  return [
+    `segment ${index}`,
+    ...(opened_by == null ? [] : [`since ${fmt.datetimeShort(start_at, ctx)}`]),
+    ...(cut ? [`until ${fmt.datetimeShort(row.end_at, ctx)}`] : []),
+  ].join(' · ');
+}
+
 /** An empty panel's sentence. Antigravity's says why, when it can. */
 export function emptyCopy(
   env: Envelope | null, selection: DashboardSelection, fallback: string,
@@ -130,23 +151,29 @@ export function emptyCopy(
     ? 'No Antigravity data was found on this Mac.' : fallback;
 }
 
-/** What an empty alerts list is waiting for: the first thing in the way of a
- *  budget alert, or the thresholds it fires at. */
-export function budgetAlertsCopy(
+/** What an empty alerts list is waiting for. The page is not told whether the
+ *  quota alerts are on. */
+export function alertsCopy(budget: AntigravitySourceData['budget'] | null | undefined): string {
+  return `Quota alerts, when turned on, appear here. ${budgetAlertsCopy(budget)}`;
+}
+
+/** The first thing in the way of a budget alert, or the thresholds it fires
+ *  at. */
+function budgetAlertsCopy(
   budget: AntigravitySourceData['budget'] | null | undefined,
 ): string {
   if (budget?.status_unavailable) {
-    return 'The Antigravity budget settings could not be read, so no alerts fire: cctally budget --vendor antigravity says why.';
+    return 'The Antigravity budget settings could not be read, so no budget alerts fire: cctally budget --vendor antigravity says why.';
   }
   const status = budget?.status;
   if (status == null) {
-    return 'Set an Antigravity budget to get alerts: cctally budget set <amount> --vendor antigravity';
+    return 'Set an Antigravity budget to get budget alerts: cctally budget set <amount> --vendor antigravity';
   }
   if (status.alert_thresholds.length === 0) {
-    return 'The Antigravity budget has no alert thresholds, so no alerts fire.';
+    return 'The Antigravity budget has no alert thresholds, so no budget alerts fire.';
   }
   if (!status.alerts_enabled) return 'Antigravity budget alerts are off. Turn them on in Settings.';
-  return `Antigravity alerts fire when its spend crosses ${
+  return `Budget alerts fire when Antigravity's spend crosses ${
     status.alert_thresholds.map((value) => `${value}%`).join(' / ')} of the budget.`;
 }
 

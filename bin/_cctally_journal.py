@@ -4018,7 +4018,8 @@ def _accounting_source(record) -> bool:
     payload = record.get("payload")
     if not isinstance(payload, dict) or not antigravity_semantic_ok(record):
         return False
-    if _is_codex_quota_record(record) or is_antigravity_receipt(record):
+    if (_is_codex_quota_record(record) or is_antigravity_receipt(record)
+            or is_antigravity_reset_correction(record)):
         return True
     if record.get("t") == "evt":
         return payload.get("kind") in _EVT_SPECS
@@ -8364,7 +8365,10 @@ _ACCOUNTS_MACHINERY_KINDS = frozenset(
      # #948 spec 6.2: the outcome quarantine's recovery ops. None carries a
      # target row to stamp.
      "legacy_spool_inventory_completion", "outcome_authority_completion",
-     "outcome_axis_release"))
+     "outcome_axis_release",
+     # #1260 spec 1: a correction of an Antigravity quota reset names its
+     # account itself.
+     _lib_journal.ANTIGRAVITY_RESET_CORRECTION_KIND))
 
 # Legacy-classifier exhaustiveness guard (#341, review finding P2-1). EVERY evt
 # kind in `_EVT_SPECS` and every harvest kind in `_HARVEST_SPECS` must carry a
@@ -8390,10 +8394,10 @@ _CLASSIFIER_VENDOR_TAGGED_KINDS = frozenset(("budget",))
 #
 # `meter_rate_change_supersession` (#1015 spec 5.7) is exempt for the same
 # reason: it was introduced with epoch 1022 and every emission carries
-# `payload.account_key`.
+# `payload.account_key`. So is `antigravity_quota_reset` (#1260, epoch 1027).
 _CLASSIFIER_EXEMPT_KINDS = frozenset((
     "weekly_credit_effects", "meter_rate_change",
-    "meter_rate_change_supersession"))
+    "meter_rate_change_supersession", _lib_journal.ANTIGRAVITY_RESET_KIND))
 
 
 def classify_legacy_provider(record) -> str | None:
@@ -9099,19 +9103,22 @@ def _apply_quota_threshold_event(conn, evt):
         suppressed_at = suppressed_at or p.get("created_at_utc")
     else:
         return None
+    # #1260: the part of the window that a reset opened; only Antigravity
+    # events carry one.
+    segment_key = p.get("segment_key") or ""
     columns = (
         "INSERT OR IGNORE INTO quota_threshold_events "
         "(source, source_root_key, logical_limit_key, observed_slot, "
         " window_minutes, resets_at_utc, threshold, qualifying_kind, "
         " qualifying_percent, projected_percent, severity, created_at_utc, "
-        " disposition, alerted_at, suppressed_at, account_key) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        " disposition, alerted_at, suppressed_at, account_key, segment_key) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
     values = (p.get("source"), p.get("source_root_key"), p.get("logical_limit_key"),
               p.get("observed_slot"), p.get("window_minutes"), p.get("resets_at_utc"),
               p.get("threshold"), p.get("qualifying_kind"),
               p.get("qualifying_percent"), p.get("projected_percent"),
               p.get("severity"), p.get("created_at_utc"), disposition,
-              alerted_at, suppressed_at, account_key)
+              alerted_at, suppressed_at, account_key, segment_key)
     if p.get("source") == "antigravity":
         # #1145 S2 §6.12: the first committed decision of a natural key is
         # the delivered one. Nothing re-materializes Antigravity rows, so a
@@ -9124,10 +9131,11 @@ def _apply_quota_threshold_event(conn, evt):
         "(source, source_root_key, logical_limit_key, observed_slot, "
         " window_minutes, resets_at_utc, threshold, qualifying_kind, "
         " qualifying_percent, projected_percent, severity, created_at_utc, "
-        " disposition, alerted_at, suppressed_at, account_key) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        " disposition, alerted_at, suppressed_at, account_key, segment_key) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(source, source_root_key, account_key, logical_limit_key, "
-        "            observed_slot, window_minutes, resets_at_utc, threshold) "
+        "            observed_slot, window_minutes, resets_at_utc, threshold, "
+        "            segment_key) "
         "DO UPDATE SET "
         "  qualifying_kind=excluded.qualifying_kind, "
         "  qualifying_percent=excluded.qualifying_percent, "
@@ -9142,8 +9150,50 @@ def _apply_quota_threshold_event(conn, evt):
          p.get("threshold"), p.get("qualifying_kind"),
          p.get("qualifying_percent"), p.get("projected_percent"),
          p.get("severity"), p.get("created_at_utc"), disposition,
-         alerted_at, suppressed_at, account_key),
+         alerted_at, suppressed_at, account_key, segment_key),
     )
+    return None
+
+
+#: #1260 spec 1: what an `antigravity_quota_reset` payload holds, in the
+#: order of its table's columns after `reset_id`, and the facts that an `add`
+#: correction repeats.
+_ANTIGRAVITY_RESET_COLUMNS = (
+    "profile_key", "account_key", "bucket_id", "reset_kind", "effective_at_utc",
+    "resets_at_utc", "previous_resets_at_utc", "prior_receipt_id",
+    "prior_captured_at_utc", "first_receipt_id", "confirming_receipt_id",
+    "confirming_captured_at_utc", "prior_percent", "high_percent",
+    "first_percent", "found_segment", "found_offset", "rules_version")
+ANTIGRAVITY_RESET_FACTS = (
+    "reset_kind", "effective_at_utc", "resets_at_utc", "previous_resets_at_utc",
+    "prior_receipt_id", "prior_captured_at_utc", "first_receipt_id",
+    "prior_percent", "high_percent", "first_percent")
+
+
+def _antigravity_reset_row(evt) -> "tuple | None":
+    """The `antigravity_quota_resets` row of a reset event, or None when a
+    fact is missing (only `previous_resets_at_utc` can be)."""
+    payload = evt.get("payload") or {}
+    row = (evt.get("id"), *(payload.get(c) for c in _ANTIGRAVITY_RESET_COLUMNS))
+    missing = [c for c, value in zip(("reset_id", *_ANTIGRAVITY_RESET_COLUMNS), row)
+               if value is None and c != "previous_resets_at_utc"]
+    return None if missing else row
+
+
+def _apply_antigravity_quota_reset(conn, evt):
+    """Fold an `antigravity_quota_reset` event (#1260 spec 1). A reset never
+    changes, so the first event with its id wins. It names receipts that
+    fold on their own, before or after it."""
+    row = _antigravity_reset_row(evt)
+    if row is not None:
+        conn.execute(
+            "INSERT OR IGNORE INTO antigravity_quota_resets (reset_id, "
+            "profile_key, account_key, bucket_id, reset_kind, "
+            "effective_at_utc, resets_at_utc, previous_resets_at_utc, "
+            "prior_receipt_id, prior_captured_at_utc, first_receipt_id, "
+            "confirming_receipt_id, confirming_captured_at_utc, prior_percent, "
+            "high_percent, first_percent, found_segment, found_offset, "
+            "rules_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
     return None
 
 
@@ -9609,6 +9659,10 @@ _EVT_SPECS = {
     # insert is `INSERT OR IGNORE`, so neither can clobber the other's row.
     "quota_threshold_event": _EvtSpec(
         None, order=44, applier=_apply_quota_threshold_event),
+    # #1260 spec 1. A reset of an Antigravity quota window: its own table and
+    # a first-wins insert, before the threshold events that name its segment.
+    _lib_journal.ANTIGRAVITY_RESET_KIND: _EvtSpec(
+        None, order=42, applier=_apply_antigravity_quota_reset),
     # #661 S2 §6.4. An independent stats.db table with no FK into the
     # journal-covered families and its own natural-key insert applier, so the
     # order is arbitrary among evts. 43 keeps it beside the other two quota
@@ -12980,6 +13034,47 @@ def _defer_derivation_before_owed_outputs(decoded, stop, proof) -> int:
     return stop
 
 
+def _defer_detection_before_unread_decisions(decoded, stop) -> int:
+    """The same rule for Antigravity resets (#1260 spec 3): when a prefix stop
+    leaves a found reset or a correction of one unread, the cycle ends before
+    its first Antigravity receipt or correction. Otherwise a cycle that a
+    crash interrupted would have its resets looked for again without the ones
+    it had already written."""
+    if not any(_names_antigravity_reset(record) for record, _s, _o in decoded[stop:]):
+        return stop
+    return next((index for index, (record, _s, _o) in enumerate(decoded[:stop])
+                 if is_antigravity_receipt(record)
+                 or is_antigravity_reset_correction(record)), stop)
+
+
+def _names_antigravity_reset(record) -> bool:
+    payload = record.get("payload") if isinstance(record, dict) else None
+    return isinstance(payload, dict) and payload.get("kind") in _ANTIGRAVITY_RESET_KINDS
+
+
+def _antigravity_resets_marked(conn) -> bool:
+    """Whether a cycle has looked for resets in everything this index holds."""
+    return conn.execute(
+        "SELECT 1 FROM antigravity_quota_reset_state").fetchone() is not None
+
+
+def _detect_antigravity_resets(ctx, first_folded, *, complete: bool) -> bool:
+    """Step 4b of the cycle for Antigravity resets (#1260 spec 3): each
+    receipt and correction from ``first_folded`` on, or, when this index was
+    never checked and the cycle reaches its pinned end, everything it holds.
+    Whether a reset was found, that is, written past the cursor."""
+    if _antigravity_resets_marked(ctx.conn):
+        if first_folded is None:
+            return False
+        import _cctally_antigravity_resets
+        return _cctally_antigravity_resets.evaluate_records(ctx, first_folded) > 0
+    if not complete or ctx.conn.execute(
+            "SELECT 1 FROM antigravity_quota_frames LIMIT 1").fetchone() is None:
+        return False
+    import _cctally_antigravity_resets
+    return _cctally_antigravity_resets.evaluate_all(ctx) > 0
+
+
 @_proof_reads()
 def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                codex_apply=None, post_commit=None,
@@ -13083,6 +13178,8 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                 cache_block = _CACHE_LEG_BLOCK.get()
                 stop = _defer_derivation_before_owed_outputs(
                     decoded, stop, stored_proof)
+                if _antigravity_resets_marked(conn):
+                    stop = _defer_detection_before_unread_decisions(decoded, stop)
                 _rec, stop_seg, stop_off = decoded[stop]
                 cursor_target = (stop_seg, stop_off)
                 decoded = decoded[:stop]
@@ -13213,6 +13310,7 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
         # #1145 S2 spec 6.6: the Antigravity fold runs in this transaction,
         # in journal order, so its rows and the cursor commit together.
         count_antigravity_contradictions(conn, contradictory)
+        first_folded = None
         for index, (rec, segment, offset) in enumerate(decoded):
             if rec is None:
                 original = excluded_records.get((segment, offset))
@@ -13220,8 +13318,13 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                     ctx.quarantine.on_excluded(
                         original, segment=segment, offset=offset)
                 continue
+            folded = None
             if is_antigravity_receipt(rec):
-                fold_antigravity_receipt(conn, rec, segment, offset)
+                folded = fold_antigravity_receipt(conn, rec, segment, offset)
+            elif is_antigravity_reset_correction(rec):
+                folded = fold_antigravity_reset_correction(conn, rec, segment, offset)
+            if folded == "inserted" and first_folded is None:
+                first_folded = (segment, offset)
             gate = ctx.quarantine.on_record(
                 rec, segment=segment, offset=offset)
             if rec.get("t") not in ("obs", "op"):
@@ -13242,6 +13345,10 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                 ctx.record_coordinate = None
                 ctx.record_start = None
         ctx.quarantine.persist(conn)
+        # #1260 spec 3: after replay and folding, so every reset and
+        # correction this cycle read is known before one is looked for.
+        found_resets = _detect_antigravity_resets(
+            ctx, first_folded, complete=hw is not None and cursor_target == hw)
         # 4b'. Design C (§5.3): run the live-only budget-config reconcile INSIDE
         # the txn, after the pipeline and BEFORE harvest, so any newly-latched
         # crossing row is journaled by the budget harvest below. No op line is
@@ -13346,7 +13453,9 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
             # moved is no such cursor) — and the output end is the verified
             # complete-line endpoint, never the raw size. An old-generation
             # row reads as absent, so it is never extended or restamped.
-            if (cursor_target != cursor and cursor == stored_cursor
+            # #1260: a cycle that only looked for resets in an index a rebuild
+            # left unchecked consumed nothing, but wrote past the cursor too.
+            if ((cursor_target != cursor or found_resets) and cursor == stored_cursor
                     and _read_derivation_frontier(conn) == cursor):
                 output_end = journal_safe_high_water()
                 if (output_end is None or journal_coordinate_key(output_end)
@@ -13355,7 +13464,8 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                 _write_derivation_frontier(
                     conn, cursor_target, output_end=output_end)
             _advance_admission_summary(
-                conn, boundary, excluded, cursor, cursor_target)
+                conn, boundary, excluded, cursor, cursor_target,
+                proof_moved=found_resets)
             _write_cursor(conn, cursor_target[0], cursor_target[1])
         conn.commit()
     except BaseException:
@@ -14101,7 +14211,8 @@ _REBUILD_COUNT_TABLES = (
     "quota_percent_milestones", "quota_threshold_events", "accounts",
     "meter_rate_change_events", "antigravity_quota_frames",
     "antigravity_quota_readings", "antigravity_quota_pairs",
-    "antigravity_quota_intervals",
+    "antigravity_quota_intervals", "antigravity_quota_resets",
+    "antigravity_quota_reset_corrections",
 )
 
 
@@ -14270,6 +14381,9 @@ _REBUILD_REQUIRED_TABLES = frozenset(
         "antigravity_quota_intervals",
         "antigravity_quota_pairs",
         "antigravity_quota_readings",
+        "antigravity_quota_reset_corrections",
+        "antigravity_quota_reset_state",
+        "antigravity_quota_resets",
         "budget_milestones",
         "claude_oauth_samples",
         "claude_weekly_correction_history",
@@ -14384,6 +14498,8 @@ _REBUILD_REQUIRED_INDEXES = frozenset(
         "idx_antigravity_quota_intervals_end",
         "idx_antigravity_quota_readings_latest",
         "idx_antigravity_quota_readings_reset",
+        "idx_antigravity_quota_reset_corrections_identity",
+        "idx_antigravity_quota_resets_identity",
         "idx_budget_milestones_alert_digest",
         "idx_budget_milestones_codex_digest",
         "idx_budget_milestones_journal_id",
@@ -14477,8 +14593,11 @@ _REBUILD_REQUIRED_INDEXES = frozenset(
 # #1050 (same epoch, no bump): the content-revision kernel's two tables, its
 # triggers and `idx_five_hour_milestones_usage_snapshot_id`.
 # #876 epoch 1026: `five_hour_close_rule` and `five_hour_block_members`.
+# #1260 epoch 1027: `antigravity_quota_resets` and
+# `antigravity_quota_reset_corrections` with their indexes,
+# `antigravity_quota_reset_state`, and `quota_threshold_events.segment_key`.
 _REBUILD_SCHEMA_FINGERPRINT = (
-    "4bf186b4bbd52f19f7f3cc39c2b9abd3876e2b52293f37559931c71c82b054c8"
+    "32b08f487d23ce657c5f827e1e67d9162b73accdef7157e1a17a9f86d5075441"
 )
 
 
@@ -14646,11 +14765,57 @@ def _ag_expected_begin(conn) -> dict:
         "used_percent REAL, reset_raw TEXT, resets_at_utc TEXT, "
         "captured_at_utc TEXT, reset_ms INTEGER, "
         "PRIMARY KEY (receipt_id, bucket_id))")
+    # #1260: the resets and their corrections. The marker is not compared:
+    # it is not journaled.
+    conn.execute(
+        "CREATE TEMP TABLE agx_resets (reset_id TEXT PRIMARY KEY, "
+        "profile_key TEXT, account_key TEXT, bucket_id TEXT, "
+        "reset_kind TEXT, effective_at_utc TEXT, resets_at_utc TEXT, "
+        "previous_resets_at_utc TEXT, prior_receipt_id TEXT, "
+        "prior_captured_at_utc TEXT, first_receipt_id TEXT, "
+        "confirming_receipt_id TEXT, confirming_captured_at_utc TEXT, "
+        "prior_percent REAL, high_percent REAL, first_percent REAL, "
+        "found_segment TEXT, found_offset INTEGER, rules_version INTEGER)")
+    conn.execute(
+        "CREATE TEMP TABLE agx_corrections (reset_id TEXT, revision INTEGER, "
+        "action TEXT, at_utc TEXT, journal_segment TEXT, "
+        "journal_offset INTEGER, profile_key TEXT, account_key TEXT, "
+        "bucket_id TEXT, reset_kind TEXT, effective_at_utc TEXT, "
+        "resets_at_utc TEXT, previous_resets_at_utc TEXT, "
+        "prior_receipt_id TEXT, prior_captured_at_utc TEXT, "
+        "first_receipt_id TEXT, prior_percent REAL, high_percent REAL, "
+        "first_percent REAL, PRIMARY KEY (reset_id, revision))")
     conn.commit()
     return {"frames": [], "readings": []}
 
 
+def _ag_expected_resets(conn, selection) -> None:
+    """The reset events of the journal's own selection, as their fold keeps
+    them."""
+    rows = []
+    for selected in selection.by_id.values():
+        record = selected.record
+        if (record is not None and selected.status == "active"
+                and (record.get("payload") or {}).get("kind")
+                == _lib_journal.ANTIGRAVITY_RESET_KIND):
+            row = _antigravity_reset_row(record)
+            if row is not None:
+                rows.append(row)
+    conn.executemany(
+        "INSERT OR IGNORE INTO temp.agx_resets VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+
+
 def _ag_expected_offer(conn, queue: dict, record, segment, offset) -> None:
+    if is_antigravity_reset_correction(record):
+        row = _antigravity_correction_row(record, segment, offset)
+        if row is not None:
+            conn.execute(
+                "INSERT OR IGNORE INTO temp.agx_corrections VALUES "
+                "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            conn.commit()
+        return
     projected = _antigravity_fold_rows(record, segment, offset)
     if projected is None:  # never: admission validated the body
         return
@@ -14677,8 +14842,9 @@ def _ag_expected_flush(conn, queue: dict) -> None:
 
 
 def _ag_expected_matches(conn, queue: dict) -> bool:
-    """Whether the index's frames, readings, pairs and intervals are exactly
-    the expected relation and its re-derivation, both ways."""
+    """Whether the index's frames, readings, resets, corrections, pairs and
+    intervals are exactly the expected relation and its re-derivation, both
+    ways."""
     _ag_expected_flush(conn, queue)
     if conn.execute(
             "SELECT 1 FROM (SELECT * FROM temp.agx_frames EXCEPT "
@@ -14695,6 +14861,23 @@ def _ag_expected_matches(conn, queue: dict) -> bool:
     if conn.execute(
             "SELECT 1 FROM (SELECT * FROM main.antigravity_quota_readings "
             "EXCEPT SELECT * FROM temp.agx_readings) LIMIT 1").fetchone() is not None:
+        return False
+    if conn.execute(
+            "SELECT 1 FROM (SELECT * FROM temp.agx_resets EXCEPT "
+            "SELECT * FROM main.antigravity_quota_resets) LIMIT 1").fetchone() is not None:
+        return False
+    if conn.execute(
+            "SELECT 1 FROM (SELECT * FROM main.antigravity_quota_resets "
+            "EXCEPT SELECT * FROM temp.agx_resets) LIMIT 1").fetchone() is not None:
+        return False
+    if conn.execute(
+            "SELECT 1 FROM (SELECT * FROM temp.agx_corrections EXCEPT "
+            "SELECT * FROM main.antigravity_quota_reset_corrections) LIMIT 1"
+            ).fetchone() is not None:
+        return False
+    if conn.execute(
+            "SELECT 1 FROM (SELECT * FROM main.antigravity_quota_reset_corrections "
+            "EXCEPT SELECT * FROM temp.agx_corrections) LIMIT 1").fetchone() is not None:
         return False
     conn.execute(
         "CREATE TEMP TABLE agx_pairs AS SELECT profile_key, account_key, "
@@ -14851,7 +15034,8 @@ def stats_index_matches_journal_prefix(
                             record, segment, offset, admission_boundary):
                         decoded.append(None)
                     elif record is not None:
-                        if is_antigravity_receipt(record):
+                        if (is_antigravity_receipt(record)
+                                or is_antigravity_reset_correction(record)):
                             # Valid by `_is_effective_input` (spec 6.5).
                             _ag_expected_offer(conn, ag_expected, record,
                                                segment, offset)
@@ -14947,6 +15131,7 @@ def stats_index_matches_journal_prefix(
             ]
             if actual != expected:
                 return False
+            _ag_expected_resets(conn, selection)
             if not _ag_expected_matches(conn, ag_expected):
                 return False
             expected_violation_rows = [
@@ -18353,9 +18538,19 @@ def _run_bounded_recovery(
     `_lib_codex_quota_store.DEFERRED_ROWS_WORST` rows a record), so it
     closes early once the next records could exceed the unit's bound, and
     the rest of its span becomes the next unit.
+
+    **#1258: the chunks take part in the process's checkpoint policy (#901
+    W9).** Each connection is armed before its transaction, which turns
+    SQLite's own checkpoints off, and is accounted for after both flocks are
+    released, like the drain's units (`_cctally_cache._codex_quota_unit`).
+    SQLite's checkpoint ran inside the chunk's commit, under both flocks, and
+    the policy's timed attempt on the same store lost against it. Beside
+    another writer no such checkpoint lets the WAL start over, so a large one
+    is emptied there too (`_lib_wal_checkpoint.bound_wal`).
     """
     import _cctally_cache
     import _lib_codex_quota_store as _qs
+    import _lib_wal_checkpoint
     from _lib_cache_writer_lock import (
         acquire_cache_writer_flocks,
         release_cache_writer_flocks,
@@ -18467,6 +18662,7 @@ def _run_bounded_recovery(
     overflow_armed = False
 
     synced_segments = set()
+    wal_limit = _lib_wal_checkpoint.WAL_BOUND_BYTES
     while chunk_index < len(plan):
         if (chunk_index > 0 and deadline is not None
                 and time.monotonic() >= deadline):
@@ -18540,6 +18736,7 @@ def _run_bounded_recovery(
                 # chunk's transaction; nothing else about the chunk changes.
                 import _cctally_store
                 _cctally_store.apply_writer_temp_store(cache)
+                _lib_wal_checkpoint.arm(cache)
                 cache.execute("BEGIN IMMEDIATE")
                 # Another pass can have been admitted before the tail
                 # owner interrupted the old population. Never mint over
@@ -18855,13 +19052,26 @@ def _run_bounded_recovery(
                 outcome, stop_reason = "failed", "writeFailed"
                 break
             finally:
-                if cache is not None:
-                    cache.close()
+                # The connection outlives the flocks (below), so what an
+                # exception with no handler above left open ends here.
+                if cache is not None and cache.in_transaction:
+                    try:
+                        cache.rollback()
+                    except sqlite3.Error:
+                        cache.close()
+                        cache = None
         finally:
             held_for = time.monotonic() - held_from
             hold_seconds += held_for
             max_hold_seconds = max(max_hold_seconds, held_for)
             release_cache_writer_flocks(held)
+            if cache is not None:
+                # #901 W9 after the flocks are released (#1258).
+                try:
+                    _lib_wal_checkpoint.after_commit(cache)
+                    wal_limit = _lib_wal_checkpoint.bound_wal(cache, wal_limit)
+                finally:
+                    cache.close()
         decoded_chunk = None
         _lib_rebuild_progress.tick(
             chunks=committed_chunks, plannedChunks=len(plan),
@@ -19595,10 +19805,12 @@ def _rebuild_stats_index_locked(
                 if (first_marked is None and _cctally_five_hour_close
                         .marked_observation_id(rec) is not None):
                     first_marked = rec
-                # #1145 S2 spec 6.6: the receipt fold, beside the sample
+                # #1145 S2 spec 6.6: the receipt fold (and #1260: the
+                # corrections of resets), beside the sample
                 # projection — not a PIPELINE hook, not a fold applier.
-                ag_receipt = is_antigravity_receipt(rec)
-                if ag_receipt:
+                ag_folded = (is_antigravity_receipt(rec)
+                             or is_antigravity_reset_correction(rec))
+                if ag_folded:
                     ag_fold.offer(rec, segment, offset)
                 # `_capture_protocol_prefix_evidence` returns immediately for
                 # anything that is not an op, so this guard changes nothing it
@@ -19663,7 +19875,7 @@ def _rebuild_stats_index_locked(
                     rec.get("t") in _lib_journal_router.RETAINED_RECORD_TYPES)
                 # A receipt is folded from this pass, so its segment is never
                 # quota-only (elidable) even though no record is retained.
-                summaries.decoded(retained or ag_receipt,
+                summaries.decoded(retained or ag_folded,
                                   _is_codex_quota_obs(rec))
                 if retained:
                     if materialize:
@@ -20374,6 +20586,8 @@ _CUTOVER_SPECS = (
                                  "logical_limit_key", "observed_slot",
                                  "window_minutes", "resets_at_utc",
                                  "threshold"),
+                 # #1260: always empty here, and the live emitter omits it.
+                 exclude=("segment_key",),
                  owned_rows="source = 'codex'"),
     # quota_threshold_events (#416 spec §7.2, review F13) — TERMINAL alert
     # evidence, modelled exactly on the quota_alert_arming precedent above: no
@@ -23470,8 +23684,16 @@ _ANTIGRAVITY = "antigravity"
 #: payload `source` / `vendor` / `provider` (a Claude obs's `"statusline"`,
 #: say) names no provider.
 _PROVIDER_NAMES = frozenset(("claude", "codex", _ANTIGRAVITY))
-_QUOTA_EVENT_KINDS = frozenset(("quota_alert_arming", "quota_threshold_event"))
+_QUOTA_EVENT_KINDS = frozenset(("quota_alert_arming", "quota_threshold_event",
+                                _lib_journal.ANTIGRAVITY_RESET_KIND))
 _ANTIGRAVITY_RECEIPT_KIND = _lib_journal.ANTIGRAVITY_RECEIPT_KIND
+#: #1260: the kinds that exist only for an Antigravity quota window, by the
+#: record type that carries them.
+_ANTIGRAVITY_RESET_KINDS = {
+    _lib_journal.ANTIGRAVITY_RESET_KIND: "evt",
+    _lib_journal.ANTIGRAVITY_RESET_CORRECTION_KIND: "op"}
+_ANTIGRAVITY_KINDS = frozenset(
+    (_ANTIGRAVITY_RECEIPT_KIND, *_ANTIGRAVITY_RESET_KINDS))
 #: `antigravity_quota_fold_diagnostics.kind` values.
 ANTIGRAVITY_DIAG_RECEIPT_INVALID = "receipt_invalid"
 ANTIGRAVITY_DIAG_EXCLUDED_CONTRADICTORY = "excluded_contradictory"
@@ -23493,7 +23715,7 @@ def _payload_providers(record, payload) -> set:
     event's absent `source` names Codex)."""
     names = set()
     kind = payload.get("kind")
-    if kind == _ANTIGRAVITY_RECEIPT_KIND:
+    if kind in _ANTIGRAVITY_KINDS:
         names.add(_ANTIGRAVITY)
     for key in ("source", "vendor", "provider"):
         value = payload.get(key)
@@ -23517,6 +23739,16 @@ def is_antigravity_receipt(record) -> bool:
             and payload.get("kind") == _ANTIGRAVITY_RECEIPT_KIND)
 
 
+def is_antigravity_reset_correction(record) -> bool:
+    """Whether ``record`` corrects an Antigravity quota reset (#1260), by its
+    kind alone, like `is_antigravity_receipt`."""
+    if not isinstance(record, dict) or record.get("t") != "op":
+        return False
+    payload = record.get("payload")
+    return (isinstance(payload, dict) and payload.get("kind")
+            == _lib_journal.ANTIGRAVITY_RESET_CORRECTION_KIND)
+
+
 def antigravity_semantic_ok(record) -> bool:
     """The semantic half of admission for a record that names Antigravity
     (spec 6.5). Applied to ADMITTED records only, after the stamp predicate,
@@ -23531,8 +23763,10 @@ def antigravity_semantic_ok(record) -> bool:
     whose `account_key` is not `*`; (c) a payload naming Antigravity under a
     top-level provider that names another; (d) a top-level Antigravity
     provider over a payload naming another; (e) a payload naming two
-    providers (a quota event's `provider` and `source` disagreeing). A record
-    that names no Antigravity anywhere is always OK."""
+    providers (a quota event's `provider` and `source` disagreeing); (f) a
+    reset or a correction of one (#1260) whose payload does not name
+    Antigravity and an account. A record that names no Antigravity anywhere
+    is always OK."""
     if not isinstance(record, dict):
         return True
     payload = record.get("payload")
@@ -23542,7 +23776,7 @@ def antigravity_semantic_ok(record) -> bool:
     # The hot path: every rebuild and ingest record passes here, and almost
     # none names Antigravity, so answer without building the name set.
     if (top != _ANTIGRAVITY
-            and payload.get("kind") != _ANTIGRAVITY_RECEIPT_KIND
+            and payload.get("kind") not in _ANTIGRAVITY_KINDS
             and payload.get("source") != _ANTIGRAVITY
             and payload.get("vendor") != _ANTIGRAVITY
             and payload.get("provider") != _ANTIGRAVITY):
@@ -23559,6 +23793,11 @@ def antigravity_semantic_ok(record) -> bool:
         body = {k: v for k, v in payload.items() if k != "kind"}
         return (_lib_antigravity_quota.validate_receipt(body)
                 and record.get("account") == body.get("account_key"))
+    if kind in _ANTIGRAVITY_RESET_KINDS:
+        account = payload.get("account_key")
+        return (t == _ANTIGRAVITY_RESET_KINDS[kind]
+                and payload.get("source") == _ANTIGRAVITY
+                and isinstance(account, str) and bool(account))
     if t == "evt":
         account = payload.get("account_key")
         if kind == "budget":
@@ -23688,6 +23927,48 @@ def fold_antigravity_receipt(conn, record, segment, start_offset) -> str:
     return "inserted"
 
 
+def _antigravity_correction_row(record, segment, start_offset) -> "tuple | None":
+    """The `antigravity_quota_reset_corrections` row of a correction op, or
+    None when it is not a valid one. The fold and the recovery comparison
+    share it."""
+    payload = record["payload"]
+    action, revision = payload.get("action"), payload.get("revision")
+    facts = tuple(payload.get(c) for c in ANTIGRAVITY_RESET_FACTS)
+    if action not in ("add", "remove", "restore"):
+        return None
+    if action != "add":
+        facts = (None,) * len(facts)
+    elif any(value is None for c, value in zip(ANTIGRAVITY_RESET_FACTS, facts)
+             if c != "previous_resets_at_utc"):
+        return None
+    row = (payload.get("reset_id"), revision, action, record.get("at"), segment,
+           int(start_offset), payload.get("profile_key"),
+           payload.get("account_key"), payload.get("bucket_id"))
+    if (type(revision) is not int or revision < 1
+            or not all(isinstance(value, str) and value for value in
+                       (row[0], row[3], *row[6:]))):
+        return None
+    return (*row, *facts)
+
+
+def fold_antigravity_reset_correction(conn, record, segment, start_offset) -> str:
+    """Fold one correction of a reset (#1260 spec 1): ``"inserted"``,
+    ``"duplicate"`` (this revision of the reset is stored, and the first one
+    wins) or ``"invalid"``."""
+    row = _antigravity_correction_row(record, segment, start_offset)
+    if row is None:
+        return "invalid"
+    inserted = conn.execute(
+        "INSERT OR IGNORE INTO antigravity_quota_reset_corrections ("
+        "reset_id, revision, action, at_utc, journal_segment, "
+        "journal_offset, profile_key, account_key, bucket_id, reset_kind, "
+        "effective_at_utc, resets_at_utc, previous_resets_at_utc, "
+        "prior_receipt_id, prior_captured_at_utc, first_receipt_id, "
+        "prior_percent, high_percent, first_percent) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row).rowcount
+    return "inserted" if inserted else "duplicate"
+
+
 #: #1145 S2 amendment A1: Antigravity's reset-anchor tolerance in
 #: milliseconds, inclusive (`ANTIGRAVITY_RESET_ANCHOR_TOLERANCE_SECONDS`).
 _ANTIGRAVITY_TOLERANCE_MS = 600 * 1000
@@ -23773,8 +24054,8 @@ def _fold_antigravity_summaries(conn, profile_key, account_key, receipt_id,
 
 class _AntigravityRebuildFold:
     """The rebuild's leg of the Antigravity fold: the single read pass
-    offers each admitted receipt and each contradictory record, and they are
-    folded into the scratch in bounded batches, one explicit transaction
+    offers each admitted receipt, each correction of a reset and each
+    contradictory record, and they are folded into the scratch in bounded batches, one explicit transaction
     each (the `RebuildProjector` discipline), in journal order. The scratch
     starts empty, so every diagnostic is recounted from scratch."""
 
@@ -23809,7 +24090,11 @@ class _AntigravityRebuildFold:
         conn.execute("BEGIN IMMEDIATE")
         try:
             for record, segment, offset in self._receipts:
-                fold_antigravity_receipt(conn, record, segment, offset)
+                if is_antigravity_reset_correction(record):
+                    fold_antigravity_reset_correction(
+                        conn, record, segment, offset)
+                else:
+                    fold_antigravity_receipt(conn, record, segment, offset)
             _bump_antigravity_diagnostic(
                 conn, ANTIGRAVITY_DIAG_EXCLUDED_CONTRADICTORY,
                 self._contradictions, self._contradiction_at)
@@ -24284,10 +24569,13 @@ def _ingest_admission_boundary(conn, decoded, cursor):
     return find_account_bound_cutover()
 
 
-def _advance_admission_summary(conn, boundary, excluded, cursor, target) -> None:
+def _advance_admission_summary(conn, boundary, excluded, cursor, target, *,
+                               proof_moved: bool = False) -> None:
     """Extend the summary with one ingest cycle's exclusions (inside the cycle
     transaction). A row first created mid-journal is not complete. An idle
-    cycle that changes nothing writes nothing."""
+    cycle that changes nothing writes nothing, unless ``proof_moved`` (#1260)
+    says that it moved the derivation proof under an unmoved cursor: the tail
+    witness names both, and an old one reads as a lost journal tail."""
     before = _read_admission_summary(conn)
     summary = before
     if summary is None:
@@ -24310,7 +24598,7 @@ def _advance_admission_summary(conn, boundary, excluded, cursor, target) -> None
     summary.scanned_high_water = target
     if summary.complete_through is not None:
         summary.complete_through = target
-    if summary == before:
+    if summary == before and not proof_moved:
         return
     _write_admission_summary(conn, summary)
 

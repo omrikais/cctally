@@ -1020,7 +1020,8 @@ PRODUCER_SOURCE_EXCLUSIONS = (
 #: accounting modules to 195, and #1145 S2's four quota, setup and
 #: state-directory modules to 199, and #973's quota occurrence store
 #: and recovery kernel to 201, and #876's five-hour close kernel and glue
-#: to 203 (counted on the tuple below).
+#: to 203, and #1260's Antigravity reset kernel and glue to 205 (counted on
+#: the tuple below).
 #: The cost is
 #: independent of corpus scale. Roughly a quarter of recent commits
 #: touch one of these files, and each such change rebuilds any corpus root
@@ -1032,6 +1033,7 @@ PRODUCER_SOURCES = (
     "bin/_cctally_antigravity.py",
     "bin/_cctally_antigravity_ingest.py",
     "bin/_cctally_antigravity_quota.py",
+    "bin/_cctally_antigravity_resets.py",
     "bin/_cctally_cache.py",
     "bin/_cctally_cache_report.py",
     "bin/_cctally_claude_attribution.py",
@@ -1100,6 +1102,7 @@ PRODUCER_SOURCES = (
     "bin/_lib_antigravity_paths.py",
     "bin/_lib_antigravity_quota.py",
     "bin/_lib_antigravity_report.py",
+    "bin/_lib_antigravity_resets.py",
     "bin/_lib_antigravity_setup.py",
     "bin/_lib_antigravity_snapshot.py",
     "bin/_lib_antigravity_wire.py",

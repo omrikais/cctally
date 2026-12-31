@@ -652,6 +652,8 @@ def _self_test_create_stats_db() -> None:
             "quota_threshold_events", "quota_projection_state",
             "quota_alert_arming",
             "accounts",
+            "antigravity_quota_resets", "antigravity_quota_reset_corrections",
+            "antigravity_quota_reset_state",
             "schema_migrations", "schema_migrations_skipped",
         }
         missing = expected - tables

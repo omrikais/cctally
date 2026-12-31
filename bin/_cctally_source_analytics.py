@@ -4751,6 +4751,10 @@ def _antigravity_share_parts(command: str, leg: SourceResult, lib):
 # `_all_source_wire`, `_emit_source_result`, `_emit_source_share` and
 # `build_source_share_snapshot`), so "non-Claude means Codex" is closed.
 
+#: The state of the one row while an earlier reset may still be found (#1260).
+_AG_RESETS_PENDING = "resets_pending"
+
+
 def _ag_report_types():
     import _lib_source_analytics as lib
     return lib
@@ -4762,11 +4766,13 @@ def build_antigravity_report(conn, spend, *, as_of: dt.datetime, weeks: int,
     """The report rows of every identity as of ``as_of`` (§6.10): one per
     (profile, account, pool, window, cycle) for the newest ``weeks`` cycles
     of each identity, one typed row per identity without a cycle, and one
-    typed row for a machine without any reading. ``spend(start, end)``
+    typed row for a machine without any reading or while its readings are
+    still being checked for resets. ``spend(start, end)``
     returns S1's ``(totals, coverage)`` over the interval from the earliest
     shown cycle's start to the as-of instant (S1's read opens its own cache
     snapshot, so a reader replaces a cache connection)."""
     import _cctally_antigravity_quota as AQ
+    import _cctally_antigravity_resets as AR
     import _cctally_core as core
     import _lib_antigravity_quota as Q
     lib = _ag_report_types()
@@ -4784,7 +4790,8 @@ def build_antigravity_report(conn, spend, *, as_of: dt.datetime, weeks: int,
         ordinal_account[key] = ("unattributed" if key == Q.UNATTRIBUTED
                                 else f"account {len(ordinal_account) + 1}")
     rows = []
-    for ident in AQ.quota_identities(population, account=account):
+    pending = AR.resets_pending(conn)
+    for ident in () if pending else AQ.quota_identities(population, account=account):
         # #1145 S2 amendment A1: each identity reads only its newest
         # `weeks` components (and their credibility neighbours) and, per
         # credible one, its last reading captured before the end by index.
@@ -4824,6 +4831,12 @@ def build_antigravity_report(conn, spend, *, as_of: dt.datetime, weeks: int,
                 continue
             is_current = (latest_ms is not None
                           and cycle.lo_ms <= latest_ms <= cycle.hi_ms)
+            used_at, segments = AQ._parse_stored(last[0]), []
+            if cycle.resets or cycle.opened_by or cycle.ended_by:
+                window = AQ.window_view(conn, cycle, as_of)
+                segments = AQ.segments_wire(window)
+                if used_at >= window.segments[-1].start:
+                    segments[-1]["usedPercent"] = last[1]  # the row's own value
             row_kind, row_reason = (kind, reason) if is_current else (Q.STATE_USABLE, None)
             withheld = list(base)
             if row_kind != Q.STATE_USABLE:
@@ -4834,13 +4847,14 @@ def build_antigravity_report(conn, spend, *, as_of: dt.datetime, weeks: int,
                            else "ended"),
                 cycle_reset_at=cycle.anchor, nominal_start_at=cycle.start,
                 ends_at=cycle.end, used_percent=last[1],
-                used_at=AQ._parse_stored(last[0]), withheld=tuple(withheld),
-                **common))
-    if not population.profiles:
+                used_at=used_at, withheld=tuple(withheld),
+                segments=tuple(segments), **common))
+    if pending or not population.profiles:
+        only = _AG_RESETS_PENDING if pending else state
         rows = [lib.AntigravityReportRow(
             profile_key=None, account_key=None, pool_id=None, bucket_id=None,
             window_minutes=None, label="Antigravity quota",
-            share_label="Antigravity quota", capability=state, reason=state,
+            share_label="Antigravity quota", capability=only, reason=only,
             freshness=None,
             withheld=("spend_account_unattributed", "credit_overage_unknown",
                       "quota_unavailable"))]
@@ -4878,7 +4892,11 @@ def _ag_stats_scope():
 
 def _antigravity_report_result(args: object, as_of: dt.datetime,
                                account: "str | None") -> SourceResult:
+    import _cctally_antigravity_resets as AR
+    import _cctally_core as core
     import _cctally_store_access as store_access
+    with _ag_stats_scope():
+        AR.ensure_evaluated(core.APP_DIR, no_sync=False)
     with _ag_stats_scope(), store_access.command_session("stats") as session:
         # The quota read is one stats read unit; S1's spend read (an inline
         # sync, then one cache snapshot) runs after it closes, so no stats
@@ -4939,6 +4957,8 @@ def _ag_report_state_text(row) -> str:
     import _lib_antigravity_quota as Q
     if row.capability in AQ.INSTALL_LINES:
         return AQ.INSTALL_LINES[row.capability]
+    if row.capability == _AG_RESETS_PENDING:
+        return AQ.PENDING_LINE
     if row.capability == Q.NOT_APPLICABLE:
         return AQ.NOT_APPLICABLE_LINE
     if row.capability == AQ.RESET_AMBIGUOUS:
@@ -4977,6 +4997,7 @@ def _render_antigravity_report_terminal(leg: SourceResult, *,
             parts.append(_ag_report_state_text(row))
         parts.append(_ag_report_withheld_text(row))
         lines.append(" · ".join(parts))
+        lines.extend(AQ.segment_line(segment) for segment in row.segments)
     lines.extend(result.spend_lines)
     coverage = result.spend_coverage
     if coverage is not None and coverage.state != "unavailable":
@@ -5013,6 +5034,13 @@ def _antigravity_report_share_parts(leg: SourceResult, lib):
             "window": text(row.share_label), "cycle": text(cycle), "used": text(used),
             "dpp": text("—"),
             "why": text("; ".join(reasons[r] for r in row.withheld))}))
+        for segment in row.segments:
+            used = segment["usedPercent"]
+            rows.append(lib.Row(cells={
+                "window": text(f"segment {segment['index']}"),
+                "cycle": text(f"{segment['startAt']} → {segment['endAt']}"),
+                "used": text("—" if used is None else f"{used:.1f}%"),
+                "dpp": text("—"), "why": text("")}))
     notes = list(result.spend_lines)
     coverage = result.spend_coverage
     if coverage is not None:

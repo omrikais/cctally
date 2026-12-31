@@ -2734,6 +2734,75 @@ def test_codex_periods_equal_the_cold_buckets(world, granularity, tz_name,
     assert any(e.source_path == "rel/x.jsonl" for e in cold_entries)
 
 
+def test_adopted_spend_moves_to_its_account_and_nowhere_else(world):
+    """User failure: a wrong cost per account. Adoption must take the money of
+    the entries without an owner out of the unowned part, add exactly that to
+    the window's account, in the raw rows and in the read model, and leave
+    the merged total alone."""
+    import _cctally_cache
+    import _lib_accounts
+    import _lib_pricing
+    q = _query()
+    conn = world["conn"]
+    unowned = _lib_accounts.UNATTRIBUTED
+    day = dt.datetime(2026, 3, 1, tzinfo=dt.timezone.utc)
+    for minute, owner in enumerate((None, unowned, "acct-a", "acct-b", None),
+                                   start=10):
+        codex_entry(world, "R1", "/r/a.jsonl", "c1", minute, minute * 1000,
+                    account=owner)
+    # Another root's window names nobody, so its entry stays unowned.
+    codex_entry(world, "R2", "/r/b.jsonl", "c2", 12, 7000)
+    conn.execute(
+        "INSERT INTO quota_window_snapshots (source, source_root_key, "
+        "source_path, line_offset, captured_at_utc, observed_slot, "
+        "logical_limit_key, limit_id, window_minutes, used_percent, "
+        "resets_at_utc, canonical_resets_at_utc, account_key) VALUES "
+        "('codex','R1','/r/q.jsonl',1,'2026-03-01T00:01:00Z','primary',"
+        "'{\"limitId\":\"codex\",\"observedSlot\":\"primary\","
+        "\"source\":\"codex\",\"sourceRootKey\":\"R1\","
+        "\"windowMinutes\":10080}','codex',10080,1,'2026-03-06T00:00:00Z',"
+        "'2026-03-06T00:00:00Z','acct-a')")
+    arm_and_bootstrap(world)
+
+    def raw():
+        out = {}
+        for account, model, *tokens in conn.execute(
+                "SELECT account_key, model, input_tokens, cached_input_tokens,"
+                " output_tokens, reasoning_output_tokens "
+                "FROM codex_session_entries"):
+            cost = _lib_pricing._calculate_codex_entry_cost(
+                model, *tokens, "standard")
+            for key in (account or unowned, None):
+                out[key] = out.get(key, 0.0) + cost
+        return out
+
+    def projected():
+        drive(world, "codex")
+        cut = q.capture_cut(conn, ("codex",))
+        window = q.Window.half_open(day, day + dt.timedelta(days=1))
+        return {account: q.codex_window(
+            cut, window, account=account, conn=conn, speed="standard",
+            ).totals.cost("standard")
+            for account in (unowned, "acct-a", "acct-b", None)}
+
+    before = raw()
+    assert projected() == pytest.approx(before, abs=1e-9)
+    kept = _lib_pricing._calculate_codex_entry_cost(
+        "gpt-5", 7000, 0, 11, 1, "standard")
+    moved = before[unowned] - kept
+    assert moved > 0
+    for root, stamped in (("R1", 3), ("R2", 0)):
+        assert _cctally_cache.apply_codex_window_spend_adoption_unit(
+            conn, root_key=root, cursor=None,
+            candidate_range=(day, day + dt.timedelta(days=1))) == (
+            stamped, None)
+    after = raw()
+    assert after == pytest.approx({
+        unowned: kept, "acct-a": before["acct-a"] + moved,
+        "acct-b": before["acct-b"], None: before[None]}, abs=1e-9)
+    assert projected() == pytest.approx(after, abs=1e-9)
+
+
 def test_mixed_codex_slot_and_edge_retract_only_corrected_tier(world):
     """A corrected tier must reach complete-slot and edge reads and the budget."""
     q = _query()

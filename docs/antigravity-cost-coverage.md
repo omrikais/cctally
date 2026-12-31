@@ -18,12 +18,13 @@ The unit is a model **attempt**: one call the client made to a model, so a singl
 These are reported as coverage, never estimated:
 
 - calls the client does not retain locally: hidden safety calls, title generation, autocomplete, and remote conversations with no local usage;
+- compaction steps for which Antigravity stores no usage. When it compacts a long conversation it does not always keep the call's tokens, and such a step leaves nothing to count;
 - stores in an unsupported format, or that could not be read (permission or I/O error);
 - stores that changed while being read or were not reached, whose last accepted totals are shown;
 - records missing the identity or time needed to count them;
 - calls lost with an earlier `cache.db` (a lost-history footnote names the date).
 
-Each case adds a footer line to the report and sets `costComplete` or `totalTokensComplete` to `false` in JSON. A report never presents a partial population as complete or as zero.
+The first two cases leave no trace of a call, so only the lower-bound line covers them. Each other case adds a footer line to the report and sets `costComplete` or `totalTokensComplete` to `false` in JSON. A report never presents a partial population as complete or as zero.
 
 ## Token lanes
 
@@ -55,13 +56,17 @@ An unpriced call is excluded from Cost and named in the footnote "* N calls (mod
 | --- | --- |
 | unknown model | The model has no price card. |
 | no dated price | No card covers the call's time, or the time falls in an undecided window. |
-| unresolved model | The call carries no model name. |
+| unresolved model | The call has no model name (see below). |
 | third-party model | A `claude-*` or `gpt-oss*` model, whose token relation is not verified. |
 | unverified token relation | The model or store layout is not verified (see above). |
 | incomplete usage | A priced lane conflicts between copies, or the usage vector is incompatible. |
 | cache-write price unavailable | The call wrote cache tokens and the card has no cache-write price. |
 
 `costUSD` is the exact sum over priced calls, and `null` when none is priced.
+
+### Calls without a model name
+
+When Antigravity compacts a long conversation, it can store that call with a model number and no name. cctally then takes the name from the conversation itself: the ordinary calls of the same conversation carry both the number and the name. The call gets the name only when one of those calls names the number and no record of the conversation gives it another name. Otherwise it stays an "unresolved model", for example when no call names the number, when two names differ, or when its own records disagree about the model. cctally never guesses a name from another conversation or from a fixed list. This also applies to calls that an earlier version stored: one whose conversation names the number takes that name after the update and is then priced like any other call, and one whose conversation does not stays unresolved. If you move the Antigravity folder and later bring it back to the old place, cctally starts a new history there, and that history gives no name to a compaction call of a conversation that the old history also has.
 
 ## Checking the price table
 

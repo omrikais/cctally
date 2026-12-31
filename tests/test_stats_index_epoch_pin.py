@@ -43,7 +43,7 @@ bump's complete run includes:
   (selected through the bump's own `bin/_lib_doctor.py` edit; a
   bump that forgets only the goldens changes no fixture path, so the fixture
   convention does not fire).
-- dashboard stores: the 20 committed
+- dashboard stores: the 23 committed
   `tests/fixtures/dashboard/*/.local/share/cctally/stats.db` at
   `user_version` N. Regenerate on the runner with
   `bin/cctally-test-remote --export out/dash=<dest> -- bash -c 'python3
@@ -68,7 +68,12 @@ bump; these obligations now live here:
   Step 6"). #416 Slice 2 changed no stats schema (its only schema change was
   cache migration 032) and therefore did not bump.
 - A schema change also moves `_REBUILD_SCHEMA_FINGERPRINT`
-  (`bin/_cctally_journal.py`); an epoch-only bump does not.
+  (`bin/_cctally_journal.py`); an epoch-only bump does not. A change of
+  `_apply_quota_projection_schema` also needs a new
+  `_STATS_OPEN_FIXUPS_VERSION` (`bin/_cctally_store.py`), or a legacy store
+  keeps the old table, and a new `post.sqlite` of stats migration 013
+  (`build_per_migration_013_codex_quota_projection_state` in
+  `bin/build-migrations-fixtures.py`).
 
 Epoch history
 -------------
@@ -87,14 +92,14 @@ five-hour credit confirmation state), #769 S11 to 1015
 (`five_hour_blocks.pricing_provenance_json`), #901 to 1017 (read indexes),
 #825/#832 to 1018 (the account-bound journal fence), #797/#823/#840 to 1019
 (its revision 2), #1019/#1014 to 1020 (its revision 3), #943 to 1021, #1015 to
-1022, #948 to 1023, the #1018 twin to 1024, #1145 S2 to 1025
-and #876 to 1026.
+1022, #948 to 1023, the #1018 twin to 1024, #1145 S2 to 1025, #876 to 1026
+and #1260 to 1027 (Antigravity quota resets, and alerts per segment).
 """
 from __future__ import annotations
 
 import _cctally_core
 
-REVIEWED_STATS_INDEX_EPOCH = 1026
+REVIEWED_STATS_INDEX_EPOCH = 1027
 
 
 def test_the_stats_index_epoch_is_the_reviewed_value():

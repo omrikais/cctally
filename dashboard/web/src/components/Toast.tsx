@@ -13,6 +13,7 @@ import {
   projectedContextText,
 } from '../lib/alertAxis';
 import { alertAccount, alertDisplay } from '../lib/alertIdentity';
+import { POOL_LABEL } from '../lib/antigravity';
 import {
   clearFocusOrigin,
   recordFocusOrigin,
@@ -89,7 +90,11 @@ function codexToastTitle(row: CodexAlertRow): string {
 }
 
 function toastTitleText(row: SourceAlertRow): string {
-  if (row.source === 'antigravity') return `Antigravity budget ${row.threshold}% reached`;
+  if (row.source === 'antigravity') {
+    if (row.axis === 'antigravity_budget') return `Antigravity budget ${row.threshold}% reached`;
+    const window = row.window_minutes === 300 ? '5-hour' : 'weekly';
+    return `Antigravity ${POOL_LABEL[row.pool_id]} ${window} quota ${row.threshold}% reached`;
+  }
   return row.source === 'claude' ? claudeToastTitle(row) : codexToastTitle(row);
 }
 
@@ -486,8 +491,14 @@ export function Toast() {
             <>
               <div className="toast--alert-title">{toastTitleText(alertPayload)}</div>
               <div className="toast--alert-body">
-                <span className="num">{fmt.usd2(alertPayload.spent_usd)}</span> of{' '}
-                <span className="num">{fmt.usd2(alertPayload.budget_usd)}</span>
+                {alertPayload.axis === 'quota' ? (
+                  <><span className="num">{fmt.pct1(alertPayload.percent)}</span> used</>
+                ) : (
+                  <>
+                    <span className="num">{fmt.usd2(alertPayload.spent_usd)}</span> of{' '}
+                    <span className="num">{fmt.usd2(alertPayload.budget_usd)}</span>
+                  </>
+                )}
               </div>
             </>
           ) : (

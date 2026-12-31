@@ -4947,12 +4947,20 @@ def _historic_root_keys(conn: sqlite3.Connection) -> set[str]:
         ("quota_window_blocks", " WHERE source = 'codex'"),
         ("quota_percent_milestones", " WHERE source = 'codex'"),
         ("quota_threshold_events", " WHERE source = 'codex'"),
-        ("quota_projection_state", ""),
+        ("quota_projection_state", " WHERE source_root_key IS NOT NULL"),
     ):
+        # #1245: step from root to root, because DISTINCT reads every row of
+        # the one or two roots there are. The bound also leaves NULL out.
+        step, params = "", ()
         try:
-            roots.update(str(row[0]) for row in conn.execute(
-                f"SELECT DISTINCT source_root_key FROM {table}{where}"
-            ) if row[0] is not None)
+            while True:
+                root = conn.execute(
+                    f"SELECT MIN(source_root_key) FROM {table}{where}{step}",
+                    params).fetchone()[0]
+                if root is None:
+                    break
+                roots.add(str(root))
+                step, params = " AND source_root_key > ?", (root,)
         except sqlite3.OperationalError:
             continue
     return roots
@@ -5174,10 +5182,10 @@ def _milestone_params(
 #: the caller so the ``IN`` list stays inside SQLite's variable budget.
 _UNIT_SCOPE_BLOCKS = " AND physical_group_key IN ({placeholders})"
 
-#: The same restriction for the child tables, expressed through the block that
-#: owns the row. Blocks are ORPHANED, never deleted, so the join still resolves
-#: for a window whose members all disappeared — which is precisely the case the
-#: sweep exists to catch.
+#: The same restriction for the threshold events, expressed through the block
+#: that owns the row. Blocks are ORPHANED, never deleted, so the join still
+#: resolves for a window whose members all disappeared — which is precisely the
+#: case the sweep exists to catch.
 _UNIT_SCOPE_VIA_BLOCK = """
  AND EXISTS (SELECT 1 FROM quota_window_blocks AS scope
               WHERE scope.source={alias}.source
@@ -5273,6 +5281,11 @@ def _orphan_unseen_scoped(
     of their own: the block's identity columns are the milestone's and the
     event's, blocks are orphaned rather than deleted, so the join keeps
     resolving for a window whose members all disappeared.
+
+    The milestone statement starts from the dirty blocks and seeks their rungs
+    through the milestones' unique key (#1245). The unary ``+`` leaves the
+    outer UPDATE nothing but the rowids to seek; without it SQLite walks every
+    Codex milestone.
     """
     if not units:
         return (0, 0)
@@ -5290,9 +5303,19 @@ def _orphan_unseen_scoped(
         milestones += conn.execute(
             "UPDATE quota_percent_milestones AS milestones "
             "SET orphaned_at=COALESCE(orphaned_at, ?) "
-            "WHERE milestones.source='codex' AND milestones.generation<>?"
-            + _UNIT_SCOPE_VIA_BLOCK.format(
-                alias="milestones", placeholders=placeholders),
+            "WHERE +milestones.source='codex' AND milestones.generation<>?"
+            " AND milestones.rowid IN ("
+            "SELECT owned.rowid FROM quota_window_blocks AS scope "
+            "CROSS JOIN quota_percent_milestones AS owned "
+            "WHERE scope.source='codex' "
+            f"AND scope.physical_group_key IN ({placeholders}) "
+            "AND owned.source=scope.source "
+            "AND owned.source_root_key=scope.source_root_key "
+            "AND owned.account_key=scope.account_key "
+            "AND owned.logical_limit_key=scope.logical_limit_key "
+            "AND owned.observed_slot=scope.observed_slot "
+            "AND owned.window_minutes=scope.window_minutes "
+            "AND owned.resets_at_utc=scope.resets_at_utc)",
             (now_iso, generation, *chunk),
         ).rowcount
         # Terminal evidence: never recreated, only marked. Same CASE as the

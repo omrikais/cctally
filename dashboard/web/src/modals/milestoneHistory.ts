@@ -2,7 +2,7 @@
 // week-detail fetch with a session cache keyed by (source, key, detail_stamp).
 // See docs/superpowers/specs/2026-07-22-hero-milestone-history-design.md (§2/§4).
 
-import type { WeekDetailPayload, WeekIndexEntry } from '../types/envelope';
+import type { SourceName, WeekDetailPayload, WeekIndexEntry } from '../types/envelope';
 
 // key: `${source}|${key}|${detail_stamp}` — a moved stamp (Claude recompute /
 // Codex projection rebuild / current-week growth) invalidates the entry, which
@@ -15,9 +15,9 @@ import type { WeekDetailPayload, WeekIndexEntry } from '../types/envelope';
 // insertion order: a hit is re-inserted at the newest end, and an insert past
 // the cap drops the oldest key.
 const CACHE_CAPACITY = 32;
-const cache = new Map<string, WeekDetailPayload>();
+const cache = new Map<string, unknown>();
 
-function cacheGet(key: string): WeekDetailPayload | undefined {
+function cacheGet(key: string): unknown {
   const hit = cache.get(key);
   if (hit !== undefined) {
     cache.delete(key);
@@ -26,7 +26,7 @@ function cacheGet(key: string): WeekDetailPayload | undefined {
   return hit;
 }
 
-function cacheSet(key: string, payload: WeekDetailPayload): void {
+function cacheSet(key: string, payload: unknown): void {
   cache.delete(key);
   cache.set(key, payload);
   while (cache.size > CACHE_CAPACITY) {
@@ -95,18 +95,21 @@ export function stepWeek(
  * cycle and rejects a qualifier on an undecorated store, where the modal
  * passes `null` and the request stays the unqualified route.
  *
+ * An Antigravity key (#1260) names its own account, so it is never qualified,
+ * and its body is that provider's own (`T`).
+ *
  * The cache key carries the account for the same reason: two accounts can hold
  * distinct cycles — or the SAME cycle key and stamp over different rows, when
  * they share subscription-week boundaries — and must never share a payload.
  */
-export async function fetchWeekDetail(
-  source: 'claude' | 'codex',
+export async function fetchWeekDetail<T = WeekDetailPayload>(
+  source: SourceName,
   entry: WeekIndexEntry,
   accountKey: string | null = null,
-): Promise<WeekDetailPayload> {
+): Promise<T> {
   const ck = `${source}|${accountKey ?? ''}|${entry.key}|${entry.detail_stamp}`;
   const hit = cacheGet(ck);
-  if (hit) return hit;
+  if (hit) return hit as T;
   const qs = accountKey == null ? '' : `?account=${encodeURIComponent(accountKey)}`;
   const res = await fetch(`/api/milestones/${source}/week/${encodeURIComponent(entry.key)}${qs}`);
   if (!res.ok) {
@@ -117,7 +120,7 @@ export async function fetchWeekDetail(
       reason: (body as { reason?: string }).reason,
     });
   }
-  const payload = (await res.json()) as WeekDetailPayload;
+  const payload = (await res.json()) as T;
   cacheSet(ck, payload);
   return payload;
 }

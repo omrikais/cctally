@@ -78,11 +78,12 @@ def _copy_family(path: Path, dest_dir: Path) -> Path:
 # #1207 / #1203: helpers of the upgrade-hold tests
 # --------------------------------------------------------------------------
 
-#: The quota indexes 056, 057 and 063 deliver, in the order the schema apply
-#: builds them.
-_QUOTA_INDEXES = (
+#: The indexes 056, 057, 063 and 064 deliver over older rows, in the order the
+#: schema apply builds them.
+_UPGRADE_INDEXES = (
     "idx_qws_codex_reset_epoch", "idx_qws_codex_capture_epoch",
     "idx_qws_codex_anchor_capture", "idx_qws_codex_capture_exceptions",
+    "idx_codex_entries_unowned", "idx_codex_barrier_targets_open",
 )
 _PREREAD = re.compile(
     r"SELECT \w+\([*1]\) FROM (\w+) (?:NOT INDEXED|INDEXED BY (\w+))")
@@ -155,7 +156,7 @@ def _schema_and_rows(path: Path) -> dict:
 
 def _older_populated_store(ns, _db) -> dict:
     """Leave a version-55 cache.db with rows in every table the pending steps
-    scan or drop, without the ledger triggers and the quota indexes, and
+    scan or drop, without the ledger triggers and the later indexes, and
     return its file family for `_restore`."""
     path = _cctally_core.CACHE_DB_PATH
     conn = ns["open_cache_db"]()
@@ -180,7 +181,7 @@ def _older_populated_store(ns, _db) -> dict:
         conn.execute(
             "INSERT INTO accounting_membership (generation, kind, scope_key,"
             " member_key, v_from, v_to, n) VALUES (1, 'k', 's', 'm', 1, 2, 1)")
-        for name in _QUOTA_INDEXES:
+        for name in _UPGRADE_INDEXES:
             conn.execute(f"DROP INDEX {name}")
         # A store from before 059 never recorded a provider shape.
         conn.execute("DELETE FROM cache_meta WHERE key = ?",
@@ -191,8 +192,9 @@ def _older_populated_store(ns, _db) -> dict:
             conn.execute(f"DROP TRIGGER {name}")
         pending = [migration.name for migration in _db._CACHE_MIGRATIONS
                    if migration.name[:3] in (
-                       "056", "057", "059", "060", "061", "062", "063")]
-        assert len(pending) == 7
+                       "056", "057", "059", "060", "061", "062", "063",
+                       "064", "065")]
+        assert len(pending) == 9
         conn.executemany("DELETE FROM schema_migrations WHERE name = ?",
                          [(name,) for name in pending])
         conn.execute("PRAGMA user_version = 55")
@@ -436,7 +438,7 @@ def test_second_open_cache_executes_zero_ddl(tmp_path, monkeypatch):
 def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
     """Detects an upgrade that blocks every other cctally process while it
     reads cold pages: a table or index the upgrade scans or drops that no
-    statement reads before the exclusive flocks, a quota index built inside the ledger's transaction, and the steps after
+    statement reads before the exclusive flocks, an index built inside the ledger's transaction, and the steps after
     the builds running outside one transaction, where a kill or another
     process could see half of them."""
     ns = load_script()
@@ -451,7 +453,8 @@ def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
     older = _older_populated_store(ns, _db)
 
     read_models = set(_db.ACCOUNTING_READ_MODEL_TABLES)
-    expected = {"quota_window_snapshots", "codex_session_files"} | {
+    expected = {"quota_window_snapshots", "codex_session_files",
+                "codex_session_entries"} | {
         name for name, kind, table, _sql in fresh_schema
         if table in read_models and kind in ("table", "index")
         and not name.startswith("sqlite_autoindex_")}
@@ -482,7 +485,7 @@ def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
         before_upgrade, [sql for sql, _inside in before if _prereads([sql])])
     read_inside = [sql for sql, inside in before if inside and _prereads([sql])]
     builds = [next(at for at, sql in enumerate(events) if sql.startswith(
-        f"CREATE INDEX IF NOT EXISTS {name} ")) for name in _QUOTA_INDEXES]
+        f"CREATE INDEX IF NOT EXISTS {name} ")) for name in _UPGRADE_INDEXES]
     built_inside = [events[at].split(" ON ")[0] for at in builds
                     if traced[at][1]]
     assert (unread, read_inside, built_inside) == (set(), [], [])
@@ -497,29 +500,37 @@ def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
     assert max(builds) > events.index(_FLOCKS)
 
 
-def test_capture_index_alone_prereads_before_upgrade(tmp_path, monkeypatch):
-    """Opening a 062 cache must warm the large quota table before locking."""
+@pytest.mark.parametrize("index, table, migration", [
+    ("idx_qws_codex_capture_exceptions", "quota_window_snapshots",
+     "063_codex_capture_exceptions"),
+    ("idx_codex_entries_unowned", "codex_session_entries",
+     "064_codex_hook_probe_indexes"),
+])
+def test_one_missing_index_prereads_only_its_table(
+        tmp_path, monkeypatch, index, table, migration):
+    """User failure: an upgrade that blocks every other command while it
+    reads a large table with the locks held, or one that reads a table whose
+    index is already there."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     store, db = _fresh_siblings()
     conn = ns["open_cache_db"]()
     try:
-        conn.execute("DROP INDEX idx_qws_codex_capture_exceptions")
-        conn.execute("DELETE FROM schema_migrations WHERE name = "
-                     "'063_codex_capture_exceptions'")
-        conn.execute("PRAGMA user_version=62")
+        conn.execute(f"DROP INDEX {index}")
+        conn.execute("DELETE FROM schema_migrations WHERE name = ?",
+                     (migration,))
+        conn.execute(f"PRAGMA user_version={int(migration[:3]) - 1}")
         conn.commit()
     finally:
         conn.close()
     events = _record_events(monkeypatch, store)
     conn = ns["open_cache_db"]()
     try:
-        assert ("quota_window_snapshots", None) in _prereads(
-            events[:events.index(_FLOCKS)])
+        assert _prereads(events[:events.index(_FLOCKS)]) == [(table, None)]
         assert conn.execute("PRAGMA user_version").fetchone() == (
             len(db._CACHE_MIGRATIONS),)
-        assert conn.execute("SELECT 1 FROM schema_migrations WHERE name = "
-                            "'063_codex_capture_exceptions'").fetchone()
+        assert conn.execute("SELECT 1 FROM schema_migrations WHERE name = ?",
+                            (migration,)).fetchone()
     finally:
         conn.close()
 
@@ -664,7 +675,8 @@ def test_a_damaged_read_model_still_opens(tmp_path, monkeypatch):
     assert before[-1] == ("codex_session_files", None)
 
 
-@pytest.mark.parametrize("stop", ["after_ledger"])
+@pytest.mark.parametrize("stop", [
+    "after_ledger", "idx_codex_barrier_targets_open"])
 def test_interrupted_schema_apply_resumes(tmp_path, monkeypatch, stop):
     """Detects a step of the schema apply that is not durable on its own (a
     kill during a later index build then repeats the slow ones) or that the
@@ -717,8 +729,8 @@ def test_interrupted_schema_apply_resumes(tmp_path, monkeypatch, stop):
     finally:
         other.close()
     earlier = (() if stop == "after_ledger"
-               else _QUOTA_INDEXES[:_QUOTA_INDEXES.index(stop)])
-    assert (ledger - present, present & set(_QUOTA_INDEXES), version) == (
+               else _UPGRADE_INDEXES[:_UPGRADE_INDEXES.index(stop)])
+    assert (ledger - present, present & set(_UPGRADE_INDEXES), version) == (
         set(), set(earlier), 55)
 
     ns["open_cache_db"]().close()

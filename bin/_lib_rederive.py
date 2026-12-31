@@ -114,6 +114,9 @@ _EVT_CLASSIFICATIONS = {
     # re-derived into the claude-usage scratch index.
     "quota_threshold_event": KindClassification(
         "retained", "Codex terminal quota alert evidence is outside claude-usage"),
+    # #1260: a reset of an Antigravity quota window, found by the live ingest.
+    "antigravity_quota_reset": KindClassification(
+        "retained", "Antigravity quota resets are outside claude-usage"),
     # #661 S2 §6.4: the metering-rate-change latch. `retained`, for the same
     # reason as both siblings above — it is a durable forward-only alert
     # boundary replayed by its OWN fold applier, and nothing in the
@@ -160,6 +163,10 @@ _OP_CLASSIFICATIONS = {
         "retained", "operator Codex window attribution is outside claude-usage"),
     "codex_window_attribution_retract": KindClassification(
         "retained", "operator Codex window retraction is outside claude-usage"),
+    # #1260 spec 1: an operator's correction of a reset, replayed by its own
+    # fold.
+    "antigravity_quota_reset_correction": KindClassification(
+        "retained", "Antigravity reset corrections are outside claude-usage"),
     # #973 C7: raw Codex quota evidence and verified corrections. `retained`
     # like the observations it accompanies: provider state outside the
     # claude-usage family, replayed by the Codex cache leg.

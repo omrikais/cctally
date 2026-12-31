@@ -2241,6 +2241,17 @@ def _install_image(walk: _Walk, txn: WriteTxn, unit: Unit, source, result,
         if effect == "created":
             newly.setdefault(root_digest(unit.root_path), []).append(
                 attempt_digest(native, response_id))
+    # #1261: after every image, also one whose calls were all settled, because
+    # a record outside any call can name a number or contradict its name. A
+    # returned profile's source keeps its earlier lineage, whose evidence this
+    # image extends as well.
+    import _cctally_db
+    (source_lineage,) = conn.execute(
+        "SELECT lineage_root_key FROM antigravity_profiles WHERE profile_id = ?",
+        (source[1],)).fetchone()
+    for owner in dict.fromkeys((lineage, source_lineage)):
+        if _cctally_db.name_antigravity_step_calls(conn, owner, native):
+            changed = True
     created = _upsert_conversation(walk, txn, lineage, native, member_ids,
                                    result.meta if unit.kind == snap.KIND_DB else None,
                                    superseded=walk.superseded)
@@ -2326,6 +2337,12 @@ def _recompute_attempt(walk: _Walk, txn: WriteTxn, lineage: str, native: str,
         observations = _observation_rows(
             conn, "(o.attempt_id = ? OR o.id IN (" + marks + "))", [row[0], *new_ids])
     accepted = reduce_attempt(observations)
+    if row is not None and accepted.origin == row[15] == "step" \
+            and accepted.model_enum == row[5]:
+        # #1261: the reduction has no name for a step call. The stored one
+        # comes from the conversation, and ``name_antigravity_step_calls``
+        # decides it again at the end of this image.
+        accepted = dataclasses.replace(accepted, model=row[4])
     key = canonical_identity_from_root_key(PROVIDER, "conversation", lineage, native, None)
     values = (accepted.timestamp_utc, accepted.time_state, accepted.timestamp_provenance,
               accepted.model, accepted.model_enum, *accepted.lanes,

@@ -81,6 +81,8 @@ from _lib_dashboard_sources import (
     combined_accounting_version,
     codex_stats_digest,
     dashboard_resource_key,
+    exclude_unreadable,
+    unreadable_alert_times,
 )
 from _lib_quota import (
     FUTURE_CLOCK_SKEW_SECONDS,
@@ -6245,15 +6247,21 @@ def _alerts_wire(
     # equal-valued compatibility alias for a client reading a pre-v7 envelope.
     # #869 F14: the full instant, so a same-second pair keeps its newer row.
     canon = alerted_at_order_key_sql()
+    unreadable: tuple = ()
+
+    def _readable(table: str) -> str:
+        return exclude_unreadable(unreadable, table)
 
     def _instants(raw: object) -> dict[str, str]:
         value = canonical_alerted_at(raw)
         return {"alerted_at": value, "created_at": value}
 
     try:
+        unreadable = unreadable_alert_times(stats_conn)
         for period, threshold, consumption_pct, crossed_at, alerted_at, account_key in stats_conn.execute(
             "SELECT period, threshold, consumption_pct, crossed_at_utc, alerted_at, account_key "
-            "FROM budget_milestones WHERE vendor='codex' AND alerted_at IS NOT NULL "
+            "FROM budget_milestones WHERE vendor='codex' AND alerted_at IS NOT NULL"
+            f"{_readable('budget_milestones')} "
             f"ORDER BY {canon} DESC, threshold DESC LIMIT ?",
             (SOURCE_HISTORY_LIMIT,),
         ):
@@ -6269,7 +6277,8 @@ def _alerts_wire(
             })
         for period, threshold, projected_value, crossed_at, alerted_at, account_key in stats_conn.execute(
             "SELECT period, threshold, projected_value, crossed_at_utc, alerted_at, account_key "
-            "FROM projected_milestones WHERE metric='codex_budget_usd' AND alerted_at IS NOT NULL "
+            "FROM projected_milestones WHERE metric='codex_budget_usd' AND alerted_at IS NOT NULL"
+            f"{_readable('projected_milestones')} "
             f"ORDER BY {canon} DESC, threshold DESC LIMIT ?",
             (SOURCE_HISTORY_LIMIT,),
         ):
@@ -6284,7 +6293,8 @@ def _alerts_wire(
              threshold, severity, created_at, alerted_at, account_key) in stats_conn.execute(
             "SELECT source_root_key, logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
             "threshold, severity, created_at_utc, alerted_at, account_key FROM quota_threshold_events "
-            "WHERE source='codex' AND disposition='alerted' AND orphaned_at IS NULL "
+            "WHERE source='codex' AND disposition='alerted' AND orphaned_at IS NULL"
+            f"{_readable('quota_threshold_events')} "
             f"ORDER BY {canon} DESC, source_root_key, logical_limit_key, observed_slot, threshold "
             "LIMIT ?",
             (SOURCE_HISTORY_LIMIT,),

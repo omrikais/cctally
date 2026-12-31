@@ -526,7 +526,10 @@ def would_block_prod_stats_cutover(path) -> bool:
 # 3 -> 4 (#460): scheduled boundary ownership adds
 # `quota_projection_ledger_state.next_evaluation_by_root_json` through the same
 # in-place legacy cutover seam.
-_STATS_OPEN_FIXUPS_VERSION = 4
+#
+# 4 -> 5 (#1260): `quota_threshold_events` gets a new unique key with
+# `segment_key`, which that cutover can only do in the same schema apply.
+_STATS_OPEN_FIXUPS_VERSION = 5
 
 
 def stats_open_fixups_current(conn: sqlite3.Connection) -> bool:

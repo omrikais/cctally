@@ -429,7 +429,9 @@ def _scope_projected(ctx, key) -> AlertScope:
 
 def _scope_antigravity_quota(ctx, key) -> AlertScope:
     """#1145 S2 §6.12: an Antigravity quota cycle is ``[anchor − duration,
-    anchor)``; it is never classified into a Codex model pool."""
+    anchor)``; it is never classified into a Codex model pool. A weekly alert
+    after a reset carries its segment's start, where its period begins
+    (#1260)."""
     common = {
         "provider": "antigravity",
         "account_key": key,
@@ -449,7 +451,8 @@ def _scope_antigravity_quota(ctx, key) -> AlertScope:
     return AlertScope(
         available=True,
         withheld_reason=None,
-        window_start=end - dt.timedelta(minutes=int(minutes)),
+        window_start=(_parse_instant(ctx.get("segment_start_at"))
+                      or end - dt.timedelta(minutes=int(minutes))),
         window_end=end,
         **common,
     )

@@ -588,6 +588,63 @@ def test_barrier_statements_build_no_history_sized_temp_structures(env):
     assert findings == [], guard.format_findings(findings)
 
 
+def test_the_status_reads_only_the_targets_that_are_not_ready(env):
+    """User failure: a slow hook return. Every tick read each target and each
+    population key to report that nothing is owed."""
+    import _sql_plan_guard as guard
+    ns = env[0]
+    with guard.capture_sql_plans() as recorder:
+        conn = ns["open_cache_db"]()
+        try:
+            _cache()._codex_barrier_status(conn)
+        finally:
+            conn.close()
+    statements = [s for s in recorder.statements
+                  if s.call_sites[0].endswith("._codex_barrier_status")]
+    (targets,) = [s for s in statements
+                  if "FROM codex_barrier_targets t LEFT JOIN" in s.sql]
+    assert ("SCAN t USING INDEX idx_codex_barrier_targets_open"
+            in targets.plan), targets.plan
+    (population,) = [s for s in statements
+                     if s.sql.endswith("FROM codex_barrier_population")]
+    assert guard.history_scans(population) == []
+
+
+def test_the_reported_population_is_the_number_of_keys(env):
+    """User failure: a wrong conversation count in the container status. The
+    count is the last rowid, so it must stay equal after a repeated admission,
+    a new revision, a rebuild and a VACUUM, which may renumber rowids."""
+    import _cctally_db as db
+    ns, cc = env[0], _cache()
+    conn = ns["open_cache_db"]()
+
+    def check(expected):
+        conn.commit()
+        assert conn.execute("SELECT COUNT(*) FROM codex_barrier_population"
+                            ).fetchone() == (expected,)
+        assert cc._codex_barrier_status(conn)["population"] == expected
+
+    try:
+        check(0)
+        cc._codex_barrier_admit(conn, {"b", "d"}, reason="t")
+        cc._codex_barrier_admit(conn, {"b", "d"}, reason="t")
+        check(2)
+        cc._codex_barrier_admit(conn, {"a", "b", "c"}, reason="t")
+        cc._codex_barrier_rearm(conn, {"a", "d"}, reason="t")
+        check(4)
+        conn.execute("VACUUM")
+        cc._codex_barrier_admit(conn, {"e", "a"}, reason="t")
+        check(5)
+        for table in db._CODEX_968_CACHE_TABLES:
+            conn.execute(f"DROP TABLE {table}")
+        db._apply_cache_schema(conn)
+        check(0)
+        cc._codex_barrier_admit(conn, {"z"}, reason="t")
+        check(1)
+    finally:
+        conn.close()
+
+
 # #1204: the walk's container holds are read without the cache's write lock and
 # recorded in short transactions of their own.
 

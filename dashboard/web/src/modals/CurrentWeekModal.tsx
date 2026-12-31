@@ -1,8 +1,10 @@
 import { FigureNotes, ModelsTable, TokenTiles } from '../components/AntigravityFigures';
-import { Milestones, WindowsTable } from '../components/AntigravityQuota';
+import { Milestones, MilestoneTable, WindowsTable, windowName } from '../components/AntigravityQuota';
 import { envelopeNow } from '../lib/alertScope';
 import { allProviders } from '../lib/allComposition';
-import { LOCAL_HISTORY, unreadCopy, weekSpend } from '../lib/antigravity';
+import {
+  LOCAL_HISTORY, partText, POOL_LABEL, unreadCopy, weekSpend, windowProblem,
+} from '../lib/antigravity';
 import {
   useCallback,
   useEffect,
@@ -48,6 +50,10 @@ import { combinedPresentation, warningForDomain } from '../lib/sourceGating';
 import { SourceChip } from '../panels/sourcePanel';
 import { fetchWeekDetail, stepWeek } from './milestoneHistory';
 import type {
+  AntigravityMilestoneEntry,
+  AntigravityMilestoneSet,
+  AntigravityQuotaDomain,
+  AntigravityQuotaWindow,
   CodexQuotaDomain,
   CodexQuotaMilestoneRow,
   CodexSourceData,
@@ -199,7 +205,7 @@ function milestoneFiveHourPercent(
 // Selection is modal-local and resets on (re)mount — `ModalRoot` unmounts
 // the modal on close, so a fresh open always starts on the current week.
 
-interface MilestoneNav {
+interface MilestoneNav<T = WeekDetailPayload> {
   index: WeekIndexEntry[];
   // #960 — false when `weekKey: null` is an account without a current cycle
   // rather than a live one, which changes what the older step opens.
@@ -208,10 +214,10 @@ interface MilestoneNav {
   setWeekKey: (k: string | null) => void;
   selectedEntry: WeekIndexEntry | null;
   currentEntry: WeekIndexEntry | null;
-  detail: WeekDetailPayload | null;
+  detail: T | null;
   // The current cycle's previous detail while a newer one loads; `heldBlocks`
   // decides whether its blocks may still be shown.
-  heldDetail: WeekDetailPayload | null;
+  heldDetail: T | null;
   loading: boolean;
   error: { status?: number; code?: string } | null;
   vanished: boolean;
@@ -238,12 +244,12 @@ function initialSelection(scope: string): NavSelection {
   return { scope, weekKey: null, blockSel: null, wantDetail: false, pendingBlockStep: null };
 }
 
-interface NavResult {
+interface NavResult<T> {
   // The request identity (`fetchKey`) this outcome answers.
   key: string;
   // The same identity without the stamp: which cycle it describes.
   cycle: string | null;
-  payload?: WeekDetailPayload;
+  payload?: T;
   error?: { status?: number; code?: string };
 }
 
@@ -278,8 +284,8 @@ function CycleReadFailure({
   );
 }
 
-function useMilestoneNav(
-  source: 'claude' | 'codex',
+function useMilestoneNav<T = WeekDetailPayload>(
+  source: SourceName,
   index: WeekIndexEntry[],
   // #416 — the account whose `cycle_index` produced `index`, or null for "All
   // accounts". It rides the detail fetch as `?account=` and is part of the
@@ -299,7 +305,7 @@ function useMilestoneNav(
   hasCurrent = true,
   // #1179 — `index` could not be read, so a cycle missing from it is not gone.
   indexFailed = false,
-): MilestoneNav {
+): MilestoneNav<T> {
   // #836 §5.8 — scope-owned navigation state. Every selection belongs to the
   // scope it was made in, and is derived from that identity
   // during render: on the render where the account changes, the selection is
@@ -319,7 +325,7 @@ function useMilestoneNav(
   // which carries the account) and its cycle. An error is only ever read back
   // for the exact request that produced it, a payload also for a later request
   // of the same cycle and scope.
-  const [result, setResult] = useState<NavResult | null>(null);
+  const [result, setResult] = useState<NavResult<T> | null>(null);
   const reqSeq = useRef(0);
 
   const currentEntry = useMemo(() => index.find((e) => e.is_current) ?? null, [index]);
@@ -405,7 +411,7 @@ function useMilestoneNav(
     const cycle = fetchCycle;
     // A retry drops its own failed attempt so the request reads as loading.
     setResult((prev) => (prev?.key === key ? null : prev));
-    fetchWeekDetail(source, selectedEntry, accountKey)
+    fetchWeekDetail<T>(source, selectedEntry, accountKey)
       .then((payload) => {
         if (seq !== reqSeq.current) return; // only the latest live request resolves
         setResult({ key, cycle, payload });
@@ -453,7 +459,7 @@ function WeekNavChip({
   unitNoun,
   accountLabel,
 }: {
-  nav: MilestoneNav;
+  nav: Pick<MilestoneNav, 'index' | 'hasCurrent' | 'weekKey' | 'setWeekKey'>;
   pillText: string;
   accentClass: string;
   singleId: (v: string) => string | undefined;
@@ -2158,6 +2164,76 @@ function accountCycleRanges(
   return ranges;
 }
 
+// #1260 — when each percent of a pool's week was reached. It opens on what
+// counts now; the parts before a reset, and the weeks before, are one step away.
+function AntigravityMilestones({ quota, stamp, ctx }: {
+  quota: AntigravityQuotaDomain; stamp: string; ctx: FmtCtx;
+}) {
+  const weeks = quota.sets.flatMap((set) => set.windows
+    .map((window) => ({
+      window, label: quota.sets.length > 1 ? set.label : null,
+      entries: (quota.milestone_index ?? []).filter((row) => row.window_key === window.key),
+    }))
+    .filter((week) => week.entries.length > 0));
+  if (weeks.length === 0) return <Milestones quota={quota} />;
+  return (
+    <div className="ag-columns">
+      {weeks.map((week) => (
+        <AntigravityPoolWeeks key={week.window.key} {...week} stamp={stamp} ctx={ctx}
+          current={quota.milestones.find(
+            (set) => week.entries.some((row) => row.current && row.key === set.key)) ?? null} />
+      ))}
+    </div>
+  );
+}
+
+function AntigravityPoolWeeks({ window, label, entries, current, stamp, ctx }: {
+  window: AntigravityQuotaWindow;
+  label: string | null;
+  entries: AntigravityMilestoneEntry[];
+  current: AntigravityMilestoneSet | null;
+  // Moves when a reading, a reset or a correction arrives, so an open earlier
+  // part is read again then.
+  stamp: string;
+  ctx: FmtCtx;
+}) {
+  const index = useMemo<WeekIndexEntry[]>(() => entries.map((row) => ({
+    key: row.key, start_at_utc: row.start_at, end_at_utc: row.end_at,
+    resets_at_utc: row.reset_at, label: row.key, is_current: row.current,
+    milestone_count: 0, block_count: 0, detail_stamp: stamp,
+  })).reverse(), [entries, stamp]);
+  const nav = useMilestoneNav<AntigravityMilestoneSet>(
+    'antigravity', index, null, false, window.key, current != null);
+  const { weekKey, selectedEntry, detail, loading, error, vanished } = nav;
+  const shown = weekKey == null ? current : detail;
+  const row = entries.find((item) => item.key === selectedEntry?.key);
+  const part = row == null ? null : partText(row, ctx);
+  const pool = POOL_LABEL[window.pool_id];
+  const name = `${pool} · ${windowName(window.window_minutes)}${label == null ? '' : ` · ${label}`}`;
+  return (
+    <div className="ag-weeks">
+      <WeekNavChip
+        nav={nav} accentClass="accent-blue" singleId={() => undefined}
+        pillText={selectedEntry == null ? NO_CURRENT_READING_LABEL : formatCycleRange(selectedEntry, ctx)}
+        unitNoun={`${pool} cycle${label == null ? '' : ` (${label})`}`}
+      />
+      {part != null && <p className="ag-note">{part}</p>}
+      {vanished ? <VanishedState onBack={() => nav.setWeekKey(null)} />
+        : loading ? <p className="empty-state">{name}: loading…</p>
+        : error ? (
+          <p className="empty-state">
+            {name}: couldn&apos;t load this cycle.{' '}
+            <button type="button" className="m-pill accent-blue" onClick={nav.retry}>Retry</button>
+          </p>
+        ) : shown == null
+          ? <p className="ag-note">{name}: {windowProblem(window) ?? 'Reset time unclear'}</p>
+          : shown.milestones.length === 0
+            ? <p className="ag-note">{name}: no percent milestones in this cycle{weekKey == null && ' yet'}.</p>
+            : <MilestoneTable name={name} rows={shown.milestones} ctx={ctx} />}
+    </div>
+  );
+}
+
 // #1146 — every quota window with the reading behind it, when each percent was
 // reached, and what this calendar week's calls add up to.
 function AntigravityCurrentWeek({ env, ctx, embedded = false }: {
@@ -2176,7 +2252,7 @@ function AntigravityCurrentWeek({ env, ctx, embedded = false }: {
       {quota != null && quota.sets.length > 0 && (
         <>
           <Heading className="m-sec">Percent milestones</Heading>
-          <Milestones quota={quota} />
+          <AntigravityMilestones quota={quota} stamp={entry!.data_version} ctx={ctx} />
           <p className="ag-note">Spend can&apos;t be matched to a quota pool, so a milestone has no cost.</p>
         </>
       )}

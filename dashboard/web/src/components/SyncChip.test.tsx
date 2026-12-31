@@ -127,6 +127,23 @@ describe('SyncChip freshness (SYNC-1)', () => {
     expect(span.className).toContain('sync-error');
   });
 
+  // #575 — an alert that is left out of every list without a word, or a chip
+  // that offers a command although none can repair the row.
+  it('names an alert whose stored time cannot be read, without an action', () => {
+    const detail = 'Claude weekly alert, row 12: alerted_at cannot be read. The alert is not listed.';
+    mocked.env = {
+      ...mocked.env,
+      sync_failure: {
+        kind: 'alert_time_unreadable', label: '⚠ alert time unreadable', detail, action: null,
+      },
+    };
+
+    const { container } = render(<SyncChip />);
+    const span = container.querySelector('#sync-chip')!;
+    expect(span.textContent).toBe('⚠ alert time unreadable');
+    expect(span.getAttribute('title')).toBe(detail);
+  });
+
   it('renders an actionable server stats-corruption state without raw detail', () => {
     mocked.env = {
       sync_age_s: null,

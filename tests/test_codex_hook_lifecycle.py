@@ -1337,8 +1337,8 @@ def test_active_stop_commits_spend_and_delivers_both_crossings_once(
         line = _lifecycle_lines(ns)[-1]
         assert "event=Stop" in line and "result=success" in line, line
         assert "backlog=0" in line and marker.stat().st_mtime > 0, line
-        assert sorted((p["axis"], p["threshold"]) for p in delivered) == [
-            ("codex_budget", 90), ("quota", 50)]
+        assert [(p["axis"], p["threshold"]) for p in delivered] == [
+            ("quota", 50), ("codex_budget", 90)]
         stats = ns["open_db"]()
         try:
             assert [tuple(row) for row in stats.execute(
