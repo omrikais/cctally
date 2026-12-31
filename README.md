@@ -30,15 +30,15 @@ Your Claude Code plan meters you with a percentage that creeps up all week. ccta
 </p>
 
 <!-- cctally:latest-stable:begin -->
-**Latest stable: v1.129.1** (2026-12-30)
+**Latest stable: v1.130.0** (2026-12-31)
 
-Highlights from the `v1.128.3` to `v1.129.1` stable upgrade:
+Highlights from the `v1.129.1` to `v1.130.0` stable upgrade:
 
-- `cctally dashboard` has an `Antigravity` tab with cost, tokens, sessions, projects, cache use and budget from local history, plus model quota once it is captured.
-- The All view of `cctally dashboard` now includes Antigravity in its totals, panels, alerts and shared reports, and says when part of its cost or tokens is unknown.
-- `Settings` in `cctally dashboard` can turn Antigravity budget alerts on and off, once `cctally budget set <amount> --vendor antigravity` has set an amount.
+- `cctally antigravity quota reset` lists the times cctally found that Google gave Antigravity quota back before a window ended. It can add one that cctally missed and take back a wrong one.
+- In `cctally dashboard`, the Antigravity Current Week details step through earlier weeks, and Recent Alerts lists Antigravity quota alerts beside the budget ones.
+- When Google gives Antigravity quota back inside a window, or moves its reset time, the quota views, the forecast and the alerts now count the time after it on its own. Each alert threshold can then fire once more.
 
-[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.129.1)
+[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.130.0)
 <!-- cctally:latest-stable:end -->
 
 ## Quick start
