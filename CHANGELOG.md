@@ -5,6 +5,11 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.132.1] - 2027-01-02
+
+### Maintenance
+- Internal improvements only; no user-facing changes.
+
 ## [1.132.0] - 2027-01-02
 
 ### Added

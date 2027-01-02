@@ -24,6 +24,7 @@ import base64
 import contextlib
 import contextvars
 import copy
+import dataclasses
 import datetime as dt
 import io
 import json
@@ -199,12 +200,17 @@ def _stable_identities(root: pathlib.Path):
     """Let everything that hashes, sorts or measures a path see one root.
 
     An opaque key hashes the path. An anonymization plan numbers the projects
-    in path order and lists the longest name first.
+    in path order and lists the longest name first. The frozen oracle was
+    recorded on macOS, where `/home` is a firmlink to
+    `/System/Volumes/Data/home`, so corpus `/home/...` paths outside `root`
+    take that spelling on hosts where `realpath('/home')` stays `/home`.
     """
+    import _cctally_cache as cache
     import _lib_codex_conversation_query as query
     import _lib_conversation_anon as anon
     import _lib_source_identity as identity
     fingerprint, plan = query._source_path_fingerprint, anon.build_anon_plan
+    resolve_project = cache._resolve_project_key
     physical = str(root.resolve())
 
     def logical(value):
@@ -213,16 +219,28 @@ def _stable_identities(root: pathlib.Path):
         return value.replace(physical, LOGICAL_ROOT).replace(
             str(root), LOGICAL_ROOT)
 
+    def stable_project_key(project_path, mode, memo):
+        key = resolve_project(project_path, mode, memo)
+        bucket = key.bucket_path
+        if ((bucket == "/home" or bucket.startswith("/home/"))
+                and bucket != physical
+                and not bucket.startswith(physical + os.sep)):
+            return dataclasses.replace(
+                key, bucket_path="/System/Volumes/Data" + bucket)
+        return key
+
     query._source_path_fingerprint = lambda value: fingerprint(logical(value))
     anon.build_anon_plan = lambda *, project_roots, home_dirs, usernames: plan(
         project_roots={logical(k): v for k, v in project_roots.items()},
         home_dirs=[logical(h) for h in home_dirs], usernames=usernames)
+    cache._resolve_project_key = stable_project_key
     try:
         with identity.identity_path_alias(physical, LOGICAL_ROOT):
             yield
     finally:
         query._source_path_fingerprint = fingerprint
         anon.build_anon_plan = plan
+        cache._resolve_project_key = resolve_project
 
 
 _STORE_STATE = re.compile(

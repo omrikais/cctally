@@ -7,6 +7,7 @@ had and no longer sees, or a comparison that would not notice it.
 from __future__ import annotations
 
 import copy
+import os
 import re
 import subprocess
 import sys
@@ -192,3 +193,31 @@ def test_a_seed_row_that_no_parser_produces_is_refused(tmp_path):
             native_id="0198dddd-0000-7000-8000-000000000001",
             started="2026-07-01T00:00:00Z")
     assert not [p for p in tmp_path.rglob("*") if p.is_file()]
+
+
+def test_claude_project_keys_match_oracle_without_macos_home_firmlink(
+        tmp_path, monkeypatch):
+    """The frozen oracle was recorded on macOS, where `/home` is a firmlink to
+    `/System/Volumes/Data/home`. On Linux `realpath('/home/u/proj')` stays
+    `/home/u/proj`; `_stable_identities` must keep the recorded project keys.
+    """
+    import _lib_conversation_dispatch as dispatch
+
+    real_realpath = os.path.realpath
+
+    def linux_realpath(path, **kwargs):
+        text = os.fspath(path)
+        if text == "/home" or text.startswith("/home/"):
+            return os.path.normpath(text)
+        return real_realpath(path, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", linux_realpath)
+    memo = {}
+    with oracle._stable_identities(tmp_path):
+        assert dispatch._claude_project_attribution("/home/u/proj", memo) == (
+            "project:0e0782cd12a34cad11c8c3c4", "proj")
+        # Repeat with the populated memo dict to confirm cached hits normalize too.
+        assert dispatch._claude_project_attribution("/home/u/proj", memo) == (
+            "project:0e0782cd12a34cad11c8c3c4", "proj")
+        assert dispatch._claude_project_attribution("/home/u/other", memo) == (
+            "project:443ad8f2e9cc999efda9bf35", "other")
